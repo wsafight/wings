@@ -240,14 +240,14 @@ pub(super) fn run_fast_claim(
                             Ok(Some(value)) => value,
                             _ => RequestOutcome::Failed,
                         };
-                        match &mut batch_charge {
-                            Some(merged) => merged.merge_envelope(_charge),
-                            slot => *slot = Some(_charge.into_reservation()),
-                        }
                         if let Reply::External(publisher) =
                             std::mem::replace(&mut reply, Reply::None)
                         {
                             complete_external(publisher, outcome);
+                        }
+                        match &mut batch_charge {
+                            Some(merged) => merged.merge_envelope(_charge),
+                            slot => *slot = Some(_charge.into_reservation()),
                         }
                         batch_completed += 1;
                         prechecked_direct = direct;
@@ -316,14 +316,14 @@ pub(super) fn run_fast_claim(
                                 exec.execution = Some(snapshot);
                                 exec.committed_state = committed_state;
                             }
-                            match &mut batch_charge {
-                                Some(merged) => merged.merge_envelope(_charge),
-                                slot => *slot = Some(_charge.into_reservation()),
-                            }
                             if let Reply::External(publisher) =
                                 std::mem::replace(&mut reply, Reply::None)
                             {
                                 complete_external(publisher, outcome);
+                            }
+                            match &mut batch_charge {
+                                Some(merged) => merged.merge_envelope(_charge),
+                                slot => *slot = Some(_charge.into_reservation()),
                             }
                             current_message = Some(next_msg);
                             continue;
