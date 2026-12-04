@@ -110,6 +110,8 @@ fn named_reply_schema_copy_obeys_runtime_budget_and_cancellation() {
                 roots: std::ptr::null(),
                 heap_call: None,
                 heap_data: std::ptr::null_mut(),
+                heap_slots: std::ptr::null(),
+                heap_capacity: 0,
                 effect_call: None,
             };
             let before = account.used();

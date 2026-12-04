@@ -375,6 +375,203 @@ pub(super) fn fail_if(builder: &mut FunctionBuilder<'_>, condition: Value, statu
     builder.switch_to_block(continuation);
 }
 
+/// Emits a zero-call inline fast path for reading inline fields (`0` or `1`) of
+/// a 32-byte `#[repr(C)]` `RecordHeap::Slot` directly from `ScalarContext::heap_slots`,
+/// falling back to `slow_fallback` on any invalid reference, layout mismatch,
+/// or absent slot table.
+#[allow(clippy::too_many_arguments)]
+fn emit_inline_slot_read(
+    builder: &mut FunctionBuilder<'_>,
+    pointer_type: types::Type,
+    context: Value,
+    reference: Value,
+    expected_layout: u16,
+    field_index: usize,
+    slow_fallback: impl FnOnce(&mut FunctionBuilder<'_>) -> Value,
+) -> Value {
+    debug_assert!(field_index < wings_abi::HEAP_SLOT_INLINE_FIELDS);
+    let readonly = MemFlags::new().with_readonly();
+    let slots_ptr = builder.ins().load(
+        pointer_type,
+        readonly,
+        context,
+        std::mem::offset_of!(ScalarContext, heap_slots) as i32,
+    );
+    let capacity = builder.ins().load(
+        types::I32,
+        readonly,
+        context,
+        std::mem::offset_of!(ScalarContext, heap_capacity) as i32,
+    );
+    let slot_idx = builder.ins().ireduce(types::I32, reference);
+    let ref_gen_i64 = builder.ins().ushr_imm(reference, 32);
+    let ref_gen = builder.ins().ireduce(types::I32, ref_gen_i64);
+
+    let has_slots = builder.ins().icmp_imm(IntCC::NotEqual, slots_ptr, 0);
+    let in_bounds = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, slot_idx, capacity);
+    let nonzero_gen = builder.ins().icmp_imm(IntCC::NotEqual, ref_gen, 0);
+    let c0 = builder.ins().band(has_slots, in_bounds);
+    let bounds_ok = builder.ins().band(c0, nonzero_gen);
+
+    let check_slot = builder.create_block();
+    let fast_load = builder.create_block();
+    let slow_block = builder.create_block();
+    builder.set_cold_block(slow_block);
+    let done_block = builder.create_block();
+    builder.append_block_param(done_block, types::I64);
+
+    builder
+        .ins()
+        .brif(bounds_ok, check_slot, &[], slow_block, &[]);
+
+    builder.switch_to_block(check_slot);
+    let idx_ext = builder.ins().uextend(pointer_type, slot_idx);
+    let byte_offset = builder
+        .ins()
+        .ishl_imm(idx_ext, i64::from(wings_abi::HEAP_SLOT_SHIFT));
+    let slot_ptr = builder.ins().iadd(slots_ptr, byte_offset);
+    let occupied = builder.ins().load(
+        types::I8,
+        MemFlags::new(),
+        slot_ptr,
+        wings_abi::HEAP_SLOT_OCCUPIED_OFFSET,
+    );
+    let slot_gen = builder.ins().load(
+        types::I32,
+        MemFlags::new(),
+        slot_ptr,
+        wings_abi::HEAP_SLOT_GENERATION_OFFSET,
+    );
+    let slot_layout = builder.ins().load(
+        types::I16,
+        MemFlags::new(),
+        slot_ptr,
+        wings_abi::HEAP_SLOT_LAYOUT_OFFSET,
+    );
+    let is_occupied = builder.ins().icmp_imm(IntCC::NotEqual, occupied, 0);
+    let gen_match = builder.ins().icmp(IntCC::Equal, slot_gen, ref_gen);
+    let layout_match =
+        builder
+            .ins()
+            .icmp_imm(IntCC::Equal, slot_layout, i64::from(expected_layout));
+    let m0 = builder.ins().band(is_occupied, gen_match);
+    let slot_ok = builder.ins().band(m0, layout_match);
+    builder.ins().brif(slot_ok, fast_load, &[], slow_block, &[]);
+
+    builder.switch_to_block(fast_load);
+    let field_val = builder.ins().load(
+        types::I64,
+        MemFlags::new(),
+        slot_ptr,
+        wings_abi::HEAP_SLOT_INLINE_OFFSET + (field_index * 8) as i32,
+    );
+    builder.ins().jump(done_block, &[field_val]);
+
+    builder.switch_to_block(slow_block);
+    let slow_val = slow_fallback(builder);
+    builder.ins().jump(done_block, &[slow_val]);
+
+    builder.switch_to_block(done_block);
+    builder.block_params(done_block)[0]
+}
+
+fn emit_inline_is_empty_ints(
+    builder: &mut FunctionBuilder<'_>,
+    pointer_type: types::Type,
+    context: Value,
+    reference: Value,
+    slow_fallback: impl FnOnce(&mut FunctionBuilder<'_>) -> Value,
+) -> Value {
+    let readonly = MemFlags::new().with_readonly();
+    let slots_ptr = builder.ins().load(
+        pointer_type,
+        readonly,
+        context,
+        std::mem::offset_of!(ScalarContext, heap_slots) as i32,
+    );
+    let capacity = builder.ins().load(
+        types::I32,
+        readonly,
+        context,
+        std::mem::offset_of!(ScalarContext, heap_capacity) as i32,
+    );
+    let slot_idx = builder.ins().ireduce(types::I32, reference);
+    let ref_gen_i64 = builder.ins().ushr_imm(reference, 32);
+    let ref_gen = builder.ins().ireduce(types::I32, ref_gen_i64);
+
+    let has_slots = builder.ins().icmp_imm(IntCC::NotEqual, slots_ptr, 0);
+    let in_bounds = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, slot_idx, capacity);
+    let nonzero_gen = builder.ins().icmp_imm(IntCC::NotEqual, ref_gen, 0);
+    let c0 = builder.ins().band(has_slots, in_bounds);
+    let bounds_ok = builder.ins().band(c0, nonzero_gen);
+
+    let check_slot = builder.create_block();
+    let fast_res = builder.create_block();
+    let slow_block = builder.create_block();
+    builder.set_cold_block(slow_block);
+    let done_block = builder.create_block();
+    builder.append_block_param(done_block, types::I64);
+
+    builder
+        .ins()
+        .brif(bounds_ok, check_slot, &[], slow_block, &[]);
+
+    builder.switch_to_block(check_slot);
+    let idx_ext = builder.ins().uextend(pointer_type, slot_idx);
+    let byte_offset = builder
+        .ins()
+        .ishl_imm(idx_ext, i64::from(wings_abi::HEAP_SLOT_SHIFT));
+    let slot_ptr = builder.ins().iadd(slots_ptr, byte_offset);
+    let occupied = builder.ins().load(
+        types::I8,
+        MemFlags::new(),
+        slot_ptr,
+        wings_abi::HEAP_SLOT_OCCUPIED_OFFSET,
+    );
+    let slot_gen = builder.ins().load(
+        types::I32,
+        MemFlags::new(),
+        slot_ptr,
+        wings_abi::HEAP_SLOT_GENERATION_OFFSET,
+    );
+    let slot_layout = builder.ins().load(
+        types::I16,
+        MemFlags::new(),
+        slot_ptr,
+        wings_abi::HEAP_SLOT_LAYOUT_OFFSET,
+    );
+    let is_occupied = builder.ins().icmp_imm(IntCC::NotEqual, occupied, 0);
+    let gen_match = builder.ins().icmp(IntCC::Equal, slot_gen, ref_gen);
+    let is_list_layout = builder.ins().icmp_imm(
+        IntCC::UnsignedLessThanOrEqual,
+        slot_layout,
+        i64::from(wings_abi::HEAP_LAYOUT_CONS_LIST),
+    );
+    let m0 = builder.ins().band(is_occupied, gen_match);
+    let slot_ok = builder.ins().band(m0, is_list_layout);
+    builder.ins().brif(slot_ok, fast_res, &[], slow_block, &[]);
+
+    builder.switch_to_block(fast_res);
+    let is_empty = builder.ins().icmp_imm(
+        IntCC::Equal,
+        slot_layout,
+        i64::from(wings_abi::HEAP_LAYOUT_EMPTY_LIST),
+    );
+    let val = builder.ins().uextend(types::I64, is_empty);
+    builder.ins().jump(done_block, &[val]);
+
+    builder.switch_to_block(slow_block);
+    let slow_val = slow_fallback(builder);
+    builder.ins().jump(done_block, &[slow_val]);
+
+    builder.switch_to_block(done_block);
+    builder.block_params(done_block)[0]
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_heap_op(
     builder: &mut FunctionBuilder<'_>,
@@ -508,28 +705,43 @@ pub(super) fn emit_heap_op(
             let wings_abi::ValueType::RecordRef(schema) = function.instructions[value].ty else {
                 unreachable!("validated record")
             };
-            let identifier = builder.ins().iconst(types::I64, i64::from(schema));
-            let index = builder.ins().iconst(types::I64, field as i64);
-            builder.ins().store(MemFlags::new(), identifier, output, 0);
-            builder
-                .ins()
-                .store(MemFlags::new(), registers[value], output, 8);
-            builder.ins().store(MemFlags::new(), index, output, 16);
-            let argument = if pointer_type == types::I64 {
-                output
-            } else {
-                builder.ins().uextend(types::I64, output)
+            let slow = |builder: &mut FunctionBuilder<'_>| {
+                let identifier = builder.ins().iconst(types::I64, i64::from(schema));
+                let index = builder.ins().iconst(types::I64, field as i64);
+                builder.ins().store(MemFlags::new(), identifier, output, 0);
+                builder
+                    .ins()
+                    .store(MemFlags::new(), registers[value], output, 8);
+                builder.ins().store(MemFlags::new(), index, output, 16);
+                let argument = if pointer_type == types::I64 {
+                    output
+                } else {
+                    builder.ins().uextend(types::I64, output)
+                };
+                call_heap(
+                    builder,
+                    pointer_type,
+                    context,
+                    heap_signature,
+                    wings_abi::HEAP_RECORD_FIELD,
+                    argument,
+                    output,
+                    exit,
+                )
             };
-            call_heap(
-                builder,
-                pointer_type,
-                context,
-                heap_signature,
-                wings_abi::HEAP_RECORD_FIELD,
-                argument,
-                output,
-                exit,
-            )
+            if field < wings_abi::HEAP_SLOT_INLINE_FIELDS {
+                emit_inline_slot_read(
+                    builder,
+                    pointer_type,
+                    context,
+                    registers[value],
+                    wings_abi::HEAP_LAYOUT_NAMED_BASE + schema,
+                    field,
+                    slow,
+                )
+            } else {
+                slow(builder)
+            }
         }
         Operation::PrependInt(value, tail) => {
             builder
@@ -546,23 +758,64 @@ pub(super) fn emit_heap_op(
                 exit,
             )
         }
-        Operation::HeadInt(value) | Operation::TailInts(value) | Operation::IsEmptyInts(value) => {
-            let operation = match *operation {
-                Operation::HeadInt(_) => HEAP_HEAD_INT,
-                Operation::TailInts(_) => HEAP_TAIL_INTS,
-                _ => HEAP_IS_EMPTY_INTS,
-            };
-            call_heap(
-                builder,
-                pointer_type,
-                context,
-                heap_signature,
-                operation,
-                registers[value],
-                output,
-                exit,
-            )
-        }
+        Operation::HeadInt(value) => emit_inline_slot_read(
+            builder,
+            pointer_type,
+            context,
+            registers[value],
+            wings_abi::HEAP_LAYOUT_CONS_LIST,
+            0,
+            |builder| {
+                call_heap(
+                    builder,
+                    pointer_type,
+                    context,
+                    heap_signature,
+                    HEAP_HEAD_INT,
+                    registers[value],
+                    output,
+                    exit,
+                )
+            },
+        ),
+        Operation::TailInts(value) => emit_inline_slot_read(
+            builder,
+            pointer_type,
+            context,
+            registers[value],
+            wings_abi::HEAP_LAYOUT_CONS_LIST,
+            1,
+            |builder| {
+                call_heap(
+                    builder,
+                    pointer_type,
+                    context,
+                    heap_signature,
+                    HEAP_TAIL_INTS,
+                    registers[value],
+                    output,
+                    exit,
+                )
+            },
+        ),
+        Operation::IsEmptyInts(value) => emit_inline_is_empty_ints(
+            builder,
+            pointer_type,
+            context,
+            registers[value],
+            |builder| {
+                call_heap(
+                    builder,
+                    pointer_type,
+                    context,
+                    heap_signature,
+                    HEAP_IS_EMPTY_INTS,
+                    registers[value],
+                    output,
+                    exit,
+                )
+            },
+        ),
         Operation::Collect | Operation::EmptyInts => {
             let argument = builder.ins().iconst(types::I64, 0);
             call_heap(

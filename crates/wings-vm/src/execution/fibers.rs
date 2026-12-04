@@ -545,6 +545,9 @@ impl PreparedDirect {
             return (process, snapshot, result);
         }
         let mut heap = process.heap.take();
+        let (heap_slots, heap_capacity) = heap
+            .as_ref()
+            .map_or((std::ptr::null(), 0), |heap| heap.slots_raw());
         let mut context = ScalarContext {
             cancellation: &*cancellation.flag,
             remaining_steps: max_steps,
@@ -560,6 +563,8 @@ impl PreparedDirect {
             heap_data: heap.as_mut().map_or(std::ptr::null_mut(), |heap| {
                 std::ptr::from_mut(&mut **heap).cast()
             }),
+            heap_slots,
+            heap_capacity,
             effect_call: None,
         };
         let entry = process.module.inner.entries[handler];
@@ -828,6 +833,10 @@ fn new_reusable_coroutine(stack: FiberStack, preemption: PreemptionToken) -> Reu
                 inline: start.inline.as_ref(),
                 budget: start.max_steps,
             };
+            let (heap_slots, heap_capacity) = start
+                .heap
+                .as_ref()
+                .map_or((std::ptr::null(), 0), |heap| heap.slots_raw());
             let mut context = ScalarContext {
                 cancellation: start.cancellation,
                 remaining_steps: start.max_steps,
@@ -844,6 +853,8 @@ fn new_reusable_coroutine(stack: FiberStack, preemption: PreemptionToken) -> Reu
                 heap_data: start.heap.as_mut().map_or(std::ptr::null_mut(), |heap| {
                     std::ptr::from_mut(&mut **heap).cast()
                 }),
+                heap_slots,
+                heap_capacity,
                 effect_call: start
                     .effects_enabled
                     .then_some(send_self_reusable as wings_abi::EffectCall),
