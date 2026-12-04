@@ -1,21 +1,32 @@
-use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlags, condcodes::IntCC, types};
+use cranelift_codegen::ir::{
+    AbiParam, Block, InstBuilder, MemFlags, Value, condcodes::IntCC, types,
+};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{Linkage, Module};
 use cranelift_object::ObjectModule;
 use wings_abi::{STATUS_BUDGET_EXHAUSTED, STATUS_CANCELLED};
-use wings_ir::Function;
+use wings_ir::{Function, Operation};
 
 use crate::emit::{emit_pure_scalar, is_pure_scalar};
 use crate::sra::RecordAnalysis;
 
-/// Compiles a specialized zero-context direct entry for pure-scalar,
-/// branch-free handlers (`DirectScalarEntry`).
+fn is_direct_scalar_op(operation: &Operation) -> bool {
+    is_pure_scalar(operation)
+        || matches!(
+            operation,
+            Operation::If(_) | Operation::Else(_) | Operation::EndIf(_) | Operation::PhiValue(_)
+        )
+}
+
+/// Compiles a specialized zero-context direct entry for pure-scalar acyclic
+/// DAG handlers (straight-line and structured `if`/`else` branches)
+/// (`DirectScalarEntry`).
 ///
 /// Compared to `wings_scalar_handler_N`, this entry:
 /// - avoids `ScalarContext` construction (112 bytes),
 /// - performs a single `atomic_load` on `cancellation` (no `yield_request`),
 /// - maintains a single `budget` value instead of `remaining_steps` +
-///   `slice_remaining`, and
+///   `slice_remaining` with exact per-branch step accounting, and
 /// - omits `ShadowFrame` setup and native stack-limit checks (already proven
 ///   bounded by `DirectSummary`).
 pub(super) fn try_compile_direct_scalar(
@@ -24,12 +35,12 @@ pub(super) fn try_compile_direct_scalar(
     function: &Function,
 ) -> Result<bool, String> {
     let analysis = RecordAnalysis::analyze(function);
-    let pure_straight_line = function
+    let pure_scalar_dag = function
         .instructions
         .iter()
         .enumerate()
-        .all(|(index, inst)| is_pure_scalar(&inst.operation) || analysis.is_no_op_heap(index));
-    if !pure_straight_line {
+        .all(|(index, inst)| is_direct_scalar_op(&inst.operation) || analysis.is_no_op_heap(index));
+    if !pure_scalar_dag {
         return Ok(false);
     }
 
@@ -105,41 +116,116 @@ pub(super) fn try_compile_direct_scalar(
     builder.switch_to_block(body_block);
     let scalar_params = [state_param, args_ptr];
     let mut registers = Vec::with_capacity(function.instructions.len());
-    for (index, instruction) in function.instructions.iter().enumerate() {
-        let value = if let Some(target) = analysis.forwarded[index] {
-            registers[target]
-        } else if analysis.elided[index] {
-            builder.ins().iconst(types::I64, 0)
-        } else {
-            let fault_exit = builder.create_block();
-            builder.set_cold_block(fault_exit);
-            builder.append_block_param(fault_exit, types::I32);
-            let value = emit_pure_scalar(
-                &mut builder,
-                &instruction.operation,
-                &scalar_params,
-                &registers,
-                fault_exit,
-                None,
-            );
-            let next_block = builder.create_block();
-            builder.ins().jump(next_block, &[]);
+    let mut branches: Vec<(Block, Block, Value)> = Vec::new();
+    let mut rem_budget = budget;
+    let mut segment_steps: i64 = 0;
+    let mut index = 0;
+    while index < function.instructions.len() {
+        let instruction = &function.instructions[index];
+        if let Some(target) = analysis.forwarded[index] {
+            registers.push(registers[target]);
+            segment_steps += 1;
+            index += 1;
+            continue;
+        }
+        if analysis.elided[index] {
+            registers.push(builder.ins().iconst(types::I64, 0));
+            segment_steps += 1;
+            index += 1;
+            continue;
+        }
+        match instruction.operation {
+            Operation::If(condition) => {
+                rem_budget = builder.ins().iadd_imm(rem_budget, -(segment_steps + 1));
+                segment_steps = 0;
+                let then_block = builder.create_block();
+                let else_block = builder.create_block();
+                let merge_block = builder.create_block();
+                builder
+                    .ins()
+                    .brif(registers[condition], then_block, &[], else_block, &[]);
+                builder.switch_to_block(then_block);
+                branches.push((else_block, merge_block, rem_budget));
+                registers.push(builder.ins().iconst(types::I64, 0));
+                index += 1;
+            }
+            Operation::Else(ref values) => {
+                let (else_block, merge_block, budget_before_if) =
+                    *branches.last().ok_or("missing validated branch")?;
+                let then_budget = builder.ins().iadd_imm(rem_budget, -(segment_steps + 1));
+                segment_steps = 0;
+                for _ in 0..values.len() {
+                    builder.append_block_param(merge_block, types::I64);
+                }
+                builder.append_block_param(merge_block, types::I64);
+                let mut args: Vec<Value> = values.iter().map(|&reg| registers[reg]).collect();
+                args.push(then_budget);
+                builder.ins().jump(merge_block, &args);
+                builder.switch_to_block(else_block);
+                rem_budget = budget_before_if;
+                registers.push(builder.ins().iconst(types::I64, 0));
+                index += 1;
+            }
+            Operation::EndIf(ref values) => {
+                let (_, merge_block, _) = branches.pop().ok_or("missing validated branch")?;
+                let else_budget = if segment_steps > 0 {
+                    builder.ins().iadd_imm(rem_budget, -segment_steps)
+                } else {
+                    rem_budget
+                };
+                let mut args: Vec<Value> = values.iter().map(|&reg| registers[reg]).collect();
+                args.push(else_budget);
+                builder.ins().jump(merge_block, &args);
+                builder.switch_to_block(merge_block);
+                let merge_params = builder.block_params(merge_block).to_vec();
+                rem_budget = merge_params[values.len()];
+                segment_steps = 1;
+                if values.is_empty() {
+                    registers.push(builder.ins().iconst(types::I64, 0));
+                    index += 1;
+                } else {
+                    registers.extend_from_slice(&merge_params[..values.len()]);
+                    index += values.len();
+                }
+            }
+            Operation::PhiValue(_) => {
+                return Err("unexpected standalone phi value in direct scalar DAG".into());
+            }
+            _ => {
+                let fault_exit = builder.create_block();
+                builder.set_cold_block(fault_exit);
+                builder.append_block_param(fault_exit, types::I32);
+                let value = emit_pure_scalar(
+                    &mut builder,
+                    &instruction.operation,
+                    &scalar_params,
+                    &registers,
+                    fault_exit,
+                    None,
+                );
+                let next_block = builder.create_block();
+                builder.ins().jump(next_block, &[]);
 
-            builder.switch_to_block(fault_exit);
-            let fault_status = builder.block_params(fault_exit)[0];
-            let next_budget = builder.ins().iadd_imm(budget, -((index + 1) as i64));
-            builder
-                .ins()
-                .store(MemFlags::new(), next_budget, budget_ptr, 0);
-            builder.ins().jump(exit, &[fault_status]);
+                builder.switch_to_block(fault_exit);
+                let fault_status = builder.block_params(fault_exit)[0];
+                let next_budget = builder.ins().iadd_imm(rem_budget, -(segment_steps + 1));
+                builder
+                    .ins()
+                    .store(MemFlags::new(), next_budget, budget_ptr, 0);
+                builder.ins().jump(exit, &[fault_status]);
 
-            builder.switch_to_block(next_block);
-            value
-        };
-        registers.push(value);
+                builder.switch_to_block(next_block);
+                segment_steps += 1;
+                registers.push(value);
+                index += 1;
+            }
+        }
+    }
+    if !branches.is_empty() {
+        return Err("unclosed branch in direct scalar DAG".into());
     }
 
-    let remaining = builder.ins().iadd_imm(budget, -total_steps);
+    let remaining = builder.ins().iadd_imm(rem_budget, -(segment_steps + 1));
     builder
         .ins()
         .store(MemFlags::new(), remaining, budget_ptr, 0);
