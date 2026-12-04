@@ -236,6 +236,11 @@ pub(super) fn finish_process(
     let committed_state =
         (!process.module().manifest().state.is_reference()).then_some(process.state);
     let mut image = Some(process.detach());
+    if result.is_ok() && mailbox.owner_is_empty() {
+        if let Some(ref mut detached) = image {
+            detached.hibernate_if_expanded();
+        }
+    }
 
     // Fast path: healthy completion without a Language reply and without
     // actor stop / scheduler close. Never touches global `Mutex<State>`.

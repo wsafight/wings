@@ -2025,3 +2025,49 @@ fn stale_roots_fail_before_reclaiming_valid_objects() {
     assert_eq!(heap.stats(), before);
     assert_eq!(heap.heap.get(current, 0).unwrap(), RecordValue::Int(2));
 }
+
+#[test]
+fn cold_actor_hibernation_sweeps_burst_garbage_and_shrinks_elastic_heap() {
+    let (vm, mut heap) = fixture(64);
+    let base_cap = heap.stats().capacity;
+    let base_bytes = heap.stats().charged_bytes;
+    assert_eq!(base_cap, 8);
+
+    // Commit a single live record, then allocate 20 dead burst temporaries so
+    // the elastic heap expands from 8 -> 32 slots.
+    let live = heap
+        .heap
+        .allocate(heap.named_layout(0).unwrap(), &[RecordValue::Int(42)])
+        .unwrap();
+    heap.commit_typed(wings_abi::ValueType::RecordRef(0), live.encoded() as i64)
+        .unwrap();
+    for value in 0..20i64 {
+        let _ = heap
+            .heap
+            .allocate(heap.named_layout(0).unwrap(), &[RecordValue::Int(value)])
+            .unwrap();
+    }
+    assert_eq!(heap.stats().capacity, 32);
+    assert!(heap.stats().charged_bytes > base_bytes);
+    assert!(heap.heap.needs_hibernation());
+
+    // Automatic idle hibernation collects dead burst temporaries and shrinks
+    // back to the 8-slot minimum capacity, refunding all excess bytes.
+    heap.hibernate_if_expanded();
+    assert_eq!(heap.stats().capacity, base_cap);
+    assert_eq!(heap.stats().allocated, 1);
+    assert_eq!(heap.stats().charged_bytes, base_bytes);
+    assert!(!heap.heap.needs_hibernation());
+    assert_eq!(heap.heap.get(live, 0).unwrap(), RecordValue::Int(42));
+
+    // A second idle hibernation call is a no-op (zero extra collections).
+    let collections_after = heap.stats().collections;
+    heap.hibernate_if_expanded();
+    assert_eq!(heap.stats().collections, collections_after);
+
+    // Explicit hibernate on an already-compact actor with no spare buffers returns Ok(false).
+    assert!(!heap.hibernate().unwrap());
+
+    drop(heap);
+    assert_eq!(vm.used(), Resources::default());
+}
