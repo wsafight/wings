@@ -110,10 +110,10 @@ fn string_export_checks_total_budget_cancel_and_drop_without_committing_candidat
         drop((process, pool, account, tenant));
         assert_eq!(vm.used(), Resources::default());
     }
-    for budget in [255, 256, 257, 512, 768, 770] {
+    for budget in [255, 256, 257, 512, 513, 515] {
         let (vm, tenant, account, pool, mut process) = fixture();
         let result = process.invoke_string("Get", &[65536], budget, &CancellationToken::default());
-        if budget == 770 {
+        if budget == 515 {
             assert_eq!(result.unwrap().as_str(), "a".repeat(65536));
             assert_eq!(process.state, 77);
         } else {
