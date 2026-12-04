@@ -128,6 +128,10 @@ pub fn handler_symbol(index: usize) -> String {
     format!("wings_scalar_handler_{index}")
 }
 
+pub fn direct_handler_symbol(index: usize) -> String {
+    format!("wings_direct_handler_{index}")
+}
+
 pub fn library_name() -> &'static str {
     if cfg!(target_os = "macos") {
         "program.dylib"

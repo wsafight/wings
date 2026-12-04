@@ -31,8 +31,8 @@ mod ops;
 mod tests;
 mod transfer;
 
-pub(crate) use ops::heap_call;
 use ops::string_literal;
+pub(crate) use ops::{allocate_host_bytes, heap_call};
 #[cfg(test)]
 pub(crate) use transfer::export_bytes;
 pub(crate) use transfer::{export_buffers, export_lists, export_record_reply, import_arguments};
@@ -75,7 +75,11 @@ impl AotHeap {
         if records.len() > 32 {
             return Err("record schema count exceeds 32".into());
         }
-        let mut heap = RecordHeap::new(account, capacity, 2 + records.len())?;
+        let mut heap = if capacity > 32 {
+            RecordHeap::new_elastic(account, 32, capacity, 2 + records.len())?
+        } else {
+            RecordHeap::new(account, capacity, 2 + records.len())?
+        };
         let metadata = account.reserve(Resources {
             bytes: (std::mem::size_of::<Self>()
                 + std::mem::size_of::<[Option<HeapRef>; 64]>()
@@ -169,7 +173,12 @@ impl AotHeap {
             let reference = self
                 .typed_reference(ty, encoded)
                 .map_err(|_| "invalid named record state")?;
-            self.committed = Some(reference);
+            let previous = self.committed.replace(reference);
+            if let Some(old_ref) = previous {
+                if old_ref != reference && self.incoming_mask == 0 && self.roots.is_empty() {
+                    self.heap.try_recycle_sole_leaf(old_ref, reference);
+                }
+            }
             Ok(())
         } else if ty == wings_abi::ValueType::StringRef {
             let reference = self.heap.import_reference(encoded as u64)?;
@@ -400,6 +409,7 @@ pub(super) unsafe fn collect_managed_recycling(
                 .is_some()
         };
         if finished {
+            let _ = unsafe { &mut *pointer }.heap.try_shrink();
             return Ok(recycled);
         }
     }

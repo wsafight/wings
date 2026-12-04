@@ -15,8 +15,8 @@
 - **Bounded Reusable Stack Pool (`StackPool` / `WorkerFibers`)**:
   - Each fiber slot provides a fixed usable native stack (256 KiB) guarded by hardware `PROT_NONE` guard pages, reserved under tenant quotas and net-transferred to the target process account while borrowed.
   - Normal returns, managed faults, and cancellations recycle coroutine frames cleanly on the worker thread without per-message `mmap`/`mprotect` syscalls; excess idle stacks remap to `PROT_NONE` to release physical pages.
-- **Direct Fast Path vs. Suspendable Fibers**: Short synchronous handlers without suspension points can execute on a direct fast path, while preemptible or effect-yielding handlers run on pooled fibers—sharing identical step budgets, stack-limit checks, and atomic state commit rules.
-- **Chunked Per-Process GC (`aot_heap`)**: Non-moving precise mark-sweep GC polls step budgets, cancellation tokens, and time-slice yield flags every 16 roots or heap nodes, while pooling byte allocations within the process to reduce allocator churn.
+- **Direct Fast Path vs. Suspendable Fibers**: Pure scalar straight-line handlers export a zero-context `DirectScalarEntry` that bypasses `ScalarContext` setup and shadow frames with a single cancellation load and upfront step deduction; short synchronous handlers run on the direct fast path while preemptible or effect-yielding handlers run on pooled fibers—sharing identical step budgets, stack-limit checks, and atomic state commit rules.
+- **Elastic Chunked Per-Process GC (`RecordHeap` / `aot_heap`)**: Non-moving precise mark-sweep GC polls step budgets, cancellation tokens, and time-slice yield flags every 16 roots or heap nodes, while pooling byte allocations and sharing immutable byte payloads (`>= 256 B`) via zero-copy reference counts (`Arc<[u8]>`). Heaps with declared limits above 32 records start at 32 slots (`RecordHeap::new_elastic`), grow by doubling up to the declared ceiling under three-level admission, and shrink back after GC to refund unused quota.
 
 ## Lock-Free Fast Mailboxes & M:N Scheduler
 
@@ -40,3 +40,9 @@
 - **CLI Entry Points**:
   - `wings-vm run --trusted <artifact-dir>`: Single-actor `stdio` JSON Lines runner.
   - `wings-vm serve --trusted <dir> [--workers N] [--tcp ADDR | --http ADDR]`: Serves single-actor artifacts or multi-actor bundles (`bundle.json`) with bounded connection/body limits, automatic JSON-to-`struct`/`str`/`bytes`/`[int]` marshaling, and streaming JSON-RPC responses.
+
+## Observability, Graceful Drain & Capability Hostcalls
+
+- **Unified Telemetry & Structured Fault Log**: `SchedulerHandle::metrics()` returns a read-only `SchedulerMetrics` snapshot (workers, draining/closed state, live/active actors, queued/completed/failed/rejected messages, fault count, `WingsAllocator` requested/usable/fragmentation bytes, and process RSS) with Prometheus text export (`to_prometheus_text()`). Managed actor faults also append structured `FaultReport` records into a bounded 64-entry ring buffer (`recent_faults()` / `drain_faults()`). `wings-vm serve --http` exposes `GET /healthz` (`503` while draining), `GET /metrics`, `GET /metrics/prometheus`, and `GET /faults`.
+- **Graceful Drain (`begin_drain` / `drain`)**: Entering drain mode rejects new ingress immediately while allowing queued messages and in-flight requests to finish within a bounded timeout before shutdown. `wings-vm serve --tcp` and `--http` wire `SIGTERM` / `SIGINT` handlers directly into this drain state machine.
+- **Capability-Based Hostcalls (`HostCapabilityRegistry`)**: Actors invoke host-provided capabilities via `hostcall(capability, payload, timeout_ms) -> bytes` (`EFFECT_HOSTCALL`). Each actor starts with an empty `CapabilityGrant` (least privilege) and must be explicitly granted capabilities via `SchedulerHandle::grant_actor_capability`. Hostcalls execute outside the scheduler lock under three-level resource accounting, payload size bounds, timeout, and cancellation checks, and return managed `bytes` on the caller's `AotHeap` (with built-in `clock.now_ms`).

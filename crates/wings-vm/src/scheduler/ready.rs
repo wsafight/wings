@@ -68,20 +68,20 @@ impl WorkerRunQueue {
     }
 
     fn push(&self, mailbox: SharedMailbox, ready_mask: &AtomicU32, bit: u32) -> (bool, bool) {
-        if self.queue_len.load(Ordering::Acquire) == 0 {
+        if self.queue_len.load(Ordering::Relaxed) == 0 {
             let raw = Arc::into_raw(mailbox.inner) as *mut SharedMailboxInner;
             if self
                 .fast_slot
                 .compare_exchange(
                     std::ptr::null_mut(),
                     raw,
-                    Ordering::SeqCst,
+                    Ordering::Release,
                     Ordering::Relaxed,
                 )
                 .is_ok()
             {
-                if (ready_mask.load(Ordering::SeqCst) & bit) == 0 {
-                    ready_mask.fetch_or(bit, Ordering::SeqCst);
+                if (ready_mask.load(Ordering::Relaxed) & bit) == 0 {
+                    ready_mask.fetch_or(bit, Ordering::Release);
                 }
                 let congested = self.active.load(Ordering::Relaxed) > 0
                     || self.queue_len.load(Ordering::Relaxed) > 0;
@@ -106,9 +106,9 @@ impl WorkerRunQueue {
         let queue = unsafe { &mut *self.queue.get() };
         queue.push_back(mailbox);
         let qlen = queue.len();
-        self.queue_len.store(qlen, Ordering::SeqCst);
-        if (ready_mask.load(Ordering::SeqCst) & bit) == 0 {
-            ready_mask.fetch_or(bit, Ordering::SeqCst);
+        self.queue_len.store(qlen, Ordering::Release);
+        if (ready_mask.load(Ordering::Relaxed) & bit) == 0 {
+            ready_mask.fetch_or(bit, Ordering::Release);
         }
         let total = qlen + usize::from(!self.fast_slot.load(Ordering::Relaxed).is_null());
         let congested = total > 1 || self.active.load(Ordering::Relaxed) > 0;
@@ -118,8 +118,8 @@ impl WorkerRunQueue {
 
     fn pop(&self, ready_mask: &AtomicU32, bit: u32) -> Option<SharedMailbox> {
         loop {
-            if !self.fast_slot.load(Ordering::Acquire).is_null() {
-                let raw = self.fast_slot.swap(std::ptr::null_mut(), Ordering::AcqRel);
+            if !self.fast_slot.load(Ordering::Relaxed).is_null() {
+                let raw = self.fast_slot.swap(std::ptr::null_mut(), Ordering::Acquire);
                 if !raw.is_null() {
                     if self.queue_len.load(Ordering::Acquire) == 0 {
                         ready_mask.fetch_and(!bit, Ordering::SeqCst);
@@ -272,7 +272,11 @@ pub(super) struct RunQueues {
     pub(super) ready_mask: CachePadded<AtomicU32>,
     epoch: Instant,
     pub(super) next_timer_ns: AtomicU64,
+    pub(super) draining: AtomicBool,
     pub(super) closed: AtomicBool,
+    pub(super) completed_messages: AtomicU64,
+    pub(super) failed_messages: AtomicU64,
+    pub(super) rejected_messages: AtomicU64,
     pub(super) changed: WorkerWakeHub,
 }
 
@@ -290,9 +294,31 @@ impl RunQueues {
             ready_mask: CachePadded(AtomicU32::new(0)),
             epoch: Instant::now(),
             next_timer_ns: AtomicU64::new(u64::MAX),
+            draining: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            completed_messages: AtomicU64::new(0),
+            failed_messages: AtomicU64::new(0),
+            rejected_messages: AtomicU64::new(0),
             changed: WorkerWakeHub::new(),
         }))
+    }
+
+    #[inline]
+    pub(super) fn worker_count(&self) -> usize {
+        self.queues.len()
+    }
+
+    #[inline]
+    pub(super) fn elapsed_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    #[inline]
+    pub(super) fn total_active(&self) -> usize {
+        self.queues
+            .iter()
+            .map(|q| q.active.load(Ordering::Acquire) as usize)
+            .sum()
     }
 
     #[inline]
@@ -742,7 +768,8 @@ impl WorkerWakeHub {
     }
 
     pub(super) fn wake_bits(&self, bits: u32) {
-        let mut mask = bits & self.parked_mask.load(Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let mut mask = bits & self.parked_mask.load(Ordering::Relaxed);
         while mask != 0 {
             let worker = mask.trailing_zeros() as usize;
             mask &= mask - 1;

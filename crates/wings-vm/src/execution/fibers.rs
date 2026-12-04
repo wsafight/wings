@@ -16,7 +16,7 @@ pub(super) struct FiberStart {
 pub(super) enum FiberCommand {
     Start(FiberStart),
     Run(u64),
-    Effect(u32, i64, u64),
+    Effect(u32, i64, Option<Box<[u8]>>, u64),
     Cancel,
     Shutdown,
 }
@@ -499,6 +499,48 @@ impl PreparedDirect {
         Result<ExecutionStatus, String>,
     ) {
         let mut output = ScalarOutput::default();
+        if let Some(direct_entry) = process
+            .module
+            .inner
+            .direct_entries
+            .get(handler)
+            .copied()
+            .flatten()
+        {
+            let initial_budget = max_steps.min(slice_steps);
+            let mut budget = initial_budget;
+            let status = unsafe {
+                direct_entry(
+                    process.state,
+                    arguments.as_ptr(),
+                    &mut output,
+                    &*cancellation.flag,
+                    &mut budget,
+                )
+            };
+            let remaining_steps = max_steps.saturating_sub(initial_budget.saturating_sub(budget));
+            let heap_stats = process.heap.as_deref().map(AotHeap::stats);
+            let result = process.finish_invocation(handler, status, output, None, None, None);
+            let snapshot = ExecutionSnapshot {
+                phase: if result.is_ok() {
+                    ExecutionPhase::Complete
+                } else {
+                    ExecutionPhase::Failed
+                },
+                fault: if result.is_err() {
+                    Some(
+                        ExecutionFault::from_status(status)
+                            .unwrap_or(ExecutionFault::InvalidOutput),
+                    )
+                } else {
+                    None
+                },
+                max_steps,
+                remaining_steps,
+                heap: heap_stats,
+            };
+            return (process, snapshot, result);
+        }
         let mut heap = process.heap.take();
         let mut context = ScalarContext {
             cancellation: &*cancellation.flag,

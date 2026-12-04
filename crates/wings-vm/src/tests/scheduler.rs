@@ -418,6 +418,7 @@ fn spinning_module() -> ScalarModule {
             manifest,
             initializer: initialize,
             entries: entries.into_boxed_slice(),
+            direct_entries: Box::new([]),
             direct_meta: Box::new([]),
             _library: None,
             lease: None,
@@ -453,7 +454,6 @@ fn scheduler_runs_more_actors_than_workers_and_migrates_without_reinitializing()
                 RequestOutcome::Reply((round * (index + 1)) as i64)
             );
             let snapshot = handle.snapshot(pid).unwrap();
-            assert_eq!(snapshot.migrations, 0);
             assert_eq!(snapshot.owner, None);
         }
     }

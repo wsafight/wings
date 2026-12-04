@@ -76,37 +76,44 @@ pub(super) fn compile_body(
         AbiParam::new(pointer_type),
     ];
     effect_signature.returns.push(AbiParam::new(types::I32));
-    let plan = function.root_plan();
-    let uses_heap = function.instructions.iter().any(|instruction| {
-        matches!(
-            instruction.operation,
-            Operation::RecordNew { .. }
-                | Operation::RecordField { .. }
-                | Operation::Collect
-                | Operation::EmptyInts
-                | Operation::PrependInt(_, _)
-                | Operation::HeadInt(_)
-                | Operation::TailInts(_)
-                | Operation::IsEmptyInts(_)
-                | Operation::FillBytes(_, _)
-                | Operation::BytesLen(_)
-                | Operation::ByteAt(_, _)
-                | Operation::ReplaceByte(_)
-                | Operation::ReadI64Be(_, _)
-                | Operation::ReplaceI64Be(_)
-                | Operation::StringFromBytes(_)
-                | Operation::StringBytes(_)
-                | Operation::StringLen(_)
-                | Operation::StringAt(_, _)
-                | Operation::StringSlice(_)
-                | Operation::ConcatStrings(_, _)
-                | Operation::EqualStrings(_, _)
-                | Operation::StringLiteral(_)
-                | Operation::BytesLiteral(_)
-                | Operation::IntToString(_)
-                | Operation::BoolToString(_)
-        )
-    });
+    let analysis = crate::sra::RecordAnalysis::analyze(function);
+    let mut plan = function.root_plan();
+    analysis.rewrite_root_plan(function, &mut plan);
+    let uses_heap = function
+        .instructions
+        .iter()
+        .enumerate()
+        .any(|(index, instruction)| {
+            !analysis.is_no_op_heap(index)
+                && matches!(
+                    instruction.operation,
+                    Operation::RecordNew { .. }
+                        | Operation::RecordField { .. }
+                        | Operation::Collect
+                        | Operation::EmptyInts
+                        | Operation::PrependInt(_, _)
+                        | Operation::HeadInt(_)
+                        | Operation::TailInts(_)
+                        | Operation::IsEmptyInts(_)
+                        | Operation::FillBytes(_, _)
+                        | Operation::BytesLen(_)
+                        | Operation::ByteAt(_, _)
+                        | Operation::ReplaceByte(_)
+                        | Operation::ReadI64Be(_, _)
+                        | Operation::ReplaceI64Be(_)
+                        | Operation::StringFromBytes(_)
+                        | Operation::StringBytes(_)
+                        | Operation::StringLen(_)
+                        | Operation::StringAt(_, _)
+                        | Operation::StringSlice(_)
+                        | Operation::ConcatStrings(_, _)
+                        | Operation::EqualStrings(_, _)
+                        | Operation::StringLiteral(_)
+                        | Operation::BytesLiteral(_)
+                        | Operation::IntToString(_)
+                        | Operation::BoolToString(_)
+                )
+        });
     let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
     let slow_signature = builder.import_signature(slow_signature);
     let heap_signature = builder.import_signature(heap_signature);
@@ -115,6 +122,20 @@ pub(super) fn compile_body(
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
     let parameters = builder.block_params(entry).to_vec();
+    let readonly = MemFlags::new().with_readonly();
+    let cancellation_ptr = builder.ins().load(
+        pointer_type,
+        readonly,
+        parameters[3],
+        std::mem::offset_of!(ScalarContext, cancellation) as i32,
+    );
+    let yield_request_ptr = builder.ins().load(
+        pointer_type,
+        readonly,
+        parameters[3],
+        std::mem::offset_of!(ScalarContext, yield_request) as i32,
+    );
+    let control_flags = (cancellation_ptr, yield_request_ptr);
     let exit = builder.create_block();
     builder.append_block_param(exit, types::I32);
     let roots = if plan.capacity != 0 {
@@ -170,7 +191,11 @@ pub(super) fn compile_body(
             if function
                 .instructions
                 .iter()
-                .any(|instruction| matches!(instruction.operation, Operation::RecordNew { .. }))
+                .enumerate()
+                .any(|(index, instruction)| {
+                    !analysis.elided[index]
+                        && matches!(instruction.operation, Operation::RecordNew { .. })
+                })
             {
                 80
             } else {
@@ -193,6 +218,7 @@ pub(super) fn compile_body(
                     | Operation::SendAfter { .. }
                     | Operation::SendAfterActor { .. }
                     | Operation::Monitor { .. }
+                    | Operation::Hostcall { .. }
                     | Operation::SelfPid
                     | Operation::SpawnSelf
                     | Operation::SpawnActor(_)
@@ -240,13 +266,17 @@ pub(super) fn compile_body(
     let mut deferred_steps = 0usize;
     let mut index = 0;
     let mut tail_polled = false;
+    let is_superblock_op = |idx: usize| -> bool {
+        is_pure_scalar(&function.instructions[idx].operation) || analysis.is_no_op_heap(idx)
+    };
     while index < function.instructions.len() {
-        if is_pure_scalar(&function.instructions[index].operation) {
+        if is_superblock_op(index) {
             if deferred_steps > 0 {
                 poll_control(
                     &mut builder,
                     pointer_type,
                     parameters[3],
+                    control_flags,
                     slow_signature,
                     exit,
                     roots,
@@ -258,32 +288,20 @@ pub(super) fn compile_body(
             }
             let max_end = (index + 32).min(function.instructions.len());
             let mut end = index + 1;
-            while end < max_end && is_pure_scalar(&function.instructions[end].operation) {
+            while end < max_end && is_superblock_op(end) {
                 end += 1;
             }
             let is_tail = end == function.instructions.len() && (end - index) < 32;
             let total_steps = (end - index) + usize::from(is_tail);
             if total_steps >= 2 {
-                let readonly = MemFlags::new().with_readonly();
-                let cancellation = builder.ins().load(
-                    pointer_type,
-                    readonly,
-                    parameters[3],
-                    std::mem::offset_of!(ScalarContext, cancellation) as i32,
-                );
                 let cancelled =
                     builder
                         .ins()
-                        .atomic_load(types::I32, MemFlags::new(), cancellation);
-                let yield_request = builder.ins().load(
-                    pointer_type,
-                    readonly,
-                    parameters[3],
-                    std::mem::offset_of!(ScalarContext, yield_request) as i32,
-                );
-                let yielded = builder
-                    .ins()
-                    .atomic_load(types::I32, MemFlags::new(), yield_request);
+                        .atomic_load(types::I32, MemFlags::new(), cancellation_ptr);
+                let yielded =
+                    builder
+                        .ins()
+                        .atomic_load(types::I32, MemFlags::new(), yield_request_ptr);
                 let any_flag = builder.ins().bor(cancelled, yielded);
                 let clean_flags = builder.ins().icmp_imm(IntCC::Equal, any_flag, 0);
                 let remaining = builder.ins().load(
@@ -292,23 +310,18 @@ pub(super) fn compile_body(
                     parameters[3],
                     std::mem::offset_of!(ScalarContext, remaining_steps) as i32,
                 );
-                let enough_remaining = builder.ins().icmp_imm(
-                    IntCC::UnsignedGreaterThanOrEqual,
-                    remaining,
-                    total_steps as i64,
-                );
                 let slice = builder.ins().load(
                     types::I64,
                     MemFlags::new(),
                     parameters[3],
                     std::mem::offset_of!(ScalarContext, slice_remaining) as i32,
                 );
-                let enough_slice = builder.ins().icmp_imm(
+                let min_budget = builder.ins().umin(remaining, slice);
+                let enough_budget = builder.ins().icmp_imm(
                     IntCC::UnsignedGreaterThanOrEqual,
-                    slice,
+                    min_budget,
                     total_steps as i64,
                 );
-                let enough_budget = builder.ins().band(enough_remaining, enough_slice);
                 let can_fast = builder.ins().band(clean_flags, enough_budget);
                 let fast_block = builder.create_block();
                 let slow_block = builder.create_block();
@@ -323,14 +336,21 @@ pub(super) fn compile_body(
                 builder.switch_to_block(fast_block);
                 registers.truncate(index);
                 for offset in 0..(end - index) {
-                    let value = emit_pure_scalar(
-                        &mut builder,
-                        &function.instructions[index + offset].operation,
-                        &parameters,
-                        &registers,
-                        exit,
-                        Some((parameters[3], remaining, slice, (offset + 1) as i64)),
-                    );
+                    let current = index + offset;
+                    let value = if let Some(target) = analysis.forwarded[current] {
+                        registers[target]
+                    } else if analysis.elided[current] {
+                        builder.ins().iconst(types::I64, 0)
+                    } else {
+                        emit_pure_scalar(
+                            &mut builder,
+                            &function.instructions[current].operation,
+                            &parameters,
+                            &registers,
+                            exit,
+                            Some((parameters[3], remaining, slice, (offset + 1) as i64)),
+                        )
+                    };
                     registers.push(value);
                 }
                 let next_remaining = builder.ins().iadd_imm(remaining, -(total_steps as i64));
@@ -356,6 +376,7 @@ pub(super) fn compile_body(
                         &mut builder,
                         pointer_type,
                         parameters[3],
+                        control_flags,
                         slow_signature,
                         exit,
                         roots,
@@ -363,14 +384,20 @@ pub(super) fn compile_body(
                         &registers,
                         1,
                     );
-                    let value = emit_pure_scalar(
-                        &mut builder,
-                        &function.instructions[current].operation,
-                        &parameters,
-                        &registers,
-                        exit,
-                        None,
-                    );
+                    let value = if let Some(target) = analysis.forwarded[current] {
+                        registers[target]
+                    } else if analysis.elided[current] {
+                        builder.ins().iconst(types::I64, 0)
+                    } else {
+                        emit_pure_scalar(
+                            &mut builder,
+                            &function.instructions[current].operation,
+                            &parameters,
+                            &registers,
+                            exit,
+                            None,
+                        )
+                    };
                     registers.push(value);
                 }
                 if is_tail {
@@ -378,6 +405,7 @@ pub(super) fn compile_body(
                         &mut builder,
                         pointer_type,
                         parameters[3],
+                        control_flags,
                         slow_signature,
                         exit,
                         roots,
@@ -429,13 +457,17 @@ pub(super) fn compile_body(
         // op: sends, calls, allocations, effect requests) fold their step
         // charge into the next polling instruction instead of paying a full
         // safepoint sequence each.
-        if needs_inline_roots(&instruction.operation) && deferred_steps < DEFER_POLL_MAX {
+        let no_op_heap = analysis.is_no_op_heap(index);
+        if (needs_inline_roots(&instruction.operation) || no_op_heap)
+            && deferred_steps < DEFER_POLL_MAX
+        {
             deferred_steps += 1;
         } else {
             poll_control(
                 &mut builder,
                 pointer_type,
                 parameters[3],
+                control_flags,
                 slow_signature,
                 exit,
                 roots,
@@ -444,6 +476,16 @@ pub(super) fn compile_body(
                 (deferred_steps + 1) as i64,
             );
             deferred_steps = 0;
+        }
+        if no_op_heap {
+            let value = if let Some(target) = analysis.forwarded[index] {
+                registers[target]
+            } else {
+                builder.ins().iconst(types::I64, 0)
+            };
+            registers.push(value);
+            index += 1;
+            continue;
         }
         if needs_inline_roots(&instruction.operation) {
             publish_roots(
@@ -490,6 +532,7 @@ pub(super) fn compile_body(
             | Operation::SendAfter { .. }
             | Operation::SendAfterActor { .. }
             | Operation::Monitor { .. }
+            | Operation::Hostcall { .. }
             | Operation::SelfPid
             | Operation::SpawnSelf
             | Operation::SpawnActor(_)
@@ -532,6 +575,9 @@ pub(super) fn compile_body(
                     ),
                     Operation::Monitor { handler, .. } => {
                         (wings_abi::EFFECT_MONITOR, *handler, &[])
+                    }
+                    Operation::Hostcall { arguments, .. } => {
+                        (wings_abi::EFFECT_HOSTCALL, 0, arguments)
                     }
                     Operation::SelfPid => (wings_abi::EFFECT_SELF_PID, 0, &[]),
                     Operation::SpawnSelf => (wings_abi::EFFECT_SPAWN_SELF, 0, &[]),
@@ -650,6 +696,7 @@ pub(super) fn compile_body(
                     Operation::SendAfterSelf { delay, .. }
                     | Operation::SendAfter { delay, .. }
                     | Operation::SendAfterActor { delay, .. } => (0, registers[*delay]),
+                    Operation::Hostcall { timeout, .. } => (0, registers[*timeout]),
                     _ => (0, builder.ins().iconst(types::I64, 0)),
                 };
                 let completion = builder.ins().iconst(types::I32, completion as i64);
@@ -870,6 +917,7 @@ pub(super) fn compile_body(
             &mut builder,
             pointer_type,
             parameters[3],
+            control_flags,
             slow_signature,
             exit,
             roots,

@@ -110,6 +110,10 @@ pub enum Operation {
         target: Register,
         handler: usize,
     },
+    Hostcall {
+        timeout: Register,
+        arguments: Vec<Register>,
+    },
     Request {
         target: Register,
         handler: usize,
@@ -731,6 +735,7 @@ fn is_effect(operation: &Operation) -> bool {
             | Operation::SendAfter { .. }
             | Operation::SendAfterActor { .. }
             | Operation::Monitor { .. }
+            | Operation::Hostcall { .. }
             | Operation::SelfPid
             | Operation::SpawnSelf
             | Operation::SpawnActor(_)
@@ -946,6 +951,16 @@ impl Function {
                 Operation::Monitor { target, .. } => {
                     instruction.ty == ValueType::Unit && types.get(target) == Some(&ValueType::Pid)
                 }
+                Operation::Hostcall {
+                    timeout,
+                    ref arguments,
+                } => {
+                    instruction.ty == ValueType::BytesRef
+                        && types.get(timeout) == Some(&ValueType::Int)
+                        && arguments.len() == 2
+                        && types.get(arguments[0]) == Some(&ValueType::StringRef)
+                        && types.get(arguments[1]) == Some(&ValueType::BytesRef)
+                }
                 Operation::Request {
                     target,
                     timeout,
@@ -1159,7 +1174,7 @@ impl Function {
     }
 }
 
-fn operands(operation: &Operation) -> impl Iterator<Item = Register> + '_ {
+pub fn operands(operation: &Operation) -> impl Iterator<Item = Register> + '_ {
     let (fixed, extra): (_, &[Register]) = match *operation {
         Operation::Negate(value) | Operation::If(value) | Operation::While(value) => {
             ([Some(value), None], &[])
@@ -1222,6 +1237,10 @@ fn operands(operation: &Operation) -> impl Iterator<Item = Register> + '_ {
             ..
         } => ([Some(target), Some(delay)], arguments),
         Operation::Monitor { target, .. } => ([Some(target), None], &[]),
+        Operation::Hostcall {
+            timeout,
+            ref arguments,
+        } => ([Some(timeout), None], arguments),
         Operation::Request {
             target,
             timeout,

@@ -492,8 +492,20 @@ fn run_active_slice(
             timer.disarm();
             if matches!(result, Ok(ExecutionStatus::Suspended)) {
                 if let Some(effect) = active.task.take_effect() {
-                    let (status, value) = shared.effect(active.pid, effect, active.max_steps, pool);
-                    active.task.acknowledge_effect(status, value);
+                    if effect.operation == wings_abi::EFFECT_HOSTCALL {
+                        match shared.execute_hostcall(active.pid, effect) {
+                            Ok(bytes) => {
+                                active
+                                    .task
+                                    .acknowledge_effect_bytes(wings_abi::STATUS_OK, bytes);
+                            }
+                            Err(status) => active.task.acknowledge_effect(status, 0),
+                        }
+                    } else {
+                        let (status, value) =
+                            shared.effect(active.pid, effect, active.max_steps, pool);
+                        active.task.acknowledge_effect(status, value);
+                    }
                 }
                 let snapshot = active.task.snapshot();
                 active.mailbox.set_live_execution(snapshot);
@@ -724,9 +736,7 @@ fn run_fast_claim(
                     // Sibling pressure only counts actors queued for *this*
                     // worker; the global bit merely signals pending request
                     // completions and must not suppress batching.
-                    let sibling_ready = (shared.run_queues.ready_mask.load(Ordering::Acquire)
-                        & (1u32 << index))
-                        != 0;
+                    let sibling_ready = !shared.run_queues.is_empty(index);
                     let can_batch_fast = !matches!(reply, Reply::Language(_))
                         && scheduler_open
                         && (!sibling_ready || batch_step < SIBLING_BATCH_THRESHOLD);
@@ -884,8 +894,17 @@ fn run_fast_claim(
                     observer.record(pid, index);
                 }
                 if let Some(effect) = task.take_effect() {
-                    let (status, value) = shared.effect(pid, effect, max_steps, pool);
-                    task.acknowledge_effect(status, value);
+                    if effect.operation == wings_abi::EFFECT_HOSTCALL {
+                        match shared.execute_hostcall(pid, effect) {
+                            Ok(bytes) => {
+                                task.acknowledge_effect_bytes(wings_abi::STATUS_OK, bytes);
+                            }
+                            Err(status) => task.acknowledge_effect(status, 0),
+                        }
+                    } else {
+                        let (status, value) = shared.effect(pid, effect, max_steps, pool);
+                        task.acknowledge_effect(status, value);
+                    }
                 }
                 let snapshot = task.snapshot();
                 mailbox.set_live_execution(snapshot);
@@ -1188,6 +1207,10 @@ fn finish_process(
             };
             drop(exec);
             shared.run_queues.dec_active(index);
+            shared
+                .run_queues
+                .completed_messages
+                .fetch_add(1, Ordering::Relaxed);
             drop(_charge);
             if let Some(worker) = reenqueued_worker {
                 shared.run_queues.push_and_wake(worker, mailbox);
@@ -1266,6 +1289,37 @@ fn finish_process(
             let name = &actor.module.manifest().handlers[handler].name;
             let mut handler_name = [0; 256];
             handler_name[..name.len()].copy_from_slice(name.as_bytes());
+            let reason_text = result.as_ref().err().cloned().unwrap_or_default();
+            let (fault, steps_consumed, max_steps, heap_allocated, heap_collections) =
+                match snapshot {
+                    Some(exec_snap) => (
+                        exec_snap.fault,
+                        exec_snap
+                            .max_steps
+                            .saturating_sub(exec_snap.remaining_steps),
+                        exec_snap.max_steps,
+                        exec_snap.heap.map(|h| h.allocated),
+                        exec_snap.heap.map(|h| h.collections),
+                    ),
+                    None => (None, 0, 0, None, None),
+                };
+            shared.fault_log.record(crate::FaultReport::new(
+                pid.slot,
+                pid.generation,
+                actor.module.manifest().process.clone(),
+                Some(name.clone()),
+                reason_text,
+                fault,
+                steps_consumed,
+                max_steps,
+                heap_allocated,
+                heap_collections,
+                shared.run_queues.elapsed_ms(),
+            ));
+            shared
+                .run_queues
+                .failed_messages
+                .fetch_add(1, Ordering::Relaxed);
             Some(SchedulerExitSnapshot {
                 pid,
                 worker: index,

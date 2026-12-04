@@ -132,7 +132,8 @@ actor SessionManager {
   - `spawn(TargetActor)` creates a child actor and returns `pid<TargetActor>` (`self` refers to the current actor).
   - `target ! msg(args...)` or `target.tell(msg(args...))` enqueues a non-blocking one-way message.
   - `target.ask(msg(args...), timeout: ms, then: on_done)` issues a non-blocking request and delivers `on reply on_done(id: req, status: int, value: ReplyType)` upon completion, failure, or timeout.
-- **Timers & Lifecycle Monitors**:
+- **Timers, Monitors & Hostcalls**:
   - `send_after(delay_ms, msg(args...))` schedules a delayed one-way message to `self`.
   - `monitor(target_pid, on_down_handler)` watches a target actor and delivers `on_down_handler(mon_id: int, reason: int)` once if the target has already exited or terminates later.
-- **Effect Commit Boundary**: `spawn`, `!` / `.tell`, `.ask`, `send_after`, and `monitor` take effect and charge quotas immediately at the call site; if the handler subsequently faults, already-dispatched messages and spawned children are not rolled back (no cross-process distributed transactions).
+  - `hostcall(capability, payload, timeout_ms) -> bytes` invokes an explicitly granted host capability from inside a handler under quota, payload-size, and timeout bounds.
+- **Effect Commit Boundary**: `spawn`, `!` / `.tell`, `.ask`, `send_after`, `monitor`, and `hostcall` take effect and charge quotas immediately at the call site; if the handler subsequently faults, already-dispatched messages and spawned children are not rolled back (no cross-process distributed transactions).

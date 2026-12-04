@@ -17,6 +17,7 @@ mod error;
 mod execution;
 mod heap;
 mod host_values;
+mod hostcall;
 mod ingress;
 mod ingress_requests;
 mod message_values;
@@ -34,6 +35,7 @@ mod scheduler;
 mod stack_pool;
 mod startup_trace;
 mod supervision;
+mod telemetry;
 mod timer;
 mod wakeup;
 mod worker;
@@ -55,6 +57,10 @@ pub use heap::{
     RecordValue, RootFrame, ShadowRoots,
 };
 pub use host_values::MessageValue;
+pub use hostcall::{
+    CapabilityGrant, ClockCapability, HostCapability, HostCapabilityRegistry, HostcallContext,
+    HostcallError, HostcallResponse, MAX_HOSTCALL_PAYLOAD_BYTES,
+};
 pub use ingress::{IngressSender, IngressWake};
 pub use ingress_requests::IngressRequest;
 pub use module::{HandlerId, ScalarModule};
@@ -77,6 +83,7 @@ pub use scheduler::{
 };
 pub use stack_pool::{StackPool, StackPoolStats};
 pub use supervision::{ChildId, RestartPolicy, RestartStatus, ScalarSupervisor, SupervisorEvent};
+pub use telemetry::{DrainReport, FaultReport, MAX_FAULT_REPORTS, SchedulerMetrics};
 pub use wakeup::{WorkerNotifier, WorkerParker};
 pub use worker::{
     ExitSnapshot, Pid, ProcessPhase, ProcessSnapshot, RequestId, RequestOutcome, ScalarWorker,
@@ -106,6 +113,10 @@ impl CancellationToken {
 
     pub fn cancel(&self) {
         self.flag.store(1, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire) != 0
     }
 }
 
@@ -476,6 +487,9 @@ fn check_status(status: u32) -> Result<(), String> {
         }
         wings_abi::STATUS_REQUEST_REJECTED => {
             Err("managed request rejected by protocol, capacity, identity or quota".into())
+        }
+        wings_abi::STATUS_HOSTCALL_REJECTED => {
+            Err("managed hostcall rejected by capability, timeout, payload or quota".into())
         }
         _ => Err(format!("unknown scalar ABI status {status}")),
     }

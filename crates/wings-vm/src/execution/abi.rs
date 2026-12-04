@@ -211,7 +211,9 @@ pub(super) fn resume_invocation(
     match active.backend.as_mut().expect("active invocation backend") {
         InvocationBackend::OneShot(coroutine) => {
             let command = match acknowledgement {
-                Some((status, value)) => ResumeCommand::Effect(status, value, max_slice_steps),
+                Some((status, value, bytes)) => {
+                    ResumeCommand::Effect(status, value, bytes, max_slice_steps)
+                }
                 None => ResumeCommand::Run(max_slice_steps),
             };
             match coroutine.resume(command) {
@@ -263,7 +265,9 @@ pub(super) fn resume_invocation(
         }
         InvocationBackend::Reusable(reusable) => {
             let command = match acknowledgement {
-                Some((status, value)) => FiberCommand::Effect(status, value, max_slice_steps),
+                Some((status, value, bytes)) => {
+                    FiberCommand::Effect(status, value, bytes, max_slice_steps)
+                }
                 None => FiberCommand::Run(max_slice_steps),
             };
             let step = reusable
@@ -382,7 +386,7 @@ unsafe extern "C" fn suspend_scalar(context: *mut ScalarContext) -> u32 {
             context.slice_remaining = steps;
             STATUS_OK
         }
-        ResumeCommand::Cancel | ResumeCommand::Effect(_, _, _) => STATUS_CANCELLED,
+        ResumeCommand::Cancel | ResumeCommand::Effect(_, _, _, _) => STATUS_CANCELLED,
     }
 }
 
@@ -462,6 +466,7 @@ pub(crate) unsafe fn copy_effect_payload(
                     | wings_abi::EFFECT_SEND_AFTER_ACTOR
                     | wings_abi::EFFECT_REQUEST
                     | wings_abi::EFFECT_REQUEST_ACTOR
+                    | wings_abi::EFFECT_HOSTCALL
             ))
     {
         return Err(wings_abi::STATUS_INVALID_CONTROL);
@@ -546,11 +551,19 @@ pub(super) unsafe extern "C" fn send_self(
     let context = unsafe { &mut *context };
     let control = unsafe { &*context.data.cast::<InvocationControl<'_>>() };
     match control.yielder.suspend(checkpoint) {
-        ResumeCommand::Effect(status, value, steps) => {
+        ResumeCommand::Effect(status, value, host_bytes, steps) => {
             context.slice_remaining = steps;
             if status == STATUS_OK {
+                let resolved = if let Some(bytes) = host_bytes {
+                    match unsafe { crate::aot_heap::allocate_host_bytes(context, &bytes) } {
+                        Ok(encoded) => encoded as i64,
+                        Err(err_status) => return err_status,
+                    }
+                } else {
+                    value
+                };
                 unsafe {
-                    output.write(value);
+                    output.write(resolved);
                 }
             }
             status
@@ -585,11 +598,19 @@ pub(super) unsafe extern "C" fn send_self_reusable(
     };
     let control = unsafe { &*context.data.cast::<ReusableControl<'_>>() };
     match control.yielder.suspend(FiberEvent::Suspended(checkpoint)) {
-        FiberCommand::Effect(status, value, steps) => {
+        FiberCommand::Effect(status, value, host_bytes, steps) => {
             context.slice_remaining = steps;
             if status == STATUS_OK {
+                let resolved = if let Some(bytes) = host_bytes {
+                    match unsafe { crate::aot_heap::allocate_host_bytes(context, &bytes) } {
+                        Ok(encoded) => encoded as i64,
+                        Err(err_status) => return err_status,
+                    }
+                } else {
+                    value
+                };
                 unsafe {
-                    output.write(value);
+                    output.write(resolved);
                 }
             }
             status

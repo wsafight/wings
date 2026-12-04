@@ -2,9 +2,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use libloading::Library;
-use wings_abi::ScalarEntry;
+use wings_abi::{DirectScalarEntry, ScalarEntry};
 use wings_artifact::{
-    Handler, INITIALIZER_SYMBOL, MAX_LIBRARY_BYTES, Manifest, handler_symbol, library_name,
+    Handler, INITIALIZER_SYMBOL, MAX_LIBRARY_BYTES, Manifest, direct_handler_symbol,
+    handler_symbol, library_name,
 };
 
 use crate::{Reservation, ResourceAccount, ResourceLevel, Resources, ScalarProcess, check_status};
@@ -126,6 +127,7 @@ pub(crate) struct ModuleData {
     pub manifest: Manifest,
     pub initializer: ScalarEntry,
     pub entries: Box<[ScalarEntry]>,
+    pub direct_entries: Box<[Option<DirectScalarEntry>]>,
     pub direct_meta: Box<[DirectHandlerMeta]>,
     pub _library: Option<Library>,
     pub lease: Option<ModuleLease>,
@@ -291,12 +293,23 @@ impl ScalarModule {
         entries
             .try_reserve_exact(manifest.handlers.len())
             .map_err(|error| error.to_string())?;
+        let mut direct_entries = Vec::new();
+        direct_entries
+            .try_reserve_exact(manifest.handlers.len())
+            .map_err(|error| error.to_string())?;
         for index in 0..manifest.handlers.len() {
             entries.push(unsafe {
                 *library
                     .get::<ScalarEntry>(handler_symbol(index).as_bytes())
                     .map_err(|error| error.to_string())?
             });
+            let direct = unsafe {
+                library
+                    .get::<DirectScalarEntry>(direct_handler_symbol(index).as_bytes())
+                    .ok()
+                    .map(|symbol| *symbol)
+            };
+            direct_entries.push(direct);
         }
         let mut direct_meta = Vec::new();
         if let Ok(raw_meta) = unsafe { library.get::<*const u64>(b"wings_scalar_direct_meta\0") } {
@@ -322,6 +335,7 @@ impl ScalarModule {
                 manifest,
                 initializer,
                 entries: entries.into_boxed_slice(),
+                direct_entries: direct_entries.into_boxed_slice(),
                 direct_meta: direct_meta.into_boxed_slice(),
                 _library: Some(library),
                 lease,
@@ -595,6 +609,7 @@ mod tests {
                 manifest,
                 initializer: entry,
                 entries: vec![entry as ScalarEntry].into_boxed_slice(),
+                direct_entries: Box::new([]),
                 direct_meta: Box::new([]),
                 _library: None,
                 lease: None,
@@ -695,6 +710,7 @@ mod tests {
                 manifest,
                 initializer: entry,
                 entries: vec![entry as ScalarEntry].into_boxed_slice(),
+                direct_entries: Box::new([]),
                 direct_meta: Box::new([]),
                 _library: None,
                 lease: Some(ModuleLease {
@@ -810,6 +826,7 @@ mod tests {
                 },
                 initializer: entry,
                 entries: Box::new([]),
+                direct_entries: Box::new([]),
                 direct_meta: Box::new([]),
                 _library: None,
                 lease: Some(ModuleLease {

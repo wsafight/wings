@@ -18,12 +18,16 @@ use wings_abi::{
 };
 use wings_artifact::{
     BUNDLE_FORMAT_VERSION, BundleManifest, FORMAT_VERSION, INITIALIZER_SYMBOL, Manifest,
-    handler_symbol, library_name,
+    direct_handler_symbol, handler_symbol, library_name,
 };
 use wings_ir::{Comparison, Function, Operation, Operator, Program};
 
 mod body;
+mod constfold;
+mod direct;
 mod emit;
+mod inline;
+mod sra;
 
 use body::compile_body;
 use emit::fail_if;
@@ -171,10 +175,13 @@ pub fn build_with_frame_limit(
             break;
         }
     }
+    let mut inlined_initializer =
+        inline::inline_small_leaf_calls(&program.initializer, &program.functions);
+    constfold::fold_constants(&mut inlined_initializer);
     compile_function(
         &mut module,
         INITIALIZER_SYMBOL,
-        &program.initializer,
+        &inlined_initializer,
         max_frame_bytes,
         Linkage::Export,
         None,
@@ -182,17 +189,27 @@ pub fn build_with_frame_limit(
     )?;
     let mut direct_meta_bytes = Vec::with_capacity(program.handlers.len() * 16);
     for (index, handler) in program.handlers.iter().enumerate() {
+        let mut inlined_handler =
+            inline::inline_small_leaf_calls(&handler.function, &program.functions);
+        constfold::fold_constants(&mut inlined_handler);
         let (_, entry_frame) = compile_function(
             &mut module,
             &handler_symbol(index),
-            &handler.function,
+            &inlined_handler,
             max_frame_bytes,
             Linkage::Export,
             None,
             &procedures,
         )?;
         let summary =
-            summarize_direct_function(&handler.function, entry_frame, &procedure_summaries);
+            summarize_direct_function(&inlined_handler, entry_frame, &procedure_summaries);
+        if summary.eligible && !summary.uses_heap {
+            direct::try_compile_direct_scalar(
+                &mut module,
+                &direct_handler_symbol(index),
+                &inlined_handler,
+            )?;
+        }
         let (word0, word1) = summary.encode();
         direct_meta_bytes.extend_from_slice(&word0.to_ne_bytes());
         direct_meta_bytes.extend_from_slice(&word1.to_ne_bytes());
@@ -277,7 +294,15 @@ fn summarize_direct_function(
     let mut state_byte_copies = 0u64;
     let mut record_allocs = 0u64;
     let mut max_callee_stack = 0u32;
-    for instruction in &function.instructions {
+    let analysis = sra::RecordAnalysis::analyze(function);
+    for (index, instruction) in function.instructions.iter().enumerate() {
+        if analysis.is_no_op_heap(index) {
+            let Some(next) = base_steps.checked_add(1) else {
+                return DirectSummary::default();
+            };
+            base_steps = next;
+            continue;
+        }
         match instruction.operation {
             Operation::Constant(_)
             | Operation::NullPid

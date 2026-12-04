@@ -373,3 +373,21 @@ fn multi_actor_bundle_and_recursive_functions_build_via_cli() {
     assert!(bundle.join("actors/Worker/manifest.json").is_file());
     assert!(bundle.join("actors/Main/manifest.json").is_file());
 }
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
+#[test]
+fn hostcall_builtin_compiles_to_aot_artifact() {
+    let directory = Directory::new();
+    let source = r#"
+    actor ClockClient {
+      on now() -> bytes {
+        hostcall("clock.now_ms", b"", 1000)
+      }
+    }
+    "#;
+    build(source, &directory.artifact()).unwrap();
+    assert!(directory.artifact().join("manifest.json").is_file());
+}

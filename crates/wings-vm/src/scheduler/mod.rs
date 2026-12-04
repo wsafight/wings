@@ -145,6 +145,8 @@ pub(crate) struct Shared {
     slice_observations: Box<[slices::WorkerSliceObservation]>,
     lock_observations: Box<[locks::WorkerLockObservation]>,
     contention_observation: Option<Arc<locks::LockContentionObservation>>,
+    fault_log: crate::telemetry::FaultLog,
+    host_capabilities: crate::HostCapabilityRegistry,
     _charge: Reservation,
 }
 
@@ -229,6 +231,7 @@ struct Actor {
     account: ResourceAccount,
     stopping: bool,
     capability: i64,
+    capability_grant: crate::CapabilityGrant,
     heap_records: Option<usize>,
     mailbox: ActorMailbox,
     _charge: Reservation,
@@ -327,12 +330,35 @@ impl FastSlot {
         FastSlotWriteGuard(self)
     }
 
+    #[inline]
     fn read_lock(&self, observation: Option<&locks::ContentionCounters>) -> FastSlotReadGuard<'_> {
+        let prev = self.state.fetch_add(1, Ordering::Acquire);
+        if (prev & FAST_SLOT_WRITER) == 0 && prev < FAST_SLOT_WRITER - 1 {
+            return FastSlotReadGuard(self);
+        }
+        self.state.fetch_sub(1, Ordering::Relaxed);
+        self.read_lock_slow(observation)
+    }
+
+    #[cold]
+    fn read_lock_slow(
+        &self,
+        observation: Option<&locks::ContentionCounters>,
+    ) -> FastSlotReadGuard<'_> {
         let mut spins = 0u32;
-        let mut failures = 0u64;
+        let mut failures = 1u64;
         let mut yields = 0u64;
-        let mut contended_at = None;
+        let contended_at = observation.map(|_| Instant::now());
         loop {
+            while (self.state.load(Ordering::Relaxed) & FAST_SLOT_WRITER) != 0 {
+                if spins < 16 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    yields = yields.saturating_add(1);
+                    std::thread::yield_now();
+                }
+            }
             let current = self.state.load(Ordering::Relaxed);
             if (current & FAST_SLOT_WRITER) == 0 && current < FAST_SLOT_WRITER - 1 {
                 if self
@@ -351,18 +377,6 @@ impl FastSlot {
                 continue;
             }
             failures = failures.saturating_add(1);
-            if observation.is_some() && contended_at.is_none() {
-                contended_at = Some(Instant::now());
-            }
-            while (self.state.load(Ordering::Relaxed) & FAST_SLOT_WRITER) != 0 {
-                if spins < 16 {
-                    std::hint::spin_loop();
-                    spins += 1;
-                } else {
-                    yields = yields.saturating_add(1);
-                    std::thread::yield_now();
-                }
-            }
         }
         if let (Some(counters), Some(started)) = (observation, contended_at) {
             counters.record_contended(failures, yields, started.elapsed());
@@ -788,6 +802,8 @@ impl Scheduler {
                 locks::WorkerLockObservation::default,
             )?,
             contention_observation,
+            fault_log: crate::telemetry::FaultLog::default(),
+            host_capabilities: crate::HostCapabilityRegistry::with_builtins(),
             _charge: charge,
         });
         let mut scheduler = Self {
@@ -1090,6 +1106,7 @@ impl SchedulerHandle {
                 account,
                 stopping: false,
                 capability,
+                capability_grant: crate::CapabilityGrant::default(),
                 heap_records,
                 mailbox: ActorMailbox(shared_mailbox),
                 _charge: charge,
@@ -1130,6 +1147,13 @@ impl SchedulerHandle {
         arguments: &[i64],
         max_steps: u64,
     ) -> Result<(), String> {
+        if self.shared.run_queues.draining.load(Ordering::Acquire) {
+            self.shared
+                .run_queues
+                .rejected_messages
+                .fetch_add(1, Ordering::Relaxed);
+            return Err("scheduler is draining".into());
+        }
         if !self.shared.run_queues.closed.load(Ordering::Acquire)
             && self.shared.identity == pid.scheduler
         {
@@ -1221,6 +1245,13 @@ impl SchedulerHandle {
         max_steps: u64,
         timeout: Duration,
     ) -> Result<IngressRequest, String> {
+        if self.shared.run_queues.draining.load(Ordering::Acquire) {
+            self.shared
+                .run_queues
+                .rejected_messages
+                .fetch_add(1, Ordering::Relaxed);
+            return Err("scheduler is draining".into());
+        }
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or("request deadline overflow")?;
@@ -1373,6 +1404,13 @@ impl SchedulerHandle {
         values: &[MessageValue<'_>],
         max_steps: u64,
     ) -> Result<(), String> {
+        if self.shared.run_queues.draining.load(Ordering::Acquire) {
+            self.shared
+                .run_queues
+                .rejected_messages
+                .fetch_add(1, Ordering::Relaxed);
+            return Err("scheduler is draining".into());
+        }
         let message = self.host_message(pid, handler, values, false)?;
         self.publish_values(pid, handler, message, max_steps, None)?;
         Ok(())
@@ -1386,6 +1424,13 @@ impl SchedulerHandle {
         max_steps: u64,
         timeout: Duration,
     ) -> Result<IngressRequest, String> {
+        if self.shared.run_queues.draining.load(Ordering::Acquire) {
+            self.shared
+                .run_queues
+                .rejected_messages
+                .fetch_add(1, Ordering::Relaxed);
+            return Err("scheduler is draining".into());
+        }
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or("request deadline overflow")?;
@@ -1505,6 +1550,112 @@ impl SchedulerHandle {
         self.shared.lock().last_exit
     }
 
+    pub fn metrics(&self) -> crate::SchedulerMetrics {
+        let (live_actors, queued_messages, closed) = {
+            let state = self.shared.lock();
+            let mut live = 0usize;
+            let mut queued = 0usize;
+            for slot in &state.slots {
+                if let Some(actor) = &slot.actor {
+                    live += 1;
+                    queued = queued.saturating_add(actor.mailbox.count());
+                }
+            }
+            (live, queued, state.closed)
+        };
+        let alloc = crate::global_allocator_stats();
+        let rss = crate::sample_process_memory().map(|m| m.resident_bytes);
+        crate::SchedulerMetrics {
+            workers: self.shared.run_queues.worker_count(),
+            draining: self.shared.run_queues.draining.load(Ordering::Acquire),
+            closed: closed || self.shared.run_queues.closed.load(Ordering::Acquire),
+            live_actors,
+            active_actors: self.shared.run_queues.total_active(),
+            queued_messages,
+            completed_messages: self
+                .shared
+                .run_queues
+                .completed_messages
+                .load(Ordering::Relaxed),
+            failed_messages: self
+                .shared
+                .run_queues
+                .failed_messages
+                .load(Ordering::Relaxed),
+            rejected_messages: self
+                .shared
+                .run_queues
+                .rejected_messages
+                .load(Ordering::Relaxed),
+            fault_reports_recorded: self.shared.fault_log.total(),
+            allocator_requested_bytes: alloc.requested_bytes,
+            allocator_usable_bytes: alloc.usable_bytes,
+            allocator_slack_bytes: alloc.fragmentation_bytes,
+            process_rss_bytes: rss,
+        }
+    }
+
+    pub fn begin_drain(&self) {
+        self.shared
+            .run_queues
+            .draining
+            .store(true, Ordering::Release);
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.shared.run_queues.draining.load(Ordering::Acquire)
+    }
+
+    pub fn drain(&self, timeout: Duration) -> crate::DrainReport {
+        self.begin_drain();
+        let started = Instant::now();
+        let deadline = started.checked_add(timeout);
+        loop {
+            let snapshot = self.metrics();
+            if snapshot.active_actors == 0 && snapshot.queued_messages == 0 {
+                return crate::DrainReport {
+                    drained: true,
+                    elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                    remaining_active: 0,
+                    remaining_queued: 0,
+                };
+            }
+            if deadline.is_none_or(|limit| Instant::now() >= limit) {
+                return crate::DrainReport {
+                    drained: false,
+                    elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                    remaining_active: snapshot.active_actors,
+                    remaining_queued: snapshot.queued_messages,
+                };
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    pub fn recent_faults(&self) -> Vec<crate::FaultReport> {
+        self.shared.fault_log.snapshot()
+    }
+
+    pub fn drain_faults(&self) -> Vec<crate::FaultReport> {
+        self.shared.fault_log.drain()
+    }
+
+    pub fn register_host_capability(&self, capability: Arc<dyn crate::HostCapability>) {
+        self.shared.host_capabilities.register(capability);
+    }
+
+    pub fn grant_actor_capability(
+        &self,
+        pid: SchedulerPid,
+        capability: &str,
+    ) -> Result<(), String> {
+        let mut state = self.shared.lock();
+        state.open()?;
+        let actor = state.actor_mut(self.shared.identity, pid)?;
+        actor.capability_grant = actor.capability_grant.clone().allow(capability);
+        Ok(())
+    }
+
     pub fn byte_state_snapshot(
         &self,
         pid: SchedulerPid,
@@ -1524,6 +1675,57 @@ impl SchedulerHandle {
 }
 
 impl Shared {
+    pub(super) fn execute_hostcall(
+        &self,
+        pid: SchedulerPid,
+        effect: crate::execution::ProcessEffect,
+    ) -> Result<Box<[u8]>, u32> {
+        let args = effect.arguments.as_slice();
+        if args.len() != 2
+            || effect.timeout_ms < 0
+            || !effect.bytes.valid(args, 0b11)
+            || effect.bytes.string_mask != 0b01
+        {
+            return Err(wings_abi::STATUS_INVALID_CONTROL);
+        }
+        let raw = effect.bytes.as_slice();
+        let (cap_start, cap_len) = ListPayload::segment(args[0]);
+        let (pay_start, pay_len) = ListPayload::segment(args[1]);
+        let capability = std::str::from_utf8(&raw[cap_start..cap_start + cap_len])
+            .map_err(|_| wings_abi::STATUS_INVALID_STRING)?;
+        let payload = &raw[pay_start..pay_start + pay_len];
+        let (account, grant) = {
+            let state = self.lock();
+            if state.closed {
+                return Err(wings_abi::STATUS_CANCELLED);
+            }
+            let Ok(actor) = state.actor(self.identity, pid) else {
+                return Err(wings_abi::STATUS_HOSTCALL_REJECTED);
+            };
+            if actor.stopping {
+                return Err(wings_abi::STATUS_CANCELLED);
+            }
+            (actor.account.clone(), actor.capability_grant.clone())
+        };
+        let cancellation = crate::CancellationToken::default();
+        let timeout = Duration::from_millis(effect.timeout_ms as u64);
+        match self.host_capabilities.call(
+            &grant,
+            &account,
+            &cancellation,
+            timeout,
+            capability,
+            payload,
+        ) {
+            Ok(response) => Ok(response.as_slice().to_vec().into_boxed_slice()),
+            Err(crate::HostcallError::Cancelled) => Err(wings_abi::STATUS_CANCELLED),
+            Err(crate::HostcallError::ResourceExhausted(_)) => {
+                Err(wings_abi::STATUS_HEAP_EXHAUSTED)
+            }
+            Err(_) => Err(wings_abi::STATUS_HOSTCALL_REJECTED),
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }

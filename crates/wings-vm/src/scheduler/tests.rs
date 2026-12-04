@@ -358,6 +358,7 @@ pub(super) fn module() -> ScalarModule {
             manifest,
             initializer: entry,
             entries: vec![entry as wings_abi::ScalarEntry; 4].into_boxed_slice(),
+            direct_entries: Box::new([]),
             direct_meta: Box::new([]),
             _library: None,
             lease: None,
@@ -1880,5 +1881,186 @@ fn work_stealing_claims_congested_peer_without_stealing_uncontested_single_actor
     drop(queues);
     drop(state);
     drop((mb0, mb2, handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn scheduler_hostcall_metrics_and_graceful_drain_end_to_end() {
+    unsafe extern "C" fn hostcall_entry(
+        state: i64,
+        arguments: *const i64,
+        output: *mut wings_abi::ScalarOutput,
+        context: *mut wings_abi::ScalarContext,
+    ) -> u32 {
+        let Some(effect_call) = (unsafe { (*context).effect_call }) else {
+            return wings_abi::STATUS_INVALID_CONTROL;
+        };
+        let args = unsafe { std::slice::from_raw_parts(arguments, 2) };
+        let roots = [args[0] as u64, args[1] as u64];
+        let frame = wings_abi::ShadowFrame {
+            previous: std::ptr::null(),
+            slots: roots.as_ptr(),
+            count: roots.len(),
+        };
+        unsafe {
+            (*context).roots = &frame;
+        }
+        let request = wings_abi::EffectRequest {
+            operation: wings_abi::EFFECT_HOSTCALL,
+            handler: 0,
+            target: 0,
+            arguments,
+            count: 2,
+            callback: 0,
+            timeout_ms: 1000,
+            list_mask: 0,
+            bytes_mask: 0b10,
+            string_mask: 0b01,
+        };
+        let mut reply_ref = 0i64;
+        let status = unsafe { effect_call(context, &request, &mut reply_ref) };
+        unsafe {
+            (*context).roots = std::ptr::null();
+            if status == wings_abi::STATUS_OK {
+                (*output).state = state;
+                (*output).reply = reply_ref;
+            }
+        }
+        status
+    }
+
+    let manifest = Manifest {
+        records: Vec::new(),
+        format: wings_artifact::FORMAT_VERSION,
+        abi: wings_abi::SCALAR_ABI_VERSION,
+        target: wings_abi::host_target().unwrap().into(),
+        process: "HostcallActor".into(),
+        state: ValueType::Int,
+        handlers: vec![Handler {
+            name: "Call".into(),
+            parameters: vec![
+                ("cap".into(), ValueType::StringRef),
+                ("payload".into(), ValueType::BytesRef),
+            ],
+            reply: Some(ValueType::BytesRef),
+            completion: None,
+        }],
+    };
+    let module = ScalarModule {
+        inner: Arc::new(ModuleData {
+            manifest,
+            initializer: entry,
+            entries: vec![hostcall_entry as wings_abi::ScalarEntry].into_boxed_slice(),
+            direct_entries: Box::new([]),
+            direct_meta: Box::new([]),
+            _library: None,
+            lease: None,
+        }),
+    };
+    let call_handler = module.handler("Call").unwrap();
+    let limit = Resources {
+        bytes: 64 << 20,
+        processes: 32,
+        messages: 256,
+        requests: 64,
+    };
+    let vm = ResourceAccount::vm(limit);
+    let tenant = vm.tenant(limit).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 2,
+            capacity: 16,
+            requests: 16,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let actor_limit = Resources {
+        bytes: 8 << 20,
+        processes: 4,
+        messages: 32,
+        requests: 16,
+    };
+
+    // 1. Unauthorized actor is rejected and recorded in FaultLog + metrics.
+    let denied_pid = handle.spawn_with_heap(&module, actor_limit, 8, 64).unwrap();
+    let mut denied_req = handle
+        .request_values(
+            denied_pid,
+            &call_handler,
+            &[
+                crate::MessageValue::String("clock.now_ms"),
+                crate::MessageValue::Bytes(&[]),
+            ],
+            10_000,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(
+        denied_req.wait(Duration::from_secs(2)).unwrap(),
+        Some(crate::RequestOutcome::Failed)
+    );
+    let faults = handle.recent_faults();
+    assert!(!faults.is_empty());
+    assert_eq!(faults[0].actor, "HostcallActor");
+    assert_eq!(faults[0].handler.as_deref(), Some("Call"));
+    assert_eq!(faults[0].fault.as_deref(), Some("HostcallRejected"));
+
+    // 2. Authorized actor calls built-in `clock.now_ms` and receives 8-byte epoch ms.
+    let ok_pid = handle.spawn_with_heap(&module, actor_limit, 8, 64).unwrap();
+    handle
+        .grant_actor_capability(ok_pid, "clock.now_ms")
+        .unwrap();
+    let mut ok_req = handle
+        .request_values(
+            ok_pid,
+            &call_handler,
+            &[
+                crate::MessageValue::String("clock.now_ms"),
+                crate::MessageValue::Bytes(&[]),
+            ],
+            10_000,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    match ok_req.wait(Duration::from_secs(2)).unwrap() {
+        Some(crate::RequestOutcome::ReplyBytes(bytes)) => {
+            assert_eq!(bytes.as_slice().len(), 8);
+            let now_ms = u64::from_be_bytes(bytes.as_slice().try_into().unwrap());
+            assert!(now_ms > 0);
+        }
+        other => panic!("expected 8-byte clock reply, got {other:?}"),
+    }
+    let metrics = handle.metrics();
+    assert!(metrics.completed_messages >= 1);
+    assert!(metrics.failed_messages >= 1);
+    assert!(
+        metrics
+            .to_prometheus_text()
+            .contains("wings_vm_completed_messages_total")
+    );
+
+    // 3. Graceful drain completes cleanly and rejects subsequent ingress.
+    let report = handle.drain(Duration::from_secs(2));
+    assert!(report.drained);
+    assert!(handle.is_draining());
+    assert!(
+        handle
+            .send_values(
+                ok_pid,
+                &call_handler,
+                &[
+                    crate::MessageValue::String("clock.now_ms"),
+                    crate::MessageValue::Bytes(&[]),
+                ],
+                10_000,
+            )
+            .is_err()
+    );
+    assert!(handle.metrics().rejected_messages >= 1);
+
+    drop((denied_req, ok_req, handle, scheduler, module, tenant));
     assert_eq!(vm.used(), Resources::default());
 }

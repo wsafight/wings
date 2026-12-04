@@ -708,6 +708,30 @@ impl Checker {
                         }
                         Type::Unit
                     }
+                    "hostcall" => {
+                        if !self.effects_allowed {
+                            self.error(
+                                "T018",
+                                "'hostcall(...)' is only supported in handlers",
+                                expression.span,
+                            );
+                        }
+                        if arguments.len() != 3 {
+                            self.error(
+                                "T013",
+                                format!(
+                                    "hostcall expects 3 argument(s), found {}",
+                                    arguments.len()
+                                ),
+                                expression.span,
+                            );
+                        } else {
+                            self.require(&arg_types[0], &Type::String, arguments[0].span);
+                            self.require(&arg_types[1], &Type::Bytes, arguments[1].span);
+                            self.require(&arg_types[2], &Type::Int, arguments[2].span);
+                        }
+                        Type::Bytes
+                    }
                     _ => {
                         self.error(
                             "T012",
