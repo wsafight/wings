@@ -226,8 +226,8 @@ const copy =
         okItems: [
           '单模块 build、多 Actor 应用包 build-app 与 wings-vm serve（stdio / --tcp / --http）完整闭环',
           'Linux x86-64（cgroup v2 2-vCPU 硬配额）与 macOS AArch64 四组 BEAM 配对基准（hot-queue / sparse-256 / mixed-4k / fairness）全部通过',
-          '三级四维准入账本 + WingsAllocator 全局堆/碎片计量 + OS RSS/PSS/footprint 对账（Linux sparse-256 万级会话内存约 57.2 MB vs BEAM 99.2 MB）',
-          '定向唤醒位图、有界 LIFO 槽、最高负载批量窃取与回复前置（Linux cgroup v2 四组服务/心跳 p99 与内存全面反超 BEAM：hot-queue 5.3 µs vs 7.4 µs，fairness 算力 12.7×）',
+          '三级四维准入账本 + WingsAllocator 全局堆/碎片计量 + OS RSS/PSS/footprint 对账（Linux sparse-256 万级会话内存约 55.1 MB vs BEAM 97.3 MB）',
+          '定向唤醒位图、有界 LIFO 槽、共享单线程计时器与回复前置（Linux cgroup v2 四组服务/心跳 p99 与内存全面反超 BEAM：hot-queue 4.9 µs vs 8.7 µs，fairness 算力 13.2×）',
         ],
         pendingBadge: 'KNOWN BOUNDARIES & NEXT',
         pendingTitle: '诚实披露的当前边界与后续演进',
@@ -384,8 +384,8 @@ const copy =
         okItems: [
           'Single-actor build, multi-actor build-app bundles, and wings-vm serve over stdio, --tcp, and --http',
           'Passes hot-queue, sparse-256 (10k actors), mixed-4k, and fairness vs. BEAM on Linux x86-64 (cgroup v2 2-vCPU hard quota) and macOS AArch64',
-          '3-tier resource ledger + WingsAllocator heap/fragmentation tracking + OS RSS/PSS/footprint audit (~57.2 MB vs. BEAM ~99.2 MB on 10k sparse actors)',
-          'Per-worker wake bitmasks, bounded LIFO slot, highest-load batch work-stealing & reply-before-cleanup (beats BEAM across all 4 Linux cgroup v2 suites: 5.3 µs vs. 7.4 µs hot-queue p99, 12.7× fairness compute)',
+          '3-tier resource ledger + WingsAllocator heap/fragmentation tracking + OS RSS/PSS/footprint audit (~55.1 MB vs. BEAM ~97.3 MB on 10k sparse actors)',
+          'Per-worker wake bitmasks, bounded LIFO slot, shared single-thread preemption timer & reply-before-cleanup (beats BEAM across all 4 Linux cgroup v2 suites: 4.9 µs vs. 8.7 µs hot-queue p99, 13.2× fairness compute)',
         ],
         pendingBadge: 'KNOWN BOUNDARIES & NEXT',
         pendingTitle: 'Honest Caveats & Upcoming Roadmap',
