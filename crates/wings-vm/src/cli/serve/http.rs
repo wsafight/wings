@@ -356,3 +356,74 @@ pub(super) fn trim_ascii(mut slice: &[u8]) -> &[u8] {
     }
     slice
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn trim_ascii_strips_leading_and_trailing_whitespace() {
+        assert_eq!(trim_ascii(b"  \t\r\nhello world\r\n "), b"hello world");
+        assert_eq!(trim_ascii(b"   \t\n"), b"");
+        assert_eq!(trim_ascii(b""), b"");
+    }
+
+    #[test]
+    fn read_http_headers_preserves_body_and_enforces_limits() {
+        let raw = b"POST /rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody";
+        // Use a tiny buffer (7 bytes) so header scanning spans multiple fill_buf calls.
+        let mut reader = BufReader::with_capacity(7, Cursor::new(raw.as_slice()));
+        let mut out = Vec::new();
+        assert!(read_http_headers(&mut reader, &mut out).unwrap());
+        assert_eq!(
+            out,
+            b"POST /rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n"
+        );
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"body");
+
+        // Clean EOF with empty input returns Ok(false).
+        out.clear();
+        let mut empty = BufReader::new(Cursor::new(b"".as_slice()));
+        assert!(!read_http_headers(&mut empty, &mut out).unwrap());
+
+        // Truncated headers hit unexpected EOF error.
+        out.clear();
+        let mut truncated = BufReader::new(Cursor::new(b"GET /healthz HTTP/1.1\r\n".as_slice()));
+        assert_eq!(
+            read_http_headers(&mut truncated, &mut out).unwrap_err(),
+            "unexpected EOF in HTTP headers"
+        );
+
+        // Oversized headers (> 8 KiB) are rejected.
+        out.clear();
+        let huge = vec![b'A'; MAX_HTTP_HEADERS_BYTES + 16];
+        let mut oversized = BufReader::new(Cursor::new(huge.as_slice()));
+        assert_eq!(
+            read_http_headers(&mut oversized, &mut out).unwrap_err(),
+            "HTTP headers exceed 8 KiB"
+        );
+    }
+
+    #[test]
+    fn write_http_responses_format_json_and_text_correctly() {
+        let mut json_out = Vec::new();
+        write_http_response(&mut json_out, 200, "OK", b"{\"ok\":true}\n", false).unwrap();
+        let json_str = String::from_utf8(json_out).unwrap();
+        assert!(json_str.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(json_str.contains("Content-Type: application/json\r\n"));
+        assert!(json_str.contains("Content-Length: 12\r\n"));
+        assert!(json_str.contains("Connection: keep-alive\r\n"));
+        assert!(json_str.ends_with("\r\n\r\n{\"ok\":true}\n"));
+
+        let mut text_out = Vec::new();
+        write_http_text_response(&mut text_out, 200, "OK", b"metric 1\n", true).unwrap();
+        let text_str = String::from_utf8(text_out).unwrap();
+        assert!(text_str.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"));
+        assert!(text_str.contains("Content-Length: 9\r\n"));
+        assert!(text_str.contains("Connection: close\r\n"));
+        assert!(text_str.ends_with("\r\n\r\nmetric 1\n"));
+    }
+}

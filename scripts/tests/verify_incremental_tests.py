@@ -50,10 +50,16 @@ class IncrementalPlanning(unittest.TestCase):
     def test_docs_python_and_no_changes_do_not_trigger_release_or_performance(self):
         self.assertEqual(self.tasks(["docs/evaluation.md"]), {"python", "site"})
         self.assertEqual(self.tasks(["scripts/verify_workspace.py"]), {"python"})
+        self.assertEqual(self.tasks(["scripts/tests/verify_incremental_tests.py"]), {"python"})
         self.assertEqual(self.tasks([]), set())
         plan = self.plan([], all_tasks=True)
         self.assertFalse(plan["release_gate_run"])
         self.assertFalse(plan["performance_acceptance_run"])
+        python_task = next(task for task in plan["tasks"] if task["name"] == "python")
+        self.assertEqual(
+            python_task["commands"][0][-6:],
+            ["-s", "scripts/tests", "-t", "scripts", "-p", "*_tests.py"],
+        )
         commands = json.dumps(plan["tasks"])
         for forbidden in ("measure_open_loop", "measure_fairness", "+1.85.0", "verify_scalar_aot.py\""):
             self.assertNotIn(forbidden, commands)

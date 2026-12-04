@@ -27,7 +27,7 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - run: python3 -m unittest discover -s scripts -p "*_tests.py"
+      - run: python3 -m unittest discover -s scripts/tests -t scripts -p "*_tests.py"
       - name: Verify runner architecture
         run: test "$(uname -m)" = "${{ matrix.arch }}"
       - run: cargo fmt --all -- --check
