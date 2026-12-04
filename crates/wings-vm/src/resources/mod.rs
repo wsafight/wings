@@ -98,14 +98,29 @@ pub struct ResourceAccount {
 }
 
 #[repr(align(64))]
+struct PaddedCounters([AtomicU64; 2]);
+
+impl std::ops::Deref for PaddedCounters {
+    type Target = [AtomicU64; 2];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[repr(C, align(64))]
 struct AccountNode {
+    // Read-mostly hierarchy & limit metadata stays in MESI Shared state on
+    // line 0, separated from the hot atomic counters below and from `Arc`'s
+    // refcount word.
+    limit: Resources,
+    parent: Option<Reservation>,
+    gate: Arc<Mutex<()>>,
     level: ResourceLevel,
     accounted_root: bool,
-    limit: Resources,
     // `[0]` packs bytes + messages + requests, `[1]` holds processes.
-    used: [AtomicU64; 2],
-    gate: Arc<Mutex<()>>,
-    parent: Option<Reservation>,
+    used: PaddedCounters,
 }
 
 // Bytes, messages, and requests share counter word `used[0]`: bytes take the
@@ -239,44 +254,38 @@ impl ResourceAccount {
         }
     }
 
-    /// One CAS attempt on the shared bytes+messages+requests word: all three
-    /// fields must satisfy their dimension limits for the whole add to land.
-    /// Field sums are computed *before* packing so no field can carry into its
-    /// neighbor.
+    /// One CAS attempt on the shared bytes+messages+requests word using a
+    /// prevalidated, prepacked `delta`: all three fields must satisfy their
+    /// dimension limits for the whole add to land. Because `limit` is
+    /// saturated to each field width at construction and `packed_delta_fits`
+    /// was verified upfront, `current + delta` can never carry across fields.
     #[inline]
-    fn try_add_packed(&self, bytes: u64, messages: u64, requests: u64) -> bool {
-        if !packed_delta_fits(bytes, messages, requests) {
-            return false;
-        }
+    fn try_add_packed_delta(&self, bytes: u64, messages: u64, requests: u64, delta: u64) -> bool {
         let counter = &self.node.used[0];
         let limit = self.node.limit;
         let mut current = counter.load(Ordering::Relaxed);
         loop {
-            let Some(next_bytes) = packed_bytes(current)
-                .checked_add(bytes)
-                .filter(|&next| next <= limit.bytes)
-            else {
+            if packed_bytes(current) + bytes > limit.bytes
+                || packed_messages(current) + messages > limit.messages
+                || packed_requests(current) + requests > limit.requests
+            {
                 return false;
-            };
-            let Some(next_messages) = packed_messages(current)
-                .checked_add(messages)
-                .filter(|&next| next <= limit.messages)
-            else {
-                return false;
-            };
-            let Some(next_requests) = packed_requests(current)
-                .checked_add(requests)
-                .filter(|&next| next <= limit.requests)
-            else {
-                return false;
-            };
-            let next = packed(next_bytes, next_messages, next_requests);
+            }
+            let next = current + delta;
             match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
             {
                 Ok(_) => return true,
                 Err(actual) => current = actual,
             }
         }
+    }
+
+    #[inline]
+    fn try_add_packed(&self, bytes: u64, messages: u64, requests: u64) -> bool {
+        if !packed_delta_fits(bytes, messages, requests) {
+            return false;
+        }
+        self.try_add_packed_delta(bytes, messages, requests, packed(bytes, messages, requests))
     }
 
     #[inline]
@@ -298,8 +307,13 @@ impl ResourceAccount {
     }
 
     #[inline]
+    fn sub_packed_delta(&self, delta: u64) {
+        self.node.used[0].fetch_sub(delta, Ordering::Relaxed);
+    }
+
+    #[inline]
     fn sub_packed(&self, bytes: u64, messages: u64, requests: u64) {
-        self.node.used[0].fetch_sub(packed(bytes, messages, requests), Ordering::Relaxed);
+        self.sub_packed_delta(packed(bytes, messages, requests));
     }
 
     fn reserve_dim_status(&self, index: usize, delta: u64) -> Result<(), ResourceLevel> {
@@ -346,18 +360,22 @@ impl ResourceAccount {
         messages: u64,
         requests: u64,
     ) -> Result<(), ResourceLevel> {
-        if !self.try_add_packed(bytes, messages, requests) {
+        if !packed_delta_fits(bytes, messages, requests) {
+            return Err(self.level());
+        }
+        let delta = packed(bytes, messages, requests);
+        if !self.try_add_packed_delta(bytes, messages, requests, delta) {
             return Err(self.level());
         }
         if let Some(parent) = self.node.parent.as_ref().map(|parent| &parent.account) {
-            if !parent.try_add_packed(bytes, messages, requests) {
-                self.sub_packed(bytes, messages, requests);
+            if !parent.try_add_packed_delta(bytes, messages, requests, delta) {
+                self.sub_packed_delta(delta);
                 return Err(parent.level());
             }
             if let Some(root) = parent.node.parent.as_ref().map(|parent| &parent.account) {
-                if !root.try_add_packed(bytes, messages, requests) {
-                    parent.sub_packed(bytes, messages, requests);
-                    self.sub_packed(bytes, messages, requests);
+                if !root.try_add_packed_delta(bytes, messages, requests, delta) {
+                    parent.sub_packed_delta(delta);
+                    self.sub_packed_delta(delta);
                     return Err(root.level());
                 }
             }
@@ -366,11 +384,12 @@ impl ResourceAccount {
     }
 
     fn refund_packed_all(&self, bytes: u64, messages: u64, requests: u64) {
-        self.sub_packed(bytes, messages, requests);
+        let delta = packed(bytes, messages, requests);
+        self.sub_packed_delta(delta);
         if let Some(parent) = self.node.parent.as_ref().map(|parent| &parent.account) {
-            parent.sub_packed(bytes, messages, requests);
+            parent.sub_packed_delta(delta);
             if let Some(root) = parent.node.parent.as_ref().map(|parent| &parent.account) {
-                root.sub_packed(bytes, messages, requests);
+                root.sub_packed_delta(delta);
             }
         }
     }
@@ -561,7 +580,7 @@ impl ResourceAccount {
                     requests: limit.requests.min(REQUESTS_FIELD_MAX),
                 },
                 parent,
-                used: [AtomicU64::new(bootstrap), AtomicU64::new(0)],
+                used: PaddedCounters([AtomicU64::new(bootstrap), AtomicU64::new(0)]),
                 gate,
             }),
         }
@@ -759,33 +778,35 @@ impl Reservation {
 }
 
 impl EnvelopeCharge {
-    pub(crate) fn from_reservation(mut reservation: Reservation) -> Self {
+    pub(crate) fn from_reservation(reservation: Reservation) -> Self {
+        let reservation = std::mem::ManuallyDrop::new(reservation);
         let amount = reservation.amount;
         debug_assert!(amount.processes == 0 && amount.requests == 0 && amount.messages <= 1);
         let gated = amount.is_multi_dimensional();
-        reservation.amount = Resources::default();
+        // Safety: `ManuallyDrop` prevents `Reservation::drop` from running,
+        // so moving `account` transfers ownership without an `Arc` clone/drop.
+        let account = unsafe { std::ptr::read(&reservation.account) };
         Self {
-            account: reservation.account.clone(),
+            account,
             bytes: amount.bytes,
             messages: amount.messages as u8,
             gated,
         }
     }
 
-    pub(crate) fn into_reservation(mut self) -> Reservation {
-        let reservation = Reservation {
-            account: self.account.clone(),
+    pub(crate) fn into_reservation(self) -> Reservation {
+        let me = std::mem::ManuallyDrop::new(self);
+        // Safety: `ManuallyDrop` prevents `EnvelopeCharge::drop` from running,
+        // transferring `account` and its charge without an `Arc` clone/drop.
+        let account = unsafe { std::ptr::read(&me.account) };
+        Reservation {
+            account,
             amount: Resources {
-                bytes: self.bytes,
-                messages: u64::from(self.messages),
+                bytes: me.bytes,
+                messages: u64::from(me.messages),
                 ..Resources::default()
             },
-        };
-        // Zero the moved amounts so the Drop below is a no-op refund while
-        // still releasing the account reference itself.
-        self.bytes = 0;
-        self.messages = 0;
-        reservation
+        }
     }
 }
 
