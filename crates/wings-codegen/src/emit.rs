@@ -13,7 +13,9 @@ pub(super) fn is_pure_scalar(operation: &Operation) -> bool {
     )
 }
 
-pub(super) fn needs_inline_roots(operation: &Operation) -> bool {
+/// Operations that fold their step charge forward into the next polling
+/// instruction instead of emitting a standalone safepoint each.
+pub(super) fn is_deferrable_op(operation: &Operation) -> bool {
     !is_pure_scalar(operation)
         && !matches!(
             operation,
@@ -24,6 +26,24 @@ pub(super) fn needs_inline_roots(operation: &Operation) -> bool {
                 | Operation::Else(_)
                 | Operation::EndIf(_)
                 | Operation::PhiValue(_)
+        )
+}
+
+/// Operations that may allocate, invoke GC, call another managed function, or
+/// suspend via runtime callbacks, and therefore require live references to be
+/// published into the `ShadowFrame` before execution. Pure O(1) read-only heap
+/// operations never allocate or checkpoint and skip `publish_roots`.
+pub(super) fn needs_inline_roots(operation: &Operation) -> bool {
+    is_deferrable_op(operation)
+        && !matches!(
+            operation,
+            Operation::RecordField { .. }
+                | Operation::HeadInt(_)
+                | Operation::TailInts(_)
+                | Operation::IsEmptyInts(_)
+                | Operation::BytesLen(_)
+                | Operation::ByteAt(_, _)
+                | Operation::ReadI64Be(_, _)
         )
 }
 
@@ -159,21 +179,23 @@ pub(super) fn poll_control(
     let poll = builder.create_block();
     builder.append_block_param(poll, types::I64);
     let continuation = builder.create_block();
-    builder.append_block_param(continuation, types::I64);
     let slow_check = builder.create_block();
     builder.set_cold_block(slow_check);
-    builder.append_block_param(slow_check, types::I64);
     let initial_owed = builder.ins().iconst(types::I64, steps);
     builder.ins().jump(poll, &[initial_owed]);
 
     builder.switch_to_block(poll);
     let owed = builder.block_params(poll)[0];
+    // Aligned 32-bit loads are single-copy atomic on x86-64 and AArch64;
+    // using plain loads instead of `atomic_load` (SeqCst) avoids two `ldar`
+    // barriers per safepoint on ARM64 while the slow path performs full
+    // Acquire synchronization in Rust whenever a flag is non-zero.
     let cancel_flag = builder
         .ins()
-        .atomic_load(types::I32, MemFlags::new(), cancellation);
+        .load(types::I32, MemFlags::new(), cancellation, 0);
     let yield_flag = builder
         .ins()
-        .atomic_load(types::I32, MemFlags::new(), yield_request);
+        .load(types::I32, MemFlags::new(), yield_request, 0);
     let remaining = builder.ins().load(
         types::I64,
         MemFlags::new(),
@@ -195,10 +217,9 @@ pub(super) fn poll_control(
     let can_continue = builder.ins().band(clean_flags, has_budget);
     builder
         .ins()
-        .brif(can_continue, continuation, &[owed], slow_check, &[owed]);
+        .brif(can_continue, continuation, &[], slow_check, &[]);
 
     builder.switch_to_block(slow_check);
-    let owed = builder.block_params(slow_check)[0];
     let cancelled = builder.ins().icmp_imm(IntCC::NotEqual, cancel_flag, 0);
     fail_if_to(builder, cancelled, STATUS_CANCELLED, exit);
     // Sequential polls would grant every step the remaining budget can pay
@@ -241,7 +262,6 @@ pub(super) fn poll_control(
         .brif(success, poll, &[next_owed], exit, &[status]);
 
     builder.switch_to_block(continuation);
-    let owed = builder.block_params(continuation)[0];
     let remaining = builder.ins().isub(remaining, owed);
     builder.ins().store(
         MemFlags::new(),
