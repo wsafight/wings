@@ -256,10 +256,7 @@ impl SchedulerHandle {
         max_steps: u64,
     ) -> Result<(), String> {
         if self.shared.run_queues.draining.load(Ordering::Acquire) {
-            self.shared
-                .run_queues
-                .rejected_messages
-                .fetch_add(1, Ordering::Relaxed);
+            self.shared.run_queues.inc_rejected();
             return Err(crate::VmError::SchedulerDraining.into());
         }
         if !self.shared.run_queues.closed.load(Ordering::Acquire)
@@ -355,10 +352,7 @@ impl SchedulerHandle {
         timeout: Duration,
     ) -> Result<IngressRequest, String> {
         if self.shared.run_queues.draining.load(Ordering::Acquire) {
-            self.shared
-                .run_queues
-                .rejected_messages
-                .fetch_add(1, Ordering::Relaxed);
+            self.shared.run_queues.inc_rejected();
             return Err(crate::VmError::SchedulerDraining.into());
         }
         let deadline = Instant::now()
@@ -513,10 +507,7 @@ impl SchedulerHandle {
         max_steps: u64,
     ) -> Result<(), String> {
         if self.shared.run_queues.draining.load(Ordering::Acquire) {
-            self.shared
-                .run_queues
-                .rejected_messages
-                .fetch_add(1, Ordering::Relaxed);
+            self.shared.run_queues.inc_rejected();
             return Err(crate::VmError::SchedulerDraining.into());
         }
         let message = self.host_message(pid, handler, values, false)?;
@@ -533,10 +524,7 @@ impl SchedulerHandle {
         timeout: Duration,
     ) -> Result<IngressRequest, String> {
         if self.shared.run_queues.draining.load(Ordering::Acquire) {
-            self.shared
-                .run_queues
-                .rejected_messages
-                .fetch_add(1, Ordering::Relaxed);
+            self.shared.run_queues.inc_rejected();
             return Err(crate::VmError::SchedulerDraining.into());
         }
         let deadline = Instant::now()
@@ -680,21 +668,9 @@ impl SchedulerHandle {
             live_actors,
             active_actors: self.shared.run_queues.total_active(),
             queued_messages,
-            completed_messages: self
-                .shared
-                .run_queues
-                .completed_messages
-                .load(Ordering::Relaxed),
-            failed_messages: self
-                .shared
-                .run_queues
-                .failed_messages
-                .load(Ordering::Relaxed),
-            rejected_messages: self
-                .shared
-                .run_queues
-                .rejected_messages
-                .load(Ordering::Relaxed),
+            completed_messages: self.shared.run_queues.total_completed(),
+            failed_messages: self.shared.run_queues.total_failed(),
+            rejected_messages: self.shared.run_queues.total_rejected(),
             fault_reports_recorded: self.shared.fault_log.total(),
             allocator_requested_bytes: alloc.requested_bytes,
             allocator_usable_bytes: alloc.usable_bytes,

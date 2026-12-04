@@ -331,10 +331,7 @@ pub(super) fn run_fast_claim(
                     }
                 }
                 if batch_completed > 0 {
-                    shared
-                        .run_queues
-                        .completed_messages
-                        .fetch_add(batch_completed, Ordering::Relaxed);
+                    shared.run_queues.add_completed(index, batch_completed);
                 }
                 if let Some(prepared) = cached_direct.take() {
                     prepared.release(fibers);
