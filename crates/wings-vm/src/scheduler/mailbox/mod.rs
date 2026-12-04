@@ -313,7 +313,9 @@ impl SharedMailbox {
         drop(dropped_image);
         self.inner.stash_count.store(0, Ordering::Relaxed);
         unsafe {
-            (*self.inner.stash.get()).clear();
+            let stash = &mut *self.inner.stash.get();
+            stash.clear();
+            stash.shrink_to_fit();
         }
         let n = self.inner.slots.len();
         let head = unsafe { *self.inner.head.get() };
@@ -377,6 +379,14 @@ impl SharedMailbox {
         if !self.owner_is_empty() {
             self.inner.active_or_queued.store(true, Ordering::Release);
             return true;
+        }
+        // Reclaim any burst-grown stash backing while we still hold exclusive
+        // consumer ownership before publishing `active_or_queued = false`.
+        unsafe {
+            let stash = &mut *self.inner.stash.get();
+            if stash.capacity() > 0 {
+                stash.shrink_to_fit();
+            }
         }
         self.inner.active_or_queued.store(false, Ordering::SeqCst);
         let head = unsafe { *self.inner.head.get() };
@@ -596,6 +606,9 @@ impl SharedMailbox {
             if slot.seq.load(Ordering::Acquire) != pos + 1 {
                 break;
             }
+            if stash.len() == stash.capacity() && stash.try_reserve(1).is_err() {
+                break;
+            }
             let message = unsafe { (*slot.data.get()).assume_init_read() };
             slot.seq.store(pos + n, Ordering::Relaxed);
             stash.push_back(message);
@@ -735,6 +748,11 @@ impl SharedMailbox {
         slot.seq.store(pos + n, Ordering::Relaxed);
         self.prefetch(pos + 1);
         Some((message, true))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stash_capacity(&self) -> usize {
+        unsafe { (*self.inner.stash.get()).capacity() }
     }
 
     /// Owner-only: reinserts a popped message at the head via the stash. The

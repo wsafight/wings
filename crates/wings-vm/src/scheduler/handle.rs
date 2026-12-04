@@ -173,10 +173,10 @@ impl SchedulerHandle {
             for (index, slot) in slots.iter_mut().enumerate() {
                 slot.seq = AtomicUsize::new(index);
             }
-            let mut stash = VecDeque::new();
-            stash
-                .try_reserve_exact(stash_cap)
-                .map_err(|_| "scheduler mailbox stash allocation failed")?;
+            // Allocate stash lazily on first prefetch/restore so idle and
+            // sparse actors keep 0 bytes of stash heap backing while their
+            // worst-case `stash_cap` headroom remains accounted upfront.
+            let stash = VecDeque::new();
             let temporary;
             let pool = if let Some(pool) = pool {
                 pool

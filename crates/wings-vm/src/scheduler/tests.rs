@@ -2066,3 +2066,57 @@ fn scheduler_hostcall_metrics_and_graceful_drain_end_to_end() {
     drop((denied_req, ok_req, handle, scheduler, module, tenant));
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn elastic_mailbox_stash_allocates_lazily_and_reclaims_on_idle() {
+    let limits = Resources {
+        bytes: 32 << 20,
+        processes: 4,
+        messages: 512,
+        requests: 8,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 4,
+            requests: 4,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let module = crate::tests::module();
+    let pid = handle.spawn(&module, limits, 32).unwrap();
+    let mailbox = handle
+        .shared
+        .lock()
+        .actor(handle.shared.identity, pid)
+        .unwrap()
+        .mailbox
+        .clone();
+    // Freshly spawned actor allocates 0 bytes of stash heap backing.
+    assert_eq!(mailbox.stash_capacity(), 0);
+
+    let add = module.handler("Add").unwrap();
+    let bump = module.handler("Bump").unwrap();
+    for _ in 0..16 {
+        handle.send(pid, &add, &[1], 1_000).unwrap();
+    }
+    let mut req = handle
+        .request(pid, &bump, &[0], 1_000, Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(
+        req.wait(Duration::from_secs(2)).unwrap(),
+        Some(RequestOutcome::Reply(16))
+    );
+    // Drain the scheduler so all workers are idle before inspecting stash capacity.
+    assert!(handle.drain(Duration::from_secs(2)).drained);
+    let _exec = mailbox.exec_lock();
+    assert_eq!(mailbox.stash_capacity(), 0);
+    drop(_exec);
+    drop((req, mailbox, handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
