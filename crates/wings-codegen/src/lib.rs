@@ -29,7 +29,7 @@ mod emit;
 mod inline;
 mod sra;
 
-use body::compile_body;
+use body::{BodyKind, compile_body};
 use emit::fail_if;
 
 pub const MAX_SCALAR_FRAME_BYTES: u32 = 64 * 1024;
@@ -113,6 +113,9 @@ pub fn build_with_frame_limit(
     flags
         .set("opt_level", "speed")
         .map_err(|error| error.to_string())?;
+    flags
+        .set("enable_pinned_reg", "true")
+        .map_err(|error| error.to_string())?;
     let isa = cranelift_native::builder_with_options(false)
         .map_err(|error| error.to_string())?
         .finish(settings::Flags::new(flags))
@@ -120,35 +123,29 @@ pub fn build_with_frame_limit(
     let object = ObjectBuilder::new(isa, "wings_scalar", default_libcall_names())
         .map_err(|error| error.to_string())?;
     let mut module = ObjectModule::new(object);
-    let pointer_type = module.target_config().pointer_type();
-    let mut entry_sig = module.make_signature();
-    entry_sig.params = vec![
-        AbiParam::new(types::I64),
-        AbiParam::new(pointer_type),
-        AbiParam::new(pointer_type),
-        AbiParam::new(pointer_type),
-    ];
-    entry_sig.returns = vec![AbiParam::new(types::I32)];
     let mut procedures = Vec::with_capacity(program.functions.len());
-    for index in 0..program.functions.len() {
+    for (index, procedure) in program.functions.iter().enumerate() {
+        let mut proc_sig = module.make_signature();
+        proc_sig.params = vec![AbiParam::new(types::I64); procedure.parameters.len()];
+        proc_sig.returns = vec![AbiParam::new(types::I32), AbiParam::new(types::I64)];
         let func_id = module
             .declare_function(
                 &format!("wings_managed_function_{index}"),
                 Linkage::Local,
-                &entry_sig,
+                &proc_sig,
             )
             .map_err(|error| error.to_string())?;
         procedures.push(func_id);
     }
     let mut procedure_frames = Vec::with_capacity(program.functions.len());
     for (index, procedure) in program.functions.iter().enumerate() {
-        let (_, entry_frame) = compile_function(
+        let (_, entry_frame) = compile_procedure(
             &mut module,
             &format!("wings_managed_function_{index}"),
             &procedure.function,
+            procedure.parameters.len(),
             max_frame_bytes,
-            Linkage::Local,
-            Some(procedures[index]),
+            procedures[index],
             &procedures,
         )?;
         procedure_frames.push(entry_frame);
@@ -395,6 +392,100 @@ fn summarize_direct_function(
     }
 }
 
+fn compile_procedure(
+    module: &mut ObjectModule,
+    name: &str,
+    function: &Function,
+    arity: usize,
+    max_frame_bytes: u32,
+    declared_id: FuncId,
+    procedures: &[FuncId],
+) -> Result<(FuncId, u32), String> {
+    let (body, frame_bytes) = compile_body(
+        module,
+        name,
+        function,
+        BodyKind::Procedure(arity),
+        max_frame_bytes,
+        procedures,
+    )?;
+    let mut context = module.make_context();
+    let pointer_type = module.target_config().pointer_type();
+    context.func.signature.params = vec![AbiParam::new(types::I64); arity];
+    context.func.signature.returns = vec![AbiParam::new(types::I32), AbiParam::new(types::I64)];
+    let body = module.declare_func_in_func(body, &mut context.func);
+    let mut builder_context = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    let parameters = builder.block_params(entry).to_vec();
+    let context_ptr = builder.ins().get_pinned_reg(pointer_type);
+    let limit = builder.ins().load(
+        pointer_type,
+        MemFlags::new(),
+        context_ptr,
+        std::mem::offset_of!(ScalarContext, stack_limit) as i32,
+    );
+    let fail_stack = builder.create_block();
+    builder.set_cold_block(fail_stack);
+    let check_below = builder.create_block();
+    let missing = builder.ins().icmp_imm(IntCC::Equal, limit, 0);
+    builder
+        .ins()
+        .brif(missing, fail_stack, &[], check_below, &[]);
+
+    builder.switch_to_block(check_below);
+    let stack_pointer = builder.ins().get_stack_pointer(pointer_type);
+    let below_limit = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, stack_pointer, limit);
+    let check_margin = builder.create_block();
+    builder
+        .ins()
+        .brif(below_limit, fail_stack, &[], check_margin, &[]);
+
+    builder.switch_to_block(check_margin);
+    let available = builder.ins().isub(stack_pointer, limit);
+    let insufficient = builder.ins().icmp_imm(
+        IntCC::UnsignedLessThan,
+        available,
+        i64::from(frame_bytes + ENTRY_STACK_MARGIN),
+    );
+    let run_body = builder.create_block();
+    builder
+        .ins()
+        .brif(insufficient, fail_stack, &[], run_body, &[]);
+
+    builder.switch_to_block(fail_stack);
+    let exhausted = builder
+        .ins()
+        .iconst(types::I32, i64::from(STATUS_STACK_EXHAUSTED));
+    let zero = builder.ins().iconst(types::I64, 0);
+    builder.ins().return_(&[exhausted, zero]);
+
+    builder.switch_to_block(run_body);
+    let call = builder.ins().call(body, &parameters);
+    let results = builder.inst_results(call).to_vec();
+    builder.ins().return_(&results);
+    builder.seal_all_blocks();
+    builder.finalize();
+    module
+        .define_function(declared_id, &mut context)
+        .map_err(|error| error.to_string())?;
+    let entry_bytes = context
+        .compiled_code()
+        .ok_or("backend did not produce scalar procedure entry machine code")?
+        .frame_size;
+    if entry_bytes > ENTRY_STACK_MARGIN {
+        return Err(format!(
+            "scalar entry frame for {name} requires {entry_bytes} bytes, limit is {ENTRY_STACK_MARGIN}"
+        ));
+    }
+    module.clear_context(&mut context);
+    Ok((declared_id, frame_bytes + ENTRY_STACK_MARGIN))
+}
+
 fn compile_function(
     module: &mut ObjectModule,
     name: &str,
@@ -404,7 +495,14 @@ fn compile_function(
     declared_id: Option<FuncId>,
     procedures: &[FuncId],
 ) -> Result<(FuncId, u32), String> {
-    let (body, frame_bytes) = compile_body(module, name, function, max_frame_bytes, procedures)?;
+    let (body, frame_bytes) = compile_body(
+        module,
+        name,
+        function,
+        BodyKind::Handler,
+        max_frame_bytes,
+        procedures,
+    )?;
     let mut context = module.make_context();
     let pointer_type = module.target_config().pointer_type();
     context.func.signature.params = vec![
@@ -447,8 +545,16 @@ fn compile_function(
         i64::from(frame_bytes + ENTRY_STACK_MARGIN),
     );
     fail_if(&mut builder, insufficient, STATUS_STACK_EXHAUSTED);
-    let call = builder.ins().call(body, &parameters);
+    // Pin `ScalarContext*` in Cranelift's dedicated callee-saved pinned
+    // register (`r15` on x86-64 / `x21` on AArch64) across the entire managed
+    // call tree and restore the caller's value before returning to Rust.
+    let saved_pinned = builder.ins().get_pinned_reg(pointer_type);
+    builder.ins().set_pinned_reg(parameters[3]);
+    let call = builder
+        .ins()
+        .call(body, &[parameters[0], parameters[1], parameters[2]]);
     let status = builder.inst_results(call)[0];
+    builder.ins().set_pinned_reg(saved_pinned);
     builder.ins().return_(&[status]);
     builder.seal_all_blocks();
     builder.finalize();
