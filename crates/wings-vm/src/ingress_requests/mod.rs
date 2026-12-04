@@ -1,7 +1,7 @@
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
@@ -135,6 +135,17 @@ struct Pending {
     charge: Reservation,
 }
 
+static NEXT_REPLY_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static REPLY_SHARD: Cell<usize> = Cell::new(NEXT_REPLY_SHARD.fetch_add(1, Ordering::Relaxed));
+}
+
+#[inline]
+fn thread_reply_shard() -> usize {
+    REPLY_SHARD.with(Cell::get)
+}
+
 impl ReplyTable {
     pub(crate) fn new(account: &ResourceAccount, capacity: usize) -> Result<Arc<Self>, String> {
         if capacity > MAX_BITMAP_SLOTS {
@@ -176,7 +187,15 @@ impl ReplyTable {
     }
 
     fn claim_free_slot(&self) -> Option<usize> {
-        for (word_index, word) in self.free.iter().enumerate() {
+        let words = self.slots.len().div_ceil(64).min(MAX_BITMAP_WORDS);
+        let start = if words > 1 {
+            thread_reply_shard() % words
+        } else {
+            0
+        };
+        for offset in 0..words {
+            let word_index = (start + offset) % words;
+            let word = &self.free[word_index];
             let mut current = word.load(Ordering::Acquire);
             while current != 0 {
                 let bit = current.trailing_zeros() as usize;
