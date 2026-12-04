@@ -9,11 +9,7 @@ use wings_vm::{
 static GLOBAL_ALLOCATOR: WingsAllocator = WingsAllocator::new();
 
 mod cli;
-mod cli_args;
-mod cli_io;
-mod cli_record;
-mod cli_report;
-mod cli_serve;
+use cli::{args as cli_args, io as cli_io, report as cli_report, serve as cli_serve};
 
 fn main() -> ExitCode {
     let limits = Resources {

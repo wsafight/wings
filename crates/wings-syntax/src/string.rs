@@ -110,8 +110,7 @@ pub(crate) fn split_interpolated(
     let mut lit_start = 0usize;
     let mut cursor = 0usize;
     let mut escaped = false;
-    while cursor < body.len() {
-        let ch = body[cursor..].chars().next().unwrap();
+    while let Some(ch) = body[cursor..].chars().next() {
         let step = ch.len_utf8();
         if escaped {
             escaped = false;
@@ -148,8 +147,10 @@ pub(crate) fn split_interpolated(
             let mut depth = 1usize;
             let mut in_str = false;
             let mut str_esc = false;
-            while expr_end < body.len() && depth > 0 {
-                let c = body[expr_end..].chars().next().unwrap();
+            while depth > 0 {
+                let Some(c) = body[expr_end..].chars().next() else {
+                    break;
+                };
                 let c_len = c.len_utf8();
                 if in_str {
                     if str_esc {

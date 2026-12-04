@@ -4,8 +4,8 @@ use std::io::{self, Write};
 
 use wings_vm::{Reservation, ResourceAccount, ResourceLevel, Resources};
 
-use crate::cli_args::USAGE;
-use crate::cli_io::duplicate;
+use super::args::USAGE;
+use super::io::duplicate;
 
 const REPORT_BYTES: u64 = 8 << 10;
 const MAX_DIAGNOSTIC: usize = 4096;

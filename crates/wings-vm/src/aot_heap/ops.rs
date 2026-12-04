@@ -1,4 +1,14 @@
 use super::*;
+
+#[inline(always)]
+unsafe fn heap_ref<'a>(pointer: *mut AotHeap) -> &'a AotHeap {
+    unsafe { &*pointer }
+}
+
+#[inline(always)]
+unsafe fn heap_mut<'a>(pointer: *mut AotHeap) -> &'a mut AotHeap {
+    unsafe { &mut *pointer }
+}
 use crate::heap::ByteBuffer;
 
 pub(super) unsafe fn acquire_managed_buffer(
@@ -6,23 +16,23 @@ pub(super) unsafe fn acquire_managed_buffer(
     length: usize,
 ) -> Result<ByteBuffer, u32> {
     let pointer = context.heap_data.cast::<AotHeap>();
-    if !unsafe { &*pointer }.heap.has_free_slot() {
+    if !unsafe { heap_ref(pointer) }.heap.has_free_slot() {
         match unsafe { collect_managed_recycling(context, length) }? {
             Some(recycled) => Ok(recycled),
-            None => unsafe { &*pointer }
+            None => unsafe { heap_ref(pointer) }
                 .heap
                 .prepare_bytes(length)
                 .map_err(|_| STATUS_HEAP_EXHAUSTED),
         }
     } else {
-        if let Some(reused) = unsafe { &mut *pointer }.heap.take_spare_bytes(length) {
+        if let Some(reused) = unsafe { heap_mut(pointer) }.heap.take_spare_bytes(length) {
             return Ok(reused);
         }
-        match unsafe { &*pointer }.heap.prepare_bytes(length) {
+        match unsafe { heap_ref(pointer) }.heap.prepare_bytes(length) {
             Ok(buffer) => Ok(buffer),
             Err(_) => match unsafe { collect_managed_recycling(context, length) }? {
                 Some(recycled) => Ok(recycled),
-                None => unsafe { &*pointer }
+                None => unsafe { heap_ref(pointer) }
                     .heap
                     .prepare_bytes(length)
                     .map_err(|_| STATUS_HEAP_EXHAUSTED),
@@ -54,7 +64,7 @@ unsafe fn byte_call(
         let value = u8::try_from(arguments[1]).map_err(|_| STATUS_INVALID_BYTES)?;
         (length, None, 0, u64::from(value))
     } else {
-        let heap = unsafe { &*pointer };
+        let heap = unsafe { heap_ref(pointer) };
         let reference = heap
             .heap
             .import_reference(arguments[0] as u64)
@@ -96,7 +106,7 @@ unsafe fn byte_call(
         let first_batch = crate::execution::runtime_checkpoint_batch(context, total_chunks)?;
         if first_batch >= total_chunks {
             if let Some(source) = source {
-                let heap = unsafe { &*pointer };
+                let heap = unsafe { heap_ref(pointer) };
                 let bytes = heap.heap.bytes(source).map_err(|_| STATUS_INVALID_ROOT)?;
                 buffer.as_mut_vec().extend_from_slice(bytes);
             } else {
@@ -105,7 +115,7 @@ unsafe fn byte_call(
         } else {
             let mut end = first_batch.saturating_mul(256).min(length);
             if let Some(source) = source {
-                let heap = unsafe { &*pointer };
+                let heap = unsafe { heap_ref(pointer) };
                 let bytes = heap.heap.bytes(source).map_err(|_| STATUS_INVALID_ROOT)?;
                 buffer.as_mut_vec().extend_from_slice(&bytes[..end]);
             } else {
@@ -121,7 +131,7 @@ unsafe fn byte_call(
                     .saturating_add(batch_chunks.saturating_mul(256))
                     .min(length);
                 if let Some(source) = source {
-                    let heap = unsafe { &*pointer };
+                    let heap = unsafe { heap_ref(pointer) };
                     let bytes = heap.heap.bytes(source).map_err(|_| STATUS_INVALID_ROOT)?;
                     buffer.as_mut_vec().extend_from_slice(&bytes[start..end]);
                 } else {
@@ -144,7 +154,7 @@ unsafe fn byte_call(
         let mut cursor = 0;
         loop {
             crate::execution::runtime_checkpoint(context, true)?;
-            let result = unsafe { &mut *pointer }
+            let result = unsafe { heap_mut(pointer) }
                 .heap
                 .allocate_bytes_chunk(&mut buffer, &mut cursor);
             match result {
@@ -175,7 +185,7 @@ pub(crate) unsafe fn allocate_host_bytes(
         let mut cursor = 0;
         loop {
             crate::execution::runtime_checkpoint(context, true)?;
-            let result = unsafe { &mut *pointer }
+            let result = unsafe { heap_mut(pointer) }
                 .heap
                 .allocate_bytes_chunk(&mut buffer, &mut cursor);
             match result {
@@ -201,7 +211,7 @@ unsafe fn string_count(
     let mut count = 0;
     loop {
         crate::execution::runtime_checkpoint(context, true)?;
-        let heap = unsafe { &*pointer };
+        let heap = unsafe { heap_ref(pointer) };
         let data = if from_bytes {
             heap.heap.bytes(reference)
         } else {
@@ -240,7 +250,7 @@ unsafe fn string_byte_range(
     loop {
         crate::execution::runtime_checkpoint(context, true)?;
         let (chunk_bytes, found_start, found_end, total_bytes) = {
-            let heap = unsafe { &*pointer };
+            let heap = unsafe { heap_ref(pointer) };
             let data = heap
                 .heap
                 .string_bytes(reference)
@@ -334,7 +344,7 @@ unsafe fn string_call(
     };
     let pointer = context.heap_data.cast::<AotHeap>();
     let from_bytes = operation == HEAP_STRING_FROM_BYTES;
-    let source = unsafe { &*pointer }
+    let source = unsafe { heap_ref(pointer) }
         .heap
         .import_reference(arguments[0] as u64)
         .map_err(|_| STATUS_INVALID_ROOT)?;
@@ -352,7 +362,7 @@ unsafe fn string_call(
     }
     if operation == HEAP_CONCAT_STRINGS {
         sources[1] = Some(
-            unsafe { &*pointer }
+            unsafe { heap_ref(pointer) }
                 .heap
                 .import_reference(arguments[1] as u64)
                 .map_err(|_| STATUS_INVALID_ROOT)?,
@@ -361,7 +371,7 @@ unsafe fn string_call(
     let mut lengths = [0usize; 2];
     for (index, reference) in sources.iter().enumerate() {
         if let Some(reference) = reference {
-            let heap = unsafe { &*pointer };
+            let heap = unsafe { heap_ref(pointer) };
             lengths[index] = if from_bytes {
                 heap.heap.bytes(*reference)
             } else {
@@ -398,7 +408,7 @@ unsafe fn string_call(
                 let end = chunk_offset
                     .saturating_add(batch_chunks.saturating_mul(256))
                     .min(length);
-                let heap = unsafe { &*pointer };
+                let heap = unsafe { heap_ref(pointer) };
                 let data = if from_bytes {
                     heap.heap.bytes(reference)
                 } else {
@@ -417,7 +427,7 @@ unsafe fn string_call(
         let mut cursor = 0;
         loop {
             crate::execution::runtime_checkpoint(context, true)?;
-            let heap = unsafe { &mut *pointer };
+            let heap = unsafe { heap_mut(pointer) };
             let result = if operation == wings_abi::HEAP_STRING_BYTES {
                 heap.heap.allocate_bytes_chunk(&mut buffer, &mut cursor)
             } else {
@@ -475,7 +485,7 @@ pub(super) unsafe fn string_literal(
         let mut cursor = 0;
         loop {
             crate::execution::runtime_checkpoint(context, true)?;
-            match unsafe { &mut *pointer }
+            match unsafe { heap_mut(pointer) }
                 .heap
                 .allocate_string_chunk(&mut buffer, &mut cursor)
             {
@@ -521,7 +531,7 @@ unsafe fn allocate_short_string(context: &mut ScalarContext, text: &[u8]) -> Res
         let mut cursor = 0;
         loop {
             crate::execution::runtime_checkpoint(context, true)?;
-            match unsafe { &mut *pointer }
+            match unsafe { heap_mut(pointer) }
                 .heap
                 .allocate_string_chunk(&mut buffer, &mut cursor)
             {
@@ -564,7 +574,7 @@ unsafe fn bytes_literal(context: &mut ScalarContext, arguments: [i64; 3]) -> Res
         let mut cursor = 0;
         loop {
             crate::execution::runtime_checkpoint(context, true)?;
-            match unsafe { &mut *pointer }
+            match unsafe { heap_mut(pointer) }
                 .heap
                 .allocate_bytes_chunk(&mut buffer, &mut cursor)
             {
@@ -583,7 +593,7 @@ unsafe fn bytes_literal(context: &mut ScalarContext, arguments: [i64; 3]) -> Res
 unsafe fn equal_strings(context: &mut ScalarContext, arguments: [i64; 3]) -> Result<u64, u32> {
     let pointer = context.heap_data.cast::<AotHeap>();
     let references = {
-        let heap = unsafe { &*pointer };
+        let heap = unsafe { heap_ref(pointer) };
         [arguments[0], arguments[1]].map(|encoded| {
             heap.heap
                 .import_reference(encoded as u64)
@@ -595,7 +605,7 @@ unsafe fn equal_strings(context: &mut ScalarContext, arguments: [i64; 3]) -> Res
     let right = right?;
     crate::execution::runtime_checkpoint(context, true)?;
     let lengths = {
-        let heap = unsafe { &*pointer };
+        let heap = unsafe { heap_ref(pointer) };
         [left, right].map(|reference| {
             heap.heap
                 .string_bytes(reference)
@@ -612,7 +622,7 @@ unsafe fn equal_strings(context: &mut ScalarContext, arguments: [i64; 3]) -> Res
     while start < length {
         let batch_chunks =
             crate::execution::runtime_checkpoint_batch(context, (length - start).div_ceil(256))?;
-        let heap = unsafe { &*pointer };
+        let heap = unsafe { heap_ref(pointer) };
         let first = heap
             .heap
             .string_bytes(left)
@@ -661,7 +671,7 @@ pub(crate) unsafe extern "C" fn heap_call(
         let schema = unsafe { *arguments };
         let Some(named) = usize::try_from(schema)
             .ok()
-            .and_then(|index| unsafe { &*pointer }.named.get(index))
+            .and_then(|index| unsafe { heap_ref(pointer) }.named.get(index))
             .copied()
         else {
             return STATUS_INVALID_ROOT;
@@ -672,7 +682,7 @@ pub(crate) unsafe extern "C" fn heap_call(
                 let encoded = unsafe { *arguments.add(index + 1) } as i64;
                 let ty = named.types[index];
                 *value = if ty.is_reference() {
-                    match unsafe { &*pointer }.typed_reference(ty, encoded) {
+                    match unsafe { heap_ref(pointer) }.typed_reference(ty, encoded) {
                         Ok(reference) => RecordValue::Ref(reference),
                         Err(status) => return status,
                     }
@@ -688,7 +698,7 @@ pub(crate) unsafe extern "C" fn heap_call(
                     return STATUS_INVALID_ROOT;
                 };
             }
-            let layout = unsafe { &*pointer }
+            let layout = unsafe { heap_ref(pointer) }
                 .heap
                 .layout_for_index(named.layout_index);
             unsafe { allocate_managed(context, layout, &values[..named.count]) }
@@ -701,7 +711,7 @@ pub(crate) unsafe extern "C" fn heap_call(
             if index >= named.count {
                 return STATUS_INVALID_ROOT;
             }
-            let heap = unsafe { &*pointer };
+            let heap = unsafe { heap_ref(pointer) };
             let Ok(reference) = heap.typed_reference(
                 wings_abi::ValueType::RecordRef(schema as u16),
                 reference as i64,
@@ -799,7 +809,7 @@ pub(crate) unsafe extern "C" fn heap_call(
     }
     if matches!(operation, HEAP_EMPTY_INTS | HEAP_PREPEND_INT) {
         let (layout, values, count) = {
-            let heap = unsafe { &*pointer };
+            let heap = unsafe { heap_ref(pointer) };
             match operation {
                 HEAP_EMPTY_INTS => (heap.empty_list, [RecordValue::Unit; 2], 1),
                 _ => {
@@ -824,7 +834,7 @@ pub(crate) unsafe extern "C" fn heap_call(
             Err(status) => return status,
         }
     }
-    let heap = unsafe { &mut *pointer };
+    let heap = unsafe { heap_mut(pointer) };
     let value = match operation {
         HEAP_HEAD_INT | HEAP_TAIL_INTS | HEAP_IS_EMPTY_INTS => {
             let Ok(reference) = heap.list_reference(argument) else {

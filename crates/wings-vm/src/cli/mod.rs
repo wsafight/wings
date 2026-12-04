@@ -1,3 +1,9 @@
+pub mod args;
+pub mod io;
+pub mod record;
+pub mod report;
+pub mod serve;
+
 use std::fmt;
 use std::io::{BufRead, Write};
 
@@ -88,7 +94,7 @@ impl Adapter {
         writer: &mut impl Write,
         value: &wings_vm::RecordReply,
     ) -> Result<(), String> {
-        crate::cli_record::write_reply(writer, value)
+        self::record::write_reply(writer, value)
     }
 
     pub fn write_string_reply(
@@ -467,7 +473,7 @@ mod tests {
             + std::mem::size_of::<Adapter>()
             + std::mem::size_of::<[i64; MAX_ARGUMENTS]>()
             + std::mem::size_of::<Response>()
-            + crate::cli_record::CONTROL_BYTES
+            + self::record::CONTROL_BYTES
             + 64;
         assert!(bytes <= CONTROL_BYTES);
         assert_eq!(ADAPTER_BYTES, 264 << 10);

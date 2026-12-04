@@ -151,9 +151,8 @@ pub fn lex(text: &str) -> (Vec<Token>, Vec<Diagnostic>) {
     let mut diagnostics = Vec::new();
     let mut offset = 0;
     let bytes = text.as_bytes();
-    while offset < text.len() {
+    while let Some(character) = text[offset..].chars().next() {
         let start = offset;
-        let character = text[offset..].chars().next().unwrap();
         offset += character.len_utf8();
         let kind = if character.is_whitespace() {
             while let Some(next) = text[offset..].chars().next() {
