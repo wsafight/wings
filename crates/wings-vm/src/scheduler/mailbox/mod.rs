@@ -273,8 +273,14 @@ impl SharedMailbox {
             + self.inner.claimed.load(Ordering::Acquire)
     }
 
+    #[inline]
     pub(super) fn occupancy_hint(&self) -> usize {
-        self.count()
+        self.inner
+            .tail
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.inner.head_atomic.load(Ordering::Relaxed))
+            + self.inner.stash_count.load(Ordering::Relaxed)
+            + self.inner.claimed.load(Ordering::Relaxed)
     }
 
     pub(super) fn is_retired(&self) -> bool {
@@ -442,6 +448,7 @@ impl SharedMailbox {
                         failures = failures.saturating_add(1);
                         contended_at.get_or_insert_with(Instant::now);
                         pos = actual;
+                        std::hint::spin_loop();
                         continue;
                     }
                 }
