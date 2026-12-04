@@ -473,8 +473,9 @@ impl IngressRequest {
             }
             return Ok(None);
         }
-        for _ in 0..64 {
-            std::hint::spin_loop();
+        let mut backoff = crate::scheduler::locks::Backoff::new();
+        for _ in 0..8 {
+            backoff.spin();
             if slot_ref.is_ready(Ordering::Acquire) {
                 return self.try_take();
             }

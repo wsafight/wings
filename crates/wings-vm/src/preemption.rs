@@ -78,9 +78,9 @@ impl PreemptionToken {
                 state.counters.overflowed |= increment(&mut state.counters.coalesced);
             }
             state.pending_since.get_or_insert_with(Instant::now);
-            self.flag.store(1, Ordering::SeqCst);
+            self.flag.store(1, Ordering::Release);
         } else {
-            self.flag.store(1, Ordering::SeqCst);
+            self.flag.store(1, Ordering::Release);
         }
     }
 
@@ -98,7 +98,7 @@ impl PreemptionToken {
         if self.observer.is_some() {
             self.take(false);
         } else if self.flag.load(Ordering::Relaxed) != 0 {
-            self.flag.store(0, Ordering::SeqCst);
+            self.flag.store(0, Ordering::Release);
         }
     }
 
@@ -112,7 +112,7 @@ impl PreemptionToken {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.flag.swap(0, Ordering::SeqCst);
+            self.flag.swap(0, Ordering::AcqRel);
             let requested = state.pending_since.take();
             if requested.is_some() {
                 state.counters.overflowed |= if consumed {
@@ -123,7 +123,7 @@ impl PreemptionToken {
             }
             requested
         } else {
-            self.flag.swap(0, Ordering::SeqCst);
+            self.flag.swap(0, Ordering::AcqRel);
             None
         }
     }

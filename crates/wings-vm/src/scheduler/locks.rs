@@ -154,15 +154,24 @@ impl Backoff {
         Self { step: 0 }
     }
 
+    /// Spins exponentially (`1, 2, 4, 8, 16, 32` hints) without yielding the OS thread.
+    #[inline]
+    pub(crate) fn spin(&mut self) {
+        let shift = self.step.min(Self::SPIN_LIMIT - 1);
+        for _ in 0..(1u32 << shift) {
+            std::hint::spin_loop();
+        }
+        if self.step < Self::SPIN_LIMIT {
+            self.step += 1;
+        }
+    }
+
     /// Spins exponentially (`1, 2, 4, 8, 16, 32` hints) before yielding the OS thread.
     /// Returns `true` if `thread::yield_now()` was invoked.
     #[inline]
     pub(crate) fn snooze(&mut self) -> bool {
         if self.step < Self::SPIN_LIMIT {
-            for _ in 0..(1u32 << self.step) {
-                std::hint::spin_loop();
-            }
-            self.step += 1;
+            self.spin();
             false
         } else {
             std::thread::yield_now();

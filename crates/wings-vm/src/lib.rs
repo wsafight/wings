@@ -112,7 +112,7 @@ impl CancellationToken {
     }
 
     pub fn cancel(&self) {
-        self.flag.store(1, Ordering::SeqCst);
+        self.flag.store(1, Ordering::Release);
     }
 
     pub fn is_cancelled(&self) -> bool {

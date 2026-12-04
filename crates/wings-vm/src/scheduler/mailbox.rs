@@ -526,9 +526,10 @@ impl SharedMailbox {
         for pos in head..tail {
             let slot = &self.inner.slots[self.inner.slot_index(pos)];
             // A live producer that reserved `pos` publishes imminently; spin
-            // until the envelope is visible rather than dropping it silently.
+            // with backoff until the envelope is visible rather than dropping it.
+            let mut backoff = locks::Backoff::new();
             while slot.seq.load(Ordering::Acquire) != pos + 1 {
-                std::hint::spin_loop();
+                backoff.snooze();
             }
             let message = unsafe { (*slot.data.get()).assume_init_read() };
             slot.seq.store(pos + n, Ordering::Relaxed);
