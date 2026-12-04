@@ -137,8 +137,8 @@ pub(super) fn run_fast_claim(
                     return (batch_step > 0, None);
                 }
             };
-            let inline_target =
-                inline.get_or_insert_with(|| EffectSendTarget::new(shared, &mailbox, capability));
+            let inline_target = inline
+                .get_or_insert_with(|| EffectSendTarget::new(shared, &mailbox, capability, index));
             let Envelope {
                 handler,
                 arguments,

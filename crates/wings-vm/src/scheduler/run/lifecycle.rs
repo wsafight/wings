@@ -24,7 +24,12 @@ pub(super) fn start(
                         claim.message.arguments.as_slice(),
                         claim.message.max_steps,
                         &claim.mailbox.inner.cancellation,
-                        Some(EffectSendTarget::new(shared, &claim.mailbox, capability)),
+                        Some(EffectSendTarget::new(
+                            shared,
+                            &claim.mailbox,
+                            capability,
+                            index,
+                        )),
                     ) {
                         Ok(task) => Ok(task),
                         Err((process, _)) => {
