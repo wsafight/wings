@@ -16,23 +16,80 @@ pub(crate) struct RecordAnalysis {
     pub(crate) elided: Vec<bool>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeapReadKey {
+    RecordField(usize, usize),
+    BytesLen(usize),
+    StringLen(usize),
+    IsEmptyInts(usize),
+}
+
 impl RecordAnalysis {
     pub(crate) fn analyze(function: &Function) -> Self {
         let len = function.instructions.len();
         let mut forwarded = vec![None; len];
         let mut forwarded_use = vec![false; len];
+        let mut seen_reads: Vec<(HeapReadKey, usize)> = Vec::new();
+        let mut scope_marks: Vec<usize> = Vec::new();
 
         for (index, instruction) in function.instructions.iter().enumerate() {
-            if let Operation::RecordField { value, field } = instruction.operation {
-                let src = resolve(&forwarded, value);
-                if let Operation::RecordNew { ref arguments, .. } =
-                    function.instructions[src].operation
-                {
-                    if let Some(&arg) = arguments.get(field) {
-                        forwarded[index] = Some(resolve(&forwarded, arg));
-                        forwarded_use[src] = true;
+            match instruction.operation {
+                Operation::If(_) | Operation::Loop(_) => {
+                    scope_marks.push(seen_reads.len());
+                }
+                Operation::Else(_) => {
+                    if let Some(&mark) = scope_marks.last() {
+                        seen_reads.truncate(mark);
                     }
                 }
+                Operation::EndIf(_) | Operation::EndLoop(_) => {
+                    if let Some(mark) = scope_marks.pop() {
+                        seen_reads.truncate(mark);
+                    }
+                }
+                Operation::RecordField { value, field } => {
+                    let src = resolve(&forwarded, value);
+                    if let Operation::RecordNew { ref arguments, .. } =
+                        function.instructions[src].operation
+                    {
+                        if let Some(&arg) = arguments.get(field) {
+                            forwarded[index] = Some(resolve(&forwarded, arg));
+                            forwarded_use[src] = true;
+                            continue;
+                        }
+                    }
+                    let key = HeapReadKey::RecordField(src, field);
+                    if let Some(&(_, prev)) = seen_reads.iter().find(|&&(k, _)| k == key) {
+                        forwarded[index] = Some(prev);
+                    } else {
+                        seen_reads.push((key, index));
+                    }
+                }
+                Operation::BytesLen(value) => {
+                    let key = HeapReadKey::BytesLen(resolve(&forwarded, value));
+                    if let Some(&(_, prev)) = seen_reads.iter().find(|&&(k, _)| k == key) {
+                        forwarded[index] = Some(prev);
+                    } else {
+                        seen_reads.push((key, index));
+                    }
+                }
+                Operation::StringLen(value) => {
+                    let key = HeapReadKey::StringLen(resolve(&forwarded, value));
+                    if let Some(&(_, prev)) = seen_reads.iter().find(|&&(k, _)| k == key) {
+                        forwarded[index] = Some(prev);
+                    } else {
+                        seen_reads.push((key, index));
+                    }
+                }
+                Operation::IsEmptyInts(value) => {
+                    let key = HeapReadKey::IsEmptyInts(resolve(&forwarded, value));
+                    if let Some(&(_, prev)) = seen_reads.iter().find(|&&(k, _)| k == key) {
+                        forwarded[index] = Some(prev);
+                    } else {
+                        seen_reads.push((key, index));
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -265,5 +322,76 @@ mod tests {
         };
         let analysis = RecordAnalysis::analyze(&function);
         assert!(!analysis.elided[1]);
+    }
+
+    #[test]
+    fn cse_forwards_dominating_immutable_heap_reads_respecting_branch_scopes() {
+        let function = Function {
+            instructions: vec![
+                Instruction {
+                    ty: ValueType::RecordRef(0),
+                    operation: Operation::State,
+                },
+                Instruction {
+                    ty: ValueType::Int,
+                    operation: Operation::RecordField { value: 0, field: 0 },
+                },
+                Instruction {
+                    ty: ValueType::Int,
+                    operation: Operation::RecordField { value: 0, field: 0 },
+                },
+                Instruction {
+                    ty: ValueType::Bool,
+                    operation: Operation::Constant(1),
+                },
+                Instruction {
+                    ty: ValueType::Unit,
+                    operation: Operation::If(3),
+                },
+                // Dominated by outer read at reg 1 -> forwarded to 1.
+                Instruction {
+                    ty: ValueType::Int,
+                    operation: Operation::RecordField { value: 0, field: 0 },
+                },
+                // First read of field 1 inside `then` branch.
+                Instruction {
+                    ty: ValueType::Int,
+                    operation: Operation::RecordField { value: 0, field: 1 },
+                },
+                Instruction {
+                    ty: ValueType::Unit,
+                    operation: Operation::Else(vec![5]),
+                },
+                // `then`-branch read of field 1 does NOT dominate `else` -> NOT forwarded.
+                Instruction {
+                    ty: ValueType::Int,
+                    operation: Operation::RecordField { value: 0, field: 1 },
+                },
+                Instruction {
+                    ty: ValueType::Unit,
+                    operation: Operation::EndIf(vec![8]),
+                },
+                // Neither branch dominates after EndIf -> field 1 is NOT forwarded.
+                Instruction {
+                    ty: ValueType::Int,
+                    operation: Operation::RecordField { value: 0, field: 1 },
+                },
+                // Outer read of field 0 STILL dominates after EndIf -> forwarded to 1.
+                Instruction {
+                    ty: ValueType::Int,
+                    operation: Operation::RecordField { value: 0, field: 0 },
+                },
+            ],
+            state: 0,
+            reply: 11,
+        };
+        let analysis = RecordAnalysis::analyze(&function);
+        assert_eq!(analysis.forwarded[1], None);
+        assert_eq!(analysis.forwarded[2], Some(1));
+        assert_eq!(analysis.forwarded[5], Some(1));
+        assert_eq!(analysis.forwarded[6], None);
+        assert_eq!(analysis.forwarded[8], None);
+        assert_eq!(analysis.forwarded[10], None);
+        assert_eq!(analysis.forwarded[11], Some(1));
     }
 }
