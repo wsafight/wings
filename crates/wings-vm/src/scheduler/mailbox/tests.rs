@@ -61,3 +61,60 @@ fn fast_slot_rw_lock_supports_concurrent_readers_and_exclusive_writers() {
     assert_eq!(active_writers.load(Ordering::Acquire), 0);
     assert_eq!(slot.state.load(Ordering::Acquire), 0);
 }
+
+#[test]
+fn fast_slot_high_contention_stress_preserves_exclusion_and_observation() {
+    let slot = Arc::new(FastSlot::default());
+    let contention = Arc::new(locks::ContentionCounters::default());
+    let active_readers = Arc::new(AtomicUsize::new(0));
+    let active_writers = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(Barrier::new(8));
+
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let slot = Arc::clone(&slot);
+        let contention = Arc::clone(&contention);
+        let readers = Arc::clone(&active_readers);
+        let writers = Arc::clone(&active_writers);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..1000 {
+                let guard = slot.read_lock(Some(&contention));
+                readers.fetch_add(1, Ordering::AcqRel);
+                assert_eq!(writers.load(Ordering::Acquire), 0);
+                let _ = guard.as_ref();
+                readers.fetch_sub(1, Ordering::Release);
+                drop(guard);
+            }
+        }));
+    }
+    for tid in 0..4u32 {
+        let slot = Arc::clone(&slot);
+        let contention = Arc::clone(&contention);
+        let readers = Arc::clone(&active_readers);
+        let writers = Arc::clone(&active_writers);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for iter in 0..400u32 {
+                let mut guard = slot.write_lock(Some(&contention));
+                assert_eq!(writers.fetch_add(1, Ordering::AcqRel), 0);
+                assert_eq!(readers.load(Ordering::Acquire), 0);
+                slot.generation
+                    .store(tid.wrapping_mul(1000).wrapping_add(iter), Ordering::Release);
+                *guard = None;
+                writers.fetch_sub(1, Ordering::Release);
+                drop(guard);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(active_readers.load(Ordering::Acquire), 0);
+    assert_eq!(active_writers.load(Ordering::Acquire), 0);
+    assert_eq!(slot.state.load(Ordering::Acquire), 0);
+    let stats = contention.snapshot();
+    assert!(stats.contended_acquisitions <= 5_600);
+}
