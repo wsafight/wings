@@ -21,7 +21,7 @@
 ## 无锁快速邮箱与 M:N 调度器
 
 - **单发送者 FIFO 与显式背压**：每个 Actor 拥有固定容量邮箱，满槽立即返回显式 `mailbox_full` 错误，不静默丢消息，也不无限扩张内存。
-- **无锁投递、亲和性与批量快路径**：`Scheduler` 维护代次绑定的无锁快速邮箱、按 worker 定向唤醒位图（`WorkerWakeHub`）、优先复用上次 worker 且空闲窃取的亲和路由，以及无竞争时的有界积压批处理（单轮上限 32 条），并将短路径消息与已挂起长任务按 1:1 切片交错推进。
+- **无锁投递、亲和性与批量快路径**：`Scheduler` 维护 64 字节缓存行对齐且代次绑定的无锁快速邮箱槽位、TTAS 指数自旋退避（`Backoff`）、消费者独占私有预取队列（避免对单写计数执行多余原子 RMW）、按 worker 定向唤醒位图（`WorkerWakeHub`）、优先复用上次 worker 且空闲窃取的亲和路由，以及无竞争时的有界积压批处理（单轮上限 32 条），并将短路径消息与已挂起长任务按 1:1 切片交错推进。
 - **抢占式公平调度**：
   - 编译代码在分支/循环/调用点扣减 `slice_remaining` 步数片，同时后台计时线程按时间片（quantum）原子置位 `yield_request`。
   - 长计算或死循环 handler 到达安全点后自动挂起活栈并排回就绪队列尾部，同 worker 上的其他健康 Actor 继续获得推进机会。
@@ -39,11 +39,11 @@
 - **三级四维账本（`Resources`）与全局分配器对账（`WingsAllocator`）**：围绕 `bytes`、`processes`、`messages`、`requests` 四个维度建立 `VM -> Tenant -> Process` 树形账户。容量预留在分配前原子扣减，任一层级超限立即回滚，跨层级转移只更新非共享祖先路径，句柄释放（`Drop`）自动退账。同时通过 `WingsAllocator` 与 `native_memory_ledger` 统计全局 Rust 堆请求字节、尺寸分级可用字节、分配器碎片、峰值占用、可选全局硬上限及内核物理占用（macOS `ri_phys_footprint`、Linux `/proc/self/smaps_rollup` `Pss`）。
 - **运行入口**：
   - `wings-vm run --trusted <artifact-dir>`：单 Actor 原生标准输入/输出 JSON Lines 执行器。
-  - `wings-vm serve --trusted <dir> [--workers N] [--tcp ADDR | --http ADDR]`：支持单模块或多 Actor 应用包（`bundle.json`），内置有界连接与请求体限制，支持结构化 JSON 参数自动展开为具名 `struct` / `str` / `bytes` / `[int]` 消息并流式序列化具名记录回复。
+  - `wings-vm serve --trusted <dir> [--workers N] [--tcp ADDR | --http ADDR]`：支持单模块或多 Actor 应用包（`bundle.json`），基于事件驱动 `poll(2)` + `sigaction` 自唤醒管道与可复用 `ServeWorkerPool`（最高 32 并发连接），内置有界连接与请求体限制，支持结构化 JSON 参数自动展开为具名 `struct` / `str` / `bytes` / `[int]` 消息并流式序列化具名记录回复。
 
 ## 可观测性、优雅排水与能力型 Hostcall
 
 - **弹性进程堆与零上下文直通 ABI**：纯标量直线 handler 导出零上下文 `DirectScalarEntry`，跳过 `ScalarContext` 构造与 shadow frame，以单次取消原子加载和一次性步数扣减执行；不可变大字节载荷（`>= 256 B`）跨消息与记录回复复用零拷贝 `Arc<[u8]>` 共享；声明上限大于 32 槽的 `AotHeap` 默认以 32 槽起步（`RecordHeap::new_elastic`），按需翻倍扩容并在 GC 后缩容退账。
-- **统一指标与结构化故障日志**：`SchedulerHandle::metrics()` 返回只读 `SchedulerMetrics` 快照（worker 数、draining/closed 状态、存活/活跃 Actor、排队/完成/失败/拒绝消息数、故障数、`WingsAllocator` 分配与碎片统计及进程 RSS），支持 `to_prometheus_text()` 导出；Actor 异常退出同时写入有界 64 条环形缓冲 `FaultReport`（`recent_faults()` / `drain_faults()`）。`wings-vm serve --http` 暴露 `GET /healthz`（排水时返回 `503`）、`GET /metrics`、`GET /metrics/prometheus` 与 `GET /faults`。
-- **优雅停机排水（`begin_drain` / `drain`）**：进入排水后立即拒绝新入流量，在有界超时内排空已入队消息与在途请求再安全退出；`wings-vm serve --tcp` 与 `--http` 已接入 `SIGTERM` / `SIGINT` 信号触发排水。
+- **统一指标与结构化故障日志**：`SchedulerHandle::metrics()` 返回只读 `SchedulerMetrics` 快照（worker 数、draining/closed 状态、存活/活跃 Actor、排队/完成/失败/拒绝消息数、故障数、`WingsAllocator` 分配与碎片统计及进程 RSS），支持 `to_prometheus_text()` 导出；可选锁竞争观测支持 2 的幂次采样步长（`SchedulerConfig::lock_statistics_sample_stride`）在非采样路径跳过 `Instant::now()` 开销；Actor 异常退出同时写入有界 64 条环形缓冲 `FaultReport`（`recent_faults()` / `drain_faults()`）。`wings-vm serve --http` 暴露 `GET /healthz`（排水时返回 `503`）、`GET /metrics`、`GET /metrics/prometheus` 与 `GET /faults`。
+- **优雅停机排水（`begin_drain` / `drain`）**：进入排水后立即拒绝新入流量，通过 `Condvar` 通知（零轮询）在有界超时内排空已入队消息与在途请求再安全退出；`wings-vm serve --tcp` 与 `--http` 已接入 `SIGTERM` / `SIGINT` 信号触发排水。
 - **能力型 Hostcall（`HostCapabilityRegistry`）**：Actor 可在 handler 中通过 `hostcall(capability, payload, timeout_ms) -> bytes`（`EFFECT_HOSTCALL`）调用宿主注册的外部能力。Actor 默认零授权（空 `CapabilityGrant`），须通过 `SchedulerHandle::grant_actor_capability` 显式授权；执行阶段不持有调度器全局锁，受三级配额、载荷上限、超时与取消检查约束，返回值作为受管 `bytes` 分配到调用方 `AotHeap`（内置 `clock.now_ms`）。
