@@ -18,7 +18,7 @@ use crate::{
 
 mod cpu;
 mod envelope;
-mod locks;
+pub(crate) mod locks;
 mod mailbox;
 mod ready;
 mod run;
