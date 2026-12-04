@@ -319,12 +319,23 @@ impl ScalarModule {
                     .try_reserve_exact(manifest.handlers.len())
                     .is_ok()
             {
-                for index in 0..manifest.handlers.len() {
+                for (index, handler) in manifest.handlers.iter().enumerate() {
                     let word0 = unsafe { base_ptr.add(index * 2).read_unaligned() };
                     let word1 = unsafe { base_ptr.add(index * 2 + 1).read_unaligned() };
-                    direct_meta.push(DirectHandlerMeta {
-                        base_steps: word0,
-                        flags: word1,
+                    let has_ref_boundary = handler
+                        .reply
+                        .is_some_and(wings_abi::ValueType::is_reference)
+                        || handler.parameters.iter().any(|(_, ty)| ty.is_reference());
+                    direct_meta.push(if has_ref_boundary {
+                        DirectHandlerMeta {
+                            base_steps: 0,
+                            flags: 0,
+                        }
+                    } else {
+                        DirectHandlerMeta {
+                            base_steps: word0,
+                            flags: word1,
+                        }
                     });
                 }
             }

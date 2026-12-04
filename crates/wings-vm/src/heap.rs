@@ -64,9 +64,25 @@ struct OverflowFields {
 
 const OVERFLOW_FIELD_BYTES: u64 = std::mem::size_of::<OverflowFields>() as u64;
 
+enum SlotExtra {
+    Overflow(OverflowFields),
+    Buffer(ByteBuffer),
+}
+
+fn try_box<T>(value: T) -> Result<Box<T>, &'static str> {
+    let pointer = unsafe { alloc(Layout::new::<T>()) }.cast::<T>();
+    if pointer.is_null() {
+        return Err("slot extra allocation failed");
+    }
+    unsafe {
+        pointer.write(value);
+        Ok(Box::from_raw(pointer))
+    }
+}
+
 struct Slot {
     inline_fields: [u64; INLINE_RECORD_FIELDS],
-    overflow_fields: Option<Box<OverflowFields>>,
+    extra: Option<Box<SlotExtra>>,
     generation: u32,
     layout: u16,
     occupied: bool,
@@ -77,7 +93,7 @@ impl Slot {
     fn empty() -> Self {
         Self {
             inline_fields: [0; INLINE_RECORD_FIELDS],
-            overflow_fields: None,
+            extra: None,
             generation: 1,
             layout: 0,
             occupied: false,
@@ -89,21 +105,39 @@ impl Slot {
         if index < INLINE_RECORD_FIELDS {
             self.inline_fields[index]
         } else {
-            self.overflow_fields
-                .as_ref()
-                .expect("wide record fields")
-                .data[index - INLINE_RECORD_FIELDS]
+            match self.extra.as_deref() {
+                Some(SlotExtra::Overflow(overflow)) => overflow.data[index - INLINE_RECORD_FIELDS],
+                _ => unreachable!("wide record fields"),
+            }
         }
     }
 
     fn set_fields(&mut self, fields: &[u64; MAX_FIELDS]) {
         self.inline_fields
             .copy_from_slice(&fields[..INLINE_RECORD_FIELDS]);
-        if let Some(overflow) = self.overflow_fields.as_mut() {
+        if let Some(SlotExtra::Overflow(overflow)) = self.extra.as_deref_mut() {
             overflow
                 .data
                 .copy_from_slice(&fields[INLINE_RECORD_FIELDS..]);
         }
+    }
+
+    fn buffer_ref(&self) -> Option<&ByteBuffer> {
+        match self.extra.as_deref() {
+            Some(SlotExtra::Buffer(buf)) => Some(buf),
+            _ => None,
+        }
+    }
+
+    fn buffer_mut(&mut self) -> Option<&mut ByteBuffer> {
+        match self.extra.as_deref_mut() {
+            Some(SlotExtra::Buffer(buf)) => Some(buf),
+            _ => None,
+        }
+    }
+
+    fn has_overflow(&self) -> bool {
+        matches!(self.extra.as_deref(), Some(SlotExtra::Overflow(_)))
     }
 }
 
@@ -135,10 +169,9 @@ pub struct RecordHeap {
     slots: Box<[Slot]>,
     free_bits: Box<[u64]>,
     schemas: Box<[Schema]>,
-    worklist: Box<[usize]>,
-    buffers: Box<[Option<ByteBuffer>]>,
+    worklist: Box<[u16]>,
     spare_buffer: Option<ByteBuffer>,
-    spare_overflow: Option<Box<OverflowFields>>,
+    spare_overflow: Option<Box<SlotExtra>>,
     buffer_bytes: u64,
     layout_count: usize,
     min_capacity: usize,
@@ -247,10 +280,7 @@ impl RecordHeap {
     fn table_bytes(capacity: usize, layout_capacity: usize) -> usize {
         let bitmap_words = capacity.div_ceil(64);
         std::mem::size_of::<Self>()
-            + capacity
-                * (std::mem::size_of::<Slot>()
-                    + std::mem::size_of::<usize>()
-                    + std::mem::size_of::<Option<ByteBuffer>>())
+            + capacity * (std::mem::size_of::<Slot>() + std::mem::size_of::<u16>())
             + bitmap_words * std::mem::size_of::<u64>()
             + layout_capacity * std::mem::size_of::<Schema>()
     }
@@ -306,22 +336,13 @@ impl RecordHeap {
                 count: 0,
             },
         )?;
-        let worklist = allocate_array(capacity, 0)?;
-        let mut buffers = Vec::new();
-        buffers
-            .try_reserve_exact(capacity)
-            .map_err(|error| error.to_string())?;
-        if buffers.capacity() != capacity {
-            return Err("allocator changed fixed buffer table capacity".into());
-        }
-        buffers.resize_with(capacity, || None);
+        let worklist = allocate_array(capacity, 0u16)?;
         Ok(Self {
             identity,
             slots: slots.into_boxed_slice(),
             free_bits,
             schemas,
             worklist,
-            buffers: buffers.into_boxed_slice(),
             spare_buffer: None,
             spare_overflow: None,
             buffer_bytes: 0,
@@ -356,11 +377,7 @@ impl RecordHeap {
         new_slots
             .try_reserve_exact(new_cap)
             .map_err(|error| error.to_string())?;
-        let mut new_buffers = Vec::new();
-        new_buffers
-            .try_reserve_exact(new_cap)
-            .map_err(|error| error.to_string())?;
-        let new_worklist = allocate_array(new_cap, 0)?;
+        let new_worklist = allocate_array(new_cap, 0u16)?;
         let new_bitmap_words = new_cap.div_ceil(64);
         let mut new_free_bits = allocate_array(new_bitmap_words, u64::MAX)?;
         let tail_bits = new_cap & 63;
@@ -386,12 +403,7 @@ impl RecordHeap {
         new_slots.extend(old_slots.into_vec());
         new_slots.resize_with(new_cap, Slot::empty);
 
-        let old_buffers = std::mem::take(&mut self.buffers);
-        new_buffers.extend(old_buffers.into_vec());
-        new_buffers.resize_with(new_cap, || None);
-
         self.slots = new_slots.into_boxed_slice();
-        self.buffers = new_buffers.into_boxed_slice();
         self.worklist = new_worklist;
         self.free_bits = new_free_bits;
         self.charge.merge(delta_charge);
@@ -410,8 +422,7 @@ impl RecordHeap {
         }
         let upper_clean = self.slots[target_cap..]
             .iter()
-            .all(|s| !s.occupied && s.generation != 0 && s.overflow_fields.is_none())
-            && self.buffers[target_cap..].iter().all(Option::is_none);
+            .all(|s| !s.occupied && s.generation != 0 && s.extra.is_none());
         if !upper_clean {
             return Ok(false);
         }
@@ -421,11 +432,7 @@ impl RecordHeap {
         new_slots
             .try_reserve_exact(target_cap)
             .map_err(|error| error.to_string())?;
-        let mut new_buffers = Vec::new();
-        new_buffers
-            .try_reserve_exact(target_cap)
-            .map_err(|error| error.to_string())?;
-        let new_worklist = allocate_array(target_cap, 0)?;
+        let new_worklist = allocate_array(target_cap, 0u16)?;
         let new_bitmap_words = target_cap.div_ceil(64);
         let mut new_free_bits = allocate_array(new_bitmap_words, 0)?;
         new_free_bits.copy_from_slice(&self.free_bits[..new_bitmap_words]);
@@ -436,11 +443,8 @@ impl RecordHeap {
 
         let old_slots = std::mem::take(&mut self.slots);
         new_slots.extend(old_slots.into_vec().into_iter().take(target_cap));
-        let old_buffers = std::mem::take(&mut self.buffers);
-        new_buffers.extend(old_buffers.into_vec().into_iter().take(target_cap));
 
         self.slots = new_slots.into_boxed_slice();
-        self.buffers = new_buffers.into_boxed_slice();
         self.worklist = new_worklist;
         self.free_bits = new_free_bits;
         self.free_hint = self.free_hint.min(target_cap);
@@ -593,9 +597,9 @@ impl RecordHeap {
                 }
             }
         };
-        if schema.count > INLINE_RECORD_FIELDS && self.slots[index].overflow_fields.is_none() {
+        if schema.count > INLINE_RECORD_FIELDS && !self.slots[index].has_overflow() {
             if let Some(overflow) = self.spare_overflow.take() {
-                self.slots[index].overflow_fields = Some(overflow);
+                self.slots[index].extra = Some(overflow);
             } else {
                 let overflow_req = Resources {
                     bytes: OVERFLOW_FIELD_BYTES,
@@ -609,10 +613,10 @@ impl RecordHeap {
                     }
                     Err(error) => return Err(error),
                 };
-                self.slots[index].overflow_fields = Some(Box::new(OverflowFields {
+                self.slots[index].extra = Some(try_box(SlotExtra::Overflow(OverflowFields {
                     data: [0; MAX_FIELDS - INLINE_RECORD_FIELDS],
                     _charge: charge,
-                }));
+                }))?);
                 self.overflow_bytes += OVERFLOW_FIELD_BYTES;
             }
         }
@@ -766,7 +770,7 @@ impl RecordHeap {
                         break;
                     }
                     collection.pending -= 1;
-                    let slot = &self.slots[self.worklist[collection.pending]];
+                    let slot = &self.slots[usize::from(self.worklist[collection.pending])];
                     if matches!(slot.layout, BYTES_LAYOUT | STRING_LAYOUT) {
                         continue;
                     }
@@ -794,39 +798,45 @@ impl RecordHeap {
                         collection.retained += 1;
                         slot.marked = false;
                     } else if slot.occupied {
-                        if let Some(mut buffer) = self.buffers[collection.cursor + index].take() {
-                            if recycled.is_none()
-                                && recycle_len != 0
-                                && buffer.is_owned_with_capacity(recycle_len)
-                                && buffer._charge.amount().bytes == recycle_len as u64
+                        if let Some(extra) = slot.extra.take() {
+                            if matches!(extra.as_ref(), SlotExtra::Overflow(_))
+                                && self.spare_overflow.is_none()
                             {
-                                self.buffer_bytes -= buffer._charge.amount().bytes;
-                                buffer.clear_if_owned();
-                                buffer.heap = self.identity;
-                                *recycled = Some(buffer);
+                                self.spare_overflow = Some(extra);
                             } else {
-                                let ByteBuffer {
-                                    storage,
-                                    heap: _,
-                                    _charge: charge,
-                                } = buffer;
-                                self.buffer_bytes -= charge.amount().bytes;
-                                drop(storage);
-                                match &mut reclaimed_charge {
-                                    Some(combined) => combined.merge(charge),
-                                    None => reclaimed_charge = Some(charge),
-                                }
-                            }
-                        }
-                        if let Some(overflow) = slot.overflow_fields.take() {
-                            if self.spare_overflow.is_none() {
-                                self.spare_overflow = Some(overflow);
-                            } else {
-                                self.overflow_bytes -= OVERFLOW_FIELD_BYTES;
-                                let OverflowFields { data: _, _charge } = *overflow;
-                                match &mut reclaimed_charge {
-                                    Some(combined) => combined.merge(_charge),
-                                    None => reclaimed_charge = Some(_charge),
+                                match *extra {
+                                    SlotExtra::Buffer(mut buffer) => {
+                                        if recycled.is_none()
+                                            && recycle_len != 0
+                                            && buffer.is_owned_with_capacity(recycle_len)
+                                            && buffer._charge.amount().bytes == recycle_len as u64
+                                        {
+                                            self.buffer_bytes -= buffer._charge.amount().bytes;
+                                            buffer.clear_if_owned();
+                                            buffer.heap = self.identity;
+                                            *recycled = Some(buffer);
+                                        } else {
+                                            let ByteBuffer {
+                                                storage,
+                                                heap: _,
+                                                _charge: charge,
+                                            } = buffer;
+                                            self.buffer_bytes -= charge.amount().bytes;
+                                            drop(storage);
+                                            match &mut reclaimed_charge {
+                                                Some(combined) => combined.merge(charge),
+                                                None => reclaimed_charge = Some(charge),
+                                            }
+                                        }
+                                    }
+                                    SlotExtra::Overflow(overflow) => {
+                                        self.overflow_bytes -= OVERFLOW_FIELD_BYTES;
+                                        let OverflowFields { data: _, _charge } = overflow;
+                                        match &mut reclaimed_charge {
+                                            Some(combined) => combined.merge(_charge),
+                                            None => reclaimed_charge = Some(_charge),
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -860,7 +870,7 @@ impl RecordHeap {
     fn mark(&mut self, index: usize, pending: &mut usize) {
         if !self.slots[index].marked {
             self.slots[index].marked = true;
-            self.worklist[*pending] = index;
+            self.worklist[*pending] = index as u16;
             *pending += 1;
         }
     }
@@ -913,20 +923,23 @@ impl RecordHeap {
         if !self.layout_is_leaf(old_layout) || !self.layout_is_leaf(new_layout) {
             return;
         }
-        if let Some(mut buffer) = self.buffers[old_idx].take() {
-            self.buffer_bytes -= buffer._charge.amount().bytes;
-            if buffer.clear_if_owned() {
-                buffer.heap = self.identity;
-                self.spare_buffer = Some(buffer);
-            }
-        }
-        let slot = &mut self.slots[old_idx];
-        if let Some(overflow) = slot.overflow_fields.take() {
-            if self.spare_overflow.is_none() {
-                self.spare_overflow = Some(overflow);
+        if let Some(extra) = self.slots[old_idx].extra.take() {
+            if matches!(extra.as_ref(), SlotExtra::Overflow(_)) && self.spare_overflow.is_none() {
+                self.spare_overflow = Some(extra);
             } else {
-                self.overflow_bytes -= OVERFLOW_FIELD_BYTES;
-                drop(overflow);
+                match *extra {
+                    SlotExtra::Buffer(mut buffer) => {
+                        self.buffer_bytes -= buffer._charge.amount().bytes;
+                        if buffer.clear_if_owned() {
+                            buffer.heap = self.identity;
+                            self.spare_buffer = Some(buffer);
+                        }
+                    }
+                    SlotExtra::Overflow(overflow) => {
+                        self.overflow_bytes -= OVERFLOW_FIELD_BYTES;
+                        drop(overflow);
+                    }
+                }
             }
         }
         let retired = {
@@ -1000,8 +1013,8 @@ impl RecordHeap {
                 "expected a byte buffer".into()
             });
         }
-        let buffer = self.buffers[reference.slot as usize]
-            .as_mut()
+        let buffer = self.slots[reference.slot as usize]
+            .buffer_mut()
             .expect("occupied byte buffer");
         if buffer.len() < SHARED_BYTES_THRESHOLD {
             return Ok(None);
@@ -1014,10 +1027,7 @@ impl RecordHeap {
         if slot.layout != BYTES_LAYOUT {
             return Err("expected a byte buffer".into());
         }
-        Ok(self.buffers[reference.slot as usize]
-            .as_ref()
-            .expect("occupied byte buffer")
-            .as_slice())
+        Ok(slot.buffer_ref().expect("occupied byte buffer").as_slice())
     }
 
     pub(crate) fn allocate_bytes_chunk(
@@ -1050,15 +1060,17 @@ impl RecordHeap {
                 }
             }
         };
+        let buf_bytes = data._charge.amount().bytes;
+        let boxed = try_box(SlotExtra::Buffer(buffer.take().expect("checked buffer")))?;
         let generation = {
             let slot = &mut self.slots[index];
+            slot.extra = Some(boxed);
             slot.layout = BYTES_LAYOUT;
             slot.occupied = true;
             slot.generation
         };
         self.mark_slot_occupied(index);
-        self.buffer_bytes += data._charge.amount().bytes;
-        self.buffers[index] = buffer.take();
+        self.buffer_bytes += buf_bytes;
         self.allocated += 1;
         if self.free_hint == index {
             self.free_hint = index + 1;
@@ -1071,11 +1083,12 @@ impl RecordHeap {
     }
 
     pub(crate) fn string_bytes(&self, reference: HeapRef) -> Result<&[u8], String> {
-        if self.validate(reference)?.layout != STRING_LAYOUT {
+        let slot = self.validate(reference)?;
+        if slot.layout != STRING_LAYOUT {
             return Err("expected a UTF-8 string".into());
         }
-        Ok(self.buffers[reference.slot as usize]
-            .as_ref()
+        Ok(slot
+            .buffer_ref()
             .expect("occupied string buffer")
             .as_slice())
     }

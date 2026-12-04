@@ -161,6 +161,7 @@ pub(super) fn poll_control(
     let continuation = builder.create_block();
     builder.append_block_param(continuation, types::I64);
     let slow_check = builder.create_block();
+    builder.set_cold_block(slow_check);
     builder.append_block_param(slow_check, types::I64);
     let initial_owed = builder.ins().iconst(types::I64, steps);
     builder.ins().jump(poll, &[initial_owed]);
@@ -333,6 +334,7 @@ pub(super) fn fail_if_to(
 
 pub(super) fn fail_if(builder: &mut FunctionBuilder<'_>, condition: Value, status: u32) {
     let failure = builder.create_block();
+    builder.set_cold_block(failure);
     let continuation = builder.create_block();
     builder
         .ins()

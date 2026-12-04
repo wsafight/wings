@@ -236,7 +236,10 @@ fn verify_scheduler_and_serve_tcp_http(bundle_dir: &Path, vm_bin: &Path) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let (code, st) = http_request(&http_addr, "POST", "/status", "[]");
-        assert_eq!(code, 200);
+        if code != 200 {
+            let (_, m) = http_request(&http_addr, "GET", "/metrics", "");
+            panic!("status {code}: {st}; metrics: {m}");
+        }
         if st["reply"]["alive"] == true && st["reply"]["ticks"] == 1 {
             break;
         }

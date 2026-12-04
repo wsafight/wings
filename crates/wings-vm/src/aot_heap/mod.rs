@@ -75,8 +75,8 @@ impl AotHeap {
         if records.len() > 32 {
             return Err("record schema count exceeds 32".into());
         }
-        let mut heap = if capacity > 32 {
-            RecordHeap::new_elastic(account, 32, capacity, 2 + records.len())?
+        let mut heap = if capacity > 8 {
+            RecordHeap::new_elastic(account, 8, capacity, 2 + records.len())?
         } else {
             RecordHeap::new(account, capacity, 2 + records.len())?
         };

@@ -1,7 +1,8 @@
 use std::cell::UnsafeCell;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use wings_abi::ValueType;
@@ -43,24 +44,9 @@ impl Deref for AlignedWord {
     }
 }
 
-#[repr(align(64))]
-struct AlignedWaiters(AtomicUsize);
-
-impl Deref for AlignedWaiters {
-    type Target = AtomicUsize;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
 pub(crate) struct ReplyTable {
     slots: Box<[ReplySlot]>,
     free: [AlignedWord; MAX_BITMAP_WORDS],
-    waiters: AlignedWaiters,
-    wait_lock: Mutex<()>,
-    changed: Condvar,
     account: ResourceAccount,
     _charge: Reservation,
 }
@@ -69,19 +55,21 @@ pub(crate) struct ReplyTable {
 struct ReplySlot {
     locked: AtomicBool,
     phase: AtomicU8,
+    has_waiter: AtomicBool,
     scalar_value: AtomicI64,
     deadline: UnsafeCell<Instant>,
     state: UnsafeCell<SlotState>,
 }
 
 // Safety: `SlotState` is only accessed while `locked` is held with Acquire/Release ordering,
-// and `SlotState` (`u64` + `Option<Pending>`) is `Send`.
+// and `SlotState` (`u64` + `Option<Pending>` + `Option<Thread>`) is `Send`.
 unsafe impl Send for ReplySlot {}
 unsafe impl Sync for ReplySlot {}
 
 struct SlotState {
     generation: u64,
     pending: Option<Pending>,
+    waiter: Option<Thread>,
 }
 
 struct SlotGuard<'slot> {
@@ -154,11 +142,13 @@ impl ReplyTable {
         slots.resize_with(capacity, || ReplySlot {
             locked: AtomicBool::new(false),
             phase: AtomicU8::new(PHASE_PENDING),
+            has_waiter: AtomicBool::new(false),
             scalar_value: AtomicI64::new(0),
             deadline: UnsafeCell::new(now),
             state: UnsafeCell::new(SlotState {
                 generation: 1,
                 pending: None,
+                waiter: None,
             }),
         });
         let mut mask = [0u64; MAX_BITMAP_WORDS];
@@ -168,9 +158,6 @@ impl ReplyTable {
         Ok(Arc::new(Self {
             slots: slots.into_boxed_slice(),
             free: mask.map(|word| AlignedWord(AtomicU64::new(word))),
-            waiters: AlignedWaiters(AtomicUsize::new(0)),
-            wait_lock: crate::native_sync::mutex(()),
-            changed: crate::native_sync::condvar(),
             account: account.clone(),
             _charge: charge,
         }))
@@ -201,18 +188,23 @@ impl ReplyTable {
     }
 
     #[cold]
-    fn wake_waiters(&self) {
-        let _guard = self
-            .wait_lock
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        self.changed.notify_all();
+    fn wake_slot_waiter(&self, index: usize) {
+        let slot_ref = &self.slots[index];
+        let thread = {
+            let mut slot = slot_ref.lock();
+            slot_ref.has_waiter.store(false, Ordering::Release);
+            slot.waiter.take()
+        };
+        if let Some(thread) = thread {
+            thread.unpark();
+        }
     }
 
-    fn notify_waiters(&self) {
+    #[inline]
+    fn notify_slot(&self, index: usize) {
         std::sync::atomic::fence(Ordering::SeqCst);
-        if self.waiters.load(Ordering::Relaxed) != 0 {
-            self.wake_waiters();
+        if self.slots[index].has_waiter.load(Ordering::Relaxed) {
+            self.wake_slot_waiter(index);
         }
     }
 
@@ -309,9 +301,7 @@ impl ReplyTable {
                 )
                 .is_ok()
             {
-                if self.waiters.load(Ordering::SeqCst) != 0 {
-                    self.wake_waiters();
-                }
+                self.notify_slot(index);
                 return;
             }
         }
@@ -340,13 +330,17 @@ impl ReplyTable {
         self.slots[index]
             .phase
             .store(PHASE_SLOW_READY, Ordering::Release);
+        let thread = slot.waiter.take();
+        self.slots[index].has_waiter.store(false, Ordering::Release);
         let (retired, reusable) = retire(&mut slot);
         drop(slot);
         if reusable {
             self.release_free_slot(index);
         }
         drop(retired);
-        self.notify_waiters();
+        if let Some(thread) = thread {
+            thread.unpark();
+        }
     }
 }
 
@@ -452,41 +446,51 @@ impl IngressRequest {
         if !self.active {
             return Err("ingress request result has already been consumed".into());
         }
-        if self.table.slots[self.slot].is_ready(Ordering::Acquire)
-            || Instant::now() >= self.deadline
-        {
+        let slot_ref = &self.table.slots[self.slot];
+        if slot_ref.is_ready(Ordering::Acquire) {
             return self.try_take();
         }
-        struct WaiterCount<'table>(&'table AtomicUsize);
-        impl Drop for WaiterCount<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::SeqCst);
+        if max_wait.is_zero() {
+            if Instant::now() >= self.deadline {
+                return self.try_take();
+            }
+            return Ok(None);
+        }
+        for _ in 0..64 {
+            std::hint::spin_loop();
+            if slot_ref.is_ready(Ordering::Acquire) {
+                return self.try_take();
             }
         }
-        let mut guard = self
-            .table
-            .wait_lock
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        self.table.waiters.fetch_add(1, Ordering::SeqCst);
-        let _waiter = WaiterCount(&self.table.waiters);
+        let current = std::thread::current();
+        struct WaiterGuard<'slot>(&'slot ReplySlot);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                if self.0.has_waiter.load(Ordering::Relaxed) {
+                    let mut slot = self.0.lock();
+                    slot.waiter = None;
+                    self.0.has_waiter.store(false, Ordering::Release);
+                }
+            }
+        }
+        let _guard = WaiterGuard(slot_ref);
         loop {
-            let ready = self.table.slots[self.slot].is_ready(Ordering::SeqCst);
+            {
+                let mut slot = slot_ref.lock();
+                slot.waiter = Some(current.clone());
+                slot_ref.has_waiter.store(true, Ordering::SeqCst);
+            }
+            let ready = slot_ref.is_ready(Ordering::SeqCst);
             let now = Instant::now();
             if ready || now >= self.deadline {
-                drop(_waiter);
-                drop(guard);
+                drop(_guard);
                 return self.try_take();
             }
             if now >= end {
                 return Ok(None);
             }
             let duration = end.min(self.deadline).saturating_duration_since(now);
-            (guard, _) = self
-                .table
-                .changed
-                .wait_timeout(guard, duration)
-                .unwrap_or_else(|error| error.into_inner());
+            std::thread::park_timeout(duration);
         }
     }
 
@@ -506,7 +510,7 @@ impl IngressRequest {
             .err()
             == Some(PHASE_SCALAR_READY)
         {
-            self.table.notify_waiters();
+            self.table.notify_slot(self.slot);
             return Ok(());
         }
         let mut slot = slot_ref.lock();
@@ -519,8 +523,12 @@ impl IngressRequest {
             });
         }
         slot_ref.phase.store(PHASE_SLOW_READY, Ordering::SeqCst);
+        let thread = slot.waiter.take();
+        slot_ref.has_waiter.store(false, Ordering::Release);
         drop(slot);
-        self.table.notify_waiters();
+        if let Some(thread) = thread {
+            thread.unpark();
+        }
         Ok(())
     }
 }

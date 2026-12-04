@@ -325,6 +325,7 @@ pub(super) fn compile_body(
                 let can_fast = builder.ins().band(clean_flags, enough_budget);
                 let fast_block = builder.create_block();
                 let slow_block = builder.create_block();
+                builder.set_cold_block(slow_block);
                 let join_block = builder.create_block();
                 for _ in index..end {
                     builder.append_block_param(join_block, types::I64);
