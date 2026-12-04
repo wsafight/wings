@@ -274,12 +274,12 @@ impl StackPool {
             .last()
             .or(state.free.last())
             .copied()
-            .ok_or("execution stack pool exhausted")?;
+            .ok_or(crate::VmError::StackPoolExhausted)?;
         let mut charge = if self.inner.accounting.is_some() {
             let process = self
                 .process
                 .as_ref()
-                .ok_or("accounted stack pool must be bound to a process")?;
+                .ok_or(crate::VmError::StackPoolUnbound)?;
             let charge = state.charges[index]
                 .as_mut()
                 .expect("available stack charge");
@@ -291,7 +291,7 @@ impl StackPool {
         let index = if let Some(index) = state.cached.pop() {
             index
         } else {
-            let index = state.free.pop().ok_or("execution stack pool exhausted")?;
+            let index = state.free.pop().ok_or(crate::VmError::StackPoolExhausted)?;
             let usable = unsafe { self.inner.slot(index).add(self.inner.page_bytes) };
             let status = unsafe {
                 libc::mprotect(

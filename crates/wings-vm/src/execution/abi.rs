@@ -208,7 +208,11 @@ pub(super) fn resume_invocation(
         return Err("execution time slice must contain at least one step".into());
     }
     let acknowledgement = active.acknowledgement.take();
-    match active.backend.as_mut().expect("active invocation backend") {
+    let backend = active
+        .backend
+        .as_mut()
+        .ok_or("active invocation backend is missing")?;
+    match backend {
         InvocationBackend::OneShot(coroutine) => {
             let command = match acknowledgement {
                 Some((status, value, bytes)) => {
@@ -273,7 +277,7 @@ pub(super) fn resume_invocation(
             let step = reusable
                 .coroutine
                 .as_mut()
-                .expect("active reusable coroutine")
+                .ok_or("active reusable coroutine is missing")?
                 .resume(command);
             match step {
                 CoroutineResult::Yield(FiberEvent::Suspended(checkpoint)) => {
@@ -292,11 +296,12 @@ pub(super) fn resume_invocation(
                     heap,
                     checkpoint,
                 }) => {
-                    let coroutine = reusable.coroutine.take().expect("completed coroutine");
-                    let mut stack_charge = reusable
-                        .stack_charge
-                        .take()
-                        .expect("completed stack charge");
+                    let Some(coroutine) = reusable.coroutine.take() else {
+                        return Err("completed reusable fiber is missing coroutine".into());
+                    };
+                    let Some(mut stack_charge) = reusable.stack_charge.take() else {
+                        return Err("completed reusable fiber is missing stack charge".into());
+                    };
                     if let Some(control) = active._charge.take() {
                         // Fold the invocation overhead into the stack charge so
                         // a parked fiber carries it to its next activation.

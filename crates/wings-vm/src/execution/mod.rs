@@ -501,7 +501,7 @@ impl ScalarTask {
             return Err("scalar task already has an active invocation".into());
         }
         if self.process.failed {
-            return Err("scalar process has failed and must be restarted".into());
+            return Err(crate::VmError::ProcessFailed.into());
         }
         if handler_index >= self.process.module.inner.entries.len() {
             return Err("handler belongs to a different module".into());
@@ -668,7 +668,7 @@ pub(super) fn reserve_control(pool: &StackPool) -> Result<Option<Reservation>, S
     pool.account()
         .map(|account| {
             if account.level() != ResourceLevel::Process {
-                return Err("accounted stack pool must be bound to a process".into());
+                return Err(crate::VmError::StackPoolUnbound.into());
             }
             account.reserve(Resources {
                 bytes: INVOCATION_OVERHEAD,

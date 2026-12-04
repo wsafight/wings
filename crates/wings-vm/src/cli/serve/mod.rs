@@ -1,7 +1,9 @@
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,39 +29,129 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 const CONNECTION_THREAD_STACK: usize = 512 << 10;
 const CONNECTION_QUOTA_BYTES: u64 = 2 << 20;
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(not(unix))]
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+#[cfg(unix)]
+const ACCEPT_POLL_TIMEOUT_MS: libc::c_int = 200;
+const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
+static SHUTDOWN_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 #[cfg(unix)]
 extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    let fd = SHUTDOWN_WAKE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte: u8 = 1;
+        // SAFETY: `write(2)` is async-signal-safe; ignoring EAGAIN/EBADF is intentional.
+        let _ = unsafe { libc::write(fd, std::ptr::from_ref(&byte).cast(), 1) };
+    }
 }
 
 #[cfg(unix)]
-fn install_shutdown_signal_handlers() {
-    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
-    let handler = handle_shutdown_signal as *const () as libc::sighandler_t;
-    unsafe {
-        libc::signal(libc::SIGTERM, handler);
-        libc::signal(libc::SIGINT, handler);
+struct ShutdownSignalGuard {
+    read_fd: libc::c_int,
+    write_fd: libc::c_int,
+}
+
+#[cfg(unix)]
+impl ShutdownSignalGuard {
+    fn install() -> Self {
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+        let mut fds = [-1; 2];
+        let (read_fd, write_fd) = if unsafe { libc::pipe(fds.as_mut_ptr()) } == 0 {
+            for &fd in &fds {
+                unsafe {
+                    let flags = libc::fcntl(fd, libc::F_GETFL);
+                    if flags >= 0 {
+                        let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                    }
+                    let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+                    if fd_flags >= 0 {
+                        let _ = libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                    }
+                }
+            }
+            SHUTDOWN_WAKE_FD.store(fds[1], Ordering::Release);
+            (fds[0], fds[1])
+        } else {
+            (-1, -1)
+        };
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handle_shutdown_signal as *const () as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = 0;
+            libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+            libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+        }
+        Self { read_fd, write_fd }
+    }
+
+    fn wake_fd(&self) -> libc::c_int {
+        self.read_fd
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ShutdownSignalGuard {
+    fn drop(&mut self) {
+        SHUTDOWN_WAKE_FD.store(-1, Ordering::Release);
+        if self.read_fd >= 0 {
+            unsafe { libc::close(self.read_fd) };
+        }
+        if self.write_fd >= 0 {
+            unsafe { libc::close(self.write_fd) };
+        }
     }
 }
 
 #[cfg(not(unix))]
-fn install_shutdown_signal_handlers() {
-    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+struct ShutdownSignalGuard;
+
+#[cfg(not(unix))]
+impl ShutdownSignalGuard {
+    fn install() -> Self {
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+        Self
+    }
 }
 
 fn finish_graceful_drain(handle: &SchedulerHandle, active: &AtomicUsize) {
     handle.begin_drain();
     let deadline = Instant::now() + GRACEFUL_DRAIN_TIMEOUT;
     while active.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
-        thread::sleep(ACCEPT_POLL_INTERVAL);
+        thread::sleep(DRAIN_POLL_INTERVAL);
     }
     let remaining = deadline.saturating_duration_since(Instant::now());
     let _ = handle.drain(remaining.max(Duration::from_millis(50)));
+}
+
+#[cfg(unix)]
+fn wait_for_listener_ready(listener: &TcpListener, signal_guard: &ShutdownSignalGuard) {
+    let mut pfds = [
+        libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: signal_guard.wake_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let nfds: libc::nfds_t = if signal_guard.wake_fd() >= 0 { 2 } else { 1 };
+    // SAFETY: `pfds` points to valid `pollfd` entries for `nfds` descriptors.
+    let _ = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, ACCEPT_POLL_TIMEOUT_MS) };
+}
+
+#[cfg(not(unix))]
+fn wait_for_listener_ready(_listener: &TcpListener, _signal_guard: &ShutdownSignalGuard) {
+    thread::sleep(ACCEPT_POLL_INTERVAL);
 }
 
 #[derive(Deserialize)]
@@ -111,6 +203,46 @@ pub fn serve_stdio(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum ServeProtocol {
+    Tcp,
+    Http,
+}
+
+impl ServeProtocol {
+    fn scheme(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Http => "http",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Http => "HTTP",
+        }
+    }
+
+    fn thread_name(self) -> &'static str {
+        match self {
+            Self::Tcp => "wings-tcp-conn",
+            Self::Http => "wings-http-conn",
+        }
+    }
+
+    fn write_rejection(self, stream: &mut TcpStream, body: &[u8]) {
+        match self {
+            Self::Tcp => {
+                let _ = stream.write_all(body);
+            }
+            Self::Http => {
+                let _ = write_http_response(stream, 503, "Service Unavailable", body, true);
+            }
+        }
+    }
+}
+
 pub fn serve_tcp(
     addr: SocketAddr,
     app_tenant: &ResourceAccount,
@@ -119,82 +251,15 @@ pub fn serve_tcp(
     handle: &SchedulerHandle,
     max_steps: u64,
 ) -> Result<(), String> {
-    let listener =
-        TcpListener::bind(addr).map_err(|e| format!("failed to bind TCP {addr}: {e}"))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| format!("failed to configure TCP listener: {e}"))?;
-    install_shutdown_signal_handlers();
-    let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
-    announce_listening("tcp", local_addr)?;
-    let active = Arc::new(AtomicUsize::new(0));
-    loop {
-        if SHUTDOWN_REQUESTED.load(Ordering::Acquire) || handle.is_draining() {
-            break;
-        }
-        let mut stream = match listener.accept() {
-            Ok((stream, _)) => {
-                let _ = stream.set_nonblocking(false);
-                stream
-            }
-            Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(ACCEPT_POLL_INTERVAL);
-                continue;
-            }
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => continue,
-        };
-        if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CONNECTIONS {
-            active.fetch_sub(1, Ordering::AcqRel);
-            let _ = stream.write_all(b"{\"error\":\"server_busy\"}\n");
-            continue;
-        }
-        let conn_account = match app_tenant.process_accounted(Resources {
-            bytes: CONNECTION_QUOTA_BYTES,
-            ..Resources::default()
-        }) {
-            Ok(acc) => acc,
-            Err(_) => {
-                active.fetch_sub(1, Ordering::AcqRel);
-                let _ = stream.write_all(b"{\"error\":\"resource_exhausted\"}\n");
-                continue;
-            }
-        };
-        let thread_charge = match conn_account.reserve(Resources {
-            bytes: (CONNECTION_THREAD_STACK + 65536) as u64,
-            ..Resources::default()
-        }) {
-            Ok(charge) => charge,
-            Err(_) => {
-                active.fetch_sub(1, Ordering::AcqRel);
-                let _ = stream.write_all(b"{\"error\":\"resource_exhausted\"}\n");
-                continue;
-            }
-        };
-        let module = entry_module.clone();
-        let handle = handle.clone();
-        let active_clone = active.clone();
-        let spawned = thread::Builder::new()
-            .name("wings-tcp-conn".into())
-            .stack_size(CONNECTION_THREAD_STACK)
-            .spawn(move || {
-                let _guard = ConnectionGuard(active_clone);
-                let _thread_charge = thread_charge;
-                let _ = handle_tcp_connection(
-                    stream,
-                    &conn_account,
-                    &module,
-                    entry_pid,
-                    &handle,
-                    max_steps,
-                );
-            });
-        if spawned.is_err() {
-            active.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-    finish_graceful_drain(handle, &active);
-    Ok(())
+    serve_listener(
+        ServeProtocol::Tcp,
+        addr,
+        app_tenant,
+        entry_module,
+        entry_pid,
+        handle,
+        max_steps,
+    )
 }
 
 pub fn serve_http(
@@ -205,14 +270,34 @@ pub fn serve_http(
     handle: &SchedulerHandle,
     max_steps: u64,
 ) -> Result<(), String> {
-    let listener =
-        TcpListener::bind(addr).map_err(|e| format!("failed to bind HTTP {addr}: {e}"))?;
+    serve_listener(
+        ServeProtocol::Http,
+        addr,
+        app_tenant,
+        entry_module,
+        entry_pid,
+        handle,
+        max_steps,
+    )
+}
+
+fn serve_listener(
+    protocol: ServeProtocol,
+    addr: SocketAddr,
+    app_tenant: &ResourceAccount,
+    entry_module: &ScalarModule,
+    entry_pid: SchedulerPid,
+    handle: &SchedulerHandle,
+    max_steps: u64,
+) -> Result<(), String> {
+    let listener = TcpListener::bind(addr)
+        .map_err(|e| format!("failed to bind {} {addr}: {e}", protocol.label()))?;
     listener
         .set_nonblocking(true)
-        .map_err(|e| format!("failed to configure HTTP listener: {e}"))?;
-    install_shutdown_signal_handlers();
+        .map_err(|e| format!("failed to configure {} listener: {e}", protocol.label()))?;
+    let signal_guard = ShutdownSignalGuard::install();
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
-    announce_listening("http", local_addr)?;
+    announce_listening(protocol.scheme(), local_addr)?;
     let active = Arc::new(AtomicUsize::new(0));
     loop {
         if SHUTDOWN_REQUESTED.load(Ordering::Acquire) || handle.is_draining() {
@@ -224,7 +309,7 @@ pub fn serve_http(
                 stream
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(ACCEPT_POLL_INTERVAL);
+                wait_for_listener_ready(&listener, &signal_guard);
                 continue;
             }
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
@@ -232,13 +317,7 @@ pub fn serve_http(
         };
         if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CONNECTIONS {
             active.fetch_sub(1, Ordering::AcqRel);
-            let _ = write_http_response(
-                &mut stream,
-                503,
-                "Service Unavailable",
-                b"{\"error\":\"server_busy\"}\n",
-                true,
-            );
+            protocol.write_rejection(&mut stream, b"{\"error\":\"server_busy\"}\n");
             continue;
         }
         let conn_account = match app_tenant.process_accounted(Resources {
@@ -248,13 +327,7 @@ pub fn serve_http(
             Ok(acc) => acc,
             Err(_) => {
                 active.fetch_sub(1, Ordering::AcqRel);
-                let _ = write_http_response(
-                    &mut stream,
-                    503,
-                    "Service Unavailable",
-                    b"{\"error\":\"resource_exhausted\"}\n",
-                    true,
-                );
+                protocol.write_rejection(&mut stream, b"{\"error\":\"resource_exhausted\"}\n");
                 continue;
             }
         };
@@ -265,13 +338,7 @@ pub fn serve_http(
             Ok(charge) => charge,
             Err(_) => {
                 active.fetch_sub(1, Ordering::AcqRel);
-                let _ = write_http_response(
-                    &mut stream,
-                    503,
-                    "Service Unavailable",
-                    b"{\"error\":\"resource_exhausted\"}\n",
-                    true,
-                );
+                protocol.write_rejection(&mut stream, b"{\"error\":\"resource_exhausted\"}\n");
                 continue;
             }
         };
@@ -279,19 +346,29 @@ pub fn serve_http(
         let handle = handle.clone();
         let active_clone = active.clone();
         let spawned = thread::Builder::new()
-            .name("wings-http-conn".into())
+            .name(protocol.thread_name().into())
             .stack_size(CONNECTION_THREAD_STACK)
             .spawn(move || {
                 let _guard = ConnectionGuard(active_clone);
                 let _thread_charge = thread_charge;
-                let _ = handle_http_connection(
-                    stream,
-                    &conn_account,
-                    &module,
-                    entry_pid,
-                    &handle,
-                    max_steps,
-                );
+                let _ = match protocol {
+                    ServeProtocol::Tcp => handle_tcp_connection(
+                        stream,
+                        &conn_account,
+                        &module,
+                        entry_pid,
+                        &handle,
+                        max_steps,
+                    ),
+                    ServeProtocol::Http => handle_http_connection(
+                        stream,
+                        &conn_account,
+                        &module,
+                        entry_pid,
+                        &handle,
+                        max_steps,
+                    ),
+                };
             });
         if spawned.is_err() {
             active.fetch_sub(1, Ordering::AcqRel);

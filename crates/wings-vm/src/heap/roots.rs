@@ -1,0 +1,115 @@
+use super::*;
+
+impl ShadowRoots {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub(crate) fn replace(&mut self, values: &[Option<HeapRef>]) {
+        self.slots[..values.len()].copy_from_slice(values);
+        self.slots[values.len()..self.count.max(values.len())].fill(None);
+        self.count = values.len();
+    }
+
+    pub(crate) fn try_replace(&mut self, values: &[Option<HeapRef>]) -> Result<(), ()> {
+        if values.len() > self.max_capacity {
+            return Err(());
+        }
+        if values.len() > self.slots.len() {
+            let next_cap = values.len().next_power_of_two().min(self.max_capacity);
+            self.slots = allocate_array(next_cap, None).map_err(|_| ())?;
+        }
+        self.replace(values);
+        Ok(())
+    }
+
+    pub fn new(heap: &RecordHeap, capacity: usize) -> Result<Self, String> {
+        if !(1..=MAX_ROOTS).contains(&capacity) {
+            return Err("shadow roots require 1..=64 slots".into());
+        }
+        Self::allocate(heap, capacity, capacity)
+    }
+
+    pub(crate) fn with_state_root(heap: &RecordHeap) -> Result<Self, String> {
+        Self::allocate(heap, 4, MAX_ROOTS + 65)
+    }
+
+    fn allocate(
+        heap: &RecordHeap,
+        initial_capacity: usize,
+        max_capacity: usize,
+    ) -> Result<Self, String> {
+        let bytes =
+            std::mem::size_of::<Self>() + max_capacity * std::mem::size_of::<Option<HeapRef>>();
+        let charge = heap.account.reserve(Resources {
+            bytes: bytes as u64,
+            ..Resources::default()
+        })?;
+        Ok(Self {
+            heap: heap.identity,
+            slots: allocate_array(initial_capacity, None)?,
+            max_capacity,
+            count: 0,
+            charge,
+        })
+    }
+
+    pub fn frame(&mut self) -> RootFrame<'_> {
+        let base = self.count;
+        RootFrame { roots: self, base }
+    }
+
+    pub fn charged_bytes(&self) -> u64 {
+        self.charge.amount().bytes
+    }
+}
+
+impl RootFrame<'_> {
+    pub fn push(&mut self, heap: &RecordHeap, reference: HeapRef) -> Result<usize, String> {
+        self.check_reference(heap, reference)?;
+        if self.roots.count == self.roots.slots.len() {
+            return Err("shadow root capacity exhausted".into());
+        }
+        let index = self.roots.count;
+        self.roots.slots[index] = Some(reference);
+        self.roots.count += 1;
+        Ok(index - self.base)
+    }
+
+    pub fn set(
+        &mut self,
+        heap: &RecordHeap,
+        index: usize,
+        reference: HeapRef,
+    ) -> Result<(), String> {
+        if index >= self.roots.count - self.base {
+            return Err("shadow root index out of bounds".into());
+        }
+        self.check_reference(heap, reference)?;
+        self.roots.slots[self.base + index] = Some(reference);
+        Ok(())
+    }
+
+    pub fn frame(&mut self) -> RootFrame<'_> {
+        self.roots.frame()
+    }
+
+    pub fn collect(&self, heap: &mut RecordHeap) -> Result<CollectionStats, String> {
+        heap.collect(self.roots)
+    }
+
+    fn check_reference(&self, heap: &RecordHeap, reference: HeapRef) -> Result<(), String> {
+        if heap.identity != self.roots.heap {
+            return Err("shadow roots belong to a different heap".into());
+        }
+        heap.validate(reference).map(|_| ())
+    }
+}
+
+impl Drop for RootFrame<'_> {
+    fn drop(&mut self) {
+        self.roots.slots[self.base..self.roots.count].fill(None);
+        self.roots.count = self.base;
+    }
+}
