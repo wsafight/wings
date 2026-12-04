@@ -24,6 +24,7 @@ pub enum VmError {
     InvalidArguments(&'static str),
     RequestTimedOut,
     RequestCancelled,
+    RequestAlreadyConsumed,
     ManagedHandlerFailed,
     Other(&'static str),
 }
@@ -57,6 +58,7 @@ impl VmError {
             Self::InvalidArguments(msg) => msg,
             Self::RequestTimedOut => "request timed out",
             Self::RequestCancelled => "request cancelled",
+            Self::RequestAlreadyConsumed => "ingress request result has already been consumed",
             Self::ManagedHandlerFailed => "managed actor handler failed",
             Self::Other(msg) => msg,
         }

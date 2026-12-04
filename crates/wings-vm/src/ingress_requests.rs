@@ -104,14 +104,26 @@ impl ReplySlot {
     }
 
     fn lock(&self) -> SlotGuard<'_> {
-        while self
+        if self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
+            .is_ok()
         {
-            std::hint::spin_loop();
+            return SlotGuard { slot: self };
         }
-        SlotGuard { slot: self }
+        let mut backoff = crate::scheduler::locks::Backoff::new();
+        loop {
+            while self.locked.load(Ordering::Relaxed) {
+                backoff.snooze();
+            }
+            if self
+                .locked
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return SlotGuard { slot: self };
+            }
+        }
     }
 }
 
@@ -385,7 +397,7 @@ impl IngressRequest {
 
     pub fn try_take(&mut self) -> Result<Option<RequestOutcome>, String> {
         if !self.active {
-            return Err("ingress request result has already been consumed".into());
+            return Err(crate::VmError::RequestAlreadyConsumed.into());
         }
         let slot_ref = &self.table.slots[self.slot];
         let phase = slot_ref.phase.load(Ordering::Acquire);
@@ -444,7 +456,7 @@ impl IngressRequest {
             .checked_add(max_wait)
             .ok_or("ingress result wait deadline overflow")?;
         if !self.active {
-            return Err("ingress request result has already been consumed".into());
+            return Err(crate::VmError::RequestAlreadyConsumed.into());
         }
         let slot_ref = &self.table.slots[self.slot];
         if slot_ref.is_ready(Ordering::Acquire) {
@@ -496,7 +508,7 @@ impl IngressRequest {
 
     pub fn cancel(&self) -> Result<(), String> {
         if !self.active {
-            return Err("ingress request result has already been consumed".into());
+            return Err(crate::VmError::RequestAlreadyConsumed.into());
         }
         let slot_ref = &self.table.slots[self.slot];
         if slot_ref
