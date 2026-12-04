@@ -278,6 +278,7 @@ pub(super) struct RunQueues {
     pub(super) failed_messages: AtomicU64,
     pub(super) rejected_messages: AtomicU64,
     pub(super) changed: WorkerWakeHub,
+    drain_wait: (std::sync::Mutex<()>, std::sync::Condvar),
 }
 
 impl RunQueues {
@@ -300,6 +301,7 @@ impl RunQueues {
             failed_messages: AtomicU64::new(0),
             rejected_messages: AtomicU64::new(0),
             changed: WorkerWakeHub::new(),
+            drain_wait: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
         }))
     }
 
@@ -382,10 +384,29 @@ impl RunQueues {
     #[inline]
     pub(super) fn dec_active(&self, worker: usize) {
         let atomic = &self.queues[worker].active;
-        atomic.store(
-            atomic.load(Ordering::Relaxed).saturating_sub(1),
-            Ordering::Relaxed,
-        );
+        let next = atomic.load(Ordering::Relaxed).saturating_sub(1);
+        atomic.store(next, Ordering::Release);
+        if next == 0 && self.draining.load(Ordering::Acquire) {
+            self.notify_drain();
+        }
+    }
+
+    pub(super) fn notify_drain(&self) {
+        let _guard = self
+            .drain_wait
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.drain_wait.1.notify_all();
+    }
+
+    pub(super) fn wait_drain_tick(&self, timeout: Duration) {
+        let guard = self
+            .drain_wait
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = self.drain_wait.1.wait_timeout(guard, timeout);
     }
 
     #[cfg(test)]

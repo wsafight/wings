@@ -139,6 +139,36 @@ impl LockContentionObservation {
     }
 }
 
+/// Exponential spin-then-yield backoff for short contended atomic waits.
+pub(crate) struct Backoff {
+    step: u32,
+}
+
+impl Backoff {
+    const SPIN_LIMIT: u32 = 6;
+
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self { step: 0 }
+    }
+
+    /// Spins exponentially (`1, 2, 4, 8, 16, 32` hints) before yielding the OS thread.
+    /// Returns `true` if `thread::yield_now()` was invoked.
+    #[inline]
+    pub(crate) fn snooze(&mut self) -> bool {
+        if self.step < Self::SPIN_LIMIT {
+            for _ in 0..(1u32 << self.step) {
+                std::hint::spin_loop();
+            }
+            self.step += 1;
+            false
+        } else {
+            std::thread::yield_now();
+            true
+        }
+    }
+}
+
 #[inline]
 pub(super) fn spin_lock(lock: &AtomicBool, observation: Option<&ContentionCounters>) {
     if !lock.swap(true, Ordering::Acquire) {
@@ -150,36 +180,26 @@ pub(super) fn spin_lock(lock: &AtomicBool, observation: Option<&ContentionCounte
 #[cold]
 #[inline(never)]
 fn spin_lock_slow(lock: &AtomicBool, observation: Option<&ContentionCounters>) {
-    if observation.is_none() {
-        let mut spins = 0u32;
+    let Some(observation) = observation else {
+        let mut backoff = Backoff::new();
         loop {
             while lock.load(Ordering::Relaxed) {
-                if spins < 16 {
-                    std::hint::spin_loop();
-                    spins += 1;
-                } else {
-                    std::thread::yield_now();
-                }
+                backoff.snooze();
             }
             if !lock.swap(true, Ordering::Acquire) {
                 return;
             }
         }
-    }
+    };
 
-    let observation = observation.expect("checked contention observation");
-    let mut spins = 0u32;
+    let mut backoff = Backoff::new();
     let mut failures = 1u64;
     let mut yields = 0u64;
     let contended_at = Instant::now();
     loop {
         while lock.load(Ordering::Relaxed) {
-            if spins < 16 {
-                std::hint::spin_loop();
-                spins += 1;
-            } else {
+            if backoff.snooze() {
                 yields = yields.saturating_add(1);
-                std::thread::yield_now();
             }
         }
         if !lock.swap(true, Ordering::Acquire) {

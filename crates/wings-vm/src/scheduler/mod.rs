@@ -1224,7 +1224,12 @@ impl SchedulerHandle {
                     remaining_queued: snapshot.queued_messages,
                 };
             }
-            std::thread::sleep(Duration::from_millis(1));
+            let remaining = deadline
+                .map(|limit| limit.saturating_duration_since(Instant::now()))
+                .unwrap_or_default();
+            self.shared
+                .run_queues
+                .wait_drain_tick(remaining.min(Duration::from_millis(5)));
         }
     }
 
