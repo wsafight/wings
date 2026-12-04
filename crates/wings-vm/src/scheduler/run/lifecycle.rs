@@ -265,6 +265,7 @@ pub(super) fn finish_process(
                 if let Some(claim_image) = image.take() {
                     let next_msg = mailbox.pop_for_claim();
                     drop(exec);
+                    drop(_charge);
                     if let Reply::External(publisher) = std::mem::replace(&mut reply, Reply::None) {
                         let outcome = match result {
                             Ok(Some(value)) => value,
@@ -272,7 +273,6 @@ pub(super) fn finish_process(
                         };
                         complete_external(publisher, outcome);
                     }
-                    drop(_charge);
                     return Some(Claim {
                         image: claim_image,
                         message: next_msg,
@@ -294,9 +294,10 @@ pub(super) fn finish_process(
             };
             drop(exec);
             shared.run_queues.add_completed(index, 1);
-            // Reply-before-cleanup: publish the external reply as soon as state
-            // and completion metrics are committed, before 3-level charge
-            // refund, active-count decrement, and mailbox re-enqueue/drop.
+            drop(_charge);
+            // Reply-before-cleanup: publish the external reply as soon as state,
+            // metrics, and envelope charge refund are committed, before
+            // active-count decrement and mailbox re-enqueue/drop.
             if let Reply::External(publisher) = std::mem::replace(&mut reply, Reply::None) {
                 let outcome = match result {
                     Ok(Some(value)) => value,
@@ -305,7 +306,6 @@ pub(super) fn finish_process(
                 complete_external(publisher, outcome);
             }
             shared.run_queues.dec_active(index);
-            drop(_charge);
             if let Some(worker) = reenqueued_worker {
                 shared.run_queues.push_and_wake(worker, mailbox);
             } else {
