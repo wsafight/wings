@@ -530,7 +530,7 @@ fn run_active_slice(
             shared,
             index,
             active,
-            Err("scheduler timer failure".into()),
+            Err(crate::VmError::TimerFailure.into()),
             allow_continue,
         ),
     }

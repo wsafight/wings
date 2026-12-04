@@ -273,7 +273,7 @@ impl RecordHeap {
 
     pub(crate) fn prepare_bytes(&self, length: usize) -> Result<ByteBuffer, String> {
         if length > MAX_BYTES {
-            return Err("byte buffer exceeds 65536 bytes".into());
+            return Err(crate::VmError::ByteBufferTooLarge.into());
         }
         let charge = self.account.reserve(Resources {
             bytes: length as u64,
@@ -295,7 +295,7 @@ impl RecordHeap {
     pub(crate) fn prepare_shared_bytes(&self, shared: Arc<[u8]>) -> Result<ByteBuffer, String> {
         let length = shared.len();
         if length > MAX_BYTES {
-            return Err("byte buffer exceeds 65536 bytes".into());
+            return Err(crate::VmError::ByteBufferTooLarge.into());
         }
         let charge = self.account.reserve(Resources {
             bytes: length as u64,

@@ -628,24 +628,24 @@ impl ScalarWorker {
 
     pub(super) fn actor(&self, pid: Pid) -> Result<&Actor, String> {
         if pid.worker != self.identity {
-            return Err("Pid belongs to a different worker".into());
+            return Err(crate::VmError::WorkerForeignPid.into());
         }
         self.slots
             .get(pid.slot as usize)
             .filter(|slot| slot.generation == pid.generation)
             .and_then(|slot| slot.actor.as_ref())
-            .ok_or_else(|| "stale or exited Pid".into())
+            .ok_or_else(|| crate::VmError::WorkerStalePid.into())
     }
 
     pub(super) fn actor_mut(&mut self, pid: Pid) -> Result<&mut Actor, String> {
         if pid.worker != self.identity {
-            return Err("Pid belongs to a different worker".into());
+            return Err(crate::VmError::WorkerForeignPid.into());
         }
         self.slots
             .get_mut(pid.slot as usize)
             .filter(|slot| slot.generation == pid.generation)
             .and_then(|slot| slot.actor.as_mut())
-            .ok_or_else(|| "stale or exited Pid".into())
+            .ok_or_else(|| crate::VmError::WorkerStalePid.into())
     }
 
     pub(super) fn remove(&mut self, index: usize) {

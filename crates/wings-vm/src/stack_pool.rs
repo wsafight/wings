@@ -135,10 +135,10 @@ impl StackPool {
         let usable_bytes = EXECUTION_STACK_BYTES
             .checked_add(page_bytes - 1)
             .map(|bytes| bytes & !(page_bytes - 1))
-            .ok_or("stack size overflow")?;
+            .ok_or(crate::VmError::StackSizeOverflow)?;
         let slot_bytes = usable_bytes
             .checked_add(page_bytes)
-            .ok_or("stack size overflow")?;
+            .ok_or(crate::VmError::StackSizeOverflow)?;
         let mapping_bytes = slot_bytes
             .checked_mul(capacity)
             .ok_or("stack pool size overflow")?;

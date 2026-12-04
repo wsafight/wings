@@ -20,7 +20,7 @@ impl SchedulerHandle {
         owned.extend_from_slice(modules);
         let mut state = self.shared.lock();
         if state.closed {
-            return Err("scheduler is closed".into());
+            return Err(crate::VmError::SchedulerClosed.into());
         }
         state.modules = Some((owned.into_boxed_slice(), charge));
         Ok(())
@@ -239,7 +239,7 @@ impl SchedulerHandle {
                 state.release_slot(pid.slot as usize);
                 drop(state);
                 drop(actor);
-                Err("scheduler is closed".into())
+                Err(crate::VmError::SchedulerClosed.into())
             }
             Err(error) => {
                 state.release_slot(pid.slot as usize);
@@ -284,7 +284,7 @@ impl SchedulerHandle {
                             }
                             let meta = handler.fast_meta();
                             if meta.reply.is_some() {
-                                return Some(Err("send requires a one-way handler".into()));
+                                return Some(Err(crate::VmError::OneWayHandlerRequired.into()));
                             }
                             if mailbox.occupancy_hint() >= mailbox.capacity() {
                                 return None;
@@ -313,7 +313,9 @@ impl SchedulerHandle {
                             match mailbox.try_push_fast(&self.shared.run_queues.closed, message) {
                                 Ok(true) => Some(Ok(None)),
                                 Ok(false) => Some(Ok(Some(mailbox.clone()))),
-                                Err(FastPushError::MailboxFull) => Some(Err("mailbox_full".into())),
+                                Err(FastPushError::MailboxFull) => {
+                                    Some(Err(crate::VmError::MailboxFull.into()))
+                                }
                                 Err(FastPushError::ClosedOrStopped) => None,
                             }
                         },
@@ -333,7 +335,7 @@ impl SchedulerHandle {
         let actor = state.actor_mut(self.shared.identity, pid)?;
         validate_scalar(actor, handler, arguments)?;
         if handler.fast_meta().reply.is_some() {
-            return Err("send requires a one-way handler".into());
+            return Err(crate::VmError::OneWayHandlerRequired.into());
         }
         let message = envelope_precopied(actor, handler, arguments, max_steps, Reply::None)?;
         actor.mailbox.push(message)?;
@@ -361,7 +363,7 @@ impl SchedulerHandle {
         }
         let deadline = Instant::now()
             .checked_add(timeout)
-            .ok_or("request deadline overflow")?;
+            .ok_or(crate::VmError::RequestDeadlineOverflow)?;
         if !self.shared.run_queues.closed.load(Ordering::Acquire)
             && self.shared.identity == pid.scheduler
         {
@@ -429,7 +431,7 @@ impl SchedulerHandle {
                                 Ok(true) => Some(Ok((request, None))),
                                 Ok(false) => Some(Ok((request, Some(mailbox.clone())))),
                                 Err(FastPushError::MailboxFull) => {
-                                    Some(Err("mailbox_full".into()))
+                                    Some(Err(crate::VmError::MailboxFull.into()))
                                 }
                                 Err(FastPushError::ClosedOrStopped) => None,
                             }
@@ -539,7 +541,7 @@ impl SchedulerHandle {
         }
         let deadline = Instant::now()
             .checked_add(timeout)
-            .ok_or("request deadline overflow")?;
+            .ok_or(crate::VmError::RequestDeadlineOverflow)?;
         let message = self.host_message(pid, handler, values, true)?;
         self.publish_values(pid, handler, message, max_steps, Some(deadline))?
             .ok_or_else(|| "host request result was not created".into())
@@ -565,7 +567,7 @@ impl SchedulerHandle {
             }
             HostMessage::validate(handler, values)?;
             if actor.mailbox.count() >= actor.mailbox.capacity() {
-                return Err("mailbox_full".into());
+                return Err(crate::VmError::MailboxFull.into());
             }
             actor.account.clone()
         };

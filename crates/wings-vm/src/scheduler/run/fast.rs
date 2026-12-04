@@ -160,7 +160,7 @@ pub(super) fn run_fast_claim(
                     handler,
                     reply,
                     _charge,
-                    Err("scheduler timer failure".into()),
+                    Err(crate::VmError::TimerFailure.into()),
                     false,
                 );
                 return (true, None);
