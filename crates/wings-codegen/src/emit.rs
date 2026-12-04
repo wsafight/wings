@@ -145,6 +145,7 @@ pub(super) fn poll_control(
     builder: &mut FunctionBuilder<'_>,
     pointer_type: types::Type,
     context: Value,
+    flags: (Value, Value),
     slow_signature: SigRef,
     exit: Block,
     roots: Option<(Value, Value, Value)>,
@@ -154,6 +155,7 @@ pub(super) fn poll_control(
 ) {
     debug_assert!(steps > 0);
     let readonly = MemFlags::new().with_readonly();
+    let (cancellation, yield_request) = flags;
     let poll = builder.create_block();
     builder.append_block_param(poll, types::I64);
     let continuation = builder.create_block();
@@ -165,21 +167,9 @@ pub(super) fn poll_control(
 
     builder.switch_to_block(poll);
     let owed = builder.block_params(poll)[0];
-    let cancellation = builder.ins().load(
-        pointer_type,
-        readonly,
-        context,
-        std::mem::offset_of!(ScalarContext, cancellation) as i32,
-    );
     let cancel_flag = builder
         .ins()
         .atomic_load(types::I32, MemFlags::new(), cancellation);
-    let yield_request = builder.ins().load(
-        pointer_type,
-        readonly,
-        context,
-        std::mem::offset_of!(ScalarContext, yield_request) as i32,
-    );
     let yield_flag = builder
         .ins()
         .atomic_load(types::I32, MemFlags::new(), yield_request);

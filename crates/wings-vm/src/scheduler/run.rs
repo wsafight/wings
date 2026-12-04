@@ -724,9 +724,7 @@ fn run_fast_claim(
                     // Sibling pressure only counts actors queued for *this*
                     // worker; the global bit merely signals pending request
                     // completions and must not suppress batching.
-                    let sibling_ready = (shared.run_queues.ready_mask.load(Ordering::Acquire)
-                        & (1u32 << index))
-                        != 0;
+                    let sibling_ready = !shared.run_queues.is_empty(index);
                     let can_batch_fast = !matches!(reply, Reply::Language(_))
                         && scheduler_open
                         && (!sibling_ready || batch_step < SIBLING_BATCH_THRESHOLD);

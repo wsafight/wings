@@ -106,14 +106,20 @@ pub(crate) unsafe fn export_record_reply(
         let reference = heap.typed_reference(*ty, references[index] as i64)?;
         let length = message_buffer(heap, reference, is_string)?.len();
         let start = bytes.data.len();
-        for offset in (0..length).step_by(256) {
-            crate::execution::runtime_checkpoint(context, true)?;
+        let mut offset = 0;
+        while offset < length {
+            let batch_chunks = crate::execution::runtime_checkpoint_batch(
+                context,
+                (length - offset).div_ceil(256),
+            )?;
+            let end = offset
+                .saturating_add(batch_chunks.saturating_mul(256))
+                .min(length);
             let heap = unsafe { pointer.as_ref() }.ok_or(STATUS_INVALID_ROOT)?;
             let reference = heap.typed_reference(*ty, references[index] as i64)?;
             let source = message_buffer(heap, reference, is_string)?;
-            bytes
-                .data
-                .extend_from_slice(&source[offset..(offset + 256).min(length)]);
+            bytes.data.extend_from_slice(&source[offset..end]);
+            offset = end;
         }
         arguments[index] = ListPayload::encode(start, length);
     }
@@ -328,16 +334,7 @@ pub(super) fn message_buffer(
 
 unsafe fn import_bytes(context: &mut ScalarContext, data: &[u8]) -> Result<u64, u32> {
     let pointer = context.heap_data.cast::<AotHeap>();
-    let mut buffer = match unsafe { &*pointer }.heap.prepare_bytes(data.len()) {
-        Ok(buffer) => buffer,
-        Err(_) => {
-            unsafe { collect_managed(context) }?;
-            unsafe { &*pointer }
-                .heap
-                .prepare_bytes(data.len())
-                .map_err(|_| STATUS_HEAP_EXHAUSTED)?
-        }
-    };
+    let mut buffer = unsafe { ops::acquire_managed_buffer(context, data.len()) }?;
     let mut offset = 0;
     while offset < data.len() {
         let batch_chunks = crate::execution::runtime_checkpoint_batch(

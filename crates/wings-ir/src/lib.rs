@@ -1159,7 +1159,7 @@ impl Function {
     }
 }
 
-fn operands(operation: &Operation) -> impl Iterator<Item = Register> + '_ {
+pub fn operands(operation: &Operation) -> impl Iterator<Item = Register> + '_ {
     let (fixed, extra): (_, &[Register]) = match *operation {
         Operation::Negate(value) | Operation::If(value) | Operation::While(value) => {
             ([Some(value), None], &[])

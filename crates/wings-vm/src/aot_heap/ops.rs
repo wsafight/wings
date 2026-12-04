@@ -1,7 +1,7 @@
 use super::*;
 use crate::heap::ByteBuffer;
 
-unsafe fn acquire_managed_buffer(
+pub(super) unsafe fn acquire_managed_buffer(
     context: &mut ScalarContext,
     length: usize,
 ) -> Result<ByteBuffer, u32> {
@@ -357,8 +357,15 @@ unsafe fn string_call(
     let mut buffer = unsafe { acquire_managed_buffer(context, length) }?;
     for (reference, (source_offset, length)) in sources.into_iter().zip(ranges) {
         if let Some(reference) = reference {
-            for chunk_offset in (0..length).step_by(256) {
-                crate::execution::runtime_checkpoint(context, true)?;
+            let mut chunk_offset = 0;
+            while chunk_offset < length {
+                let batch_chunks = crate::execution::runtime_checkpoint_batch(
+                    context,
+                    (length - chunk_offset).div_ceil(256),
+                )?;
+                let end = chunk_offset
+                    .saturating_add(batch_chunks.saturating_mul(256))
+                    .min(length);
                 let heap = unsafe { &*pointer };
                 let data = if from_bytes {
                     heap.heap.bytes(reference)
@@ -366,10 +373,10 @@ unsafe fn string_call(
                     heap.heap.string_bytes(reference)
                 }
                 .map_err(|_| STATUS_INVALID_ROOT)?;
-                buffer.data.extend_from_slice(
-                    &data[source_offset + chunk_offset
-                        ..source_offset + (chunk_offset + 256).min(length)],
-                );
+                buffer
+                    .data
+                    .extend_from_slice(&data[source_offset + chunk_offset..source_offset + end]);
+                chunk_offset = end;
             }
         }
     }
@@ -412,10 +419,13 @@ pub(super) unsafe fn string_literal(
     let mut buffer = unsafe { acquire_managed_buffer(context, length) }?;
     let mut offset = 0;
     while offset < length {
-        crate::execution::runtime_checkpoint(context, true)?;
+        let batch_chunks =
+            crate::execution::runtime_checkpoint_batch(context, (length - offset).div_ceil(256))?;
         let data =
             unsafe { std::slice::from_raw_parts(arguments[0] as usize as *const u8, length) };
-        let end = (offset + 256).min(length);
+        let end = offset
+            .saturating_add(batch_chunks.saturating_mul(256))
+            .min(length);
         let chunk = &data[offset..end];
         let valid = match std::str::from_utf8(chunk) {
             Ok(text) => text,

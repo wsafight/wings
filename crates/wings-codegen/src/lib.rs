@@ -24,6 +24,7 @@ use wings_ir::{Comparison, Function, Operation, Operator, Program};
 
 mod body;
 mod emit;
+mod sra;
 
 use body::compile_body;
 use emit::fail_if;
@@ -277,7 +278,15 @@ fn summarize_direct_function(
     let mut state_byte_copies = 0u64;
     let mut record_allocs = 0u64;
     let mut max_callee_stack = 0u32;
-    for instruction in &function.instructions {
+    let analysis = sra::RecordAnalysis::analyze(function);
+    for (index, instruction) in function.instructions.iter().enumerate() {
+        if analysis.is_no_op_heap(index) {
+            let Some(next) = base_steps.checked_add(1) else {
+                return DirectSummary::default();
+            };
+            base_steps = next;
+            continue;
+        }
         match instruction.operation {
             Operation::Constant(_)
             | Operation::NullPid

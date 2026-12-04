@@ -327,12 +327,35 @@ impl FastSlot {
         FastSlotWriteGuard(self)
     }
 
+    #[inline]
     fn read_lock(&self, observation: Option<&locks::ContentionCounters>) -> FastSlotReadGuard<'_> {
+        let prev = self.state.fetch_add(1, Ordering::Acquire);
+        if (prev & FAST_SLOT_WRITER) == 0 && prev < FAST_SLOT_WRITER - 1 {
+            return FastSlotReadGuard(self);
+        }
+        self.state.fetch_sub(1, Ordering::Relaxed);
+        self.read_lock_slow(observation)
+    }
+
+    #[cold]
+    fn read_lock_slow(
+        &self,
+        observation: Option<&locks::ContentionCounters>,
+    ) -> FastSlotReadGuard<'_> {
         let mut spins = 0u32;
-        let mut failures = 0u64;
+        let mut failures = 1u64;
         let mut yields = 0u64;
-        let mut contended_at = None;
+        let contended_at = observation.map(|_| Instant::now());
         loop {
+            while (self.state.load(Ordering::Relaxed) & FAST_SLOT_WRITER) != 0 {
+                if spins < 16 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    yields = yields.saturating_add(1);
+                    std::thread::yield_now();
+                }
+            }
             let current = self.state.load(Ordering::Relaxed);
             if (current & FAST_SLOT_WRITER) == 0 && current < FAST_SLOT_WRITER - 1 {
                 if self
@@ -351,18 +374,6 @@ impl FastSlot {
                 continue;
             }
             failures = failures.saturating_add(1);
-            if observation.is_some() && contended_at.is_none() {
-                contended_at = Some(Instant::now());
-            }
-            while (self.state.load(Ordering::Relaxed) & FAST_SLOT_WRITER) != 0 {
-                if spins < 16 {
-                    std::hint::spin_loop();
-                    spins += 1;
-                } else {
-                    yields = yields.saturating_add(1);
-                    std::thread::yield_now();
-                }
-            }
         }
         if let (Some(counters), Some(started)) = (observation, contended_at) {
             counters.record_contended(failures, yields, started.elapsed());

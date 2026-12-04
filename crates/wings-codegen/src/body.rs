@@ -76,37 +76,44 @@ pub(super) fn compile_body(
         AbiParam::new(pointer_type),
     ];
     effect_signature.returns.push(AbiParam::new(types::I32));
-    let plan = function.root_plan();
-    let uses_heap = function.instructions.iter().any(|instruction| {
-        matches!(
-            instruction.operation,
-            Operation::RecordNew { .. }
-                | Operation::RecordField { .. }
-                | Operation::Collect
-                | Operation::EmptyInts
-                | Operation::PrependInt(_, _)
-                | Operation::HeadInt(_)
-                | Operation::TailInts(_)
-                | Operation::IsEmptyInts(_)
-                | Operation::FillBytes(_, _)
-                | Operation::BytesLen(_)
-                | Operation::ByteAt(_, _)
-                | Operation::ReplaceByte(_)
-                | Operation::ReadI64Be(_, _)
-                | Operation::ReplaceI64Be(_)
-                | Operation::StringFromBytes(_)
-                | Operation::StringBytes(_)
-                | Operation::StringLen(_)
-                | Operation::StringAt(_, _)
-                | Operation::StringSlice(_)
-                | Operation::ConcatStrings(_, _)
-                | Operation::EqualStrings(_, _)
-                | Operation::StringLiteral(_)
-                | Operation::BytesLiteral(_)
-                | Operation::IntToString(_)
-                | Operation::BoolToString(_)
-        )
-    });
+    let analysis = crate::sra::RecordAnalysis::analyze(function);
+    let mut plan = function.root_plan();
+    analysis.rewrite_root_plan(function, &mut plan);
+    let uses_heap = function
+        .instructions
+        .iter()
+        .enumerate()
+        .any(|(index, instruction)| {
+            !analysis.is_no_op_heap(index)
+                && matches!(
+                    instruction.operation,
+                    Operation::RecordNew { .. }
+                        | Operation::RecordField { .. }
+                        | Operation::Collect
+                        | Operation::EmptyInts
+                        | Operation::PrependInt(_, _)
+                        | Operation::HeadInt(_)
+                        | Operation::TailInts(_)
+                        | Operation::IsEmptyInts(_)
+                        | Operation::FillBytes(_, _)
+                        | Operation::BytesLen(_)
+                        | Operation::ByteAt(_, _)
+                        | Operation::ReplaceByte(_)
+                        | Operation::ReadI64Be(_, _)
+                        | Operation::ReplaceI64Be(_)
+                        | Operation::StringFromBytes(_)
+                        | Operation::StringBytes(_)
+                        | Operation::StringLen(_)
+                        | Operation::StringAt(_, _)
+                        | Operation::StringSlice(_)
+                        | Operation::ConcatStrings(_, _)
+                        | Operation::EqualStrings(_, _)
+                        | Operation::StringLiteral(_)
+                        | Operation::BytesLiteral(_)
+                        | Operation::IntToString(_)
+                        | Operation::BoolToString(_)
+                )
+        });
     let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
     let slow_signature = builder.import_signature(slow_signature);
     let heap_signature = builder.import_signature(heap_signature);
@@ -115,6 +122,20 @@ pub(super) fn compile_body(
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
     let parameters = builder.block_params(entry).to_vec();
+    let readonly = MemFlags::new().with_readonly();
+    let cancellation_ptr = builder.ins().load(
+        pointer_type,
+        readonly,
+        parameters[3],
+        std::mem::offset_of!(ScalarContext, cancellation) as i32,
+    );
+    let yield_request_ptr = builder.ins().load(
+        pointer_type,
+        readonly,
+        parameters[3],
+        std::mem::offset_of!(ScalarContext, yield_request) as i32,
+    );
+    let control_flags = (cancellation_ptr, yield_request_ptr);
     let exit = builder.create_block();
     builder.append_block_param(exit, types::I32);
     let roots = if plan.capacity != 0 {
@@ -170,7 +191,11 @@ pub(super) fn compile_body(
             if function
                 .instructions
                 .iter()
-                .any(|instruction| matches!(instruction.operation, Operation::RecordNew { .. }))
+                .enumerate()
+                .any(|(index, instruction)| {
+                    !analysis.elided[index]
+                        && matches!(instruction.operation, Operation::RecordNew { .. })
+                })
             {
                 80
             } else {
@@ -247,6 +272,7 @@ pub(super) fn compile_body(
                     &mut builder,
                     pointer_type,
                     parameters[3],
+                    control_flags,
                     slow_signature,
                     exit,
                     roots,
@@ -264,26 +290,14 @@ pub(super) fn compile_body(
             let is_tail = end == function.instructions.len() && (end - index) < 32;
             let total_steps = (end - index) + usize::from(is_tail);
             if total_steps >= 2 {
-                let readonly = MemFlags::new().with_readonly();
-                let cancellation = builder.ins().load(
-                    pointer_type,
-                    readonly,
-                    parameters[3],
-                    std::mem::offset_of!(ScalarContext, cancellation) as i32,
-                );
                 let cancelled =
                     builder
                         .ins()
-                        .atomic_load(types::I32, MemFlags::new(), cancellation);
-                let yield_request = builder.ins().load(
-                    pointer_type,
-                    readonly,
-                    parameters[3],
-                    std::mem::offset_of!(ScalarContext, yield_request) as i32,
-                );
-                let yielded = builder
-                    .ins()
-                    .atomic_load(types::I32, MemFlags::new(), yield_request);
+                        .atomic_load(types::I32, MemFlags::new(), cancellation_ptr);
+                let yielded =
+                    builder
+                        .ins()
+                        .atomic_load(types::I32, MemFlags::new(), yield_request_ptr);
                 let any_flag = builder.ins().bor(cancelled, yielded);
                 let clean_flags = builder.ins().icmp_imm(IntCC::Equal, any_flag, 0);
                 let remaining = builder.ins().load(
@@ -356,6 +370,7 @@ pub(super) fn compile_body(
                         &mut builder,
                         pointer_type,
                         parameters[3],
+                        control_flags,
                         slow_signature,
                         exit,
                         roots,
@@ -378,6 +393,7 @@ pub(super) fn compile_body(
                         &mut builder,
                         pointer_type,
                         parameters[3],
+                        control_flags,
                         slow_signature,
                         exit,
                         roots,
@@ -429,13 +445,17 @@ pub(super) fn compile_body(
         // op: sends, calls, allocations, effect requests) fold their step
         // charge into the next polling instruction instead of paying a full
         // safepoint sequence each.
-        if needs_inline_roots(&instruction.operation) && deferred_steps < DEFER_POLL_MAX {
+        let no_op_heap = analysis.is_no_op_heap(index);
+        if (needs_inline_roots(&instruction.operation) || no_op_heap)
+            && deferred_steps < DEFER_POLL_MAX
+        {
             deferred_steps += 1;
         } else {
             poll_control(
                 &mut builder,
                 pointer_type,
                 parameters[3],
+                control_flags,
                 slow_signature,
                 exit,
                 roots,
@@ -444,6 +464,16 @@ pub(super) fn compile_body(
                 (deferred_steps + 1) as i64,
             );
             deferred_steps = 0;
+        }
+        if no_op_heap {
+            let value = if let Some(target) = analysis.forwarded[index] {
+                registers[target]
+            } else {
+                builder.ins().iconst(types::I64, 0)
+            };
+            registers.push(value);
+            index += 1;
+            continue;
         }
         if needs_inline_roots(&instruction.operation) {
             publish_roots(
@@ -870,6 +900,7 @@ pub(super) fn compile_body(
             &mut builder,
             pointer_type,
             parameters[3],
+            control_flags,
             slow_signature,
             exit,
             roots,

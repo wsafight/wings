@@ -135,6 +135,7 @@ pub struct RecordHeap {
     worklist: Box<[usize]>,
     buffers: Box<[Option<ByteBuffer>]>,
     spare_buffer: Option<ByteBuffer>,
+    spare_overflow: Option<Box<OverflowFields>>,
     buffer_bytes: u64,
     layout_count: usize,
     collections: u64,
@@ -240,6 +241,7 @@ impl RecordHeap {
             worklist,
             buffers: buffers.into_boxed_slice(),
             spare_buffer: None,
+            spare_overflow: None,
             buffer_bytes: 0,
             layout_count: 0,
             collections: 0,
@@ -346,23 +348,27 @@ impl RecordHeap {
             };
         };
         if schema.count > INLINE_RECORD_FIELDS && self.slots[index].overflow_fields.is_none() {
-            let overflow_req = Resources {
-                bytes: OVERFLOW_FIELD_BYTES,
-                ..Resources::default()
-            };
-            let charge = match self.account.reserve(overflow_req) {
-                Ok(charge) => charge,
-                Err(_) if self.spare_buffer.is_some() => {
-                    self.spare_buffer = None;
-                    self.account.reserve(overflow_req)?
-                }
-                Err(error) => return Err(error),
-            };
-            self.slots[index].overflow_fields = Some(Box::new(OverflowFields {
-                data: [0; MAX_FIELDS - INLINE_RECORD_FIELDS],
-                _charge: charge,
-            }));
-            self.overflow_bytes += OVERFLOW_FIELD_BYTES;
+            if let Some(overflow) = self.spare_overflow.take() {
+                self.slots[index].overflow_fields = Some(overflow);
+            } else {
+                let overflow_req = Resources {
+                    bytes: OVERFLOW_FIELD_BYTES,
+                    ..Resources::default()
+                };
+                let charge = match self.account.reserve(overflow_req) {
+                    Ok(charge) => charge,
+                    Err(_) if self.spare_buffer.is_some() => {
+                        self.spare_buffer = None;
+                        self.account.reserve(overflow_req)?
+                    }
+                    Err(error) => return Err(error),
+                };
+                self.slots[index].overflow_fields = Some(Box::new(OverflowFields {
+                    data: [0; MAX_FIELDS - INLINE_RECORD_FIELDS],
+                    _charge: charge,
+                }));
+                self.overflow_bytes += OVERFLOW_FIELD_BYTES;
+            }
         }
         let slot = &mut self.slots[index];
         slot.set_fields(&fields);
@@ -563,11 +569,15 @@ impl RecordHeap {
                             }
                         }
                         if let Some(overflow) = slot.overflow_fields.take() {
-                            self.overflow_bytes -= OVERFLOW_FIELD_BYTES;
-                            let OverflowFields { data: _, _charge } = *overflow;
-                            match &mut reclaimed_charge {
-                                Some(combined) => combined.merge(_charge),
-                                None => reclaimed_charge = Some(_charge),
+                            if self.spare_overflow.is_none() {
+                                self.spare_overflow = Some(overflow);
+                            } else {
+                                self.overflow_bytes -= OVERFLOW_FIELD_BYTES;
+                                let OverflowFields { data: _, _charge } = *overflow;
+                                match &mut reclaimed_charge {
+                                    Some(combined) => combined.merge(_charge),
+                                    None => reclaimed_charge = Some(_charge),
+                                }
                             }
                         }
                         slot.occupied = false;
@@ -605,6 +615,19 @@ impl RecordHeap {
 
     pub(crate) fn drop_spare_buffer(&mut self) {
         self.spare_buffer = None;
+        if let Some(overflow) = self.spare_overflow.take() {
+            self.overflow_bytes -= OVERFLOW_FIELD_BYTES;
+            drop(overflow);
+        }
+    }
+
+    fn layout_is_leaf(&self, layout: u16) -> bool {
+        if matches!(layout, BYTES_LAYOUT | STRING_LAYOUT) {
+            return true;
+        }
+        let index = usize::from(layout);
+        index < self.layout_count
+            && !self.schemas[index].fields[..self.schemas[index].count].contains(&FieldType::Ref)
     }
 
     pub(crate) fn take_spare_bytes(&mut self, length: usize) -> Option<ByteBuffer> {
@@ -627,15 +650,15 @@ impl RecordHeap {
         }
         let old_idx = old_ref.slot as usize;
         let new_idx = new_ref.slot as usize;
-        let valid = self.slots.get(old_idx).is_some_and(|s| {
-            s.occupied
-                && s.generation == old_ref.generation
-                && matches!(s.layout, BYTES_LAYOUT | STRING_LAYOUT)
-        }) && self
-            .slots
-            .get(new_idx)
-            .is_some_and(|s| s.occupied && s.generation == new_ref.generation);
-        if !valid {
+        let old_layout = match self.slots.get(old_idx) {
+            Some(s) if s.occupied && s.generation == old_ref.generation => s.layout,
+            _ => return,
+        };
+        let new_layout = match self.slots.get(new_idx) {
+            Some(s) if s.occupied && s.generation == new_ref.generation => s.layout,
+            _ => return,
+        };
+        if !self.layout_is_leaf(old_layout) || !self.layout_is_leaf(new_layout) {
             return;
         }
         if let Some(mut buffer) = self.buffers[old_idx].take() {
@@ -645,6 +668,14 @@ impl RecordHeap {
             self.spare_buffer = Some(buffer);
         }
         let slot = &mut self.slots[old_idx];
+        if let Some(overflow) = slot.overflow_fields.take() {
+            if self.spare_overflow.is_none() {
+                self.spare_overflow = Some(overflow);
+            } else {
+                self.overflow_bytes -= OVERFLOW_FIELD_BYTES;
+                drop(overflow);
+            }
+        }
         slot.occupied = false;
         slot.marked = false;
         slot.generation = slot.generation.checked_add(1).unwrap_or(0);
@@ -1141,6 +1172,67 @@ mod tests {
         assert_eq!(heap.stats().allocated, 1);
         assert_eq!(heap.stats().retired, 1);
         drop((heap, roots));
+        assert_eq!(vm.used(), Resources::default());
+    }
+
+    #[test]
+    fn wide_leaf_record_recycling_reuses_overflow_fields_and_refunds_cleanly() {
+        let limit = Resources {
+            bytes: 1 << 20,
+            processes: 4,
+            messages: 4,
+            requests: 4,
+        };
+        let vm = ResourceAccount::vm(limit);
+        let tenant = vm.tenant(limit).unwrap();
+        let process = tenant.process(limit).unwrap();
+        let mut heap = RecordHeap::new(&process, 64, 4).unwrap();
+        let wide = heap
+            .register_layout(&[
+                FieldType::Int,
+                FieldType::Int,
+                FieldType::Int,
+                FieldType::Int,
+            ])
+            .unwrap();
+        let mut current = heap
+            .allocate(
+                wide,
+                &[
+                    RecordValue::Int(1),
+                    RecordValue::Int(2),
+                    RecordValue::Int(3),
+                    RecordValue::Int(4),
+                ],
+            )
+            .unwrap();
+        let after_first = heap.stats().charged_bytes;
+        for step in 1..=128i64 {
+            let next = heap
+                .allocate(
+                    wide,
+                    &[
+                        RecordValue::Int(step),
+                        RecordValue::Int(step + 1),
+                        RecordValue::Int(step + 2),
+                        RecordValue::Int(step + 3),
+                    ],
+                )
+                .unwrap();
+            heap.try_recycle_sole_leaf(current, next);
+            current = next;
+        }
+        assert_eq!(heap.stats().allocated, 1);
+        assert_eq!(heap.stats().collections, 0);
+        // At most two overflow slabs are charged: one live + one recycled spare.
+        assert_eq!(
+            heap.stats().charged_bytes,
+            after_first + OVERFLOW_FIELD_BYTES
+        );
+        assert_eq!(heap.get(current, 3).unwrap(), RecordValue::Int(131));
+        heap.drop_spare_buffer();
+        assert_eq!(heap.stats().charged_bytes, after_first);
+        drop(heap);
         assert_eq!(vm.used(), Resources::default());
     }
 }
