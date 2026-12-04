@@ -1,0 +1,498 @@
+use super::*;
+
+pub(super) fn start(
+    shared: &Arc<Shared>,
+    index: usize,
+    mut claim: Claim,
+    pool: &StackPool,
+    preemption: &PreemptionToken,
+    fibers: &mut WorkerFibers,
+) -> Option<Running> {
+    if let Some(prepared) = claim.fused_direct.take() {
+        prepared.release(fibers);
+    }
+    let pid = claim.mailbox.inner.pid;
+    let capability = claim.mailbox.inner.capability;
+    if claim.message.fast_eligible {
+        let prepared = match claim.image.attach_trusted_scheduled() {
+            Ok(process) => match fibers.prepare(&process, &claim.mailbox.inner.account) {
+                Ok(prepared) => {
+                    match prepared.into_ready_task(
+                        fibers,
+                        process,
+                        claim.message.handler_index(),
+                        claim.message.arguments.as_slice(),
+                        claim.message.max_steps,
+                        &claim.mailbox.inner.cancellation,
+                        Some(EffectSendTarget::new(shared, &claim.mailbox, capability)),
+                    ) {
+                        Ok(task) => Ok(task),
+                        Err((process, _)) => {
+                            claim.image = process.detach();
+                            Err(())
+                        }
+                    }
+                }
+                Err(_) => {
+                    claim.image = process.detach();
+                    Err(())
+                }
+            },
+            Err(_) => Err(()),
+        };
+        return match prepared {
+            Ok(task) => {
+                claim.mailbox.mark_started();
+                let Envelope {
+                    handler,
+                    max_steps,
+                    reply,
+                    _charge,
+                    ..
+                } = claim.message;
+                Some(Running {
+                    pid,
+                    task,
+                    mailbox: claim.mailbox,
+                    handler: usize::from(handler),
+                    max_steps,
+                    reply,
+                    snapshot_published: false,
+                    _charge,
+                })
+            }
+            Err(()) => {
+                rollback_failed_start(shared, index, claim);
+                None
+            }
+        };
+    }
+    let result = (|| {
+        let bound = pool.for_process(&claim.mailbox.inner.account)?;
+        let process = claim.image.attach(&bound)?;
+        let mut task = ScalarTask::new(process);
+        task.enable_effects();
+        let handler_index = claim.message.handler_index();
+        let mut empty_bytes = BytePayload::default();
+        let (lists_ref, bytes_mut) = match claim.message.payload.as_deref_mut() {
+            Some(payload) => (
+                payload.lists.as_ref().unwrap_or(ListPayload::empty_ref()),
+                payload.bytes.as_mut().unwrap_or(&mut empty_bytes),
+            ),
+            None => (ListPayload::empty_ref(), &mut empty_bytes),
+        };
+        match task.start_scheduled(
+            handler_index,
+            claim.message.arguments.as_slice(),
+            claim.message.max_steps,
+            || (claim.mailbox.inner.cancellation.clone(), preemption.clone()),
+            &bound,
+            lists_ref,
+            bytes_mut,
+        ) {
+            Ok(()) => Ok(task),
+            Err(error) => {
+                claim.image = task.into_process().detach();
+                Err(error)
+            }
+        }
+    })();
+    match result {
+        Ok(task) => {
+            claim.mailbox.mark_started();
+            let Envelope {
+                handler,
+                max_steps,
+                reply,
+                _charge,
+                ..
+            } = claim.message;
+            Some(Running {
+                pid,
+                task,
+                mailbox: claim.mailbox,
+                handler: usize::from(handler),
+                max_steps,
+                reply,
+                snapshot_published: false,
+                _charge,
+            })
+        }
+        Err(_) => {
+            rollback_failed_start(shared, index, claim);
+            None
+        }
+    }
+}
+
+pub(super) fn rollback_failed_start(shared: &Shared, index: usize, claim: Claim) {
+    let pid = claim.mailbox.inner.pid;
+    let mut state = shared.worker_lock(index, LockPhase::Start);
+    shared.run_queues.dec_active(index);
+    let closed = state.closed;
+    let actor = state
+        .actor_mut(shared.identity, pid)
+        .expect("failed claim actor");
+    {
+        let mut exec = actor.mailbox.exec_lock();
+        exec.owner = None;
+        exec.image = Some(claim.image);
+    }
+    actor.mailbox.restore(claim.message);
+    let mut closed_termination = if closed {
+        actor.termination.take()
+    } else {
+        None
+    };
+    let failed = actor.stopping || closed;
+    if failed {
+        shared.fast_slots[pid.slot as usize].clear(shared.fast_slot_contention());
+    }
+    let exit_reason = if closed {
+        i64::from(wings_abi::STATUS_CANCELLED)
+    } else {
+        0
+    };
+    let retired = if failed {
+        state.retire_with_reason(shared.identity, pid, exit_reason)
+    } else {
+        None
+    };
+    if let Some(mut retired) = retired {
+        retired.actor.mailbox.retire_clear();
+        clear_timers(&mut retired.timers);
+        clear_monitors(&mut retired.monitors);
+        drop(retired.actor);
+    }
+    drop(claim.mailbox);
+    let wake = state
+        .finish_enqueue(pid, failed)
+        .combine(state.maintain(shared.identity));
+    shared.publish_signal(&mut state);
+    drop(state);
+    if let Some(mut publisher) = closed_termination.take() {
+        publisher.set(SchedulerTermination::Closed);
+    }
+    wake.fire(&shared.run_queues.changed);
+}
+
+pub(super) fn finish(
+    shared: &Arc<Shared>,
+    index: usize,
+    active: Running,
+    result: Result<Option<RequestOutcome>, String>,
+    allow_continue: bool,
+) -> Option<Claim> {
+    let Running {
+        pid: _,
+        task,
+        mailbox,
+        handler,
+        max_steps: _,
+        reply,
+        snapshot_published: _,
+        _charge,
+    } = active;
+    mailbox.set_live_execution(None);
+    let snapshot = task.snapshot();
+    let process = task.into_process();
+    finish_process(
+        shared,
+        index,
+        mailbox,
+        process,
+        snapshot,
+        handler,
+        reply,
+        _charge,
+        result,
+        allow_continue,
+    )
+}
+
+/// Commits one completed message and releases ownership. On the healthy
+/// non-Language-reply path, ownership release and re-enqueue stay on the
+/// per-actor `exec_lock` and per-worker `RunQueues` without touching the
+/// global `Mutex<State>`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_process(
+    shared: &Arc<Shared>,
+    index: usize,
+    mailbox: SharedMailbox,
+    process: ScalarProcess,
+    snapshot: Option<ExecutionSnapshot>,
+    handler: usize,
+    mut reply: Reply,
+    _charge: crate::resources::EnvelopeCharge,
+    result: Result<Option<RequestOutcome>, String>,
+    allow_continue: bool,
+) -> Option<Claim> {
+    let pid = mailbox.inner.pid;
+    let committed_state =
+        (!process.module().manifest().state.is_reference()).then_some(process.state);
+    let mut image = Some(process.detach());
+
+    // Fast path: healthy completion without a Language reply and without
+    // actor stop / scheduler close. Never touches global `Mutex<State>`.
+    if result.is_ok()
+        && !matches!(reply, Reply::Language(_))
+        && !shared.run_queues.closed.load(Ordering::Acquire)
+        && !mailbox.is_stopping()
+    {
+        let mut exec = mailbox.exec_lock();
+        if !exec.retired
+            && !mailbox.is_stopping()
+            && !shared.run_queues.closed.load(Ordering::Acquire)
+        {
+            assert_eq!(exec.owner, Some(index));
+            exec.execution = snapshot;
+            exec.committed_state = committed_state;
+            if allow_continue
+                && shared.run_queues.is_empty(index)
+                && !mailbox.owner_is_empty()
+                && mailbox.front_is_fast()
+            {
+                let next_msg = mailbox.pop_for_claim();
+                drop(exec);
+                drop(_charge);
+                if let Reply::External(publisher) = std::mem::replace(&mut reply, Reply::None) {
+                    let outcome = match result {
+                        Ok(Some(value)) => value,
+                        _ => RequestOutcome::Failed,
+                    };
+                    complete_external(publisher, outcome);
+                }
+                return Some(Claim {
+                    image: image.take().expect("continued claim image"),
+                    message: next_msg,
+                    mailbox,
+                    fused_direct: None,
+                    prechecked_direct: false,
+                });
+            }
+            exec.owner = None;
+            exec.image = image.take();
+            let reenqueued_worker = if !exec.queued && mailbox.release_active_if_empty_owner() {
+                exec.queued = true;
+                let last_worker = exec.last_worker;
+                let slot_index = pid.slot as usize;
+                Some(shared.run_queues.select_worker(slot_index, last_worker))
+            } else {
+                None
+            };
+            drop(exec);
+            shared.run_queues.dec_active(index);
+            shared
+                .run_queues
+                .completed_messages
+                .fetch_add(1, Ordering::Relaxed);
+            drop(_charge);
+            if let Some(worker) = reenqueued_worker {
+                shared.run_queues.push_and_wake(worker, mailbox);
+                if let Reply::External(publisher) = std::mem::replace(&mut reply, Reply::None) {
+                    let outcome = match result {
+                        Ok(Some(value)) => value,
+                        _ => RequestOutcome::Failed,
+                    };
+                    complete_external(publisher, outcome);
+                }
+            } else {
+                if let Reply::External(publisher) = std::mem::replace(&mut reply, Reply::None) {
+                    let outcome = match result {
+                        Ok(Some(value)) => value,
+                        _ => RequestOutcome::Failed,
+                    };
+                    complete_external(publisher, outcome);
+                }
+                drop(mailbox);
+            }
+            return None;
+        }
+    }
+
+    let byte_state = result
+        .is_err()
+        .then(|| image.as_ref().and_then(|image| image.byte_state_snapshot()))
+        .flatten();
+    let mut state = shared.worker_lock(index, LockPhase::Finish);
+    let closed = state.closed;
+    let failed = result.is_err() || closed || {
+        state
+            .actor(shared.identity, pid)
+            .expect("finishing actor")
+            .stopping
+    };
+    // Fused continuation: keep `exec.owner` and pop the next fast message in
+    // the same critical section instead of re-linking the ready queue.
+    let continuation = if !failed && allow_continue && shared.run_queues.is_empty(index) {
+        let exec = mailbox.exec_lock();
+        debug_assert_eq!(exec.owner, Some(index));
+        if !mailbox.is_stopping() && mailbox.count() > 0 && mailbox.front_is_fast() {
+            let next_msg = mailbox.pop_for_claim();
+            drop(exec);
+            Some(next_msg)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let exit_reason;
+    let mut termination = None;
+    let diagnostic;
+    let release;
+    {
+        let actor = state
+            .actor_mut(shared.identity, pid)
+            .expect("finishing actor");
+        let mut exec = actor.mailbox.exec_lock();
+        assert_eq!(exec.owner, Some(index));
+        exit_reason = if closed {
+            i64::from(wings_abi::STATUS_CANCELLED)
+        } else if actor.stopping {
+            0
+        } else if result.is_err() {
+            snapshot
+                .and_then(|execution| execution.fault)
+                .map_or(i64::from(wings_abi::STATUS_INVALID_CONTROL), |fault| {
+                    fault.exit_code()
+                })
+        } else {
+            0
+        };
+        diagnostic = if result.is_err() && !actor.stopping && !closed {
+            let name = &actor.module.manifest().handlers[handler].name;
+            let mut handler_name = [0; 256];
+            handler_name[..name.len()].copy_from_slice(name.as_bytes());
+            let reason_text = result.as_ref().err().cloned().unwrap_or_default();
+            let (fault, steps_consumed, max_steps, heap_allocated, heap_collections) =
+                match snapshot {
+                    Some(exec_snap) => (
+                        exec_snap.fault,
+                        exec_snap
+                            .max_steps
+                            .saturating_sub(exec_snap.remaining_steps),
+                        exec_snap.max_steps,
+                        exec_snap.heap.map(|h| h.allocated),
+                        exec_snap.heap.map(|h| h.collections),
+                    ),
+                    None => (None, 0, 0, None, None),
+                };
+            shared.fault_log.record(crate::FaultReport::new(
+                pid.slot,
+                pid.generation,
+                actor.module.manifest().process.clone(),
+                Some(name.clone()),
+                reason_text,
+                fault,
+                steps_consumed,
+                max_steps,
+                heap_allocated,
+                heap_collections,
+                shared.run_queues.elapsed_ms(),
+            ));
+            shared
+                .run_queues
+                .failed_messages
+                .fetch_add(1, Ordering::Relaxed);
+            Some(SchedulerExitSnapshot {
+                pid,
+                worker: index,
+                reason: snapshot
+                    .and_then(|execution| execution.fault)
+                    .map(SchedulerExitReason::Managed)
+                    .unwrap_or(SchedulerExitReason::ExecutionControl),
+                execution: snapshot,
+                state_type: actor.module.manifest().state,
+                committed_state,
+                byte_state,
+                queued: actor.mailbox.count(),
+                resources_before_cleanup: actor.account.used(),
+                handler: handler_name,
+                handler_len: name.len(),
+            })
+        } else {
+            None
+        };
+        release = continuation.is_none();
+        exec.execution = snapshot;
+        exec.committed_state = committed_state;
+        if release {
+            exec.owner = None;
+            exec.image = image.take();
+        }
+        drop(exec);
+        if failed {
+            shared.fast_slots[pid.slot as usize].clear(shared.fast_slot_contention());
+            termination = actor.termination.take().map(|publisher| {
+                (
+                    publisher,
+                    if closed {
+                        SchedulerTermination::Closed
+                    } else if let Some(diagnostic) = diagnostic {
+                        SchedulerTermination::Failed(diagnostic)
+                    } else {
+                        SchedulerTermination::Stopped
+                    },
+                )
+            });
+        }
+    }
+    if release {
+        shared.run_queues.dec_active(index);
+    }
+    let mut deferred_charge = Some(_charge);
+    if failed {
+        drop(deferred_charge.take());
+    }
+    if let Some(diagnostic) = diagnostic {
+        state.last_exit = Some(diagnostic);
+    }
+    let outcome = match result {
+        Ok(Some(value)) if !failed => value,
+        _ => RequestOutcome::Failed,
+    };
+    let mut external_reply = None;
+    match std::mem::replace(&mut reply, Reply::None) {
+        Reply::External(publisher) => external_reply = Some((publisher, outcome)),
+        Reply::Language(key) => state.finish(key, outcome),
+        Reply::None => {}
+    }
+    let retired = if failed {
+        state.retire_with_reason(shared.identity, pid, exit_reason)
+    } else {
+        None
+    };
+    if let Some(mut retired) = retired {
+        retired.actor.mailbox.retire_clear();
+        clear_timers(&mut retired.timers);
+        clear_monitors(&mut retired.monitors);
+        drop(retired.actor);
+    }
+    let wake = if continuation.is_some() {
+        state.maintain(shared.identity)
+    } else {
+        state
+            .finish_enqueue(pid, failed)
+            .combine(state.maintain(shared.identity))
+    };
+    shared.publish_signal(&mut state);
+    drop(state);
+    drop(deferred_charge);
+    let continued = continuation.map(|message| Claim {
+        image: image.take().expect("continued claim image"),
+        message,
+        mailbox: mailbox.clone(),
+        fused_direct: None,
+        prechecked_direct: false,
+    });
+    drop(mailbox);
+    if let Some((publisher, outcome)) = external_reply {
+        complete_external(publisher, outcome);
+    }
+    if let Some((mut publisher, reason)) = termination {
+        publisher.set(reason);
+    }
+    wake.fire(&shared.run_queues.changed);
+    continued
+}

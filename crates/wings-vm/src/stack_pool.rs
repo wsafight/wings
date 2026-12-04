@@ -282,7 +282,7 @@ impl StackPool {
                 .ok_or(crate::VmError::StackPoolUnbound)?;
             let charge = state.charges[index]
                 .as_mut()
-                .expect("available stack charge");
+                .ok_or("available stack charge is missing")?;
             charge.transfer(process)?;
             state.charges[index].take()
         } else {
@@ -304,17 +304,11 @@ impl StackPool {
                 let error = std::io::Error::last_os_error();
                 state.free.push(index);
                 if let Some(mut ticket) = charge.take() {
-                    ticket
-                        .transfer(
-                            &self
-                                .inner
-                                .accounting
-                                .as_ref()
-                                .expect("pool accounting")
-                                .tenant,
-                        )
-                        .expect("return reserved stack capacity");
-                    state.charges[index] = Some(ticket);
+                    if let Some(accounting) = self.inner.accounting.as_ref() {
+                        if ticket.transfer(&accounting.tenant).is_ok() {
+                            state.charges[index] = Some(ticket);
+                        }
+                    }
                 }
                 return Err(format!("activate stack slot: {error}"));
             }
@@ -398,19 +392,13 @@ impl Drop for PooledStack {
         }
         let mut state = self.pool.state.borrow_mut();
         if let Some(mut charge) = self.charge.take() {
-            charge
-                .transfer(
-                    &self
-                        .pool
-                        .accounting
-                        .as_ref()
-                        .expect("pool accounting")
-                        .tenant,
-                )
-                .expect("return reserved stack capacity");
-            state.charges[self.index] = Some(charge);
+            if let Some(accounting) = self.pool.accounting.as_ref() {
+                if charge.transfer(&accounting.tenant).is_ok() {
+                    state.charges[self.index] = Some(charge);
+                }
+            }
         }
-        state.active -= 1;
+        state.active = state.active.saturating_sub(1);
         if state.cached.len() < self.pool.max_cached {
             state.cached.push(self.index);
         } else if self.pool.reset(self.index).is_ok() {

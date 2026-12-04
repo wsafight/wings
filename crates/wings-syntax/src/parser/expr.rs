@@ -146,6 +146,13 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
         multiline: bool,
         allow_struct_init: bool,
     ) -> Expr {
+        if self.expression_depth >= 64 {
+            self.error("expression nesting exceeds the 64-level frontend limit");
+            return Expr {
+                kind: ExprKind::Error,
+                span: self.current().span,
+            };
+        }
         self.expression_nodes += 1;
         if self.expression_nodes > 256 {
             self.error("expression exceeds the 256-node frontend limit");
@@ -154,6 +161,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                 span: self.current().span,
             };
         }
+        self.expression_depth += 1;
         let mut left = self.primary(multiline, allow_struct_init);
         loop {
             if self.expression_nodes > 256 || (!multiline && self.line_break()) {
@@ -290,6 +298,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                 span,
             };
         }
+        self.expression_depth -= 1;
         left
     }
 
@@ -570,6 +579,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                         tokens: &refs,
                         cursor: 0,
                         expression_nodes: self.expression_nodes,
+                        expression_depth: self.expression_depth,
                         block_depth: self.block_depth,
                         diagnostics: Vec::new(),
                     };

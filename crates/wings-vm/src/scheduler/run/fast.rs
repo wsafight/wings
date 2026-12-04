@@ -1,0 +1,409 @@
+use super::*;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_fast_claim(
+    shared: &Arc<Shared>,
+    index: usize,
+    mut claim: Claim,
+    pool: &StackPool,
+    timer: &DeadlineTimer,
+    fibers: &mut WorkerFibers,
+    local: &mut VecDeque<Running>,
+    yield_observed: bool,
+    max_batch: usize,
+) -> (bool, Option<Claim>) {
+    let mut process = match claim.image.attach_trusted_scheduled() {
+        Ok(process) => process,
+        Err(_) => {
+            if let Some(prepared) = claim.fused_direct.take() {
+                prepared.release(fibers);
+            }
+            rollback_failed_start(shared, index, claim);
+            return (false, None);
+        }
+    };
+    let mailbox = claim.mailbox;
+    let pid = mailbox.inner.pid;
+    let capability = mailbox.inner.capability;
+    let mut inline: Option<EffectSendTarget> = None;
+    let mut cached_direct = claim.fused_direct;
+    let mut current_message = Some(claim.message);
+    let mut prechecked_direct = claim.prechecked_direct;
+    // Envelope charges of messages that complete inside this batch are merged
+    // into one reservation instead of refunding per message; the merged charge
+    // releases once the batch ends (or is handed to a suspended task).
+    let mut batch_charge: Option<Reservation> = None;
+    let mut batch_completed: u64 = 0;
+    // `closed` only transitions once; hoisting the load out of the batch loop
+    // lets a closed scheduler finish the current batch (bounded by
+    // `max_batch`) before the worker unwinds through `finish_process`.
+    let scheduler_open = !shared.run_queues.closed.load(Ordering::Acquire);
+    for batch_step in 0..max_batch {
+        let Some(message) = current_message.take() else {
+            break;
+        };
+        // The direct gate is re-checked for every message — including the
+        // first, which may carry a `fused_direct` lease from the claim —
+        // unless `try_pop_batch_fast_with` already verified `can_run_direct`
+        // with an active `cached_direct` lease and skipped the `claimed` RMW.
+        let run_direct = if prechecked_direct {
+            true
+        } else if fibers.can_run_direct(
+            &process,
+            message.handler_index(),
+            message.max_steps,
+            shared.config.slice_steps,
+            yield_observed,
+        ) {
+            if cached_direct.is_none() {
+                match fibers.prepare_direct(&process, &mailbox.inner.account) {
+                    Ok(prepared) => cached_direct = Some(prepared),
+                    Err(_) => {
+                        rollback_failed_start(
+                            shared,
+                            index,
+                            Claim {
+                                image: process.detach(),
+                                message,
+                                mailbox,
+                                fused_direct: None,
+                                prechecked_direct: false,
+                            },
+                        );
+                        return (batch_step > 0, None);
+                    }
+                }
+            }
+            true
+        } else {
+            if let Some(prepared) = cached_direct.take() {
+                prepared.release(fibers);
+            }
+            false
+        };
+
+        let step = if let Some(direct) = run_direct.then_some(cached_direct.as_ref()).flatten() {
+            // Claim → handler start: the message stops counting against
+            // admission capacity only now, matching the old `in_flight`
+            // reservation released by `mark_started`. Pre-checked batch
+            // messages bypassed the `claimed` increment entirely.
+            if !prechecked_direct {
+                mailbox.mark_started();
+            }
+            prechecked_direct = false;
+            let Envelope {
+                handler,
+                arguments,
+                max_steps,
+                reply,
+                _charge,
+                ..
+            } = message;
+            let handler = usize::from(handler);
+            let started_at = shared.slice_observations.get(index).map(|_| Instant::now());
+            let (next_process, snapshot, result) = direct.run(
+                process,
+                handler,
+                arguments.as_slice(),
+                max_steps,
+                shared.config.slice_steps,
+                &mailbox.inner.cancellation,
+            );
+            let returned_at = started_at.map(|_| Instant::now());
+            (
+                Ok((next_process, snapshot, result)),
+                handler,
+                max_steps,
+                reply,
+                _charge,
+                started_at,
+                returned_at,
+            )
+        } else {
+            let prepared = match fibers.prepare(&process, &mailbox.inner.account) {
+                Ok(prepared) => prepared,
+                Err(_) => {
+                    rollback_failed_start(
+                        shared,
+                        index,
+                        Claim {
+                            image: process.detach(),
+                            message,
+                            mailbox,
+                            fused_direct: None,
+                            prechecked_direct: false,
+                        },
+                    );
+                    return (batch_step > 0, None);
+                }
+            };
+            let inline_target =
+                inline.get_or_insert_with(|| EffectSendTarget::new(shared, &mailbox, capability));
+            let Envelope {
+                handler,
+                arguments,
+                max_steps,
+                reply,
+                _charge,
+                ..
+            } = message;
+            let handler = usize::from(handler);
+            mailbox.mark_started();
+            if timer.arm_after(shared.config.quantum).is_err() {
+                drop(prepared);
+                finish_process(
+                    shared,
+                    index,
+                    mailbox,
+                    process,
+                    None,
+                    handler,
+                    reply,
+                    _charge,
+                    Err("scheduler timer failure".into()),
+                    false,
+                );
+                return (true, None);
+            }
+            let started_at = shared.slice_observations.get(index).map(|_| Instant::now());
+            let outcome = prepared.run_first_slice(
+                fibers,
+                process,
+                handler,
+                arguments.as_slice(),
+                max_steps,
+                shared.config.slice_steps,
+                &mailbox.inner.cancellation,
+                Some(inline_target.clone()),
+            );
+            let returned_at = started_at.map(|_| Instant::now());
+            timer.disarm();
+            (
+                outcome,
+                handler,
+                max_steps,
+                reply,
+                _charge,
+                started_at,
+                returned_at,
+            )
+        };
+
+        let (step_result, handler, max_steps, mut reply, _charge, started_at, returned_at) = step;
+
+        match step_result {
+            Ok((next_process, snapshot, result)) => {
+                process = next_process;
+                if let (Some(started_at), Some(returned_at)) = (started_at, returned_at) {
+                    shared.slice_observations[index].record(
+                        pid,
+                        index,
+                        started_at,
+                        returned_at,
+                        &result,
+                    );
+                }
+                if let Some(observer) = shared.observations.get(index) {
+                    observer.record(pid, index);
+                }
+                let mapped = map_outcome(result);
+                if batch_step + 1 < max_batch && mapped.is_ok() {
+                    // Sibling pressure only counts actors queued for *this*
+                    // worker; the global bit merely signals pending request
+                    // completions and must not suppress batching.
+                    let sibling_ready = !shared.run_queues.is_empty(index);
+                    let can_batch_fast = !matches!(reply, Reply::Language(_))
+                        && scheduler_open
+                        && (!sibling_ready || batch_step < SIBLING_BATCH_THRESHOLD);
+                    let fast_threshold = if sibling_ready {
+                        SIBLING_BATCH_THRESHOLD
+                    } else {
+                        1
+                    };
+                    if let Some((next_msg, direct)) = can_batch_fast
+                        .then(|| {
+                            let has_direct_lease = cached_direct.is_some();
+                            mailbox.try_pop_batch_fast_with(fast_threshold, |front| {
+                                has_direct_lease
+                                    && fibers.can_run_direct(
+                                        &process,
+                                        front.handler_index(),
+                                        front.max_steps,
+                                        shared.config.slice_steps,
+                                        yield_observed,
+                                    )
+                            })
+                        })
+                        .flatten()
+                    {
+                        let outcome = match mapped {
+                            Ok(Some(value)) => value,
+                            _ => RequestOutcome::Failed,
+                        };
+                        match &mut batch_charge {
+                            Some(merged) => merged.merge_envelope(_charge),
+                            slot => *slot = Some(_charge.into_reservation()),
+                        }
+                        if let Reply::External(publisher) =
+                            std::mem::replace(&mut reply, Reply::None)
+                        {
+                            complete_external(publisher, outcome);
+                        }
+                        batch_completed += 1;
+                        prechecked_direct = direct;
+                        current_message = Some(next_msg);
+                        continue;
+                    }
+
+                    // Fused finish + claim for a non-empty mailbox: when
+                    // replying to an in-VM `ask` (Language reply) or when no
+                    // sibling is ready, keep ownership and pop the next message
+                    // in place.
+                    let can_fuse = scheduler_open
+                        && (!sibling_ready || matches!(reply, Reply::Language(_)))
+                        && !mailbox.is_stopping()
+                        && mailbox.count() > 0
+                        && mailbox.front_is_fast();
+                    if can_fuse {
+                        let committed_state = (!process.module().manifest().state.is_reference())
+                            .then_some(process.state);
+                        if matches!(reply, Reply::Language(_)) {
+                            let mut state = shared.worker_lock(index, LockPhase::Finish);
+                            let can_continue = !state.closed
+                                && shared.run_queues.is_empty(index)
+                                && !mailbox.is_stopping()
+                                && mailbox.count() > 0;
+                            if can_continue {
+                                let outcome = match mapped {
+                                    Ok(Some(value)) => value,
+                                    _ => RequestOutcome::Failed,
+                                };
+                                let next_msg = mailbox.pop_for_claim();
+                                {
+                                    let mut exec = mailbox.exec_lock();
+                                    exec.execution = Some(snapshot);
+                                    exec.committed_state = committed_state;
+                                }
+                                if let Reply::Language(key) =
+                                    std::mem::replace(&mut reply, Reply::None)
+                                {
+                                    state.finish(key, outcome);
+                                }
+                                let wake = state.maintain(shared.identity);
+                                shared.publish_signal(&mut state);
+                                match &mut batch_charge {
+                                    Some(merged) => merged.merge_envelope(_charge),
+                                    slot => *slot = Some(_charge.into_reservation()),
+                                }
+                                drop(state);
+                                wake.fire(&shared.run_queues.changed);
+                                current_message = Some(next_msg);
+                                continue;
+                            }
+                            drop(state);
+                        } else if !shared.run_queues.closed.load(Ordering::Acquire)
+                            && shared.run_queues.is_empty(index)
+                            && !mailbox.is_stopping()
+                            && mailbox.count() > 0
+                        {
+                            let outcome = match mapped {
+                                Ok(Some(value)) => value,
+                                _ => RequestOutcome::Failed,
+                            };
+                            let next_msg = mailbox.pop_for_claim();
+                            {
+                                let mut exec = mailbox.exec_lock();
+                                exec.execution = Some(snapshot);
+                                exec.committed_state = committed_state;
+                            }
+                            match &mut batch_charge {
+                                Some(merged) => merged.merge_envelope(_charge),
+                                slot => *slot = Some(_charge.into_reservation()),
+                            }
+                            if let Reply::External(publisher) =
+                                std::mem::replace(&mut reply, Reply::None)
+                            {
+                                complete_external(publisher, outcome);
+                            }
+                            current_message = Some(next_msg);
+                            continue;
+                        }
+                    }
+                }
+                if batch_completed > 0 {
+                    shared
+                        .run_queues
+                        .completed_messages
+                        .fetch_add(batch_completed, Ordering::Relaxed);
+                }
+                if let Some(prepared) = cached_direct.take() {
+                    prepared.release(fibers);
+                }
+                drop(inline);
+                // Refund merged envelope charges from earlier messages in this
+                // batch before `finish_process` publishes the final reply so a
+                // woken caller observes zero residual message charge.
+                drop(batch_charge);
+                // Suspended work in `local` must interleave with the hot
+                // actor, so only fuse when no older task is queued behind it.
+                let continued = finish_process(
+                    shared,
+                    index,
+                    mailbox,
+                    process,
+                    Some(snapshot),
+                    handler,
+                    reply,
+                    _charge,
+                    mapped,
+                    local.is_empty(),
+                );
+                return (true, continued);
+            }
+            Err(boxed_task) => {
+                let mut task = *boxed_task;
+                if let (Some(started_at), Some(returned_at)) = (started_at, returned_at) {
+                    let suspended_status = Ok(ExecutionStatus::Suspended);
+                    shared.slice_observations[index].record(
+                        pid,
+                        index,
+                        started_at,
+                        returned_at,
+                        &suspended_status,
+                    );
+                }
+                if let Some(observer) = shared.observations.get(index) {
+                    observer.record(pid, index);
+                }
+                if let Some(effect) = task.take_effect() {
+                    if effect.operation == wings_abi::EFFECT_HOSTCALL {
+                        match shared.execute_hostcall(pid, effect) {
+                            Ok(bytes) => {
+                                task.acknowledge_effect_bytes(wings_abi::STATUS_OK, bytes);
+                            }
+                            Err(status) => task.acknowledge_effect(status, 0),
+                        }
+                    } else {
+                        let (status, value) = shared.effect(pid, effect, max_steps, pool);
+                        task.acknowledge_effect(status, value);
+                    }
+                }
+                let snapshot = task.snapshot();
+                mailbox.set_live_execution(snapshot);
+                mailbox.exec_lock().execution = snapshot;
+                local.push_back(Running {
+                    pid,
+                    task,
+                    mailbox,
+                    handler,
+                    max_steps,
+                    reply,
+                    snapshot_published: true,
+                    _charge,
+                });
+                return (true, None);
+            }
+        }
+    }
+    unreachable!("batch loop exits via finish_process or suspension")
+}

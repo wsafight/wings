@@ -2,8 +2,8 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,6 @@ const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 #[cfg(unix)]
 const ACCEPT_POLL_TIMEOUT_MS: libc::c_int = 200;
-const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -120,12 +119,71 @@ impl ShutdownSignalGuard {
     }
 }
 
-fn finish_graceful_drain(handle: &SchedulerHandle, active: &AtomicUsize) {
+struct ConnectionTracker {
+    active: Mutex<usize>,
+    idle: Condvar,
+}
+
+impl ConnectionTracker {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active: Mutex::new(0),
+            idle: Condvar::new(),
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>, limit: usize) -> Option<ConnectionGuard> {
+        let mut count = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *count >= limit {
+            return None;
+        }
+        *count += 1;
+        Some(ConnectionGuard(Arc::clone(self)))
+    }
+
+    fn wait_until_idle(&self, deadline: Instant) -> bool {
+        let mut count = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *count > 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, _) = self
+                .idle
+                .wait_timeout(count, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            count = guard;
+        }
+        true
+    }
+}
+
+struct ConnectionGuard(Arc<ConnectionTracker>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        let mut count = self
+            .0
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+fn finish_graceful_drain(handle: &SchedulerHandle, tracker: &ConnectionTracker) {
     handle.begin_drain();
     let deadline = Instant::now() + GRACEFUL_DRAIN_TIMEOUT;
-    while active.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
-        thread::sleep(DRAIN_POLL_INTERVAL);
-    }
+    let _ = tracker.wait_until_idle(deadline);
     let remaining = deadline.saturating_duration_since(Instant::now());
     let _ = handle.drain(remaining.max(Duration::from_millis(50)));
 }
@@ -298,7 +356,7 @@ fn serve_listener(
     let signal_guard = ShutdownSignalGuard::install();
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
     announce_listening(protocol.scheme(), local_addr)?;
-    let active = Arc::new(AtomicUsize::new(0));
+    let tracker = ConnectionTracker::new();
     loop {
         if SHUTDOWN_REQUESTED.load(Ordering::Acquire) || handle.is_draining() {
             break;
@@ -315,18 +373,17 @@ fn serve_listener(
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(_) => continue,
         };
-        if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CONNECTIONS {
-            active.fetch_sub(1, Ordering::AcqRel);
+        let Some(conn_guard) = tracker.try_acquire(MAX_CONCURRENT_CONNECTIONS) else {
             protocol.write_rejection(&mut stream, b"{\"error\":\"server_busy\"}\n");
             continue;
-        }
+        };
         let conn_account = match app_tenant.process_accounted(Resources {
             bytes: CONNECTION_QUOTA_BYTES,
             ..Resources::default()
         }) {
             Ok(acc) => acc,
             Err(_) => {
-                active.fetch_sub(1, Ordering::AcqRel);
+                drop(conn_guard);
                 protocol.write_rejection(&mut stream, b"{\"error\":\"resource_exhausted\"}\n");
                 continue;
             }
@@ -337,19 +394,18 @@ fn serve_listener(
         }) {
             Ok(charge) => charge,
             Err(_) => {
-                active.fetch_sub(1, Ordering::AcqRel);
+                drop(conn_guard);
                 protocol.write_rejection(&mut stream, b"{\"error\":\"resource_exhausted\"}\n");
                 continue;
             }
         };
         let module = entry_module.clone();
         let handle = handle.clone();
-        let active_clone = active.clone();
-        let spawned = thread::Builder::new()
+        let _ = thread::Builder::new()
             .name(protocol.thread_name().into())
             .stack_size(CONNECTION_THREAD_STACK)
             .spawn(move || {
-                let _guard = ConnectionGuard(active_clone);
+                let _guard = conn_guard;
                 let _thread_charge = thread_charge;
                 let _ = match protocol {
                     ServeProtocol::Tcp => handle_tcp_connection(
@@ -370,20 +426,9 @@ fn serve_listener(
                     ),
                 };
             });
-        if spawned.is_err() {
-            active.fetch_sub(1, Ordering::AcqRel);
-        }
     }
-    finish_graceful_drain(handle, &active);
+    finish_graceful_drain(handle, &tracker);
     Ok(())
-}
-
-struct ConnectionGuard(Arc<AtomicUsize>);
-
-impl Drop for ConnectionGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
 }
 
 fn announce_listening(scheme: &str, addr: SocketAddr) -> Result<(), String> {
@@ -992,5 +1037,32 @@ mod tests {
         );
         drop(guard);
         SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn connection_tracker_enforces_limit_and_wakes_drain_immediately() {
+        let tracker = ConnectionTracker::new();
+        let g1 = tracker.try_acquire(2).expect("first slot");
+        let g2 = tracker.try_acquire(2).expect("second slot");
+        assert!(tracker.try_acquire(2).is_none());
+
+        // Dropping g1 frees one slot while tracker is still non-idle.
+        drop(g1);
+        assert!(!tracker.wait_until_idle(Instant::now() + Duration::from_millis(5)));
+
+        // Releasing the last guard from another thread wakes wait_until_idle immediately.
+        let t_clone = Arc::clone(&tracker);
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(10));
+            drop(g2);
+        });
+        let started = Instant::now();
+        assert!(t_clone.wait_until_idle(Instant::now() + Duration::from_secs(1)));
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "condvar drain took {:?}",
+            started.elapsed()
+        );
+        releaser.join().unwrap();
     }
 }
