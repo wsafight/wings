@@ -86,9 +86,22 @@ impl WorkerRunQueue {
 
     #[inline]
     fn is_empty_seqcst(&self) -> bool {
-        self.lifo_slot.load(Ordering::SeqCst).is_null()
-            && self.fast_slot.load(Ordering::SeqCst).is_null()
-            && self.queue_len.load(Ordering::SeqCst) == 0
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.is_empty()
+    }
+
+    /// Dekker-safe bit clear: `fetch_and(SeqCst)` orders clearing `bit` before
+    /// the subsequent `Acquire` emptiness check, so a racing producer that
+    /// pushed after the clear either observes `bit == 0` and re-sets it or is
+    /// observed by `is_empty()` here and re-published via `fetch_or(Release)`.
+    #[inline]
+    fn clear_ready_if_empty(&self, ready_mask: &AtomicU32, bit: u32) -> bool {
+        ready_mask.fetch_and(!bit, Ordering::SeqCst);
+        if !self.is_empty() {
+            ready_mask.fetch_or(bit, Ordering::Release);
+            return false;
+        }
+        true
     }
 
     fn push_lifo(&self, mailbox: SharedMailbox, ready_mask: &AtomicU32, bit: u32) -> (bool, bool) {
@@ -174,12 +187,9 @@ impl WorkerRunQueue {
                     unsafe {
                         *self.lifo_streak.get() = if has_fifo { streak + 1 } else { 0 };
                     }
-                    if !has_fifo && self.is_empty_seqcst() {
-                        ready_mask.fetch_and(!bit, Ordering::SeqCst);
-                        if !self.is_empty_seqcst() {
-                            ready_mask.fetch_or(bit, Ordering::SeqCst);
-                        }
-                    }
+                    // Defer clearing `ready_mask` until `pop` actually observes
+                    // an empty queue below, avoiding global `ready_mask` RMW
+                    // bouncing and 7 SeqCst barriers on every 0 <-> 1 pop.
                     return Some(SharedMailbox {
                         inner: unsafe { Arc::from_raw(raw) },
                     });
@@ -190,12 +200,6 @@ impl WorkerRunQueue {
                 if !raw.is_null() {
                     unsafe {
                         *self.lifo_streak.get() = 0;
-                    }
-                    if self.queue_len.load(Ordering::Acquire) == 0 && self.is_empty_seqcst() {
-                        ready_mask.fetch_and(!bit, Ordering::SeqCst);
-                        if !self.is_empty_seqcst() {
-                            ready_mask.fetch_or(bit, Ordering::SeqCst);
-                        }
                     }
                     return Some(SharedMailbox {
                         inner: unsafe { Arc::from_raw(raw) },
@@ -217,9 +221,7 @@ impl WorkerRunQueue {
                 }
             }
             if (ready_mask.load(Ordering::Acquire) & bit) != 0 {
-                ready_mask.fetch_and(!bit, Ordering::SeqCst);
-                if !self.is_empty_seqcst() {
-                    ready_mask.fetch_or(bit, Ordering::SeqCst);
+                if !self.clear_ready_if_empty(ready_mask, bit) {
                     continue;
                 }
             } else if !self.is_empty() {
@@ -366,11 +368,8 @@ impl WorkerRunQueue {
                 stolen = 1;
             }
         }
-        if stolen > 0 && self.is_empty_seqcst() {
-            ready_mask.fetch_and(!bit, Ordering::SeqCst);
-            if !self.is_empty_seqcst() {
-                ready_mask.fetch_or(bit, Ordering::SeqCst);
-            }
+        if stolen > 0 && self.is_empty() {
+            self.clear_ready_if_empty(ready_mask, bit);
         }
         stolen
     }
@@ -387,11 +386,8 @@ impl WorkerRunQueue {
                     inner: unsafe { Arc::from_raw(raw) },
                 };
                 if mailbox.inner.pid.slot as usize == slot {
-                    if self.is_empty_seqcst() {
-                        ready_mask.fetch_and(!bit, Ordering::SeqCst);
-                        if !self.is_empty_seqcst() {
-                            ready_mask.fetch_or(bit, Ordering::SeqCst);
-                        }
+                    if self.is_empty() {
+                        self.clear_ready_if_empty(ready_mask, bit);
                     }
                     return Some(mailbox);
                 }
@@ -420,11 +416,8 @@ impl WorkerRunQueue {
                     inner: unsafe { Arc::from_raw(raw) },
                 };
                 if mailbox.inner.pid.slot as usize == slot {
-                    if self.is_empty_seqcst() {
-                        ready_mask.fetch_and(!bit, Ordering::SeqCst);
-                        if !self.is_empty_seqcst() {
-                            ready_mask.fetch_or(bit, Ordering::SeqCst);
-                        }
+                    if self.is_empty() {
+                        self.clear_ready_if_empty(ready_mask, bit);
                     }
                     return Some(mailbox);
                 }
@@ -459,11 +452,8 @@ impl WorkerRunQueue {
         let qlen = queue.len();
         self.queue_len.store(qlen, Ordering::Release);
         self.lock.store(false, Ordering::Release);
-        if qlen == 0 && self.is_empty_seqcst() {
-            ready_mask.fetch_and(!bit, Ordering::SeqCst);
-            if !self.is_empty_seqcst() {
-                ready_mask.fetch_or(bit, Ordering::SeqCst);
-            }
+        if qlen == 0 && self.is_empty() {
+            self.clear_ready_if_empty(ready_mask, bit);
         }
         removed
     }
@@ -1101,7 +1091,7 @@ impl WorkerWakeHub {
     }
 
     pub(super) fn clear_parked(&self, bit: u32) {
-        self.parked_mask.fetch_and(!bit, Ordering::SeqCst);
+        self.parked_mask.fetch_and(!bit, Ordering::Release);
     }
 
     pub(super) fn wake_bits(&self, bits: u32) {
