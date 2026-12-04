@@ -445,7 +445,7 @@ pub(super) fn compile_body(
                 arity
             }
             Operation::EndIf(ref values) => {
-                let (_, merge_block) = branches.pop().expect("validated branch");
+                let (_, merge_block) = branches.pop().ok_or("missing validated branch")?;
                 let args: Vec<Value> = values.iter().map(|&reg| registers[reg]).collect();
                 builder.ins().jump(merge_block, &args);
                 builder.switch_to_block(merge_block);
@@ -502,7 +502,7 @@ pub(super) fn compile_body(
                 function,
                 ref arguments,
             } => {
-                let output = call_storage.expect("managed call storage");
+                let output = call_storage.ok_or("missing managed call storage")?;
                 let buffer = builder.ins().iadd_imm(output, 16);
                 for (index, register) in arguments.iter().enumerate() {
                     builder.ins().store(
@@ -599,7 +599,7 @@ pub(super) fn compile_body(
                     Operation::CancelRequest(_) => (wings_abi::EFFECT_CANCEL_REQUEST, 0, &[]),
                     _ => unreachable!(),
                 };
-                let request = effect_arguments.expect("effect argument storage");
+                let request = effect_arguments.ok_or("missing effect argument storage")?;
                 let list_mask =
                     arguments
                         .iter()
@@ -757,7 +757,8 @@ pub(super) fn compile_body(
             }
             Operation::Loop(_) => builder.ins().iconst(types::I64, 0),
             Operation::While(condition) => {
-                let (_, after, header_index, arity) = *loops.last().expect("validated loop");
+                let (_, after, header_index, arity) =
+                    *loops.last().ok_or("missing validated loop")?;
                 let body = builder.create_block();
                 builder.ins().brif(
                     registers[condition],
@@ -770,7 +771,7 @@ pub(super) fn compile_body(
                 builder.ins().iconst(types::I64, 0)
             }
             Operation::EndLoop(ref values) => {
-                let (header, after, _, _) = loops.pop().expect("validated loop");
+                let (header, after, _, _) = loops.pop().ok_or("missing validated loop")?;
                 let args: Vec<Value> = values.iter().map(|&reg| registers[reg]).collect();
                 builder.ins().jump(header, &args);
                 builder.switch_to_block(after);
@@ -790,7 +791,8 @@ pub(super) fn compile_body(
                 builder.ins().iconst(types::I64, 0)
             }
             Operation::Else(ref values) => {
-                let (else_block, merge_block) = *branches.last().expect("validated branch");
+                let (else_block, merge_block) =
+                    *branches.last().ok_or("missing validated branch")?;
                 for _ in 0..values.len() {
                     builder.append_block_param(merge_block, types::I64);
                 }
@@ -816,10 +818,10 @@ pub(super) fn compile_body(
                 None,
             ),
             Operation::StringLiteral(ref value) => {
-                let output = heap_output.expect("literal heap scratch");
+                let output = heap_output.ok_or("missing literal heap scratch")?;
                 let address = builder
                     .ins()
-                    .global_value(pointer_type, literals[index].expect("literal data"));
+                    .global_value(pointer_type, literals[index].ok_or("missing literal data")?);
                 builder.ins().store(MemFlags::new(), address, output, 0);
                 let length = builder.ins().iconst(types::I64, value.len() as i64);
                 builder.ins().store(MemFlags::new(), length, output, 8);
@@ -837,10 +839,10 @@ pub(super) fn compile_body(
                 )
             }
             Operation::BytesLiteral(ref value) => {
-                let output = heap_output.expect("literal heap scratch");
+                let output = heap_output.ok_or("missing literal heap scratch")?;
                 let address = builder
                     .ins()
-                    .global_value(pointer_type, literals[index].expect("literal data"));
+                    .global_value(pointer_type, literals[index].ok_or("missing literal data")?);
                 builder.ins().store(MemFlags::new(), address, output, 0);
                 let length = builder.ins().iconst(types::I64, value.len() as i64);
                 builder.ins().store(MemFlags::new(), length, output, 8);
@@ -870,7 +872,7 @@ pub(super) fn compile_body(
                     heap_signature,
                     op,
                     registers[operand],
-                    heap_output.expect("heap operation scratch"),
+                    heap_output.ok_or("missing heap operation scratch")?,
                     exit,
                 )
             }
@@ -899,7 +901,7 @@ pub(super) fn compile_body(
                 pointer_type,
                 parameters[3],
                 heap_signature,
-                heap_output.expect("heap operation scratch"),
+                heap_output.ok_or("missing heap operation scratch")?,
                 function,
                 &instruction.operation,
                 &registers,

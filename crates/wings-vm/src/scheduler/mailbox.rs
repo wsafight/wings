@@ -34,7 +34,7 @@ impl FastSlot {
         {
             return FastSlotWriteGuard(self);
         }
-        let mut spins = 0u32;
+        let mut backoff = locks::Backoff::new();
         let mut failures = 0u64;
         let mut yields = 0u64;
         let contended_at = observation.map(|_| Instant::now());
@@ -55,21 +55,13 @@ impl FastSlot {
                 }
             }
             failures = failures.saturating_add(1);
-            if spins < 16 {
-                std::hint::spin_loop();
-                spins += 1;
-            } else {
+            if backoff.snooze() {
                 yields = yields.saturating_add(1);
-                std::thread::yield_now();
             }
         }
         while (self.state.load(Ordering::Acquire) & !FAST_SLOT_WRITER) != 0 {
-            if spins < 16 {
-                std::hint::spin_loop();
-                spins += 1;
-            } else {
+            if backoff.snooze() {
                 yields = yields.saturating_add(1);
-                std::thread::yield_now();
             }
         }
         if let (Some(counters), Some(started)) = (observation, contended_at) {
@@ -99,18 +91,14 @@ impl FastSlot {
         &self,
         observation: Option<&locks::ContentionCounters>,
     ) -> FastSlotReadGuard<'_> {
-        let mut spins = 0u32;
+        let mut backoff = locks::Backoff::new();
         let mut failures = 1u64;
         let mut yields = 0u64;
         let contended_at = observation.map(|_| Instant::now());
         loop {
             while (self.state.load(Ordering::Relaxed) & FAST_SLOT_WRITER) != 0 {
-                if spins < 16 {
-                    std::hint::spin_loop();
-                    spins += 1;
-                } else {
+                if backoff.snooze() {
                     yields = yields.saturating_add(1);
-                    std::thread::yield_now();
                 }
             }
             let current = self.state.load(Ordering::Relaxed);
