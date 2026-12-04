@@ -24,7 +24,7 @@ Wings uses a three-tier architecture combining a **single `wings-lang` frontend,
 └──────────────────────────────────────────────────────────────┘
 ```
 
-> **Early Evolution Policy**: During `0.0.x`, the managed ABI, IR instruction set, artifact schemas, and crate interfaces carry no legacy compatibility shims; protocol changes update the implementation directly and require recompiling artifacts.
+> **Early Evolution Policy**: During `0.0.x`, the managed ABI, IR instruction set, artifact schemas, and crate interfaces carry no legacy compatibility shims; protocol changes update the implementation directly and require recompiling artifacts. `SCALAR_ABI_VERSION` currently serves only as an internal binary-layout mismatch guard between compiled artifacts and `wings-vm`—formal ABI stabilization and resetting the ABI version to `v1` will be handled in `0.1.0`.
 
 ## Workspace Crates & Dependency Isolation
 
