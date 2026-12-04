@@ -489,4 +489,92 @@ mod tests {
         drop((pool, bound, stack, process, tenant));
         assert_eq!(vm.used(), Resources::default());
     }
+
+    #[test]
+    fn non_demand_pool_returns_errors_instead_of_panicking() {
+        let limits = Resources {
+            bytes: 4 << 20,
+            ..Resources::default()
+        };
+        let vm = ResourceAccount::vm(limits);
+        let tenant = vm.tenant_accounted(limits).unwrap();
+        let process = tenant.process_accounted(limits).unwrap();
+        let fixed = StackPool::new_accounted(&tenant, 1, 1).unwrap();
+
+        assert!(fixed.allocate_fiber_stack(&process).is_err());
+        assert!(fixed.acquire_direct_with_overhead(&process, 64).is_err());
+        let mut charge = process.reserve_bytes(64).unwrap();
+        assert!(fixed.borrow_parked_fiber_direct(&charge, &process).is_err());
+        assert!(fixed.activate_parked_fiber(&mut charge, &process).is_err());
+        assert!(!fixed.park_active_fiber(&mut charge));
+        assert!(!fixed.return_borrowed_parked_fiber(&process, 64, true));
+        fixed.drop_active_fiber();
+        fixed.drop_parked_fiber();
+        drop((charge, fixed, process, tenant));
+        assert_eq!(vm.used(), Resources::default());
+    }
+
+    #[test]
+    fn demand_pool_exhaustion_and_unbound_acquire_return_structured_errors() {
+        let limits = Resources {
+            bytes: 8 << 20,
+            ..Resources::default()
+        };
+        let vm = ResourceAccount::vm(limits);
+        let tenant = vm.tenant_accounted(limits).unwrap();
+        let process = tenant.process_accounted(limits).unwrap();
+        let pool = StackPool::new_on_demand(&tenant, 1, 1).unwrap();
+
+        // Unbound pool rejects acquire_demand cleanly.
+        assert_eq!(
+            pool.acquire_demand().err().as_deref(),
+            Some("on-demand stack pool must be bound to a process")
+        );
+
+        let bound = pool.for_process(&process).unwrap();
+        let stack = bound.acquire().unwrap();
+        assert_eq!(pool.stats().active, 1);
+        assert_eq!(
+            bound.acquire().err().as_deref(),
+            Some(crate::VmError::StackPoolExhausted.as_str())
+        );
+        assert_eq!(
+            pool.allocate_fiber_stack(&process).err().as_deref(),
+            Some(crate::VmError::StackPoolExhausted.as_str())
+        );
+        assert_eq!(
+            pool.acquire_direct_with_overhead(&process, 64)
+                .err()
+                .as_deref(),
+            Some(crate::VmError::StackPoolExhausted.as_str())
+        );
+
+        // Drop stack into cache, then fail transfer into a starved process and confirm cached stack is preserved.
+        drop(stack);
+        assert_eq!(pool.stats().cached, 1);
+        let tiny_process = tenant
+            .process_accounted(Resources {
+                bytes: 64,
+                ..Resources::default()
+            })
+            .unwrap();
+        assert!(pool.allocate_fiber_stack(&tiny_process).is_err());
+        assert_eq!(pool.stats().cached, 1);
+
+        // Subsequent acquisition by a well-funded process reuses the preserved cached stack cleanly.
+        let (_fiber_stack, fiber_charge) = pool.allocate_fiber_stack(&process).unwrap();
+        assert_eq!(pool.stats().active, 1);
+        assert_eq!(pool.stats().cached, 0);
+        pool.drop_active_fiber();
+        drop((
+            fiber_charge,
+            _fiber_stack,
+            bound,
+            tiny_process,
+            process,
+            pool,
+            tenant,
+        ));
+        assert_eq!(vm.used(), Resources::default());
+    }
 }

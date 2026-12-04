@@ -103,7 +103,7 @@ def make_plan(changes, graph, directories, all_tasks=False):
                       "commands": commands, "dependencies": list(dependencies)})
 
     if python or packages or documentation:
-        add("python", "command", ["examples/"], [[sys.executable, "-m", "unittest", "discover", "-s", "scripts", "-p", "*_tests.py"]])
+        add("python", "command", ["examples/"], [[sys.executable, "-m", "unittest", "discover", "-s", "scripts/tests", "-t", "scripts", "-p", "*_tests.py"]])
     if packages:
         options = [option for package in packages for option in ("-p", package)]
         add("format", "command", list(directories.values()), [["cargo", "fmt", "--all", "--", "--check"]])
