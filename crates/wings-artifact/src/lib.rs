@@ -315,4 +315,55 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn decode_rejects_malformed_oversized_and_hostile_bundle_manifests() {
+        for bad in [
+            b"".as_slice(),
+            b"{",
+            b"null",
+            b"[]",
+            b"{\"format\":999,\"abi\":1,\"target\":\"x\",\"entry\":\"A\",\"actors\":[\"A\"]}",
+            b"{\"format\":1,\"abi\":1,\"target\":\"x\",\"entry\":\"A\",\"actors\":[]}",
+            b"{\"format\":1,\"abi\":1,\"target\":\"x\",\"entry\":\"../evil\",\"actors\":[\"../evil\"]}",
+            b"{\"format\":1,\"abi\":1,\"target\":\"x\",\"entry\":\"A\",\"actors\":[\"A\",\"A\"]}",
+        ] {
+            let bundle_ok = serde_json::from_slice::<BundleManifest>(bad)
+                .ok()
+                .is_some_and(|m| m.validate().is_ok());
+            assert!(!bundle_ok);
+            let manifest_ok = serde_json::from_slice::<Manifest>(bad)
+                .ok()
+                .is_some_and(|m| m.validate().is_ok());
+            assert!(!manifest_ok);
+        }
+
+        for invalid_name in ["", "a\0b", "a\nb", &"a".repeat(MAX_NAME_BYTES + 1)] {
+            assert!(!valid_name(invalid_name));
+        }
+
+        let target = host_target().expect("supported host target").to_string();
+        for hostile_actor in ["../evil", "a/b", "a\\b", ".hidden", "A.B"] {
+            let bundle = BundleManifest {
+                format: BUNDLE_FORMAT_VERSION,
+                abi: wings_abi::SCALAR_ABI_VERSION,
+                target: target.clone(),
+                entry: hostile_actor.into(),
+                actors: vec![hostile_actor.into()],
+            };
+            assert!(bundle.validate().is_err());
+        }
+
+        let too_many_actors: Vec<String> = (0..=MAX_BUNDLE_ACTORS)
+            .map(|i| format!("Actor{i}"))
+            .collect();
+        let invalid_bundle = BundleManifest {
+            format: BUNDLE_FORMAT_VERSION,
+            abi: wings_abi::SCALAR_ABI_VERSION,
+            target: "aarch64-apple-darwin".into(),
+            entry: "Actor0".into(),
+            actors: too_many_actors,
+        };
+        assert!(invalid_bundle.encode().is_err());
+    }
 }

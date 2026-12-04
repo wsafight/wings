@@ -120,7 +120,7 @@ impl ContentionCounters {
         self.max_wait_ns.fetch_max(wait, Ordering::Relaxed);
     }
 
-    fn snapshot(&self) -> SchedulerContentionMetrics {
+    pub(super) fn snapshot(&self) -> SchedulerContentionMetrics {
         SchedulerContentionMetrics {
             contended_acquisitions: self.acquisitions.load(Ordering::Relaxed),
             failed_attempts: self.failures.load(Ordering::Relaxed),

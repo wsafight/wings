@@ -633,3 +633,30 @@ fn deeply_nested_parentheses_and_blocks_do_not_overflow_parser_stack() {
             .any(|d| d.message.contains("64-level"))
     );
 }
+
+#[test]
+fn hostile_and_malformed_inputs_never_panic_and_preserve_lossless_token_span() {
+    let deep_unary = format!("actor U {{ on f -> int {{ {}1 }} }}", "-".repeat(256));
+    let deep_lists = format!(
+        "actor L {{ on f -> int {{ {}1{} }} }}",
+        "[".repeat(128),
+        "]".repeat(128)
+    );
+    let long_ident = format!("actor {} {{ state x = 1 }}", "a".repeat(4096));
+    let samples = [
+        deep_unary.as_str(),
+        deep_lists.as_str(),
+        long_ident.as_str(),
+        "actor X { on f(a: int { \"unterminated string",
+        "actor X { /* unterminated block comment",
+        "actor X { state s = f\"unterminated { 1 + ",
+        "\0\x01\x02\x7f@@@###$$$%%%^^^&&&***((()))[[[]]]{{{}}}",
+        "actor 漢字 { state 😀 = \"🚀\"; on !@# -> () => { { { } } }",
+    ];
+
+    for source in samples {
+        let parsed = parse(source);
+        let eof = parsed.tokens.last().expect("EOF token");
+        assert_eq!(eof.span, Span::new(source.len(), source.len()));
+    }
+}
