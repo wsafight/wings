@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicPtr;
 use std::thread::Thread;
 
 pub(super) const WAKE_GLOBAL_BIT: u32 = 1 << 31;
+const MAX_STEAL_BATCH: usize = 16;
 
 /// Cache-line isolated per-worker run queue (BEAM `ErtsRunQueue` + lock-free
 /// single-slot fast handoff). 0 <-> 1 transitions bypass `lock` and the
@@ -162,26 +163,98 @@ impl WorkerRunQueue {
         }
     }
 
-    fn try_steal(&self, ready_mask: &AtomicU32, bit: u32) -> Option<SharedMailbox> {
-        let total = self.len(Ordering::Acquire);
-        if total == 0 || (total == 1 && self.active.load(Ordering::Acquire) == 0) {
-            return None;
+    fn push_batch(&self, items: &mut [Option<SharedMailbox>], ready_mask: &AtomicU32, bit: u32) {
+        let mut iter = items.iter_mut().filter_map(Option::take).peekable();
+        if iter.peek().is_none() {
+            return;
         }
+        if self.queue_len.load(Ordering::Relaxed) == 0 {
+            if let Some(first) = iter.next() {
+                let raw = Arc::into_raw(first.inner) as *mut SharedMailboxInner;
+                if self
+                    .fast_slot
+                    .compare_exchange(
+                        std::ptr::null_mut(),
+                        raw,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    if iter.peek().is_none() {
+                        if (ready_mask.load(Ordering::Relaxed) & bit) == 0 {
+                            ready_mask.fetch_or(bit, Ordering::Release);
+                        }
+                        return;
+                    }
+                } else {
+                    let first = SharedMailbox {
+                        inner: unsafe { Arc::from_raw(raw) },
+                    };
+                    locks::spin_lock(&self.lock, None);
+                    let queue = unsafe { &mut *self.queue.get() };
+                    queue.push_back(first);
+                    for mailbox in iter {
+                        queue.push_back(mailbox);
+                    }
+                    self.queue_len.store(queue.len(), Ordering::Release);
+                    if (ready_mask.load(Ordering::Relaxed) & bit) == 0 {
+                        ready_mask.fetch_or(bit, Ordering::Release);
+                    }
+                    self.lock.store(false, Ordering::Release);
+                    return;
+                }
+            }
+        }
+        locks::spin_lock(&self.lock, None);
+        let queue = unsafe { &mut *self.queue.get() };
+        for mailbox in iter {
+            queue.push_back(mailbox);
+        }
+        self.queue_len.store(queue.len(), Ordering::Release);
+        if (ready_mask.load(Ordering::Relaxed) & bit) == 0 {
+            ready_mask.fetch_or(bit, Ordering::Release);
+        }
+        self.lock.store(false, Ordering::Release);
+    }
+
+    fn try_steal_batch(
+        &self,
+        out: &mut [Option<SharedMailbox>; MAX_STEAL_BATCH],
+        ready_mask: &AtomicU32,
+        bit: u32,
+    ) -> usize {
+        let total = self.len(Ordering::Acquire);
+        let active = self.active.load(Ordering::Acquire);
+        if total == 0 || (total == 1 && active == 0) {
+            return 0;
+        }
+        let mut stolen = 0;
+        // Always steal `fast_slot` first (lock-free, oldest waiting actor).
         if !self.fast_slot.load(Ordering::Acquire).is_null() {
             let raw = self.fast_slot.swap(std::ptr::null_mut(), Ordering::AcqRel);
             if !raw.is_null() {
-                if self.is_empty_seqcst() {
-                    ready_mask.fetch_and(!bit, Ordering::SeqCst);
-                    if !self.is_empty_seqcst() {
-                        ready_mask.fetch_or(bit, Ordering::SeqCst);
-                    }
-                }
-                return Some(SharedMailbox {
+                out[0] = Some(SharedMailbox {
                     inner: unsafe { Arc::from_raw(raw) },
                 });
+                stolen = 1;
             }
         }
-        if self.queue_len.load(Ordering::Acquire) > 0
+        // If the victim still has a congested overflow queue, batch-steal up to
+        // half of the remaining stealable work (capped at MAX_STEAL_BATCH) in
+        // one non-blocking try_lock acquisition.
+        let qlen_hint = self.queue_len.load(Ordering::Acquire);
+        let want_more = if stolen == 0 {
+            qlen_hint > 0
+        } else {
+            let remaining_stealable = if active > 0 {
+                qlen_hint
+            } else {
+                qlen_hint.saturating_sub(1)
+            };
+            remaining_stealable >= 2
+        };
+        if want_more
             && self
                 .lock
                 .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -189,27 +262,38 @@ impl WorkerRunQueue {
         {
             let queue = unsafe { &mut *self.queue.get() };
             let has_fast = !self.fast_slot.load(Ordering::Relaxed).is_null();
-            let total = usize::from(has_fast) + queue.len();
-            let item =
-                if total > 1 || (!queue.is_empty() && self.active.load(Ordering::Relaxed) > 0) {
-                    queue.pop_front()
+            let cur_total = usize::from(has_fast) + queue.len();
+            let stealable = if self.active.load(Ordering::Relaxed) > 0 {
+                cur_total
+            } else {
+                cur_total.saturating_sub(1)
+            };
+            let target = if stealable > 0 {
+                (stealable / 2)
+                    .clamp(usize::from(stolen == 0), MAX_STEAL_BATCH - stolen)
+                    .min(queue.len())
+            } else {
+                0
+            };
+            for slot in out.iter_mut().skip(stolen).take(target) {
+                if let Some(item) = queue.pop_front() {
+                    *slot = Some(item);
+                    stolen += 1;
                 } else {
-                    None
-                };
+                    break;
+                }
+            }
             let qlen = queue.len();
             self.queue_len.store(qlen, Ordering::Release);
             self.lock.store(false, Ordering::Release);
-            if item.is_some() {
-                if qlen == 0 && self.is_empty_seqcst() {
-                    ready_mask.fetch_and(!bit, Ordering::SeqCst);
-                    if !self.is_empty_seqcst() {
-                        ready_mask.fetch_or(bit, Ordering::SeqCst);
-                    }
-                }
-                return item;
+        }
+        if stolen > 0 && self.is_empty_seqcst() {
+            ready_mask.fetch_and(!bit, Ordering::SeqCst);
+            if !self.is_empty_seqcst() {
+                ready_mask.fetch_or(bit, Ordering::SeqCst);
             }
         }
-        None
+        stolen
     }
 
     fn load(&self) -> usize {
@@ -738,8 +822,9 @@ impl RunQueues {
         None
     }
 
-    /// BEAM-style work-stealing claim: pop from this worker's own run queue
-    /// first, then non-blockingly steal from any other congested worker queue.
+    /// BEAM/Go-style work-stealing claim: pop from this worker's own run queue
+    /// first, then non-blockingly batch-steal from the most congested ready
+    /// sibling queue into this worker's local run queue.
     pub(super) fn claim_or_steal(&self, worker: usize) -> Option<run::AcquiredActor> {
         if let Some(acquired) = self.claim_local(worker) {
             return Some(acquired);
@@ -748,20 +833,62 @@ impl RunQueues {
         if workers <= 1 {
             return None;
         }
-        let other_mask =
+        let mut remaining_mask =
             self.ready_mask.load(Ordering::Acquire) & !(1u32 << worker) & !WAKE_GLOBAL_BIT;
-        if other_mask == 0 {
+        if remaining_mask == 0 {
             return None;
         }
-        for offset in 1..workers {
-            let victim = (worker + offset) % workers;
+        let worker_bit = 1u32 << worker;
+        let mut stolen: [Option<SharedMailbox>; MAX_STEAL_BATCH] =
+            [const { None }; MAX_STEAL_BATCH];
+        while remaining_mask != 0 {
+            let victim = if remaining_mask.count_ones() == 1 {
+                remaining_mask.trailing_zeros() as usize
+            } else {
+                let mut scan = remaining_mask;
+                let mut best = scan.trailing_zeros() as usize;
+                let mut best_len = self
+                    .queues
+                    .get(best)
+                    .map_or(0, |q| q.len(Ordering::Relaxed));
+                scan &= scan - 1;
+                while scan != 0 {
+                    let candidate = scan.trailing_zeros() as usize;
+                    scan &= scan - 1;
+                    if let Some(queue) = self.queues.get(candidate) {
+                        let len = queue.len(Ordering::Relaxed);
+                        if len > best_len {
+                            best = candidate;
+                            best_len = len;
+                        }
+                    }
+                }
+                best
+            };
             let victim_bit = 1u32 << victim;
-            if other_mask & victim_bit == 0 {
+            remaining_mask &= !victim_bit;
+            if victim >= workers {
                 continue;
             }
-            while let Some(mailbox) = self.queues[victim].try_steal(&self.ready_mask, victim_bit) {
-                if let Some(acquired) = self.try_acquire_mailbox(worker, mailbox) {
-                    return Some(acquired);
+            loop {
+                let count =
+                    self.queues[victim].try_steal_batch(&mut stolen, &self.ready_mask, victim_bit);
+                if count == 0 {
+                    break;
+                }
+                for idx in 0..count {
+                    if let Some(mailbox) = stolen[idx].take() {
+                        if let Some(acquired) = self.try_acquire_mailbox(worker, mailbox) {
+                            if idx + 1 < count {
+                                self.queues[worker].push_batch(
+                                    &mut stolen[idx + 1..count],
+                                    &self.ready_mask,
+                                    worker_bit,
+                                );
+                            }
+                            return Some(acquired);
+                        }
+                    }
                 }
             }
         }
