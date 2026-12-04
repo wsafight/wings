@@ -18,11 +18,13 @@ use wings_abi::{
 };
 use wings_artifact::{
     BUNDLE_FORMAT_VERSION, BundleManifest, FORMAT_VERSION, INITIALIZER_SYMBOL, Manifest,
-    handler_symbol, library_name,
+    direct_handler_symbol, handler_symbol, library_name,
 };
 use wings_ir::{Comparison, Function, Operation, Operator, Program};
 
 mod body;
+mod constfold;
+mod direct;
 mod emit;
 mod inline;
 mod sra;
@@ -173,8 +175,9 @@ pub fn build_with_frame_limit(
             break;
         }
     }
-    let inlined_initializer =
+    let mut inlined_initializer =
         inline::inline_small_leaf_calls(&program.initializer, &program.functions);
+    constfold::fold_constants(&mut inlined_initializer);
     compile_function(
         &mut module,
         INITIALIZER_SYMBOL,
@@ -186,8 +189,9 @@ pub fn build_with_frame_limit(
     )?;
     let mut direct_meta_bytes = Vec::with_capacity(program.handlers.len() * 16);
     for (index, handler) in program.handlers.iter().enumerate() {
-        let inlined_handler =
+        let mut inlined_handler =
             inline::inline_small_leaf_calls(&handler.function, &program.functions);
+        constfold::fold_constants(&mut inlined_handler);
         let (_, entry_frame) = compile_function(
             &mut module,
             &handler_symbol(index),
@@ -199,6 +203,13 @@ pub fn build_with_frame_limit(
         )?;
         let summary =
             summarize_direct_function(&inlined_handler, entry_frame, &procedure_summaries);
+        if summary.eligible && !summary.uses_heap {
+            direct::try_compile_direct_scalar(
+                &mut module,
+                &direct_handler_symbol(index),
+                &inlined_handler,
+            )?;
+        }
         let (word0, word1) = summary.encode();
         direct_meta_bytes.extend_from_slice(&word0.to_ne_bytes());
         direct_meta_bytes.extend_from_slice(&word1.to_ne_bytes());

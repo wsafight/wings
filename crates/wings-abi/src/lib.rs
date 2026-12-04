@@ -292,6 +292,8 @@ pub type ScalarSlowPath = unsafe extern "C" fn(*mut ScalarContext) -> u32;
 
 pub type ScalarEntry =
     unsafe extern "C" fn(i64, *const i64, *mut ScalarOutput, *mut ScalarContext) -> u32;
+pub type DirectScalarEntry =
+    unsafe extern "C" fn(i64, *const i64, *mut ScalarOutput, *const AtomicU32, *mut u64) -> u32;
 
 pub fn host_target() -> Result<&'static str, String> {
     match (std::env::consts::OS, std::env::consts::ARCH) {

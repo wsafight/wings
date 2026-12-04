@@ -358,6 +358,7 @@ pub(super) fn module() -> ScalarModule {
             manifest,
             initializer: entry,
             entries: vec![entry as wings_abi::ScalarEntry; 4].into_boxed_slice(),
+            direct_entries: Box::new([]),
             direct_meta: Box::new([]),
             _library: None,
             lease: None,

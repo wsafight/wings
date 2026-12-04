@@ -1,7 +1,7 @@
 use wings_abi::MAX_SHADOW_ROOTS;
 use wings_ir::{Function, Instruction, Operation, Procedure, Register};
 
-const MAX_INLINE_INSTRUCTIONS: usize = 24;
+const MAX_INLINE_INSTRUCTIONS: usize = 32;
 const MAX_INLINED_FUNCTION_LEN: usize = 1024;
 
 /// Inlines small, straight-line leaf procedures into `caller` so downstream
@@ -93,10 +93,6 @@ fn is_inlineable_leaf(function: &Function) -> bool {
                 | Operation::Loop(_)
                 | Operation::While(_)
                 | Operation::EndLoop(_)
-                | Operation::If(_)
-                | Operation::Else(_)
-                | Operation::EndIf(_)
-                | Operation::PhiValue(_)
         )
     })
 }

@@ -139,16 +139,20 @@ impl LockContentionObservation {
     }
 }
 
+#[inline]
 pub(super) fn spin_lock(lock: &AtomicBool, observation: Option<&ContentionCounters>) {
+    if !lock.swap(true, Ordering::Acquire) {
+        return;
+    }
+    spin_lock_slow(lock, observation);
+}
+
+#[cold]
+#[inline(never)]
+fn spin_lock_slow(lock: &AtomicBool, observation: Option<&ContentionCounters>) {
     if observation.is_none() {
         let mut spins = 0u32;
         loop {
-            if lock
-                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                return;
-            }
             while lock.load(Ordering::Relaxed) {
                 if spins < 16 {
                     std::hint::spin_loop();
@@ -157,37 +161,33 @@ pub(super) fn spin_lock(lock: &AtomicBool, observation: Option<&ContentionCounte
                     std::thread::yield_now();
                 }
             }
+            if !lock.swap(true, Ordering::Acquire) {
+                return;
+            }
         }
     }
 
     let observation = observation.expect("checked contention observation");
     let mut spins = 0u32;
-    let mut failures = 0u64;
+    let mut failures = 1u64;
     let mut yields = 0u64;
-    let mut contended_at = None;
+    let contended_at = Instant::now();
     loop {
-        match lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed) {
-            Ok(_) => break,
-            Err(locked) => {
-                failures = failures.saturating_add(1);
-                if locked {
-                    contended_at.get_or_insert_with(Instant::now);
-                }
-                while lock.load(Ordering::Relaxed) {
-                    if spins < 16 {
-                        std::hint::spin_loop();
-                        spins += 1;
-                    } else {
-                        yields = yields.saturating_add(1);
-                        std::thread::yield_now();
-                    }
-                }
+        while lock.load(Ordering::Relaxed) {
+            if spins < 16 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                yields = yields.saturating_add(1);
+                std::thread::yield_now();
             }
         }
+        if !lock.swap(true, Ordering::Acquire) {
+            break;
+        }
+        failures = failures.saturating_add(1);
     }
-    if let Some(contended_at) = contended_at {
-        observation.record(failures, yields, contended_at.elapsed());
-    }
+    observation.record(failures, yields, contended_at.elapsed());
 }
 
 impl Counters {

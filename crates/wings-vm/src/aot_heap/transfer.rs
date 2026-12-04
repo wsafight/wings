@@ -85,6 +85,55 @@ pub(crate) unsafe fn export_record_reply(
     }
     let mut bytes = if bytes_mask == 0 {
         BytePayload::default()
+    } else if bytes_mask.count_ones() == 1 {
+        let index = bytes_mask.trailing_zeros() as usize;
+        let is_string = string_mask & (1u64 << index) != 0;
+        let heap = unsafe { pointer.as_mut() }.ok_or(STATUS_INVALID_ROOT)?;
+        let reference = heap.typed_reference(expansion.fields[index], references[index] as i64)?;
+        let shared = heap
+            .heap
+            .share_bytes(reference, is_string)
+            .map_err(|_| STATUS_INVALID_ROOT)?;
+        if let Some(shared) = shared {
+            let shared_len = shared.len();
+            let mut remaining_chunks = shared_len.div_ceil(256);
+            while remaining_chunks > 0 {
+                let granted =
+                    crate::execution::runtime_checkpoint_batch(context, remaining_chunks)?;
+                remaining_chunks = remaining_chunks.saturating_sub(granted);
+            }
+            let payload = match BytePayload::from_shared(
+                &account,
+                bytes_mask,
+                string_mask,
+                std::sync::Arc::clone(&shared),
+            ) {
+                Ok(payload) => payload,
+                Err(_) => {
+                    unsafe { &mut *pointer }.heap.drop_spare_buffer();
+                    BytePayload::from_shared(&account, bytes_mask, string_mask, shared)
+                        .map_err(|_| STATUS_HEAP_EXHAUSTED)?
+                }
+            };
+            arguments[index] = ListPayload::encode(0, shared_len);
+            let host_payload = crate::host_values::HostMessage {
+                arguments,
+                count,
+                lists,
+                bytes: payload,
+            };
+            return RecordReply::from_parts(lease, host_payload).map_err(|_| STATUS_INVALID_ROOT);
+        }
+        let mut payload = match BytePayload::new(&account, bytes_mask, byte_count) {
+            Ok(payload) => payload,
+            Err(_) => {
+                unsafe { &mut *pointer }.heap.drop_spare_buffer();
+                BytePayload::new(&account, bytes_mask, byte_count)
+                    .map_err(|_| STATUS_HEAP_EXHAUSTED)?
+            }
+        };
+        payload.string_mask = string_mask;
+        payload
     } else {
         let mut payload = match BytePayload::new(&account, bytes_mask, byte_count) {
             Ok(payload) => payload,
