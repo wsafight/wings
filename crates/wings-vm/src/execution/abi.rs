@@ -350,7 +350,13 @@ pub(super) fn resume_invocation(
                     result
                 }
                 CoroutineResult::Yield(FiberEvent::Primed) | CoroutineResult::Return(()) => {
-                    std::process::abort()
+                    let mut snapshot = active.snapshot;
+                    snapshot.phase = ExecutionPhase::Failed;
+                    snapshot.fault = Some(ExecutionFault::InvalidControl);
+                    active.backend.take();
+                    invocation.take();
+                    *last = Some(snapshot);
+                    Err("reusable fiber terminated unexpectedly".into())
                 }
             }
         }
