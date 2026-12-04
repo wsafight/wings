@@ -1,4 +1,5 @@
 use std::alloc::{Layout, alloc};
+use std::sync::Arc;
 
 use wings_abi::{
     HEAP_COLLECT, HEAP_EMPTY_INTS, HEAP_HEAD_INT, HEAP_IS_EMPTY_INTS, HEAP_PREPEND_INT,
@@ -13,6 +14,78 @@ use crate::{
     ResourceAccount, Resources, ShadowRoots,
 };
 
+pub(crate) struct SharedAotLayouts {
+    schemas: Arc<[crate::heap::Schema]>,
+    named: Arc<[NamedLayout]>,
+}
+
+impl SharedAotLayouts {
+    pub(crate) fn build(records: &[wings_abi::RecordSchema]) -> Result<Arc<Self>, String> {
+        if records.len() > 32 {
+            return Err("record schema count exceeds 32".into());
+        }
+        let mut schemas = Vec::new();
+        schemas
+            .try_reserve_exact(2 + records.len())
+            .map_err(|_| "shared schema table allocation failed")?;
+        let mut empty_fields = [FieldType::Unit; 8];
+        empty_fields[0] = FieldType::Unit;
+        schemas.push(crate::heap::Schema {
+            fields: empty_fields,
+            count: 1,
+        });
+        let mut cons_fields = [FieldType::Unit; 8];
+        cons_fields[0] = FieldType::Int;
+        cons_fields[1] = FieldType::Ref;
+        schemas.push(crate::heap::Schema {
+            fields: cons_fields,
+            count: 2,
+        });
+        let mut named = Vec::new();
+        named
+            .try_reserve_exact(records.len())
+            .map_err(|_| "named record layout allocation failed")?;
+        for record in records {
+            let mut types = [wings_abi::ValueType::Unit; 8];
+            let mut fields = [FieldType::Unit; 8];
+            if record.fields.len() > 8
+                || record.fields.iter().any(|(_, ty)| {
+                    *ty == wings_abi::ValueType::RequestId
+                        || matches!(ty, wings_abi::ValueType::RecordRef(index) if usize::from(*index) >= named.len())
+                })
+            {
+                return Err("invalid named record layout fields".into());
+            }
+            for (index, (_, ty)) in record.fields.iter().enumerate() {
+                types[index] = *ty;
+                fields[index] = if ty.is_reference() {
+                    FieldType::Ref
+                } else {
+                    match ty {
+                        wings_abi::ValueType::Int | wings_abi::ValueType::Pid => FieldType::Int,
+                        wings_abi::ValueType::Bool => FieldType::Bool,
+                        _ => FieldType::Unit,
+                    }
+                };
+            }
+            let layout_index = schemas.len() as u16;
+            schemas.push(crate::heap::Schema {
+                fields,
+                count: record.fields.len(),
+            });
+            named.push(NamedLayout {
+                layout_index,
+                types,
+                count: record.fields.len(),
+            });
+        }
+        Ok(Arc::new(Self {
+            schemas: Arc::from(schemas),
+            named: Arc::from(named),
+        }))
+    }
+}
+
 pub(crate) struct AotHeap {
     pub(crate) account: ResourceAccount,
     heap: RecordHeap,
@@ -22,7 +95,7 @@ pub(crate) struct AotHeap {
     committed: Option<HeapRef>,
     incoming_mask: u64,
     incoming: Option<Box<[Option<HeapRef>; 64]>>,
-    named: Box<[NamedLayout]>,
+    named: Arc<[NamedLayout]>,
     _metadata: Reservation,
 }
 
@@ -39,7 +112,7 @@ pub(crate) use transfer::{export_buffers, export_lists, export_record_reply, imp
 
 #[derive(Clone, Copy)]
 struct NamedLayout {
-    layout: RecordLayout,
+    layout_index: u16,
     types: [wings_abi::ValueType; 8],
     count: usize,
 }
@@ -67,66 +140,36 @@ impl AotHeap {
         Self::new_with_records(account, capacity, &[])
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_records(
         account: &ResourceAccount,
         capacity: usize,
         records: &[wings_abi::RecordSchema],
     ) -> Result<Box<Self>, String> {
-        if records.len() > 32 {
-            return Err("record schema count exceeds 32".into());
-        }
-        let mut heap = if capacity > 8 {
-            RecordHeap::new_elastic(account, 8, capacity, 2 + records.len())?
-        } else {
-            RecordHeap::new(account, capacity, 2 + records.len())?
-        };
+        let shared = SharedAotLayouts::build(records)?;
+        Self::new_with_shared_layouts(account, capacity, &shared)
+    }
+
+    pub(crate) fn new_with_shared_layouts(
+        account: &ResourceAccount,
+        capacity: usize,
+        shared: &Arc<SharedAotLayouts>,
+    ) -> Result<Box<Self>, String> {
+        let initial_cap = capacity.min(8);
+        let heap = RecordHeap::new_elastic_shared(
+            account,
+            initial_cap,
+            capacity,
+            Arc::clone(&shared.schemas),
+        )?;
         let metadata = account.reserve(Resources {
-            bytes: (std::mem::size_of::<Self>()
-                + std::mem::size_of::<[Option<HeapRef>; 64]>()
-                + records.len() * std::mem::size_of::<NamedLayout>()
+            bytes: (std::mem::size_of::<Self>() + std::mem::size_of::<[Option<HeapRef>; 64]>()
                 - std::mem::size_of::<RecordHeap>()
                 - std::mem::size_of::<ShadowRoots>()) as u64,
             ..Resources::default()
         })?;
-        let empty_list = heap.register_layout(&[FieldType::Unit])?;
-        let cons_list = heap.register_layout(&[FieldType::Int, FieldType::Ref])?;
-        let mut named = Vec::new();
-        named
-            .try_reserve_exact(records.len())
-            .map_err(|_| "named record layout allocation failed")?;
-        if named.capacity() != records.len() {
-            return Err("allocator changed named layout capacity".into());
-        }
-        for record in records {
-            let mut types = [wings_abi::ValueType::Unit; 8];
-            let mut fields = [FieldType::Unit; 8];
-            if record.fields.len() > 8
-                || record.fields.iter().any(|(_, ty)| {
-                    *ty == wings_abi::ValueType::RequestId
-                        || matches!(ty, wings_abi::ValueType::RecordRef(index) if usize::from(*index) >= named.len())
-                })
-            {
-                return Err("invalid named record layout fields".into());
-            }
-            for (index, (_, ty)) in record.fields.iter().enumerate() {
-                types[index] = *ty;
-                fields[index] = if ty.is_reference() {
-                    FieldType::Ref
-                } else {
-                    match ty {
-                        wings_abi::ValueType::Int | wings_abi::ValueType::Pid => FieldType::Int,
-                        wings_abi::ValueType::Bool => FieldType::Bool,
-                        _ => FieldType::Unit,
-                    }
-                };
-            }
-            let layout = heap.register_distinct_layout(&fields[..record.fields.len()])?;
-            named.push(NamedLayout {
-                layout,
-                types,
-                count: record.fields.len(),
-            });
-        }
+        let empty_list = heap.layout_for_index(0);
+        let cons_list = heap.layout_for_index(1);
         let roots = ShadowRoots::with_state_root(&heap)?;
         let pointer = unsafe { alloc(Layout::new::<Self>()) }.cast::<Self>();
         if pointer.is_null() {
@@ -142,11 +185,18 @@ impl AotHeap {
                 committed: None,
                 incoming_mask: 0,
                 incoming: None,
-                named: named.into_boxed_slice(),
+                named: Arc::clone(&shared.named),
                 _metadata: metadata,
             })
         };
         Ok(unsafe { Box::from_raw(pointer) })
+    }
+
+    #[inline]
+    pub(crate) fn named_layout(&self, index: usize) -> Option<RecordLayout> {
+        self.named
+            .get(index)
+            .map(|named| self.heap.layout_for_index(named.layout_index))
     }
 
     pub(crate) fn stats(&self) -> HeapStats {
@@ -222,10 +272,8 @@ impl AotHeap {
             wings_abi::ValueType::StringRef => self.heap.string_bytes(reference).map(|_| true),
             wings_abi::ValueType::RecordRef(index) => self.heap.has_layout(
                 reference,
-                self.named
-                    .get(usize::from(index))
-                    .ok_or(STATUS_INVALID_ROOT)?
-                    .layout,
+                self.named_layout(usize::from(index))
+                    .ok_or(STATUS_INVALID_ROOT)?,
             ),
             _ => return Err(STATUS_INVALID_ROOT),
         }

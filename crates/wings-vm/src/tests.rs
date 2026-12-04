@@ -433,6 +433,7 @@ pub(crate) fn module() -> ScalarModule {
             entries: handlers.into_iter().map(|(_, _, _, entry)| entry).collect(),
             direct_entries: Box::new([]),
             direct_meta: Box::new([]),
+            aot_layouts: std::sync::OnceLock::new(),
             _library: None,
             lease: None,
         }),

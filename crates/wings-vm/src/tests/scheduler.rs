@@ -420,6 +420,7 @@ fn spinning_module() -> ScalarModule {
             entries: entries.into_boxed_slice(),
             direct_entries: Box::new([]),
             direct_meta: Box::new([]),
+            aot_layouts: std::sync::OnceLock::new(),
             _library: None,
             lease: None,
         }),

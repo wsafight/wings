@@ -52,9 +52,41 @@ pub enum RecordValue {
 }
 
 #[derive(Clone, Copy)]
-struct Schema {
-    fields: [FieldType; MAX_FIELDS],
-    count: usize,
+pub(crate) struct Schema {
+    pub(crate) fields: [FieldType; MAX_FIELDS],
+    pub(crate) count: usize,
+}
+
+enum SchemaTable {
+    Owned(Box<[Schema]>),
+    Shared(Arc<[Schema]>),
+}
+
+impl SchemaTable {
+    #[inline]
+    fn as_slice(&self) -> &[Schema] {
+        match self {
+            Self::Owned(schemas) => schemas,
+            Self::Shared(schemas) => schemas,
+        }
+    }
+
+    #[inline]
+    fn owned_len(&self) -> usize {
+        match self {
+            Self::Owned(schemas) => schemas.len(),
+            Self::Shared(_) => 0,
+        }
+    }
+}
+
+impl std::ops::Index<usize> for SchemaTable {
+    type Output = Schema;
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.as_slice()[index]
+    }
 }
 
 struct OverflowFields {
@@ -168,7 +200,7 @@ pub struct RecordHeap {
     identity: u64,
     slots: Box<[Slot]>,
     free_bits: Box<[u64]>,
-    schemas: Box<[Schema]>,
+    schemas: SchemaTable,
     worklist: Box<[u16]>,
     spare_buffer: Option<ByteBuffer>,
     spare_overflow: Option<Box<SlotExtra>>,
@@ -341,7 +373,7 @@ impl RecordHeap {
             identity,
             slots: slots.into_boxed_slice(),
             free_bits,
-            schemas,
+            schemas: SchemaTable::Owned(schemas),
             worklist,
             spare_buffer: None,
             spare_overflow: None,
@@ -359,14 +391,82 @@ impl RecordHeap {
         })
     }
 
+    pub(crate) fn new_elastic_shared(
+        account: &ResourceAccount,
+        initial_capacity: usize,
+        max_capacity: usize,
+        schemas: Arc<[Schema]>,
+    ) -> Result<Self, String> {
+        if account.level() != ResourceLevel::Process {
+            return Err("record heap requires a process resource account".into());
+        }
+        if !(1..=MAX_RECORDS).contains(&initial_capacity)
+            || !(initial_capacity..=MAX_RECORDS).contains(&max_capacity)
+            || !(1..=MAX_LAYOUTS).contains(&schemas.len())
+        {
+            return Err("record heap requires 1..=1024 records and 1..=128 layouts".into());
+        }
+        let capacity = initial_capacity;
+        let bitmap_words = capacity.div_ceil(64);
+        let bytes = Self::table_bytes(capacity, 0);
+        let charge = account.reserve(Resources {
+            bytes: bytes as u64,
+            ..Resources::default()
+        })?;
+        let identity = next_identity()?;
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(capacity)
+            .map_err(|error| error.to_string())?;
+        if slots.capacity() != capacity {
+            return Err("allocator changed record slot capacity".into());
+        }
+        slots.resize_with(capacity, Slot::empty);
+        let mut free_bits = allocate_array(bitmap_words, u64::MAX)?;
+        let tail_bits = capacity & 63;
+        if tail_bits != 0 {
+            free_bits[bitmap_words - 1] = (1u64 << tail_bits) - 1;
+        }
+        let worklist = allocate_array(capacity, 0u16)?;
+        let layout_count = schemas.len();
+        Ok(Self {
+            identity,
+            slots: slots.into_boxed_slice(),
+            free_bits,
+            schemas: SchemaTable::Shared(schemas),
+            worklist,
+            spare_buffer: None,
+            spare_overflow: None,
+            buffer_bytes: 0,
+            layout_count,
+            min_capacity: initial_capacity,
+            max_capacity,
+            collections: 0,
+            allocated: 0,
+            retired: 0,
+            free_hint: 0,
+            account: account.clone(),
+            charge,
+            overflow_bytes: 0,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn layout_for_index(&self, index: u16) -> RecordLayout {
+        RecordLayout {
+            heap: self.identity,
+            index,
+        }
+    }
+
     pub fn grow(&mut self) -> Result<usize, String> {
         let old_cap = self.slots.len();
         if old_cap >= self.max_capacity {
             return Err("record heap capacity exhausted".into());
         }
         let new_cap = (old_cap.saturating_mul(2)).min(self.max_capacity);
-        let old_bytes = Self::table_bytes(old_cap, self.schemas.len());
-        let new_bytes = Self::table_bytes(new_cap, self.schemas.len());
+        let old_bytes = Self::table_bytes(old_cap, self.schemas.owned_len());
+        let new_bytes = Self::table_bytes(new_cap, self.schemas.owned_len());
         let delta_bytes = new_bytes.saturating_sub(old_bytes) as u64;
         let delta_charge = self.account.reserve(Resources {
             bytes: delta_bytes,
@@ -427,7 +527,7 @@ impl RecordHeap {
             return Ok(false);
         }
 
-        let new_bytes = Self::table_bytes(target_cap, self.schemas.len()) as u64;
+        let new_bytes = Self::table_bytes(target_cap, self.schemas.owned_len()) as u64;
         let mut new_slots = Vec::new();
         new_slots
             .try_reserve_exact(target_cap)
@@ -467,7 +567,7 @@ impl RecordHeap {
         if fields.len() > MAX_FIELDS {
             return Err("record layout exceeds eight fields".into());
         }
-        if let Some(index) = self.schemas[..self.layout_count]
+        if let Some(index) = self.schemas.as_slice()[..self.layout_count]
             .iter()
             .position(|schema| schema.fields[..schema.count] == *fields)
         {
@@ -486,12 +586,15 @@ impl RecordHeap {
         if fields.len() > MAX_FIELDS {
             return Err("record layout exceeds eight fields".into());
         }
-        if self.layout_count == self.schemas.len() {
+        let SchemaTable::Owned(schemas) = &mut self.schemas else {
+            return Err("shared record schema table is read-only".into());
+        };
+        if self.layout_count == schemas.len() {
             return Err("record layout capacity exhausted".into());
         }
         let index = self.layout_count;
-        self.schemas[index].fields[..fields.len()].copy_from_slice(fields);
-        self.schemas[index].count = fields.len();
+        schemas[index].fields[..fields.len()].copy_from_slice(fields);
+        schemas[index].count = fields.len();
         self.layout_count += 1;
         Ok(RecordLayout {
             heap: self.identity,

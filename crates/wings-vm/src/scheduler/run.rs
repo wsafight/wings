@@ -183,7 +183,7 @@ pub(super) fn worker(
             if fibers.can_run_direct_image_index(
                 &fused.mailbox.inner.module,
                 &fused.image,
-                fused.message.handler,
+                fused.message.handler_index(),
                 fused.message.max_steps,
                 shared.config.slice_steps,
                 yield_observed,
@@ -246,7 +246,7 @@ pub(super) fn worker(
                         if fibers.can_run_direct_image_index(
                             &acquired.mailbox.inner.module,
                             &acquired.image,
-                            front.handler,
+                            front.handler_index(),
                             front.max_steps,
                             shared.config.slice_steps,
                             yield_observed,
@@ -578,7 +578,7 @@ fn run_fast_claim(
             true
         } else if fibers.can_run_direct(
             &process,
-            message.handler,
+            message.handler_index(),
             message.max_steps,
             shared.config.slice_steps,
             yield_observed,
@@ -627,6 +627,7 @@ fn run_fast_claim(
                 _charge,
                 ..
             } = message;
+            let handler = usize::from(handler);
             let started_at = shared.slice_observations.get(index).map(|_| Instant::now());
             let (next_process, snapshot, result) =
                 cached_direct.as_ref().expect("cached direct lease").run(
@@ -675,6 +676,7 @@ fn run_fast_claim(
                 _charge,
                 ..
             } = message;
+            let handler = usize::from(handler);
             mailbox.mark_started();
             if timer.arm_after(shared.config.quantum).is_err() {
                 drop(prepared);
@@ -754,7 +756,7 @@ fn run_fast_claim(
                                 has_direct_lease
                                     && fibers.can_run_direct(
                                         &process,
-                                        front.handler,
+                                        front.handler_index(),
                                         front.max_steps,
                                         shared.config.slice_steps,
                                         yield_observed,
@@ -955,7 +957,7 @@ fn start(
                     match prepared.into_ready_task(
                         fibers,
                         process,
-                        claim.message.handler,
+                        claim.message.handler_index(),
                         claim.message.arguments.as_slice(),
                         claim.message.max_steps,
                         &claim.mailbox.inner.cancellation,
@@ -989,7 +991,7 @@ fn start(
                     pid,
                     task,
                     mailbox: claim.mailbox,
-                    handler,
+                    handler: usize::from(handler),
                     max_steps,
                     reply,
                     snapshot_published: false,
@@ -1007,22 +1009,23 @@ fn start(
         let process = claim.image.attach(&bound)?;
         let mut task = ScalarTask::new(process);
         task.enable_effects();
+        let handler_index = claim.message.handler_index();
+        let mut empty_bytes = BytePayload::default();
+        let (lists_ref, bytes_mut) = match claim.message.payload.as_deref_mut() {
+            Some(payload) => (
+                payload.lists.as_ref().unwrap_or(ListPayload::empty_ref()),
+                payload.bytes.as_mut().unwrap_or(&mut empty_bytes),
+            ),
+            None => (ListPayload::empty_ref(), &mut empty_bytes),
+        };
         match task.start_scheduled(
-            claim.message.handler,
+            handler_index,
             claim.message.arguments.as_slice(),
             claim.message.max_steps,
             || (claim.mailbox.inner.cancellation.clone(), preemption.clone()),
             &bound,
-            claim
-                .message
-                .lists
-                .as_deref()
-                .unwrap_or(ListPayload::empty_ref()),
-            claim
-                .message
-                .bytes
-                .get_or_insert_with(Box::default)
-                .as_mut(),
+            lists_ref,
+            bytes_mut,
         ) {
             Ok(()) => Ok(task),
             Err(error) => {
@@ -1045,7 +1048,7 @@ fn start(
                 pid,
                 task,
                 mailbox: claim.mailbox,
-                handler,
+                handler: usize::from(handler),
                 max_steps,
                 reply,
                 snapshot_published: false,

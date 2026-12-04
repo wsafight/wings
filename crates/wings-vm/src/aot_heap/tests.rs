@@ -37,11 +37,11 @@ fn named_records_reject_same_shape_wrong_tags_and_stale_references() {
     let (vm, mut heap) = named_fixture(&records);
     let first = heap
         .heap
-        .allocate(heap.named[0].layout, &[RecordValue::Int(7)])
+        .allocate(heap.named_layout(0).unwrap(), &[RecordValue::Int(7)])
         .unwrap();
     let second = heap
         .heap
-        .allocate(heap.named[1].layout, &[RecordValue::Int(8)])
+        .allocate(heap.named_layout(1).unwrap(), &[RecordValue::Int(8)])
         .unwrap();
     let scalar = heap
         .heap
@@ -127,7 +127,10 @@ fn named_layout_capacity_and_failed_initialization_preserve_accounting() {
     let heap = AotHeap::new_with_records(&account, 1, &records).unwrap();
     let charge = account.used().bytes;
     assert_eq!(heap.named.len(), 32);
-    assert_ne!(heap.named[0].layout, heap.named[31].layout);
+    assert_ne!(
+        heap.named_layout(0).unwrap(),
+        heap.named_layout(31).unwrap()
+    );
     drop(heap);
     assert_eq!(vm.used(), baseline);
     let filler = account
@@ -1018,7 +1021,7 @@ fn mixed_string_imports_validate_utf8_and_preserve_incoming_gc_roots() {
     let (vm, mut heap) = fixture(4);
     for _ in 0..4 {
         heap.heap
-            .allocate(heap.named[0].layout, &[RecordValue::Int(0)])
+            .allocate(heap.named_layout(0).unwrap(), &[RecordValue::Int(0)])
             .unwrap();
     }
     let flag = std::sync::atomic::AtomicU32::new(0);
@@ -1220,7 +1223,7 @@ fn byte_imports_root_mixed_arguments_at_every_copy_and_collection_checkpoint() {
     let (vm, mut heap) = fixture(6);
     for _ in 0..6 {
         heap.heap
-            .allocate(heap.named[0].layout, &[RecordValue::Int(0)])
+            .allocate(heap.named_layout(0).unwrap(), &[RecordValue::Int(0)])
             .unwrap();
     }
     let flag = std::sync::atomic::AtomicU32::new(0);
@@ -1339,7 +1342,7 @@ fn byte_calls_keep_source_live_through_every_copy_checkpoint_and_validate_shape(
     assert!(heap.commit_list(original as i64).is_err());
     let record = heap
         .heap
-        .allocate(heap.named[0].layout, &[RecordValue::Int(3)])
+        .allocate(heap.named_layout(0).unwrap(), &[RecordValue::Int(3)])
         .unwrap();
     assert_eq!(
         unsafe {
@@ -1601,7 +1604,7 @@ fn list_exports_poll_each_node_keep_source_roots_and_reject_stale_layouts() {
     context.remaining_steps = 4096;
     let record = heap
         .heap
-        .allocate(heap.named[0].layout, &[RecordValue::Int(9)])
+        .allocate(heap.named_layout(0).unwrap(), &[RecordValue::Int(9)])
         .unwrap();
     let mut arguments = [record.encoded() as i64];
     context.slice_remaining = 1;
@@ -1625,7 +1628,7 @@ fn list_imports_root_each_tail_and_prior_mixed_arguments_at_every_checkpoint() {
     let (vm, mut heap) = fixture(8);
     for _ in 0..8 {
         heap.heap
-            .allocate(heap.named[0].layout, &[RecordValue::Int(0)])
+            .allocate(heap.named_layout(0).unwrap(), &[RecordValue::Int(0)])
             .unwrap();
     }
     let flag = std::sync::atomic::AtomicU32::new(0);
@@ -1733,7 +1736,7 @@ fn incoming_parameters_survive_gc_before_entry_and_later_parameter_allocation() 
     let (vm, mut heap) = fixture(3);
     let committed = heap
         .heap
-        .allocate(heap.named[0].layout, &[RecordValue::Int(7)])
+        .allocate(heap.named_layout(0).unwrap(), &[RecordValue::Int(7)])
         .unwrap();
     heap.commit_typed(
         wings_abi::ValueType::RecordRef(0),
@@ -1741,10 +1744,10 @@ fn incoming_parameters_survive_gc_before_entry_and_later_parameter_allocation() 
     )
     .unwrap();
     heap.heap
-        .allocate(heap.named[0].layout, &[RecordValue::Int(8)])
+        .allocate(heap.named_layout(0).unwrap(), &[RecordValue::Int(8)])
         .unwrap();
     heap.heap
-        .allocate(heap.named[0].layout, &[RecordValue::Int(9)])
+        .allocate(heap.named_layout(0).unwrap(), &[RecordValue::Int(9)])
         .unwrap();
     let cancellation = std::sync::atomic::AtomicU32::new(0);
     let yielding = std::sync::atomic::AtomicU32::new(0);
@@ -1822,7 +1825,7 @@ fn typed_state_roots_reject_other_shapes_and_trace_list_tails() {
         .unwrap();
     let record = heap
         .heap
-        .allocate(heap.named[0].layout, &[RecordValue::Int(99)])
+        .allocate(heap.named_layout(0).unwrap(), &[RecordValue::Int(99)])
         .unwrap();
     assert!(heap.commit_list(record.encoded() as i64).is_err());
     assert!(
@@ -1849,11 +1852,11 @@ fn committed_root_is_independent_from_sixty_four_compiler_slots() {
     let (vm, mut heap) = fixture(2);
     let committed = heap
         .heap
-        .allocate(heap.named[0].layout, &[RecordValue::Int(7)])
+        .allocate(heap.named_layout(0).unwrap(), &[RecordValue::Int(7)])
         .unwrap();
     let candidate = heap
         .heap
-        .allocate(heap.named[0].layout, &[RecordValue::Int(9)])
+        .allocate(heap.named_layout(0).unwrap(), &[RecordValue::Int(9)])
         .unwrap();
     heap.commit_typed(
         wings_abi::ValueType::RecordRef(0),
@@ -1909,15 +1912,15 @@ fn nested_compiler_frames_keep_only_explicit_references() {
     let (vm, mut heap) = fixture(3);
     let first = heap
         .heap
-        .allocate(heap.named[0].layout, &[RecordValue::Int(11)])
+        .allocate(heap.named_layout(0).unwrap(), &[RecordValue::Int(11)])
         .unwrap();
     let second = heap
         .heap
-        .allocate(heap.named[0].layout, &[RecordValue::Int(22)])
+        .allocate(heap.named_layout(0).unwrap(), &[RecordValue::Int(22)])
         .unwrap();
     let dead = heap
         .heap
-        .allocate(heap.named[0].layout, &[RecordValue::Int(33)])
+        .allocate(heap.named_layout(0).unwrap(), &[RecordValue::Int(33)])
         .unwrap();
     let parent_slots = [first.encoded()];
     let parent = ShadowFrame {
@@ -1951,7 +1954,7 @@ fn invalid_roots_and_frame_limits_never_start_collection() {
     let (_, mut heap) = fixture(2);
     let live = heap
         .heap
-        .allocate(heap.named[0].layout, &[RecordValue::Int(1)])
+        .allocate(heap.named_layout(0).unwrap(), &[RecordValue::Int(1)])
         .unwrap();
     let slots = [live.encoded(), 0];
     let invalid_handle = ShadowFrame {
@@ -2004,12 +2007,12 @@ fn stale_roots_fail_before_reclaiming_valid_objects() {
     let (_, mut heap) = fixture(1);
     let stale = heap
         .heap
-        .allocate(heap.named[0].layout, &[RecordValue::Int(1)])
+        .allocate(heap.named_layout(0).unwrap(), &[RecordValue::Int(1)])
         .unwrap();
     unsafe { heap.collect(std::ptr::null()) }.unwrap();
     let current = heap
         .heap
-        .allocate(heap.named[0].layout, &[RecordValue::Int(2)])
+        .allocate(heap.named_layout(0).unwrap(), &[RecordValue::Int(2)])
         .unwrap();
     let slots = [stale.encoded()];
     let frame = ShadowFrame {

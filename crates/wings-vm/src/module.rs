@@ -129,6 +129,7 @@ pub(crate) struct ModuleData {
     pub entries: Box<[ScalarEntry]>,
     pub direct_entries: Box<[Option<DirectScalarEntry>]>,
     pub direct_meta: Box<[DirectHandlerMeta]>,
+    pub aot_layouts: std::sync::OnceLock<Arc<crate::aot_heap::SharedAotLayouts>>,
     pub _library: Option<Library>,
     pub lease: Option<ModuleLease>,
 }
@@ -348,6 +349,7 @@ impl ScalarModule {
                 entries: entries.into_boxed_slice(),
                 direct_entries: direct_entries.into_boxed_slice(),
                 direct_meta: direct_meta.into_boxed_slice(),
+                aot_layouts: std::sync::OnceLock::new(),
                 _library: Some(library),
                 lease,
             }),
@@ -476,11 +478,15 @@ impl ScalarModule {
         if !pool.is_for_process(account) {
             return Err("AOT heap requires a stack pool bound to the same process account".into());
         }
-        let heap = crate::aot_heap::AotHeap::new_with_records(
-            account,
-            capacity,
-            &self.inner.manifest.records,
-        )?;
+        let shared_layouts = if let Some(existing) = self.inner.aot_layouts.get() {
+            Arc::clone(existing)
+        } else {
+            let built = crate::aot_heap::SharedAotLayouts::build(&self.inner.manifest.records)?;
+            let _ = self.inner.aot_layouts.set(Arc::clone(&built));
+            Arc::clone(self.inner.aot_layouts.get().unwrap_or(&built))
+        };
+        let heap =
+            crate::aot_heap::AotHeap::new_with_shared_layouts(account, capacity, &shared_layouts)?;
         self.instantiate_owned(pool, Some(heap))
     }
     #[inline]
@@ -622,6 +628,7 @@ mod tests {
                 entries: vec![entry as ScalarEntry].into_boxed_slice(),
                 direct_entries: Box::new([]),
                 direct_meta: Box::new([]),
+                aot_layouts: std::sync::OnceLock::new(),
                 _library: None,
                 lease: None,
             }),
@@ -723,6 +730,7 @@ mod tests {
                 entries: vec![entry as ScalarEntry].into_boxed_slice(),
                 direct_entries: Box::new([]),
                 direct_meta: Box::new([]),
+                aot_layouts: std::sync::OnceLock::new(),
                 _library: None,
                 lease: Some(ModuleLease {
                     vm: vm.clone(),
@@ -839,6 +847,7 @@ mod tests {
                 entries: Box::new([]),
                 direct_entries: Box::new([]),
                 direct_meta: Box::new([]),
+                aot_layouts: std::sync::OnceLock::new(),
                 _library: None,
                 lease: Some(ModuleLease {
                     vm: vm.clone(),
