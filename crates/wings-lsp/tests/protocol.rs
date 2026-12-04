@@ -469,3 +469,51 @@ fn document_symbol_and_references_cover_declarations_and_uses() {
     let without_decl = refs_no_decl[0]["result"].as_array().unwrap();
     assert_eq!(without_decl.len(), 3, "expected 3 uses: {without_decl:?}");
 }
+
+#[test]
+fn prepare_rename_and_rename_update_all_occurrences_and_reject_invalid_names() {
+    let mut srv = server();
+    let text = "actor Counter { state total = 0; on bump(delta: int) -> int { total = total + delta; total } }";
+    let diags = open(&mut srv, URI, 1, text);
+    assert_eq!(diags[0]["params"]["diagnostics"], json!([]));
+
+    let use_col = text.rfind("total").unwrap();
+    let prep = srv.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 300,
+        "method": "textDocument/prepareRename",
+        "params": {
+            "textDocument": { "uri": URI },
+            "position": { "line": 0, "character": use_col }
+        }
+    }));
+    assert_eq!(prep[0]["result"]["placeholder"], "total");
+
+    let renamed = srv.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 301,
+        "method": "textDocument/rename",
+        "params": {
+            "textDocument": { "uri": URI },
+            "position": { "line": 0, "character": use_col },
+            "newName": "count"
+        }
+    }));
+    let edits = renamed[0]["result"]["changes"][URI].as_array().unwrap();
+    assert_eq!(edits.len(), 4);
+    assert!(edits.iter().all(|e| e["newText"] == "count"));
+
+    for bad in ["", "123abc", "while", "a-b"] {
+        let rejected = srv.handle(&json!({
+            "jsonrpc": "2.0",
+            "id": 302,
+            "method": "textDocument/rename",
+            "params": {
+                "textDocument": { "uri": URI },
+                "position": { "line": 0, "character": use_col },
+                "newName": bad
+            }
+        }));
+        assert_eq!(rejected[0]["error"]["code"], -32602);
+    }
+}
