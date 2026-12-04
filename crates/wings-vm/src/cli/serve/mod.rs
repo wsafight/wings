@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
@@ -25,7 +26,7 @@ const MAX_LINE_BYTES: usize = 64 << 10;
 const MAX_HTTP_HEADERS_BYTES: usize = 8 << 10;
 const MAX_HTTP_BODY_BYTES: usize = 64 << 10;
 const MAX_RESPONSE_BYTES: usize = 128 << 10;
-const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 const CONNECTION_THREAD_STACK: usize = 512 << 10;
 const CONNECTION_QUOTA_BYTES: u64 = 2 << 20;
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -180,10 +181,142 @@ impl Drop for ConnectionGuard {
     }
 }
 
-fn finish_graceful_drain(handle: &SchedulerHandle, tracker: &ConnectionTracker) {
+type ConnectionJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct PoolQueue {
+    jobs: VecDeque<ConnectionJob>,
+    idle_workers: usize,
+    spawned_workers: usize,
+    closed: bool,
+}
+
+struct ServeWorkerPool {
+    state: Arc<(Mutex<PoolQueue>, Condvar)>,
+    handles: Mutex<Vec<thread::JoinHandle<()>>>,
+    max_workers: usize,
+    thread_name: &'static str,
+    stack_size: usize,
+}
+
+impl ServeWorkerPool {
+    fn new(max_workers: usize, thread_name: &'static str, stack_size: usize) -> Self {
+        Self {
+            state: Arc::new((
+                Mutex::new(PoolQueue {
+                    jobs: VecDeque::new(),
+                    idle_workers: 0,
+                    spawned_workers: 0,
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+            handles: Mutex::new(Vec::new()),
+            max_workers: max_workers.max(1),
+            thread_name,
+            stack_size,
+        }
+    }
+
+    fn submit(&self, job: ConnectionJob) -> Result<(), ConnectionJob> {
+        let (lock, cvar) = &*self.state;
+        let should_spawn = {
+            let mut queue = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if queue.closed {
+                return Err(job);
+            }
+            queue.jobs.push_back(job);
+            let spawn = queue.idle_workers == 0 && queue.spawned_workers < self.max_workers;
+            if spawn {
+                queue.spawned_workers += 1;
+            }
+            cvar.notify_one();
+            spawn
+        };
+        if should_spawn {
+            let state = Arc::clone(&self.state);
+            match thread::Builder::new()
+                .name(self.thread_name.into())
+                .stack_size(self.stack_size)
+                .spawn(move || Self::worker_loop(state))
+            {
+                Ok(handle) => {
+                    self.handles
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(handle);
+                }
+                Err(_) => {
+                    let mut queue = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    queue.spawned_workers = queue.spawned_workers.saturating_sub(1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn worker_loop(state: Arc<(Mutex<PoolQueue>, Condvar)>) {
+        let (lock, cvar) = &*state;
+        loop {
+            let job = {
+                let mut queue = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                loop {
+                    if let Some(job) = queue.jobs.pop_front() {
+                        break Some(job);
+                    }
+                    if queue.closed {
+                        break None;
+                    }
+                    queue.idle_workers += 1;
+                    queue = cvar
+                        .wait(queue)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    queue.idle_workers = queue.idle_workers.saturating_sub(1);
+                }
+            };
+            match job {
+                Some(run) => run(),
+                None => return,
+            }
+        }
+    }
+
+    fn shutdown_and_join(&self) {
+        let (lock, cvar) = &*self.state;
+        {
+            let mut queue = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.closed = true;
+            cvar.notify_all();
+        }
+        let handles = std::mem::take(
+            &mut *self
+                .handles
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+
+    #[cfg(test)]
+    fn spawned_workers(&self) -> usize {
+        self.state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .spawned_workers
+    }
+}
+
+fn finish_graceful_drain(
+    handle: &SchedulerHandle,
+    tracker: &ConnectionTracker,
+    pool: &ServeWorkerPool,
+) {
     handle.begin_drain();
     let deadline = Instant::now() + GRACEFUL_DRAIN_TIMEOUT;
     let _ = tracker.wait_until_idle(deadline);
+    pool.shutdown_and_join();
     let remaining = deadline.saturating_duration_since(Instant::now());
     let _ = handle.drain(remaining.max(Duration::from_millis(50)));
 }
@@ -357,6 +490,11 @@ fn serve_listener(
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
     announce_listening(protocol.scheme(), local_addr)?;
     let tracker = ConnectionTracker::new();
+    let pool = ServeWorkerPool::new(
+        MAX_CONCURRENT_CONNECTIONS,
+        protocol.thread_name(),
+        CONNECTION_THREAD_STACK,
+    );
     loop {
         if SHUTDOWN_REQUESTED.load(Ordering::Acquire) || handle.is_draining() {
             break;
@@ -401,33 +539,30 @@ fn serve_listener(
         };
         let module = entry_module.clone();
         let handle = handle.clone();
-        let _ = thread::Builder::new()
-            .name(protocol.thread_name().into())
-            .stack_size(CONNECTION_THREAD_STACK)
-            .spawn(move || {
-                let _guard = conn_guard;
-                let _thread_charge = thread_charge;
-                let _ = match protocol {
-                    ServeProtocol::Tcp => handle_tcp_connection(
-                        stream,
-                        &conn_account,
-                        &module,
-                        entry_pid,
-                        &handle,
-                        max_steps,
-                    ),
-                    ServeProtocol::Http => handle_http_connection(
-                        stream,
-                        &conn_account,
-                        &module,
-                        entry_pid,
-                        &handle,
-                        max_steps,
-                    ),
-                };
-            });
+        let _ = pool.submit(Box::new(move || {
+            let _guard = conn_guard;
+            let _thread_charge = thread_charge;
+            let _ = match protocol {
+                ServeProtocol::Tcp => handle_tcp_connection(
+                    stream,
+                    &conn_account,
+                    &module,
+                    entry_pid,
+                    &handle,
+                    max_steps,
+                ),
+                ServeProtocol::Http => handle_http_connection(
+                    stream,
+                    &conn_account,
+                    &module,
+                    entry_pid,
+                    &handle,
+                    max_steps,
+                ),
+            };
+        }));
     }
-    finish_graceful_drain(handle, &tracker);
+    finish_graceful_drain(handle, &tracker, &pool);
     Ok(())
 }
 
@@ -1064,5 +1199,26 @@ mod tests {
             started.elapsed()
         );
         releaser.join().unwrap();
+    }
+
+    #[test]
+    fn serve_worker_pool_reuses_threads_and_drains_cleanly() {
+        let pool = ServeWorkerPool::new(4, "wings-test-pool", CONNECTION_THREAD_STACK);
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for _ in 0..24 {
+            let done = Arc::clone(&completed);
+            assert!(
+                pool.submit(Box::new(move || {
+                    thread::sleep(Duration::from_millis(1));
+                    done.fetch_add(1, Ordering::AcqRel);
+                }))
+                .is_ok()
+            );
+        }
+        pool.shutdown_and_join();
+        assert_eq!(completed.load(Ordering::Acquire), 24);
+        assert!(pool.spawned_workers() >= 1 && pool.spawned_workers() <= 4);
+        // Submitting after shutdown is rejected cleanly.
+        assert!(pool.submit(Box::new(|| {})).is_err());
     }
 }

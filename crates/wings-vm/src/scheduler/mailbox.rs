@@ -200,7 +200,9 @@ impl std::ops::DerefMut for FastSlotWriteGuard<'_> {
 
 impl Drop for FastSlotWriteGuard<'_> {
     fn drop(&mut self) {
-        self.0.state.store(0, Ordering::Release);
+        // Clear only the writer bit so a racing reader that did `fetch_add(1)`
+        // before rolling back with `fetch_sub(1)` cannot underflow `state`.
+        self.0.state.fetch_and(!FAST_SLOT_WRITER, Ordering::Release);
     }
 }
 
