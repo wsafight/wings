@@ -173,7 +173,7 @@ impl ScalarSupervisor {
             .children
             .iter()
             .position(Option::is_none)
-            .ok_or("supervisor child capacity exhausted")?;
+            .ok_or(crate::VmError::SupervisorCapacityExhausted)?;
         let charge = self.tenant.reserve(Resources {
             bytes: (capacity * std::mem::size_of::<Option<Instant>>()) as u64,
             ..Resources::default()

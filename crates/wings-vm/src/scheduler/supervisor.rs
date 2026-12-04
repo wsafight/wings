@@ -187,7 +187,9 @@ impl SchedulerSupervisor {
         policy: RestartPolicy,
         pool: Option<&StackPool>,
     ) -> Result<SchedulerChildId, String> {
-        let index = self.free.ok_or("supervisor child capacity exhausted")?;
+        let index = self
+            .free
+            .ok_or(crate::VmError::SupervisorCapacityExhausted)?;
         let (capacity, _) = RestartHistory::capacity(policy)?;
         let charge = self.tenant.reserve(Resources {
             bytes: (capacity * std::mem::size_of::<Option<Instant>>()) as u64,
@@ -223,7 +225,7 @@ impl SchedulerSupervisor {
     pub fn current_pid(&self, child: SchedulerChildId) -> Result<SchedulerPid, String> {
         let index = self.child_index(child)?;
         let Some(entry) = self.children[index].child.as_ref() else {
-            return Err("stale or foreign scheduler child ID".into());
+            return Err(crate::VmError::StaleSupervisorChild.into());
         };
         Ok(entry.pid)
     }
@@ -231,7 +233,7 @@ impl SchedulerSupervisor {
     pub fn stop(&mut self, child: SchedulerChildId) -> Result<(), String> {
         let index = self.child_index(child)?;
         let Some(pid) = self.children[index].child.as_ref().map(|entry| entry.pid) else {
-            return Err("stale or foreign scheduler child ID".into());
+            return Err(crate::VmError::StaleSupervisorChild.into());
         };
         match self.scheduler.handle.stop(pid) {
             Ok(()) => {}
@@ -262,7 +264,7 @@ impl SchedulerSupervisor {
             .and_then(|slot| slot.child.as_ref())
             .filter(|entry| entry.identity == child)
             .map(|_| index)
-            .ok_or_else(|| "stale or foreign scheduler child ID".into())
+            .ok_or_else(|| crate::VmError::StaleSupervisorChild.into())
     }
 
     fn release_slot(&mut self, index: usize) {

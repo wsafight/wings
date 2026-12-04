@@ -684,7 +684,7 @@ impl SharedMailbox {
 
     pub(super) fn push(&self, message: Envelope) -> Result<(), String> {
         self.push_admitted(message)
-            .map_or_else(|| Ok(()), |_| Err("mailbox_full".into()))
+            .map_or_else(|| Ok(()), |_| Err(crate::VmError::MailboxFull.into()))
     }
 
     pub(super) fn push_checked(&self, message: Envelope) -> Result<(), crate::VmError> {

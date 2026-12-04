@@ -67,7 +67,7 @@ impl IndexMut<usize> for RequestTable {
 impl State {
     pub(super) fn open(&self) -> Result<(), String> {
         if self.closed {
-            Err("scheduler is closed".into())
+            Err(crate::VmError::SchedulerClosed.into())
         } else {
             Ok(())
         }

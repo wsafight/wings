@@ -70,7 +70,7 @@ impl StackPool {
             .checked_add(page_bytes - 1)
             .map(|bytes| bytes & !(page_bytes - 1))
             .and_then(|bytes| bytes.checked_add(page_bytes))
-            .ok_or("stack size overflow")?;
+            .ok_or(crate::VmError::StackSizeOverflow)?;
         let metadata_bytes = std::mem::size_of::<PoolInner>()
             + std::mem::size_of::<StackPool>()
             + 2 * std::mem::size_of::<usize>()
