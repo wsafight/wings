@@ -62,6 +62,7 @@ impl Server {
                         "definitionProvider": true,
                         "referencesProvider": true,
                         "documentSymbolProvider": true,
+                        "renameProvider": { "prepareProvider": true },
                         "completionProvider": { "resolveProvider": false }
                     },
                     "serverInfo": { "name": "wings-lsp", "version": env!("CARGO_PKG_VERSION") }
@@ -146,6 +147,8 @@ impl Server {
             "textDocument/hover"
             | "textDocument/definition"
             | "textDocument/references"
+            | "textDocument/prepareRename"
+            | "textDocument/rename"
             | "textDocument/completion" => {
                 let Some(id) = id else {
                     return Vec::new();
@@ -169,19 +172,7 @@ impl Server {
                             .pointer("/context/includeDeclaration")
                             .and_then(Value::as_bool)
                             .unwrap_or(true);
-                        let target_index = document
-                            .analysis
-                            .references
-                            .iter()
-                            .find(|reference| reference.span.contains(offset))
-                            .map(|reference| reference.symbol)
-                            .or_else(|| {
-                                document
-                                    .analysis
-                                    .symbols
-                                    .iter()
-                                    .position(|symbol| symbol.span.contains(offset))
-                            });
+                        let target_index = find_symbol_index(&document.analysis, offset);
                         match target_index {
                             Some(sym_idx) => {
                                 let mut locations = Vec::new();
@@ -204,6 +195,54 @@ impl Server {
                                 Value::Array(locations)
                             }
                             None => Value::Array(Vec::new()),
+                        }
+                    }
+                    "textDocument/prepareRename" => {
+                        find_symbol_index(&document.analysis, offset).map_or(Value::Null, |sym_idx| {
+                            let symbol = &document.analysis.symbols[sym_idx];
+                            let hit_span = document
+                                .analysis
+                                .references
+                                .iter()
+                                .find(|r| r.symbol == sym_idx && r.span.contains(offset))
+                                .map_or(symbol.span, |r| r.span);
+                            json!({
+                                "range": range(&document.source, hit_span),
+                                "placeholder": symbol.name,
+                            })
+                        })
+                    }
+                    "textDocument/rename" => {
+                        let Some(new_name) = params.get("newName").and_then(Value::as_str) else {
+                            return vec![error(id, -32602, "expected newName string")];
+                        };
+                        if !is_valid_identifier(new_name) {
+                            return vec![error(
+                                id,
+                                -32602,
+                                "newName must be a valid non-keyword identifier",
+                            )];
+                        }
+                        match find_symbol_index(&document.analysis, offset) {
+                            Some(sym_idx) => {
+                                let mut edits = Vec::new();
+                                if let Some(symbol) = document.analysis.symbols.get(sym_idx) {
+                                    edits.push(json!({
+                                        "range": range(&document.source, symbol.span),
+                                        "newText": new_name,
+                                    }));
+                                }
+                                for reference in &document.analysis.references {
+                                    if reference.symbol == sym_idx {
+                                        edits.push(json!({
+                                            "range": range(&document.source, reference.span),
+                                            "newText": new_name,
+                                        }));
+                                    }
+                                }
+                                json!({ "changes": { uri: edits } })
+                            }
+                            None => Value::Null,
                         }
                     }
                     _ => {
@@ -348,6 +387,54 @@ fn response(id: &Value, result: Value) -> Value {
 
 fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+fn find_symbol_index(analysis: &Analysis, offset: usize) -> Option<usize> {
+    analysis
+        .references
+        .iter()
+        .find(|reference| reference.span.contains(offset))
+        .map(|reference| reference.symbol)
+        .or_else(|| {
+            analysis
+                .symbols
+                .iter()
+                .position(|symbol| symbol.span.contains(offset))
+        })
+}
+
+fn is_valid_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first == '_' || first.is_ascii_alphabetic()) {
+        return false;
+    }
+    if !chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric()) {
+        return false;
+    }
+    !matches!(
+        name,
+        "actor"
+            | "struct"
+            | "state"
+            | "on"
+            | "reply"
+            | "fn"
+            | "let"
+            | "if"
+            | "else"
+            | "while"
+            | "for"
+            | "in"
+            | "match"
+            | "self"
+            | "spawn"
+            | "null"
+            | "true"
+            | "false"
+    )
 }
 
 pub fn run(mut reader: impl BufRead, mut writer: impl Write) -> io::Result<bool> {
