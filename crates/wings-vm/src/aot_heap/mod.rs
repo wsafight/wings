@@ -199,6 +199,11 @@ impl AotHeap {
             .map(|named| self.heap.layout_for_index(named.layout_index))
     }
 
+    #[inline]
+    pub(crate) fn slots_raw(&self) -> (*const u8, u32) {
+        self.heap.slots_raw()
+    }
+
     pub(crate) fn stats(&self) -> HeapStats {
         self.heap.stats()
     }

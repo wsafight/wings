@@ -36,6 +36,9 @@ pub(super) fn new_coroutine(
             yielder,
             preemption: &preemption,
         };
+        let (heap_slots, heap_capacity) = heap
+            .as_ref()
+            .map_or((std::ptr::null(), 0), |heap| heap.slots_raw());
         let mut context = ScalarContext {
             cancellation: &*cancellation.flag,
             remaining_steps: max_steps,
@@ -51,6 +54,8 @@ pub(super) fn new_coroutine(
             heap_data: heap.as_mut().map_or(std::ptr::null_mut(), |heap| {
                 std::ptr::from_mut(&mut **heap).cast()
             }),
+            heap_slots,
+            heap_capacity,
             effect_call: effects_enabled.then_some(send_self as wings_abi::EffectCall),
         };
         let imported = unsafe {

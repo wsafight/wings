@@ -119,6 +119,7 @@ fn try_box<T>(value: T) -> Result<Box<T>, &'static str> {
     }
 }
 
+#[repr(C)]
 struct Slot {
     inline_fields: [u64; INLINE_RECORD_FIELDS],
     extra: Option<Box<SlotExtra>>,
@@ -127,6 +128,19 @@ struct Slot {
     occupied: bool,
     marked: bool,
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<Slot>() == wings_abi::HEAP_SLOT_BYTES as usize);
+    assert!(
+        std::mem::offset_of!(Slot, inline_fields) == wings_abi::HEAP_SLOT_INLINE_OFFSET as usize
+    );
+    assert!(INLINE_RECORD_FIELDS == wings_abi::HEAP_SLOT_INLINE_FIELDS);
+    assert!(
+        std::mem::offset_of!(Slot, generation) == wings_abi::HEAP_SLOT_GENERATION_OFFSET as usize
+    );
+    assert!(std::mem::offset_of!(Slot, layout) == wings_abi::HEAP_SLOT_LAYOUT_OFFSET as usize);
+    assert!(std::mem::offset_of!(Slot, occupied) == wings_abi::HEAP_SLOT_OCCUPIED_OFFSET as usize);
+};
 
 impl Slot {
     fn empty() -> Self {
@@ -781,6 +795,11 @@ impl RecordHeap {
     ) -> Result<bool, String> {
         self.schema(layout)?;
         Ok(self.validate(reference)?.layout == layout.index)
+    }
+
+    #[inline]
+    pub(crate) fn slots_raw(&self) -> (*const u8, u32) {
+        (self.slots.as_ptr().cast::<u8>(), self.slots.len() as u32)
     }
 
     pub fn stats(&self) -> HeapStats {

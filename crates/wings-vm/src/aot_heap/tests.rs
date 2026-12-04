@@ -648,6 +648,8 @@ fn context(heap: &mut AotHeap, flag: &std::sync::atomic::AtomicU32) -> ScalarCon
         roots: std::ptr::null(),
         heap_call: None,
         heap_data: std::ptr::from_mut(heap).cast(),
+        heap_slots: std::ptr::null(),
+        heap_capacity: 0,
         effect_call: None,
     }
 }
@@ -1762,6 +1764,8 @@ fn incoming_parameters_survive_gc_before_entry_and_later_parameter_allocation() 
         roots: std::ptr::null(),
         heap_call: None,
         heap_data: std::ptr::from_mut(&mut *heap).cast(),
+        heap_slots: std::ptr::null(),
+        heap_capacity: 0,
         effect_call: None,
     };
     let mut arguments = [0, 0];
