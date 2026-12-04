@@ -22,6 +22,7 @@ pub(crate) mod locks;
 mod mailbox;
 mod ready;
 mod run;
+mod shared;
 mod slices;
 mod state;
 mod supervisor;
