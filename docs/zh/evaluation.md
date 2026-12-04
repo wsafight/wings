@@ -20,12 +20,12 @@ Wings 的核心目标是**在相同业务负载下同时取得高于 BEAM 的持
 `.github/workflows/benchmark.yml` 在 **Linux x86-64 `cgroup v2` 硬 CPU 配额（`cpu.max = 20000 10000`、`cpu.max.burst = 0`，3s 预热 / 5s 采样 × 3 对交替重复）** 与 **macOS AArch64（`macos-15`，5s 预热 / 5s 采样 × 3 对交替重复）** 上自动化对比 Wings 与 Erlang/OTP 28 的四组工作负载：
 
 - **Linux x86-64（`cgroup v2` 2.0-vCPU 硬配额，OTP 28）**：
-  - **开环吞吐与服务延迟**：三组开环场景均以 3/3 零拒绝、零超时通过，且**服务 p99 与峰值 PSS 均全面低于 BEAM**：`hot-queue`（`10,000` 准时 RPS，服务 p99 约 `4.9 µs` vs BEAM `8.7 µs`，峰值 PSS 约 `29.3 MB` vs `71.9 MB`，低 `2.45×`）、`sparse-256`（10,000 Actor，`1,000` RPS，服务 p99 约 `6.8 µs` vs `8.5 µs`，PSS 约 `55.1 MB` vs `97.3 MB`，低 `1.77×`）与 `mixed-4k`（1,000 Actor，`1,000` RPS，服务 p99 约 `7.3 µs` vs `8.8 µs`，PSS 约 `31.7 MB` vs `67.0 MB`，低 `2.11×`）。
-  - **Fairness 抢占公平性**：3/3 轮零拒绝、零超时通过，计算完成率达到 BEAM 的约 `13.2×`（约 `1,098.0/s` vs `83.2/s`），心跳 p99 低于 BEAM（约 `339 µs` vs `506 µs`），峰值 PSS 降低约 `2.99×`（约 `21.0 MB` vs `62.8 MB`）。
-- **macOS AArch64（本机 Apple Silicon / OTP 29 与 `macos-15` CI）**：
-  - 本机 Apple Silicon 同口径（3s 预热 / 5s 采样 × 3 对，OTP 29）四组配对套件全部零拒绝、零超时通过，物理内存全面低于 BEAM `1.7×–2.7×`，且 `sparse-256`、`mixed-4k` 与 `fairness` 延迟均已反超 BEAM：`hot-queue`（约 `26.0 MB` vs `70.5 MB`，服务 p99 约 `22.0 µs` vs `19.8 µs`）、`sparse-256`（约 `66.7 MB` vs `110.9 MB`，服务 p99 约 `26.3 µs` vs `28.5 µs`）、`mixed-4k`（约 `41.7 MB` vs `79.0 MB`，服务 p99 约 `24.3 µs` vs `28.0 µs`）与 `fairness`（约 `26.3 MB` vs `68.5 MB`，计算完成率约 `1,332.2/s` vs `68.8/s` 即 `19.4×`，心跳 p99 约 `730 µs` vs `1,040 µs`）；早期本机 30s/60s 五对长测同样 5/5 通过。
+  - **开环吞吐与服务延迟**：三组开环场景均以 3/3 零拒绝、零超时通过：`hot-queue`（`10,000` 准时 RPS，服务 p99 约 `4.9 µs` vs BEAM `8.7 µs`，峰值 PSS 约 `29.3 MB` vs `71.9 MB`）、`sparse-256`（10,000 Actor，`1,000` RPS，服务 p99 约 `6.8 µs` vs `8.5 µs`，PSS 约 `55.1 MB` vs `97.3 MB`）与 `mixed-4k`（1,000 Actor，`1,000` RPS，服务 p99 约 `7.3 µs` vs `8.8 µs`，PSS 约 `31.7 MB` vs `67.0 MB`）。
+  - **Fairness 抢占公平性**：3/3 轮零拒绝、零超时通过，计算完成率约 `1,098.0/s` vs BEAM `83.2/s`，心跳 p99 约 `339 µs` vs `506 µs`，峰值 PSS 约 `21.0 MB` vs `62.8 MB`。
+- **macOS AArch64（本机 Apple Silicon，OTP 29）**：
+  - 同口径（3s 预热 / 5s 采样 × 3 对）四组配对套件全部零拒绝、零超时通过：`hot-queue`（约 `26.0 MB` vs `70.5 MB`，服务 p99 约 `22.0 µs` vs `19.8 µs`）、`sparse-256`（约 `66.7 MB` vs `110.9 MB`，服务 p99 约 `26.3 µs` vs `28.5 µs`）、`mixed-4k`（约 `41.7 MB` vs `79.0 MB`，服务 p99 约 `24.3 µs` vs `28.0 µs`）与 `fairness`（约 `26.3 MB` vs `68.5 MB`，计算完成率约 `1,332.2/s` vs `68.8/s`，心跳 p99 约 `730 µs` vs `1,040 µs`）。
 - **保留边界说明**：
-  - Linux `cgroup v2` 硬配额下四组配对场景的吞吐、服务/心跳 p99 与峰值 PSS 已全面超越 BEAM；macOS Apple Silicon（OTP 29）下四组内存及 `sparse-256` / `mixed-4k` / `fairness` 延迟与吞吐均领先 BEAM，`hot-queue` 服务 p99 与 BEAM 基本持平（约 `22.0 µs` vs `19.8 µs`）。
+  - 项目仍处于 `0.0.x` 早期演进阶段，当前数字仅反映上述四组微基准在 3–5s 有界窗口下的实测结果，不作为正式发布版本承诺；macOS 下 `hot-queue` 服务 p99（约 `22.0 µs`）仍略高于 BEAM（约 `19.8 µs`）。
   - 手动基准 CI 采用有界 3–5s 窗口（`WINGS_BENCH_WINDOW`）适配云端共享 runner；日常 `ci.yml` 仅执行增量正确性检查。`.github/workflows/benchmark.yml` 仅手动触发，独占物理机长稳验收仍使用默认 30s 预热 + 60s 采样 × 5 对脚本。
   - `WingsAllocator` 与 `native_memory_ledger` 已覆盖全局 Rust 堆请求/可用/碎片字节及 OS PSS/physical footprint 对账，Rust 分配器之外的系统动态装载器（`dyld`/`ld.so`）内部元数据按整进程物理内存口径观测。
 
