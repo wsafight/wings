@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,6 +100,30 @@ pub struct ResourceAccount {
 #[repr(align(64))]
 struct PaddedCounters([AtomicU64; 2]);
 
+#[repr(align(64))]
+struct CreditShard(AtomicU64);
+
+const CREDIT_SHARDS: usize = 8;
+const SHARD_TABLE_BYTES: usize = std::mem::size_of::<[CreditShard; CREDIT_SHARDS]>();
+const CREDIT_BATCH_BYTES: u64 = 16 * 1024;
+const CREDIT_BATCH_MESSAGES: u64 = 32;
+const CREDIT_BATCH_REQUESTS: u64 = 32;
+const CREDIT_MAX_BYTES: u64 = CREDIT_BATCH_BYTES * 2;
+const CREDIT_MAX_MESSAGES: u64 = CREDIT_BATCH_MESSAGES * 2;
+const CREDIT_MAX_REQUESTS: u64 = CREDIT_BATCH_REQUESTS * 2;
+
+static NEXT_CREDIT_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static CREDIT_SHARD_INDEX: usize =
+        NEXT_CREDIT_SHARD.fetch_add(1, Ordering::Relaxed) & (CREDIT_SHARDS - 1);
+}
+
+#[inline]
+fn thread_credit_shard() -> usize {
+    CREDIT_SHARD_INDEX.try_with(|&index| index).unwrap_or(0)
+}
+
 impl std::ops::Deref for PaddedCounters {
     type Target = [AtomicU64; 2];
 
@@ -117,6 +141,10 @@ struct AccountNode {
     limit: Resources,
     parent: Option<Reservation>,
     gate: Arc<Mutex<()>>,
+    // Per-shard local credit cache for shared `Vm` and `Tenant` accounts so
+    // hot message/request reservations avoid cross-core contention on `used[0]`.
+    // `Process` accounts keep this `None` (0 extra bytes per actor).
+    credits: Option<Box<[CreditShard; CREDIT_SHARDS]>>,
     level: ResourceLevel,
     accounted_root: bool,
     // `[0]` packs bytes + messages + requests, `[1]` holds processes.
@@ -183,6 +211,7 @@ impl ResourceAccount {
 
     pub fn vm_accounted(limit: Resources) -> Result<Self, String> {
         let bootstrap = (std::mem::size_of::<AccountNode>()
+            + SHARD_TABLE_BYTES
             + std::mem::size_of::<Mutex<()>>()
             + 4 * std::mem::size_of::<usize>()
             + crate::native_sync::MUTEX_BYTES) as u64;
@@ -222,6 +251,7 @@ impl ResourceAccount {
             .gate
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        self.drain_credits();
         let packed_word = self.node.used[0].load(Ordering::Acquire);
         Resources {
             bytes: packed_bytes(packed_word),
@@ -256,13 +286,27 @@ impl ResourceAccount {
         }
     }
 
-    /// One CAS attempt on the shared bytes+messages+requests word using a
-    /// prevalidated, prepacked `delta`: all three fields must satisfy their
-    /// dimension limits for the whole add to land. Because `limit` is
-    /// saturated to each field width at construction and `packed_delta_fits`
-    /// was verified upfront, `current + delta` can never carry across fields.
     #[inline]
-    fn try_add_packed_delta(&self, bytes: u64, messages: u64, requests: u64, delta: u64) -> bool {
+    fn drain_credits(&self) {
+        let Some(shards) = self.node.credits.as_deref() else {
+            return;
+        };
+        for shard in shards.iter() {
+            let word = shard.0.swap(0, Ordering::AcqRel);
+            if word != 0 {
+                self.node.used[0].fetch_sub(word, Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    fn try_add_packed_delta_central(
+        &self,
+        bytes: u64,
+        messages: u64,
+        requests: u64,
+        delta: u64,
+    ) -> bool {
         let counter = &self.node.used[0];
         let limit = self.node.limit;
         let mut current = counter.load(Ordering::Relaxed);
@@ -283,6 +327,105 @@ impl ResourceAccount {
     }
 
     #[inline]
+    fn deposit_shard_credit(&self, shard: &CreditShard, bytes: u64, messages: u64, requests: u64) {
+        let mut current = shard.0.load(Ordering::Relaxed);
+        loop {
+            let cb = packed_bytes(current);
+            let cm = packed_messages(current);
+            let cr = packed_requests(current);
+            let keep_b = bytes.min(CREDIT_MAX_BYTES.saturating_sub(cb));
+            let keep_m = messages.min(CREDIT_MAX_MESSAGES.saturating_sub(cm));
+            let keep_r = requests.min(CREDIT_MAX_REQUESTS.saturating_sub(cr));
+            let keep_delta = packed(keep_b, keep_m, keep_r);
+            if keep_delta == 0 {
+                self.node.used[0].fetch_sub(packed(bytes, messages, requests), Ordering::Relaxed);
+                return;
+            }
+            match shard.0.compare_exchange_weak(
+                current,
+                current + keep_delta,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    let overflow = packed(bytes - keep_b, messages - keep_m, requests - keep_r);
+                    if overflow != 0 {
+                        self.node.used[0].fetch_sub(overflow, Ordering::Relaxed);
+                    }
+                    return;
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// One CAS attempt on the shared bytes+messages+requests word using a
+    /// prevalidated, prepacked `delta`: all three fields must satisfy their
+    /// dimension limits for the whole add to land. On shared `Vm`/`Tenant`
+    /// accounts, fast-path reservations draw from a thread-sharded local credit
+    /// cache and only touch central `used[0]` on batch refills or exhaustion.
+    #[inline]
+    fn try_add_packed_delta(&self, bytes: u64, messages: u64, requests: u64, delta: u64) -> bool {
+        let Some(shards) = self.node.credits.as_deref() else {
+            return self.try_add_packed_delta_central(bytes, messages, requests, delta);
+        };
+        let shard = &shards[thread_credit_shard()];
+        let mut current = shard.0.load(Ordering::Relaxed);
+        while packed_bytes(current) >= bytes
+            && packed_messages(current) >= messages
+            && packed_requests(current) >= requests
+        {
+            match shard.0.compare_exchange_weak(
+                current,
+                current - delta,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+        // Refill local shard with a bounded batch when the request itself is small.
+        let refill_b = if bytes > 0 && bytes <= CREDIT_BATCH_BYTES {
+            CREDIT_BATCH_BYTES
+        } else {
+            0
+        };
+        let refill_m = if messages > 0 && messages <= CREDIT_BATCH_MESSAGES {
+            CREDIT_BATCH_MESSAGES
+        } else {
+            0
+        };
+        let refill_r = if requests > 0 && requests <= CREDIT_BATCH_REQUESTS {
+            CREDIT_BATCH_REQUESTS
+        } else {
+            0
+        };
+        if refill_b != 0 || refill_m != 0 || refill_r != 0 {
+            let total_b = bytes + refill_b;
+            let total_m = messages + refill_m;
+            let total_r = requests + refill_r;
+            if packed_delta_fits(total_b, total_m, total_r)
+                && self.try_add_packed_delta_central(
+                    total_b,
+                    total_m,
+                    total_r,
+                    packed(total_b, total_m, total_r),
+                )
+            {
+                self.deposit_shard_credit(shard, refill_b, refill_m, refill_r);
+                return true;
+            }
+        }
+        if self.try_add_packed_delta_central(bytes, messages, requests, delta) {
+            return true;
+        }
+        // Reclaim unspent credits across all shards before declaring exhaustion.
+        self.drain_credits();
+        self.try_add_packed_delta_central(bytes, messages, requests, delta)
+    }
+
+    #[inline]
     fn try_add_packed(&self, bytes: u64, messages: u64, requests: u64) -> bool {
         if !packed_delta_fits(bytes, messages, requests) {
             return false;
@@ -293,15 +436,9 @@ impl ResourceAccount {
     #[inline]
     fn sub_dim(&self, index: usize, delta: u64) {
         match index {
-            0 => {
-                self.node.used[0].fetch_sub(delta, Ordering::Relaxed);
-            }
-            2 => {
-                self.node.used[0].fetch_sub(delta << BYTES_BITS, Ordering::Relaxed);
-            }
-            3 => {
-                self.node.used[0].fetch_sub(delta << REQUESTS_SHIFT, Ordering::Relaxed);
-            }
+            0 => self.sub_packed(delta, 0, 0),
+            2 => self.sub_packed(0, delta, 0),
+            3 => self.sub_packed(0, 0, delta),
             _ => {
                 self.node.used[1].fetch_sub(delta, Ordering::Relaxed);
             }
@@ -309,13 +446,18 @@ impl ResourceAccount {
     }
 
     #[inline]
-    fn sub_packed_delta(&self, delta: u64) {
-        self.node.used[0].fetch_sub(delta, Ordering::Relaxed);
-    }
-
-    #[inline]
     fn sub_packed(&self, bytes: u64, messages: u64, requests: u64) {
-        self.sub_packed_delta(packed(bytes, messages, requests));
+        if let Some(shards) = self.node.credits.as_deref() {
+            if bytes <= CREDIT_MAX_BYTES
+                && messages <= CREDIT_MAX_MESSAGES
+                && requests <= CREDIT_MAX_REQUESTS
+            {
+                let shard = &shards[thread_credit_shard()];
+                self.deposit_shard_credit(shard, bytes, messages, requests);
+                return;
+            }
+        }
+        self.node.used[0].fetch_sub(packed(bytes, messages, requests), Ordering::Relaxed);
     }
 
     fn reserve_dim_status(&self, index: usize, delta: u64) -> Result<(), ResourceLevel> {
@@ -371,13 +513,13 @@ impl ResourceAccount {
         }
         if let Some(parent) = self.node.parent.as_ref().map(|parent| &parent.account) {
             if !parent.try_add_packed_delta(bytes, messages, requests, delta) {
-                self.sub_packed_delta(delta);
+                self.sub_packed(bytes, messages, requests);
                 return Err(parent.level());
             }
             if let Some(root) = parent.node.parent.as_ref().map(|parent| &parent.account) {
                 if !root.try_add_packed_delta(bytes, messages, requests, delta) {
-                    parent.sub_packed_delta(delta);
-                    self.sub_packed_delta(delta);
+                    parent.sub_packed(bytes, messages, requests);
+                    self.sub_packed(bytes, messages, requests);
                     return Err(root.level());
                 }
             }
@@ -386,12 +528,11 @@ impl ResourceAccount {
     }
 
     fn refund_packed_all(&self, bytes: u64, messages: u64, requests: u64) {
-        let delta = packed(bytes, messages, requests);
-        self.sub_packed_delta(delta);
+        self.sub_packed(bytes, messages, requests);
         if let Some(parent) = self.node.parent.as_ref().map(|parent| &parent.account) {
-            parent.sub_packed_delta(delta);
+            parent.sub_packed(bytes, messages, requests);
             if let Some(root) = parent.node.parent.as_ref().map(|parent| &parent.account) {
-                root.sub_packed_delta(delta);
+                root.sub_packed(bytes, messages, requests);
             }
         }
     }
@@ -573,6 +714,13 @@ impl ResourceAccount {
             || Arc::new(crate::native_sync::mutex(())),
             |parent| parent.account.node.gate.clone(),
         );
+        let credits = if level != ResourceLevel::Process {
+            Some(Box::new(std::array::from_fn(|_| {
+                CreditShard(AtomicU64::new(0))
+            })))
+        } else {
+            None
+        };
         Self {
             node: Arc::new(AccountNode {
                 level,
@@ -586,6 +734,7 @@ impl ResourceAccount {
                     requests: limit.requests.min(REQUESTS_FIELD_MAX),
                 },
                 parent,
+                credits,
                 used: PaddedCounters([AtomicU64::new(bootstrap), AtomicU64::new(0)]),
                 gate,
             }),
@@ -624,8 +773,15 @@ impl ResourceAccount {
         if self.level() != required {
             return Err("resource account hierarchy must be VM -> tenant -> process".into());
         }
+        let shard_bytes = if level == ResourceLevel::Tenant {
+            SHARD_TABLE_BYTES
+        } else {
+            0
+        };
         let charge = self.reserve(Resources {
-            bytes: (std::mem::size_of::<AccountNode>() + 2 * std::mem::size_of::<usize>()) as u64,
+            bytes: (std::mem::size_of::<AccountNode>()
+                + shard_bytes
+                + 2 * std::mem::size_of::<usize>()) as u64,
             ..Resources::default()
         })?;
         Ok(Self::create(level, limit, Some(charge), 0))

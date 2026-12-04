@@ -159,12 +159,8 @@ pub(super) fn new_coroutine(
                             .ok_or(wings_abi::STATUS_INVALID_ROOT)
                             .and_then(|account| {
                                 if is_string {
-                                    crate::StringReply::from_payload(
-                                        &account,
-                                        payload,
-                                        &mut context,
-                                    )
-                                    .map(BufferReply::String)
+                                    crate::StringReply::from_validated_payload(&account, payload)
+                                        .map(BufferReply::String)
                                 } else {
                                     BytesReply::from_payload(&account, payload)
                                         .map(BufferReply::Bytes)

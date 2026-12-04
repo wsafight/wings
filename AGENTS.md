@@ -20,7 +20,7 @@ This document applies to the entire repository. / 本文件适用于整个仓库
   - `wings-vm` runtime: O(1) `slot + generation` capability addressing, reusable coroutine stack pool, lock-free fast mailboxes, multi-worker preemptive `Scheduler` (per-worker wake bitmasks, sticky affinity, and interleaved direct fast claims), `send_after` timers, `monitor` lifecycle notifications with bounded supervision restarts, three-level resource admission (`VM -> Tenant -> Process`), global Rust heap accounting (`WingsAllocator`) + OS footprint ledger (`native_memory_ledger`), and `wings-vm serve` (`stdio` / `--tcp` / `--http` JSON-RPC).
   - Dual-platform paired BEAM & CPU-quota benchmark suite (`.github/workflows/benchmark.yml`): passes `hot-queue`, `sparse-256` (10,000 actors), `mixed-4k`, and `fairness` on both Linux x86-64 under `cgroup v2` hard CPU quotas (`20000 / 10000`) and macOS AArch64 (`macos-15`).
 - **Remaining Boundaries** (state honestly in all public docs):
-  - **Hot-Queue Microsecond Gap & Dedicated Bare-Metal Soaks**: Wings passes the paired `hot-queue` throughput, memory, and sub-`100 µs` service p99 gate on Linux `cgroup v2` (~`16 µs`), though raw single-actor contended service p99 remains ~3x higher than BEAM (~`5 µs`); CI runs bounded 3–5s windows on shared cloud VMs while 30s/60s 5-pair scripts remain for dedicated bare-metal runs.
+  - **macOS Hot-Queue Tail Gap & Dedicated Bare-Metal Soaks**: Linux `cgroup v2` `hot-queue` service p99 is now `~4.9 µs` vs. BEAM `~8.7 µs`, while macOS AArch64 `hot-queue` service p99 (`~22.0 µs`) remains slightly above BEAM (`~19.8 µs`); CI runs bounded 3–5s windows on shared cloud VMs while 30s/60s 5-pair scripts remain for dedicated bare-metal runs.
   - **Dynamic Loader Metadata**: Rust global heap allocations/fragmentation (`WingsAllocator`) and Mach-O/ELF image spans are tracked explicitly, while internal OS dynamic loader (`dyld` / `ld.so`) structures outside the Rust allocator are observed at the whole-process RSS/PSS/footprint level rather than per-tenant sub-accounts.
   - **Post-MVP Language Features**: Multi-file module imports and declarative supervision trees remain scheduled for upcoming milestones.
 
@@ -61,7 +61,7 @@ This document applies to the entire repository. / 本文件适用于整个仓库
   - `wings-vm` 运行时：O(1) `slot + generation` 能力寻址、可复用协程栈池、无锁快速邮箱、多 worker 抢占式 `Scheduler`（按 worker 定向唤醒位图、亲和窃取路由、短消息快路径与挂起任务 1:1 切片交错）、`send_after` 定时器、`monitor` 生命周期通知与有界监督重启、三级资源账户（`VM -> Tenant -> Process`）、全局 Rust 堆分配与碎片统计（`WingsAllocator`）及 OS 物理内存对账（`native_memory_ledger`），以及 `wings-vm serve`（`stdio` / `--tcp` / `--http` JSON-RPC）。
   - 双平台配对基准与硬配额门禁（`.github/workflows/benchmark.yml`）：Linux x86-64（`cgroup v2` 硬 2-vCPU 配额 `20000 / 10000`）与 macOS AArch64（`macos-15`）均通过 `hot-queue`、`sparse-256`（10,000 Actor）、`mixed-4k` 与 `fairness` 四组 BEAM 对照门禁。
 - **保留边界说明**（对外说明时须如实保留边界）：
-  - **Hot-queue 微秒级绝对延迟与裸金属长稳**：Linux `cgroup v2` 下 `hot-queue` 已通过吞吐、内存与 `< 100 µs` 服务 p99 门禁（约 `16 µs`），但单收件人极限争用下的微秒级服务 p99 绝对值仍高于 BEAM（约 `5 µs`）；CI 采用有界 3–5s 窗口，独占物理机长稳验收使用默认 30s/60s 五对脚本。
+  - **macOS Hot-queue 尾延迟边界与裸金属长稳**：Linux `cgroup v2` 下 `hot-queue` 服务 p99 已降至约 `4.9 µs`（BEAM 约 `8.7 µs`），但 macOS AArch64 下 `hot-queue` 服务 p99（约 `22.0 µs`）仍略高于 BEAM（约 `19.8 µs`）；CI 采用有界 3–5s 窗口，独占物理机长稳验收使用默认 30s/60s 五对脚本。
   - **系统动态装载器元数据**：Rust 全局堆分配/碎片（`WingsAllocator`）与模块映像跨度已显式追踪，Rust 分配器之外的系统动态装载器（`dyld`/`ld.so`）内部元数据按整进程 RSS/PSS/footprint 口径对账，未做租户级拆分。
   - **后续语言特性**：跨文件模块导入与语言级声明式监督树位于后续里程碑。
 
