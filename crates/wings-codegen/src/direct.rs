@@ -75,7 +75,7 @@ pub(super) fn try_compile_direct_scalar(
 
     let cancelled_val = builder
         .ins()
-        .atomic_load(types::I32, MemFlags::new(), cancellation_ptr);
+        .load(types::I32, MemFlags::new(), cancellation_ptr, 0);
     let is_cancelled = builder.ins().icmp_imm(IntCC::NotEqual, cancelled_val, 0);
     let cancel_block = builder.create_block();
     builder.set_cold_block(cancel_block);

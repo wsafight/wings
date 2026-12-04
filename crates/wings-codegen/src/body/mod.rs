@@ -4,7 +4,8 @@ mod literals;
 
 use super::*;
 use crate::emit::{
-    emit_heap_op, emit_pure_scalar, is_pure_scalar, needs_inline_roots, poll_control, publish_roots,
+    emit_heap_op, emit_pure_scalar, is_deferrable_op, is_pure_scalar, needs_inline_roots,
+    poll_control, publish_roots,
 };
 
 fn is_heap_op(operation: &Operation) -> bool {
@@ -260,11 +261,10 @@ pub(super) fn compile_body(
                 let cancelled =
                     builder
                         .ins()
-                        .atomic_load(types::I32, MemFlags::new(), cancellation_ptr);
-                let yielded =
-                    builder
-                        .ins()
-                        .atomic_load(types::I32, MemFlags::new(), yield_request_ptr);
+                        .load(types::I32, MemFlags::new(), cancellation_ptr, 0);
+                let yielded = builder
+                    .ins()
+                    .load(types::I32, MemFlags::new(), yield_request_ptr, 0);
                 let any_flag = builder.ins().bor(cancelled, yielded);
                 let clean_flags = builder.ins().icmp_imm(IntCC::Equal, any_flag, 0);
                 let remaining = builder.ins().load(
@@ -418,7 +418,7 @@ pub(super) fn compile_body(
             _ => 0usize,
         };
         let no_op_heap = analysis.is_no_op_heap(index);
-        if (needs_inline_roots(&instruction.operation) || no_op_heap)
+        if (is_deferrable_op(&instruction.operation) || no_op_heap)
             && deferred_steps < DEFER_POLL_MAX
         {
             deferred_steps += 1;
