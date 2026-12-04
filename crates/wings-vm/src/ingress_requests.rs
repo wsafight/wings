@@ -266,12 +266,15 @@ impl ReplyTable {
                     continue;
                 }
                 let generation = state.generation;
+                let Some(charge) = charge.take() else {
+                    return Err("missing request admission charge".into());
+                };
                 state.pending = Some(Pending {
                     deadline,
                     outcome: None,
                     caller: true,
                     publisher: true,
-                    charge: charge.take().expect("request admission charge"),
+                    charge,
                 });
                 *slot_ref.deadline.get() = deadline;
                 generation
@@ -429,7 +432,9 @@ impl IngressRequest {
             now = Some(current);
         }
         let mut slot = slot_ref.lock();
-        let pending = slot.pending.as_mut().expect("live ingress request");
+        let Some(pending) = slot.pending.as_mut() else {
+            return Err(crate::VmError::RequestAlreadyConsumed.into());
+        };
         if pending.outcome.is_none() && now.unwrap_or_else(Instant::now) >= pending.deadline {
             pending.outcome = Some(RequestOutcome::TimedOut);
         }
@@ -526,7 +531,9 @@ impl IngressRequest {
             return Ok(());
         }
         let mut slot = slot_ref.lock();
-        let pending = slot.pending.as_mut().expect("live ingress request");
+        let Some(pending) = slot.pending.as_mut() else {
+            return Err(crate::VmError::RequestAlreadyConsumed.into());
+        };
         if pending.outcome.is_none() {
             pending.outcome = Some(if Instant::now() >= pending.deadline {
                 RequestOutcome::TimedOut

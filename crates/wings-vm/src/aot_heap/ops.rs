@@ -88,9 +88,9 @@ unsafe fn byte_call(
             return Ok(u64::from(bytes[index]));
         }
         if operation == HEAP_READ_I64_BE {
-            let value = bytes[index..index + 8]
+            let value: [u8; 8] = bytes[index..index + 8]
                 .try_into()
-                .expect("eight byte range");
+                .map_err(|_| STATUS_INVALID_BYTES)?;
             return Ok(i64::from_be_bytes(value) as u64);
         }
         let value = if operation == HEAP_REPLACE_I64_BE {

@@ -238,7 +238,7 @@ impl<'reply> Iterator for RecordReplyValues<'reply> {
             ValueType::StringRef => {
                 let (start, length) = ListPayload::segment(encoded);
                 let values = &self.reply.bytes()[start..start + length];
-                let text = std::str::from_utf8(values).expect("validated record reply string");
+                let text = std::str::from_utf8(values).ok()?;
                 return Some(MessageValue::String(text));
             }
             ValueType::RecordRef(_) | ValueType::RequestId => {

@@ -49,8 +49,9 @@ pub fn build_app(programs: &[Program], directory: &Path) -> Result<(), String> {
     let entry = actors
         .iter()
         .find(|name| name.as_str() == "Main")
+        .or_else(|| actors.last())
         .cloned()
-        .unwrap_or_else(|| actors.last().expect("non-empty actors").clone());
+        .ok_or_else(|| "application bundle requires 1..=32 actors".to_string())?;
     let bundle_bytes = BundleManifest {
         format: BUNDLE_FORMAT_VERSION,
         abi: SCALAR_ABI_VERSION,

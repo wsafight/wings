@@ -130,9 +130,14 @@ pub(super) fn rollback_failed_start(shared: &Shared, index: usize, claim: Claim)
     let mut state = shared.worker_lock(index, LockPhase::Start);
     shared.run_queues.dec_active(index);
     let closed = state.closed;
-    let actor = state
-        .actor_mut(shared.identity, pid)
-        .expect("failed claim actor");
+    let Ok(actor) = state.actor_mut(shared.identity, pid) else {
+        drop(claim.mailbox);
+        let wake = state.maintain(shared.identity);
+        shared.publish_signal(&mut state);
+        drop(state);
+        wake.fire(&shared.run_queues.changed);
+        return;
+    };
     {
         let mut exec = actor.mailbox.exec_lock();
         exec.owner = None;
@@ -252,23 +257,25 @@ pub(super) fn finish_process(
                 && !mailbox.owner_is_empty()
                 && mailbox.front_is_fast()
             {
-                let next_msg = mailbox.pop_for_claim();
-                drop(exec);
-                drop(_charge);
-                if let Reply::External(publisher) = std::mem::replace(&mut reply, Reply::None) {
-                    let outcome = match result {
-                        Ok(Some(value)) => value,
-                        _ => RequestOutcome::Failed,
-                    };
-                    complete_external(publisher, outcome);
+                if let Some(claim_image) = image.take() {
+                    let next_msg = mailbox.pop_for_claim();
+                    drop(exec);
+                    drop(_charge);
+                    if let Reply::External(publisher) = std::mem::replace(&mut reply, Reply::None) {
+                        let outcome = match result {
+                            Ok(Some(value)) => value,
+                            _ => RequestOutcome::Failed,
+                        };
+                        complete_external(publisher, outcome);
+                    }
+                    return Some(Claim {
+                        image: claim_image,
+                        message: next_msg,
+                        mailbox,
+                        fused_direct: None,
+                        prechecked_direct: false,
+                    });
                 }
-                return Some(Claim {
-                    image: image.take().expect("continued claim image"),
-                    message: next_msg,
-                    mailbox,
-                    fused_direct: None,
-                    prechecked_direct: false,
-                });
             }
             exec.owner = None;
             exec.image = image.take();
@@ -316,12 +323,11 @@ pub(super) fn finish_process(
         .flatten();
     let mut state = shared.worker_lock(index, LockPhase::Finish);
     let closed = state.closed;
-    let failed = result.is_err() || closed || {
-        state
+    let failed = result.is_err()
+        || closed
+        || state
             .actor(shared.identity, pid)
-            .expect("finishing actor")
-            .stopping
-    };
+            .map_or(true, |actor| actor.stopping);
     // Fused continuation: keep `exec.owner` and pop the next fast message in
     // the same critical section instead of re-linking the ready queue.
     let continuation = if !failed && allow_continue && shared.run_queues.is_empty(index) {
@@ -479,12 +485,14 @@ pub(super) fn finish_process(
     shared.publish_signal(&mut state);
     drop(state);
     drop(deferred_charge);
-    let continued = continuation.map(|message| Claim {
-        image: image.take().expect("continued claim image"),
-        message,
-        mailbox: mailbox.clone(),
-        fused_direct: None,
-        prechecked_direct: false,
+    let continued = continuation.and_then(|message| {
+        image.take().map(|claim_image| Claim {
+            image: claim_image,
+            message,
+            mailbox: mailbox.clone(),
+            fused_direct: None,
+            prechecked_direct: false,
+        })
     });
     drop(mailbox);
     if let Some((publisher, outcome)) = external_reply {

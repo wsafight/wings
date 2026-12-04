@@ -95,7 +95,9 @@ impl RestartHistory {
 
     pub(crate) fn admit(&mut self, now: Instant) -> bool {
         while self.count > 0 {
-            let oldest = self.times[self.head].expect("occupied restart history");
+            let Some(oldest) = self.times[self.head] else {
+                break;
+            };
             if now.saturating_duration_since(oldest) < self.within {
                 break;
             }
@@ -281,12 +283,13 @@ impl ScalarSupervisor {
     pub fn stop(&mut self, child: ChildId) -> Result<(), String> {
         let pid = self.current_pid(child)?;
         self.worker.stop(pid)?;
-        let index = self
+        if let Some(index) = self
             .children
             .iter()
             .position(|entry| entry.as_ref().is_some_and(|entry| entry.identity == child))
-            .expect("validated supervised child");
-        self.children[index].take();
+        {
+            self.children[index].take();
+        }
         Ok(())
     }
 
@@ -318,12 +321,16 @@ impl ScalarSupervisor {
         let WorkerEvent::Exited { pid, reason } = event else {
             return SupervisorEvent::Worker(event);
         };
-        let index = self
+        let Some(index) = self
             .children
             .iter()
             .position(|entry| entry.as_ref().is_some_and(|entry| entry.pid == pid))
-            .expect("worker only owns supervised children");
-        let mut child = self.children[index].take().expect("exited child");
+        else {
+            return SupervisorEvent::Worker(WorkerEvent::Exited { pid, reason });
+        };
+        let Some(mut child) = self.children[index].take() else {
+            return SupervisorEvent::Worker(WorkerEvent::Exited { pid, reason });
+        };
         let identity = child.identity;
         let now = Instant::now();
         let restart = if child.history.times.is_empty() {
