@@ -105,6 +105,7 @@ const OVERFLOW_FIELD_BYTES: u64 = std::mem::size_of::<OverflowFields>() as u64;
 enum SlotExtra {
     Overflow(OverflowFields),
     Buffer(ByteBuffer),
+    Empty,
 }
 
 fn try_box<T>(value: T) -> Result<Box<T>, &'static str> {
@@ -208,7 +209,8 @@ pub struct RecordHeap {
     free_bits: Box<[u64]>,
     schemas: SchemaTable,
     worklist: Box<[u16]>,
-    spare_buffers: [Option<ByteBuffer>; SPARE_BUFFER_SLOTS],
+    spare_buffers: [Option<Box<SlotExtra>>; SPARE_BUFFER_SLOTS],
+    spare_box: Option<Box<SlotExtra>>,
     spare_overflow: Option<Box<SlotExtra>>,
     buffer_bytes: u64,
     layout_count: usize,
@@ -383,6 +385,7 @@ impl RecordHeap {
             schemas: SchemaTable::Owned(schemas),
             worklist,
             spare_buffers: [const { None }; SPARE_BUFFER_SLOTS],
+            spare_box: None,
             spare_overflow: None,
             buffer_bytes: 0,
             layout_count: 0,
@@ -444,6 +447,7 @@ impl RecordHeap {
             schemas: SchemaTable::Shared(schemas),
             worklist,
             spare_buffers: [const { None }; SPARE_BUFFER_SLOTS],
+            spare_box: None,
             spare_overflow: None,
             buffer_bytes: 0,
             layout_count,
@@ -784,7 +788,10 @@ impl RecordHeap {
             .spare_buffers
             .iter()
             .flatten()
-            .map(|buffer| buffer._charge.amount().bytes)
+            .map(|extra| match extra.as_ref() {
+                SlotExtra::Buffer(buffer) => buffer._charge.amount().bytes,
+                _ => 0,
+            })
             .sum();
         HeapStats {
             capacity: self.slots.len(),
