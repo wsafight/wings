@@ -28,8 +28,8 @@ pub struct IngressRequest {
 
 pub(crate) struct ReplyPublisher {
     table: Arc<ReplyTable>,
-    slot: usize,
     generation: u64,
+    slot: u32,
 }
 
 #[repr(align(64))]
@@ -301,8 +301,8 @@ impl ReplyTable {
                 },
                 ReplyPublisher {
                     table: self.clone(),
-                    slot: index,
                     generation,
+                    slot: index as u32,
                 },
             ));
         }
@@ -623,7 +623,7 @@ impl ReplyPublisher {
     fn finish_once(self, outcome: RequestOutcome) {
         let me = std::mem::ManuallyDrop::new(self);
         let table = unsafe { std::ptr::read(&me.table) };
-        table.finish(me.slot, me.generation, outcome);
+        table.finish(me.slot as usize, me.generation, outcome);
     }
 
     pub(crate) fn complete_string(self, value: crate::StringReply) {
@@ -639,7 +639,7 @@ impl ReplyPublisher {
     pub(crate) fn complete(self, value: i64) {
         let me = std::mem::ManuallyDrop::new(self);
         let table = unsafe { std::ptr::read(&me.table) };
-        table.finish_scalar(me.slot, me.generation, value);
+        table.finish_scalar(me.slot as usize, me.generation, value);
     }
 
     pub(crate) fn complete_record(self, value: crate::RecordReply) {
@@ -650,7 +650,7 @@ impl ReplyPublisher {
 impl Drop for ReplyPublisher {
     fn drop(&mut self) {
         self.table
-            .finish(self.slot, self.generation, RequestOutcome::Failed);
+            .finish(self.slot as usize, self.generation, RequestOutcome::Failed);
     }
 }
 
