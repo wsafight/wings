@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) const FAST_SLOT_WRITER: u32 = 1 << 31;
 
+#[repr(align(64))]
 pub(super) struct FastSlot {
     state: AtomicU32,
     generation: AtomicU32,

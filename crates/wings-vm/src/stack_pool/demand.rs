@@ -118,22 +118,29 @@ impl StackPool {
         self.inner.max_cached
     }
 
+    fn demand_state(&self) -> Result<std::cell::RefMut<'_, DemandState>, String> {
+        self.inner
+            .demand
+            .as_ref()
+            .ok_or_else(|| "stack pool is not configured for on-demand allocation".to_string())?
+            .try_borrow_mut()
+            .map_err(|_| "on-demand stack pool state is already borrowed".to_string())
+    }
+
     pub(crate) fn allocate_fiber_stack(
         &self,
         process: &ResourceAccount,
     ) -> Result<(FiberStack, Reservation), String> {
-        let mut state = self
-            .inner
-            .demand
-            .as_ref()
-            .expect("demand pool")
-            .borrow_mut();
+        let mut state = self.demand_state()?;
         if state.active == self.inner.capacity {
-            return Err("execution stack pool exhausted".into());
+            return Err(crate::VmError::StackPoolExhausted.into());
         }
-        let CachedStack { mapping, charge } = if let Some(cached) = state.cached.last_mut() {
-            cached.charge.transfer(process)?;
-            state.cached.pop().expect("cached stack")
+        let CachedStack { mapping, charge } = if let Some(mut cached) = state.cached.pop() {
+            if let Err(err) = cached.charge.transfer(process) {
+                state.cached.push(cached);
+                return Err(err);
+            }
+            cached
         } else {
             let charge = process.reserve(Resources {
                 bytes: self.inner.slot_bytes as u64,
@@ -161,20 +168,15 @@ impl StackPool {
         charge: &Reservation,
         process: &ResourceAccount,
     ) -> Result<u64, String> {
-        let mut state = self
-            .inner
-            .demand
-            .as_ref()
-            .expect("demand pool")
-            .borrow_mut();
+        let mut state = self.demand_state()?;
         if state.active == self.inner.capacity {
-            return Err("execution stack pool exhausted".into());
+            return Err(crate::VmError::StackPoolExhausted.into());
         }
         let bytes = charge.amount().bytes;
         if !process.try_add_bytes_local(bytes) {
             return Err(crate::VmError::ResourceExhausted(process.level()).into());
         }
-        state.parked -= 1;
+        state.parked = state.parked.saturating_sub(1);
         state.active += 1;
         Ok(bytes)
     }
@@ -185,14 +187,12 @@ impl StackPool {
         bytes: u64,
         allow_park: bool,
     ) -> bool {
-        let mut state = self
-            .inner
-            .demand
-            .as_ref()
-            .expect("demand pool")
-            .borrow_mut();
+        let Some(demand) = self.inner.demand.as_ref() else {
+            return false;
+        };
+        let mut state = demand.borrow_mut();
         process.sub_bytes_local(bytes);
-        state.active -= 1;
+        state.active = state.active.saturating_sub(1);
         if allow_park && state.cached.len() + state.parked < self.inner.max_cached {
             state.parked += 1;
             true
@@ -206,64 +206,45 @@ impl StackPool {
         charge: &mut Reservation,
         process: &ResourceAccount,
     ) -> Result<(), String> {
-        let mut state = self
-            .inner
-            .demand
-            .as_ref()
-            .expect("demand pool")
-            .borrow_mut();
+        let mut state = self.demand_state()?;
         if state.active == self.inner.capacity {
-            return Err("execution stack pool exhausted".into());
+            return Err(crate::VmError::StackPoolExhausted.into());
         }
         charge.transfer(process)?;
-        state.parked -= 1;
+        state.parked = state.parked.saturating_sub(1);
         state.active += 1;
         Ok(())
     }
 
     pub(crate) fn park_active_fiber(&self, charge: &mut Reservation) -> bool {
-        let mut state = self
-            .inner
-            .demand
-            .as_ref()
-            .expect("demand pool")
-            .borrow_mut();
-        state.active -= 1;
+        let Some(demand) = self.inner.demand.as_ref() else {
+            return false;
+        };
+        let mut state = demand.borrow_mut();
+        state.active = state.active.saturating_sub(1);
         if state.cached.len() + state.parked < self.inner.max_cached {
-            let tenant = &self
-                .inner
-                .accounting
-                .as_ref()
-                .expect("demand accounting")
-                .tenant;
-            charge
-                .transfer(tenant)
-                .expect("return parked fiber stack charge");
-            state.parked += 1;
-            true
-        } else {
-            false
+            if let Some(accounting) = self.inner.accounting.as_ref() {
+                if charge.transfer(&accounting.tenant).is_ok() {
+                    state.parked += 1;
+                    return true;
+                }
+            }
         }
+        false
     }
 
     pub(crate) fn drop_parked_fiber(&self) {
-        let mut state = self
-            .inner
-            .demand
-            .as_ref()
-            .expect("demand pool")
-            .borrow_mut();
-        state.parked -= 1;
+        if let Some(demand) = self.inner.demand.as_ref() {
+            let mut state = demand.borrow_mut();
+            state.parked = state.parked.saturating_sub(1);
+        }
     }
 
     pub(crate) fn drop_active_fiber(&self) {
-        let mut state = self
-            .inner
-            .demand
-            .as_ref()
-            .expect("demand pool")
-            .borrow_mut();
-        state.active -= 1;
+        if let Some(demand) = self.inner.demand.as_ref() {
+            let mut state = demand.borrow_mut();
+            state.active = state.active.saturating_sub(1);
+        }
     }
 
     pub(crate) fn acquire_direct_with_overhead(
@@ -271,46 +252,54 @@ impl StackPool {
         process: &ResourceAccount,
         overhead: u64,
     ) -> Result<DirectStackLease, String> {
-        let mut state = self
-            .inner
-            .demand
-            .as_ref()
-            .expect("demand pool")
-            .borrow_mut();
+        let mut state = self.demand_state()?;
         if state.active == self.inner.capacity {
             let _check = process.reserve_bytes(overhead)?;
-            return Err("execution stack pool exhausted".into());
+            return Err(crate::VmError::StackPoolExhausted.into());
         }
         let required = overhead + self.inner.slot_bytes as u64;
-        if let Some(parked) = state.direct_parked.as_ref().filter(|charge| {
+        if state.direct_parked.as_ref().is_some_and(|charge| {
             charge.amount().bytes == required && process.is_child_of(charge.account())
         }) {
-            let _ = parked;
             if !process.try_add_bytes_local(required) {
                 return Err(crate::VmError::ResourceExhausted(process.level()).into());
             }
-            let tenant_charge = state.direct_parked.take().expect("parked direct charge");
-            state.active += 1;
-            return Ok(DirectStackLease::Borrowed {
-                tenant_charge,
-                process: process.clone(),
-                bytes: required,
-            });
+            if let Some(tenant_charge) = state.direct_parked.take() {
+                state.active += 1;
+                return Ok(DirectStackLease::Borrowed {
+                    tenant_charge,
+                    process: process.clone(),
+                    bytes: required,
+                });
+            }
+            process.sub_bytes_local(required);
         }
-        if let Some(parked) = state
+        if state
             .direct_parked
-            .as_mut()
-            .filter(|charge| charge.amount().bytes == required)
+            .as_ref()
+            .is_some_and(|charge| charge.amount().bytes == required)
         {
-            parked.transfer(process)?;
-            let charge = state.direct_parked.take().expect("parked direct charge");
-            state.active += 1;
-            return Ok(DirectStackLease::Cold(charge));
+            if let Some(mut charge) = state.direct_parked.take() {
+                if let Err(err) = charge.transfer(process) {
+                    state.direct_parked = Some(charge);
+                    return Err(err);
+                }
+                state.active += 1;
+                return Ok(DirectStackLease::Cold(charge));
+            }
         }
-        if let Some(cached) = state.cached.last_mut() {
-            let control = process.reserve_bytes(overhead)?;
-            cached.charge.transfer(process)?;
-            let cached = state.cached.pop().expect("cached stack");
+        if let Some(mut cached) = state.cached.pop() {
+            let control = match process.reserve_bytes(overhead) {
+                Ok(control) => control,
+                Err(err) => {
+                    state.cached.push(cached);
+                    return Err(err);
+                }
+            };
+            if let Err(err) = cached.charge.transfer(process) {
+                state.cached.push(cached);
+                return Err(err);
+            }
             state.active += 1;
             Ok(DirectStackLease::Cached {
                 cached,
@@ -324,13 +313,11 @@ impl StackPool {
     }
 
     pub(crate) fn release_direct_stack_charge(&self, lease: DirectStackLease) {
-        let mut state = self
-            .inner
-            .demand
-            .as_ref()
-            .expect("demand pool")
-            .borrow_mut();
-        state.active -= 1;
+        let Some(demand) = self.inner.demand.as_ref() else {
+            return;
+        };
+        let mut state = demand.borrow_mut();
+        state.active = state.active.saturating_sub(1);
         match lease {
             DirectStackLease::Cached {
                 mut cached,
@@ -338,17 +325,11 @@ impl StackPool {
             } => {
                 drop(_control);
                 if state.cached.len() + state.parked < self.inner.max_cached {
-                    let tenant = &self
-                        .inner
-                        .accounting
-                        .as_ref()
-                        .expect("demand accounting")
-                        .tenant;
-                    cached
-                        .charge
-                        .transfer(tenant)
-                        .expect("return cached stack charge");
-                    state.cached.push(cached);
+                    if let Some(accounting) = self.inner.accounting.as_ref() {
+                        if cached.charge.transfer(&accounting.tenant).is_ok() {
+                            state.cached.push(cached);
+                        }
+                    }
                 }
             }
             DirectStackLease::Borrowed {
@@ -369,16 +350,11 @@ impl StackPool {
                 if state.direct_parked.is_none()
                     && state.cached.len() + state.parked < self.inner.max_cached
                 {
-                    let tenant = &self
-                        .inner
-                        .accounting
-                        .as_ref()
-                        .expect("demand accounting")
-                        .tenant;
-                    charge
-                        .transfer(tenant)
-                        .expect("return parked direct stack charge");
-                    state.direct_parked = Some(charge);
+                    if let Some(accounting) = self.inner.accounting.as_ref() {
+                        if charge.transfer(&accounting.tenant).is_ok() {
+                            state.direct_parked = Some(charge);
+                        }
+                    }
                 } else {
                     drop(charge);
                 }
@@ -393,23 +369,21 @@ impl StackPool {
             .direct_parked
             .as_ref()
             .map_or(0, |charge| charge.amount().bytes);
+        let accounting_bytes = self
+            .inner
+            .accounting
+            .as_ref()
+            .map_or(0, |accounting| accounting.charged_bytes);
         StackPoolStats {
             capacity: self.inner.capacity,
             active: state.active,
             cached: state.cached.len(),
-            available: self.inner.capacity - state.active,
+            available: self.inner.capacity.saturating_sub(state.active),
             reserved_bytes: mapped_bytes,
             usable_bytes_per_stack: self.inner.slot_bytes - self.inner.page_bytes,
             guard_bytes_per_stack: self.inner.page_bytes,
             reset_failures: 0,
-            charged_bytes: self
-                .inner
-                .accounting
-                .as_ref()
-                .expect("demand accounting")
-                .charged_bytes
-                + mapped_bytes as u64
-                + direct_parked_bytes,
+            charged_bytes: accounting_bytes + mapped_bytes as u64 + direct_parked_bytes,
         }
     }
 
@@ -428,18 +402,16 @@ impl StackPool {
             .process
             .as_ref()
             .ok_or("on-demand stack pool must be bound to a process")?;
-        let mut state = self
-            .inner
-            .demand
-            .as_ref()
-            .expect("demand pool")
-            .borrow_mut();
+        let mut state = self.demand_state()?;
         if state.active == self.inner.capacity {
-            return Err("execution stack pool exhausted".into());
+            return Err(crate::VmError::StackPoolExhausted.into());
         }
-        let CachedStack { mapping, charge } = if let Some(cached) = state.cached.last_mut() {
-            cached.charge.transfer(process)?;
-            state.cached.pop().expect("cached stack")
+        let CachedStack { mapping, charge } = if let Some(mut cached) = state.cached.pop() {
+            if let Err(err) = cached.charge.transfer(process) {
+                state.cached.push(cached);
+                return Err(err);
+            }
+            cached
         } else {
             let charge = process.reserve(Resources {
                 bytes: self.inner.slot_bytes as u64,
@@ -463,26 +435,25 @@ impl StackPool {
 
 impl PooledStack {
     pub(super) fn release_demand(&mut self) {
-        let mut state = self.pool.demand.as_ref().expect("demand pool").borrow_mut();
-        let mapping = self.mapping.take().expect("active demand stack");
-        let mut charge = self.charge.take().expect("active demand charge");
+        let Some(demand) = self.pool.demand.as_ref() else {
+            return;
+        };
+        let mut state = demand.borrow_mut();
+        let (Some(mapping), Some(mut charge)) = (self.mapping.take(), self.charge.take()) else {
+            return;
+        };
         if state.cached.len() + state.parked < self.pool.max_cached {
-            charge
-                .transfer(
-                    &self
-                        .pool
-                        .accounting
-                        .as_ref()
-                        .expect("demand accounting")
-                        .tenant,
-                )
-                .expect("return cached stack charge");
-            state.cached.push(CachedStack { mapping, charge });
-        } else {
-            drop(mapping);
-            drop(charge);
+            if let Some(accounting) = self.pool.accounting.as_ref() {
+                if charge.transfer(&accounting.tenant).is_ok() {
+                    state.cached.push(CachedStack { mapping, charge });
+                    state.active = state.active.saturating_sub(1);
+                    return;
+                }
+            }
         }
-        state.active -= 1;
+        drop(mapping);
+        drop(charge);
+        state.active = state.active.saturating_sub(1);
     }
 }
 

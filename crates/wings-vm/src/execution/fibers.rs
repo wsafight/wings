@@ -190,21 +190,20 @@ impl WorkerFibers {
         process_account: &ResourceAccount,
     ) -> Result<PreparedDirect, String> {
         if failed {
-            return Err("scalar process has failed and must be restarted".into());
+            return Err(crate::VmError::ProcessFailed.into());
         }
         if process_account.level() != ResourceLevel::Process {
-            return Err("accounted stack pool must be bound to a process".into());
+            return Err(crate::VmError::StackPoolUnbound.into());
         }
         for slot in &mut self.slots[..self.limit] {
-            if slot.is_some() {
+            if let Some(mut parked) = slot.take() {
                 // Parked fiber stack charges already carry INVOCATION_OVERHEAD
                 // folded in by `recycle`, so reactivation moves the invocation
                 // quota inside the single charge transfer.
-                let mut parked = slot.take().expect("checked parked fiber");
-                let charge_ref = parked
-                    .stack_charge
-                    .as_mut()
-                    .expect("parked fiber stack charge");
+                let Some(charge_ref) = parked.stack_charge.as_mut() else {
+                    *slot = Some(parked);
+                    return Err("parked fiber is missing stack charge".into());
+                };
                 if process_account.is_child_of(charge_ref.account()) {
                     match self
                         .pool
@@ -281,22 +280,27 @@ impl WorkerFibers {
         process_account: &ResourceAccount,
     ) -> Result<PreparedFiber, String> {
         if process.failed {
-            return Err("scalar process has failed and must be restarted".into());
+            return Err(crate::VmError::ProcessFailed.into());
         }
         if process_account.level() != ResourceLevel::Process {
-            return Err("accounted stack pool must be bound to a process".into());
+            return Err(crate::VmError::StackPoolUnbound.into());
         }
         for slot in &mut self.slots[..self.limit] {
             if let Some(mut parked) = slot.take() {
-                let charge_ref = parked
-                    .stack_charge
-                    .as_mut()
-                    .expect("parked fiber stack charge");
+                let Some(charge_ref) = parked.stack_charge.as_mut() else {
+                    *slot = Some(parked);
+                    return Err("parked fiber is missing stack charge".into());
+                };
                 match self.pool.activate_parked_fiber(charge_ref, process_account) {
                     Ok(()) => {
-                        let coroutine = parked.coroutine.take().expect("parked fiber coroutine");
-                        let stack_charge =
-                            parked.stack_charge.take().expect("activated stack charge");
+                        let (Some(coroutine), Some(stack_charge)) =
+                            (parked.coroutine.take(), parked.stack_charge.take())
+                        else {
+                            return Err(
+                                "activated parked fiber is missing coroutine or stack charge"
+                                    .into(),
+                            );
+                        };
                         return Ok(PreparedFiber {
                             active: ActiveReusableFiber {
                                 coroutine: Some(coroutine),
@@ -433,19 +437,18 @@ impl PreparedDirect {
         if let Some(lease) = self.stack_lease.take() {
             match lease {
                 DirectFiberLease::Parked(mut parked) => {
-                    let coroutine = parked.coroutine.take().expect("parked fiber coroutine");
-                    let mut stack_charge = parked
-                        .stack_charge
-                        .take()
-                        .expect("activated parked stack charge");
-                    if let Some(control) = self._control_charge.take() {
-                        // Fold the invocation overhead into the stack charge so
-                        // the parked fiber carries it and the next direct
-                        // activation skips its own reservation.
-                        stack_charge.merge(control);
+                    if let (Some(coroutine), Some(mut stack_charge)) =
+                        (parked.coroutine.take(), parked.stack_charge.take())
+                    {
+                        if let Some(control) = self._control_charge.take() {
+                            // Fold the invocation overhead into the stack charge so
+                            // the parked fiber carries it and the next direct
+                            // activation skips its own reservation.
+                            stack_charge.merge(control);
+                        }
+                        let pool = parked.pool.clone();
+                        fibers.recycle(coroutine, stack_charge, pool);
                     }
-                    let pool = parked.pool.clone();
-                    fibers.recycle(coroutine, stack_charge, pool);
                 }
                 DirectFiberLease::ParkedBorrowed {
                     mut parked,
@@ -625,12 +628,11 @@ impl PreparedFiber {
             inline,
         };
         self.active._cancellation = Some(cancellation.clone());
-        let primed = self
-            .active
-            .coroutine
-            .as_mut()
-            .expect("prepared reusable coroutine")
-            .resume(FiberCommand::Start(start));
+        let Some(coroutine) = self.active.coroutine.as_mut() else {
+            process.heap = start.heap;
+            return Err((process, "prepared reusable coroutine is missing".into()));
+        };
+        let primed = coroutine.resume(FiberCommand::Start(start));
         if !matches!(primed, CoroutineResult::Yield(FiberEvent::Primed)) {
             std::process::abort();
         }
@@ -684,12 +686,22 @@ impl PreparedFiber {
             effects_enabled: true,
             inline,
         };
-        let step = self
-            .active
-            .coroutine
-            .as_mut()
-            .expect("prepared reusable coroutine")
-            .resume(FiberCommand::Start(start));
+        let Some(coroutine) = self.active.coroutine.as_mut() else {
+            process.heap = start.heap;
+            let snapshot = ExecutionSnapshot {
+                phase: ExecutionPhase::Failed,
+                fault: Some(ExecutionFault::InvalidControl),
+                max_steps,
+                remaining_steps: max_steps,
+                heap: initial_heap,
+            };
+            return Ok((
+                process,
+                snapshot,
+                Err("prepared reusable coroutine is missing".into()),
+            ));
+        };
+        let step = coroutine.resume(FiberCommand::Start(start));
         match step {
             CoroutineResult::Yield(FiberEvent::Complete {
                 status,
@@ -697,17 +709,16 @@ impl PreparedFiber {
                 heap,
                 checkpoint,
             }) => {
-                let coroutine = self.active.coroutine.take().expect("completed coroutine");
-                let mut stack_charge = self
-                    .active
-                    .stack_charge
-                    .take()
-                    .expect("completed stack charge");
-                if let Some(control) = self.control_charge.take() {
-                    stack_charge.merge(control);
+                if let (Some(coroutine), Some(mut stack_charge)) = (
+                    self.active.coroutine.take(),
+                    self.active.stack_charge.take(),
+                ) {
+                    if let Some(control) = self.control_charge.take() {
+                        stack_charge.merge(control);
+                    }
+                    let pool = self.active.pool.clone();
+                    fibers.recycle(coroutine, stack_charge, pool);
                 }
-                let pool = self.active.pool.clone();
-                fibers.recycle(coroutine, stack_charge, pool);
                 process.heap = heap;
                 let result = process.finish_invocation(handler, status, output, None, None, None);
                 let snapshot = ExecutionSnapshot {

@@ -518,7 +518,7 @@ impl SchedulerHandle {
 
     pub fn take_slice_sample(&self, worker: usize) -> Result<Option<SchedulerSliceSample>, String> {
         if worker >= self.shared.config.workers {
-            return Err("scheduler worker index out of range".into());
+            return Err(crate::VmError::WorkerIndexOutOfRange.into());
         }
         Ok(self
             .shared
@@ -532,7 +532,7 @@ impl SchedulerHandle {
         worker: usize,
     ) -> Result<Option<SchedulerSliceStatistics>, String> {
         if worker >= self.shared.config.workers {
-            return Err("scheduler worker index out of range".into());
+            return Err(crate::VmError::WorkerIndexOutOfRange.into());
         }
         Ok(self
             .shared
@@ -546,7 +546,7 @@ impl SchedulerHandle {
         worker: usize,
     ) -> Result<Option<SchedulerLockStatistics>, String> {
         if worker >= self.shared.config.workers {
-            return Err("scheduler worker index out of range".into());
+            return Err(crate::VmError::WorkerIndexOutOfRange.into());
         }
         Ok(self
             .shared
@@ -564,7 +564,7 @@ impl SchedulerHandle {
 
     pub fn take_yield_sample(&self, worker: usize) -> Result<Option<SchedulerYieldSample>, String> {
         if worker >= self.shared.config.workers {
-            return Err("scheduler worker index out of range".into());
+            return Err(crate::VmError::WorkerIndexOutOfRange.into());
         }
         Ok(self
             .shared
@@ -578,7 +578,7 @@ impl SchedulerHandle {
         worker: usize,
     ) -> Result<Option<SchedulerYieldStatistics>, String> {
         if worker >= self.shared.config.workers {
-            return Err("scheduler worker index out of range".into());
+            return Err(crate::VmError::WorkerIndexOutOfRange.into());
         }
         Ok(self
             .shared
@@ -750,7 +750,7 @@ impl SchedulerHandle {
                 .run_queues
                 .rejected_messages
                 .fetch_add(1, Ordering::Relaxed);
-            return Err("scheduler is draining".into());
+            return Err(crate::VmError::SchedulerDraining.into());
         }
         if !self.shared.run_queues.closed.load(Ordering::Acquire)
             && self.shared.identity == pid.scheduler
@@ -847,7 +847,7 @@ impl SchedulerHandle {
                 .run_queues
                 .rejected_messages
                 .fetch_add(1, Ordering::Relaxed);
-            return Err("scheduler is draining".into());
+            return Err(crate::VmError::SchedulerDraining.into());
         }
         let deadline = Instant::now()
             .checked_add(timeout)
@@ -1005,7 +1005,7 @@ impl SchedulerHandle {
                 .run_queues
                 .rejected_messages
                 .fetch_add(1, Ordering::Relaxed);
-            return Err("scheduler is draining".into());
+            return Err(crate::VmError::SchedulerDraining.into());
         }
         let message = self.host_message(pid, handler, values, false)?;
         self.publish_values(pid, handler, message, max_steps, None)?;
@@ -1025,7 +1025,7 @@ impl SchedulerHandle {
                 .run_queues
                 .rejected_messages
                 .fetch_add(1, Ordering::Relaxed);
-            return Err("scheduler is draining".into());
+            return Err(crate::VmError::SchedulerDraining.into());
         }
         let deadline = Instant::now()
             .checked_add(timeout)

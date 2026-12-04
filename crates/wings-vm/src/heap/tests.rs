@@ -1,0 +1,363 @@
+use super::*;
+
+#[test]
+fn byte_leaf_ownership_transitive_roots_gc_and_generation_are_accounted() {
+    let (vm, mut heap, mut roots, _) = fixture();
+    roots.replace(&[]);
+    heap.collect(&roots).unwrap();
+    let baseline = vm.used();
+    let mut buffer = heap.prepare_bytes(MAX_BYTES).unwrap();
+    buffer.as_mut_vec().resize(MAX_BYTES, 255);
+    assert_eq!(vm.used().bytes, baseline.bytes + MAX_BYTES as u64);
+    let mut pending = Some(buffer);
+    let bytes = heap
+        .allocate_bytes_chunk(&mut pending, &mut 0)
+        .unwrap()
+        .unwrap();
+    assert!(pending.is_none());
+    assert_eq!(
+        heap.stats().charged_bytes,
+        baseline.bytes - roots.charged_bytes() + MAX_BYTES as u64
+    );
+    assert!(heap.get(bytes, 0).is_err());
+    let linked = heap
+        .register_layout(&[FieldType::Int, FieldType::Ref])
+        .unwrap();
+    let parent = heap
+        .allocate(linked, &[RecordValue::Int(1), RecordValue::Ref(bytes)])
+        .unwrap();
+    roots.replace(&[Some(parent)]);
+    assert_eq!(heap.collect(&roots).unwrap().retained, 2);
+    assert_eq!(heap.bytes(bytes).unwrap(), vec![255; MAX_BYTES]);
+    assert!(heap.bytes(parent).is_err());
+    roots.replace(&[]);
+    heap.collect(&roots).unwrap();
+    assert!(heap.bytes(bytes).is_err());
+    assert_eq!(vm.used(), baseline);
+    let mut empty = Some(heap.prepare_bytes(0).unwrap());
+    let current = heap
+        .allocate_bytes_chunk(&mut empty, &mut 0)
+        .unwrap()
+        .unwrap();
+    assert_ne!(current, bytes);
+    assert!(heap.bytes(current).unwrap().is_empty());
+    assert!(heap.prepare_bytes(MAX_BYTES + 1).is_err());
+    drop((heap, roots));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn byte_reservation_rejection_at_each_level_and_unpublished_drop_roll_back() {
+    for level in 0..3 {
+        let limits = Resources {
+            bytes: 1 << 20,
+            ..Resources::default()
+        };
+        let vm = ResourceAccount::vm(limits);
+        let tenant = vm.tenant(limits).unwrap();
+        let account = tenant.process(limits).unwrap();
+        let mut heap = RecordHeap::new(&account, 1, 1).unwrap();
+        let levels = [&vm, &tenant, &account];
+        let before = levels.map(|account| account.used());
+        let guard = levels[level]
+            .reserve(Resources {
+                bytes: limits.bytes - before[level].bytes - 1,
+                ..Resources::default()
+            })
+            .unwrap();
+        let full = levels.map(|account| account.used());
+        assert!(heap.prepare_bytes(2).is_err());
+        assert_eq!(levels.map(|account| account.used()), full);
+        drop(guard);
+        let mut pending = heap.prepare_bytes(16).unwrap();
+        pending.as_mut_vec().extend_from_slice(&[1; 8]);
+        assert!(
+            heap.allocate_bytes_chunk(&mut Some(pending), &mut 0)
+                .is_err()
+        );
+        assert_eq!(levels.map(|account| account.used()), before);
+        assert_eq!(heap.stats().allocated, 0);
+        drop(heap);
+        assert_eq!(vm.used(), Resources::default());
+    }
+}
+
+#[test]
+fn byte_builder_cannot_transfer_its_original_heap_or_account_charge() {
+    let limit = Resources {
+        bytes: 1 << 20,
+        ..Resources::default()
+    };
+    let vm = ResourceAccount::vm(limit);
+    let tenant = vm.tenant(limit).unwrap();
+    let source_account = tenant.process(limit).unwrap();
+    let target_account = tenant.process(limit).unwrap();
+    let mut source = RecordHeap::new(&source_account, 1, 1).unwrap();
+    let mut target = RecordHeap::new(&target_account, 1, 1).unwrap();
+    let baseline = vm.used();
+    let target_before = target_account.used();
+    let mut data = source.prepare_bytes(16).unwrap();
+    data.as_mut_vec().resize(16, 7);
+    let mut pending = Some(data);
+    assert!(target.allocate_bytes_chunk(&mut pending, &mut 0).is_err());
+    assert!(pending.is_some());
+    assert_eq!(target_account.used(), target_before);
+    assert_eq!(target.stats().allocated, 0);
+    assert_eq!(vm.used().bytes, baseline.bytes + 16);
+    let reference = source
+        .allocate_bytes_chunk(&mut pending, &mut 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(source.bytes(reference).unwrap(), [7; 16]);
+    assert!(pending.is_none());
+    drop(source);
+    drop(target);
+    assert_eq!(vm.used(), Resources::default());
+}
+
+fn fixture() -> (ResourceAccount, RecordHeap, ShadowRoots, HeapRef) {
+    let limit = Resources {
+        bytes: 1 << 20,
+        ..Resources::default()
+    };
+    let vm = ResourceAccount::vm(limit);
+    let tenant = vm.tenant(limit).unwrap();
+    let account = tenant.process(limit).unwrap();
+    let mut heap = RecordHeap::new(&account, 64, 2).unwrap();
+    let scalar = heap.register_layout(&[FieldType::Int]).unwrap();
+    let linked = heap
+        .register_layout(&[FieldType::Int, FieldType::Ref])
+        .unwrap();
+    let mut head = heap.allocate(scalar, &[RecordValue::Int(0)]).unwrap();
+    for value in 1..32 {
+        head = heap
+            .allocate(linked, &[RecordValue::Int(value), RecordValue::Ref(head)])
+            .unwrap();
+    }
+    for value in 32..64 {
+        heap.allocate(scalar, &[RecordValue::Int(value)]).unwrap();
+    }
+    let mut roots = ShadowRoots::new(&heap, 1).unwrap();
+    roots.replace(&[Some(head)]);
+    (vm, heap, roots, head)
+}
+
+#[test]
+fn interrupted_collection_restarts_from_each_phase_with_live_graph_and_exact_counts() {
+    for chunks in 0..15 {
+        let (vm, mut heap, roots, head) = fixture();
+        let used = vm.used();
+        let mut collection = heap.begin_collection(&roots).unwrap();
+        for _ in 0..chunks {
+            let phase = collection.phase;
+            let cursor = collection.cursor;
+            let before = heap.slots.iter().filter(|slot| slot.marked).count();
+            if heap.collect_chunk(&roots, &mut collection).is_some() {
+                break;
+            }
+            if collection.phase == phase && phase != CollectionPhase::Trace {
+                assert!(collection.cursor - cursor <= WORK_CHUNK);
+            }
+            if phase == CollectionPhase::Trace {
+                assert!(
+                    heap.slots.iter().filter(|slot| slot.marked).count() - before <= WORK_CHUNK
+                );
+            }
+            assert_eq!(
+                heap.stats().allocated,
+                heap.slots.iter().filter(|slot| slot.occupied).count()
+            );
+        }
+        assert_eq!(heap.get(head, 0).unwrap(), RecordValue::Int(31));
+        let stats = heap.collect(&roots).unwrap();
+        assert_eq!(stats.retained, 32);
+        assert_eq!(heap.stats().allocated, 32);
+        assert_eq!(vm.used(), used);
+        drop((heap, roots));
+        assert_eq!(vm.used(), Resources::default());
+    }
+}
+
+#[test]
+fn chunked_sweep_retires_exhausted_generations_and_allocator_scans_fixed_windows() {
+    let (vm, mut heap, mut roots, _) = fixture();
+    let scalar = heap.register_layout(&[FieldType::Int]).unwrap();
+    heap.slots[63].generation = u32::MAX;
+    roots.replace(&[]);
+    heap.collect(&roots).unwrap();
+    assert_eq!(heap.stats().retired, 1);
+    assert_eq!(heap.stats().allocated, 0);
+    let mut reference = None;
+    for value in 0..63 {
+        reference = Some(heap.allocate(scalar, &[RecordValue::Int(value)]).unwrap());
+    }
+    let mut cursor = 0;
+    for expected in [16, 32, 48] {
+        assert_eq!(
+            heap.allocate_chunk(scalar, &[RecordValue::Int(99)], &mut cursor)
+                .unwrap(),
+            None
+        );
+        assert_eq!(cursor, expected);
+    }
+    assert!(
+        heap.allocate_chunk(scalar, &[RecordValue::Int(99)], &mut cursor)
+            .is_err()
+    );
+    roots.replace(&[reference]);
+    heap.collect(&roots).unwrap();
+    assert_eq!(heap.stats().allocated, 1);
+    assert_eq!(heap.stats().retired, 1);
+    drop((heap, roots));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn wide_leaf_record_recycling_reuses_overflow_fields_and_refunds_cleanly() {
+    let limit = Resources {
+        bytes: 1 << 20,
+        processes: 4,
+        messages: 4,
+        requests: 4,
+    };
+    let vm = ResourceAccount::vm(limit);
+    let tenant = vm.tenant(limit).unwrap();
+    let process = tenant.process(limit).unwrap();
+    let mut heap = RecordHeap::new(&process, 64, 4).unwrap();
+    let wide = heap
+        .register_layout(&[
+            FieldType::Int,
+            FieldType::Int,
+            FieldType::Int,
+            FieldType::Int,
+        ])
+        .unwrap();
+    let mut current = heap
+        .allocate(
+            wide,
+            &[
+                RecordValue::Int(1),
+                RecordValue::Int(2),
+                RecordValue::Int(3),
+                RecordValue::Int(4),
+            ],
+        )
+        .unwrap();
+    let after_first = heap.stats().charged_bytes;
+    for step in 1..=128i64 {
+        let next = heap
+            .allocate(
+                wide,
+                &[
+                    RecordValue::Int(step),
+                    RecordValue::Int(step + 1),
+                    RecordValue::Int(step + 2),
+                    RecordValue::Int(step + 3),
+                ],
+            )
+            .unwrap();
+        heap.try_recycle_sole_leaf(current, next);
+        current = next;
+    }
+    assert_eq!(heap.stats().allocated, 1);
+    assert_eq!(heap.stats().collections, 0);
+    // At most two overflow slabs are charged: one live + one recycled spare.
+    assert_eq!(
+        heap.stats().charged_bytes,
+        after_first + OVERFLOW_FIELD_BYTES
+    );
+    assert_eq!(heap.get(current, 3).unwrap(), RecordValue::Int(131));
+    heap.drop_spare_buffer();
+    assert_eq!(heap.stats().charged_bytes, after_first);
+    drop(heap);
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn shared_large_bytes_reuse_backing_storage_across_heaps_and_refund_cleanly() {
+    let limit = Resources {
+        bytes: 1 << 20,
+        processes: 4,
+        messages: 4,
+        requests: 4,
+    };
+    let vm = ResourceAccount::vm(limit);
+    let tenant = vm.tenant(limit).unwrap();
+    let proc_a = tenant.process(limit).unwrap();
+    let proc_b = tenant.process(limit).unwrap();
+    let mut heap_a = RecordHeap::new(&proc_a, 16, 4).unwrap();
+    let mut heap_b = RecordHeap::new(&proc_b, 16, 4).unwrap();
+
+    let mut buf = heap_a.prepare_bytes(1024).unwrap();
+    buf.as_mut_vec().resize(1024, 0xAB);
+    let mut pending = Some(buf);
+    let mut cursor = 0;
+    let ref_a = heap_a
+        .allocate_bytes_chunk(&mut pending, &mut cursor)
+        .unwrap()
+        .unwrap();
+
+    let shared1 = heap_a.share_bytes(ref_a, false).unwrap().unwrap();
+    let shared2 = heap_a.share_bytes(ref_a, false).unwrap().unwrap();
+    assert!(Arc::ptr_eq(&shared1, &shared2));
+
+    let shared_buf = heap_b.prepare_shared_bytes(shared1).unwrap();
+    let mut pending_b = Some(shared_buf);
+    let mut cursor_b = 0;
+    let ref_b = heap_b
+        .allocate_bytes_chunk(&mut pending_b, &mut cursor_b)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        heap_a.bytes(ref_a).unwrap().as_ptr(),
+        heap_b.bytes(ref_b).unwrap().as_ptr()
+    );
+    assert_eq!(heap_b.bytes(ref_b).unwrap(), &[0xAB; 1024]);
+
+    drop(shared2);
+    drop((heap_a, heap_b));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn elastic_heap_grows_on_demand_preserves_handles_and_shrinks_with_full_refund() {
+    let limit = Resources {
+        bytes: 1 << 20,
+        processes: 4,
+        messages: 4,
+        requests: 4,
+    };
+    let vm = ResourceAccount::vm(limit);
+    let tenant = vm.tenant(limit).unwrap();
+    let process = tenant.process(limit).unwrap();
+    let mut heap = RecordHeap::new_elastic(&process, 8, 64, 4).unwrap();
+    let mut roots = ShadowRoots::new(&heap, 64).unwrap();
+    let layout = heap.register_layout(&[FieldType::Int]).unwrap();
+    let initial_bytes = heap.stats().charged_bytes;
+    assert_eq!(heap.stats().capacity, 8);
+
+    let mut handles = Vec::new();
+    for value in 0..20 {
+        handles.push(heap.allocate(layout, &[RecordValue::Int(value)]).unwrap());
+    }
+    assert_eq!(heap.stats().capacity, 32);
+    assert!(heap.stats().charged_bytes > initial_bytes);
+    for (i, &h) in handles.iter().enumerate() {
+        assert_eq!(heap.get(h, 0).unwrap(), RecordValue::Int(i as i64));
+    }
+
+    // Keep only the first 2 handles alive, collect, then shrink back to 8.
+    roots.replace(&[Some(handles[0]), Some(handles[1])]);
+    heap.collect(&roots).unwrap();
+    assert_eq!(heap.stats().allocated, 2);
+    assert!(heap.try_shrink().unwrap());
+    assert_eq!(heap.stats().capacity, 16);
+    assert!(heap.try_shrink().unwrap());
+    assert_eq!(heap.stats().capacity, 8);
+    assert_eq!(heap.stats().charged_bytes, initial_bytes);
+    assert_eq!(heap.get(handles[0], 0).unwrap(), RecordValue::Int(0));
+    assert_eq!(heap.get(handles[1], 0).unwrap(), RecordValue::Int(1));
+
+    drop((heap, roots));
+    assert_eq!(vm.used(), Resources::default());
+}
