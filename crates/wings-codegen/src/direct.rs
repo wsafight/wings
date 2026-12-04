@@ -67,6 +67,7 @@ pub(super) fn try_compile_direct_scalar(
         .atomic_load(types::I32, MemFlags::new(), cancellation_ptr);
     let is_cancelled = builder.ins().icmp_imm(IntCC::NotEqual, cancelled_val, 0);
     let cancel_block = builder.create_block();
+    builder.set_cold_block(cancel_block);
     let check_budget = builder.create_block();
     builder
         .ins()
@@ -88,6 +89,7 @@ pub(super) fn try_compile_direct_scalar(
         .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, budget, total_steps);
     let body_block = builder.create_block();
     let exhausted_block = builder.create_block();
+    builder.set_cold_block(exhausted_block);
     builder
         .ins()
         .brif(has_budget, body_block, &[], exhausted_block, &[]);
@@ -110,6 +112,7 @@ pub(super) fn try_compile_direct_scalar(
             builder.ins().iconst(types::I64, 0)
         } else {
             let fault_exit = builder.create_block();
+            builder.set_cold_block(fault_exit);
             builder.append_block_param(fault_exit, types::I32);
             let value = emit_pure_scalar(
                 &mut builder,

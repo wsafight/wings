@@ -2509,6 +2509,30 @@ impl SharedMailbox {
                 .store(stash_len - 1, Ordering::Relaxed);
             return stash.pop_front().map(|message| (message, direct));
         }
+        if stash_len == 0 && threshold == 1 {
+            let n = self.inner.slots.len();
+            let pos = unsafe { *self.inner.head.get() };
+            let slot = &self.inner.slots[if n.is_power_of_two() {
+                pos & (n - 1)
+            } else {
+                pos % n
+            }];
+            if slot.seq.load(Ordering::Acquire) != pos + 1 {
+                return None;
+            }
+            let front = unsafe { (*slot.data.get()).assume_init_ref() };
+            if !front.fast_eligible {
+                return None;
+            }
+            let direct = is_direct(front);
+            if !direct {
+                return Some((self.pop_for_claim(), false));
+            }
+            let message = unsafe { (*slot.data.get()).assume_init_read() };
+            slot.seq.store(pos + n, Ordering::Release);
+            self.prefetch(pos + 1);
+            return Some((message, true));
+        }
         if self.count() < threshold {
             return None;
         }

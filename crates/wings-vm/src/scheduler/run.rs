@@ -14,7 +14,7 @@ const SOLO_SPIN_GROW_STEP: Duration = Duration::from_micros(250);
 const SOLO_SPIN_DECAY_IDLE: Duration = Duration::from_micros(3000);
 const IDLE_PARK_TIMEOUT: Duration = Duration::from_millis(50);
 const SIBLING_BATCH_THRESHOLD: usize = 4;
-const MAX_BACKLOG_BATCH: usize = 32;
+const MAX_BACKLOG_BATCH: usize = 64;
 
 pub(super) struct Running {
     pid: SchedulerPid,
@@ -97,11 +97,12 @@ pub(super) fn worker(
             2.min(shared.config.capacity),
         )?;
         let timer = DeadlineTimer::new(&shared.tenant, &preemption)?;
+        let initial_local_cap = shared.config.capacity.min(64);
         let mut local = VecDeque::new();
         local
-            .try_reserve_exact(shared.config.capacity)
+            .try_reserve_exact(initial_local_cap)
             .map_err(|_| "scheduler active queue allocation failed")?;
-        if local.capacity() != shared.config.capacity {
+        if local.capacity() != initial_local_cap {
             return Err("allocator changed scheduler active queue capacity".into());
         }
         let fibers = WorkerFibers::new(&pool, &preemption, native_stack_limit);
@@ -562,6 +563,7 @@ fn run_fast_claim(
     // into one reservation instead of refunding per message; the merged charge
     // releases once the batch ends (or is handed to a suspended task).
     let mut batch_charge: Option<Reservation> = None;
+    let mut batch_completed: u64 = 0;
     // `closed` only transitions once; hoisting the load out of the batch loop
     // lets a closed scheduler finish the current batch (bounded by
     // `max_batch`) before the worker unwinds through `finish_process`.
@@ -774,6 +776,7 @@ fn run_fast_claim(
                         {
                             complete_external(publisher, outcome);
                         }
+                        batch_completed += 1;
                         prechecked_direct = direct;
                         current_message = Some(next_msg);
                         continue;
@@ -853,6 +856,12 @@ fn run_fast_claim(
                             continue;
                         }
                     }
+                }
+                if batch_completed > 0 {
+                    shared
+                        .run_queues
+                        .completed_messages
+                        .fetch_add(batch_completed, Ordering::Relaxed);
                 }
                 if let Some(prepared) = cached_direct.take() {
                     prepared.release(fibers);
