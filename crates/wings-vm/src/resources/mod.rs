@@ -169,10 +169,12 @@ pub struct Reservation {
 
 pub(crate) struct EnvelopeCharge {
     account: ResourceAccount,
-    bytes: u64,
+    bytes: u32,
     messages: u8,
     gated: bool,
 }
+
+const _: () = assert!(std::mem::size_of::<EnvelopeCharge>() <= 16);
 
 impl ResourceAccount {
     pub fn vm(limit: Resources) -> Self {
@@ -469,11 +471,13 @@ impl ResourceAccount {
     }
 
     pub(crate) fn reserve_envelope(&self, bytes: u64) -> Result<EnvelopeCharge, crate::VmError> {
+        let compact_bytes =
+            u32::try_from(bytes).map_err(|_| crate::VmError::ResourceExhausted(self.level()))?;
         self.reserve_packed_status(bytes, 1, 0)
             .map_err(crate::VmError::ResourceExhausted)?;
         Ok(EnvelopeCharge {
             account: self.clone(),
-            bytes,
+            bytes: compact_bytes,
             messages: 1,
             gated: false,
         })
@@ -486,12 +490,14 @@ impl ResourceAccount {
         &self,
         bytes: u64,
     ) -> Result<(EnvelopeCharge, Reservation), crate::VmError> {
+        let compact_bytes =
+            u32::try_from(bytes).map_err(|_| crate::VmError::ResourceExhausted(self.level()))?;
         self.reserve_packed_status(bytes, 1, 1)
             .map_err(crate::VmError::ResourceExhausted)?;
         Ok((
             EnvelopeCharge {
                 account: self.clone(),
-                bytes,
+                bytes: compact_bytes,
                 messages: 1,
                 gated: false,
             },
@@ -673,7 +679,7 @@ impl Reservation {
     pub(crate) fn merge_envelope(&mut self, mut charge: EnvelopeCharge) {
         debug_assert!(self.account.same(&charge.account));
         self.amount = self.amount.add_unchecked(Resources {
-            bytes: charge.bytes,
+            bytes: u64::from(charge.bytes),
             messages: u64::from(charge.messages),
             ..Resources::default()
         });
@@ -788,7 +794,7 @@ impl EnvelopeCharge {
         let account = unsafe { std::ptr::read(&reservation.account) };
         Self {
             account,
-            bytes: amount.bytes,
+            bytes: u32::try_from(amount.bytes).expect("envelope charge bytes fits in u32"),
             messages: amount.messages as u8,
             gated,
         }
@@ -802,7 +808,7 @@ impl EnvelopeCharge {
         Reservation {
             account,
             amount: Resources {
-                bytes: me.bytes,
+                bytes: u64::from(me.bytes),
                 messages: u64::from(me.messages),
                 ..Resources::default()
             },
@@ -824,7 +830,7 @@ impl Drop for EnvelopeCharge {
         });
         if self.messages != 0 || self.bytes != 0 {
             self.account
-                .refund_packed_all(self.bytes, u64::from(self.messages), 0);
+                .refund_packed_all(u64::from(self.bytes), u64::from(self.messages), 0);
         }
     }
 }

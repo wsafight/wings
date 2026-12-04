@@ -17,6 +17,8 @@ pub(crate) struct Envelope {
     pub(super) _charge: crate::resources::EnvelopeCharge,
 }
 
+const _: () = assert!(std::mem::size_of::<Envelope>() <= 96);
+
 impl Envelope {
     #[inline]
     pub(crate) fn handler_index(&self) -> usize {

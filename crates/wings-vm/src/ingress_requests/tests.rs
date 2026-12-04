@@ -467,7 +467,7 @@ fn retired_generation_never_wraps_and_old_publisher_cannot_finish_reused_slot() 
     let table = ReplyTable::new(&account, 1).unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     let (mut first, old) = table.start(deadline, &account, ValueType::Int).unwrap();
-    table.finish(old.slot, old.generation, RequestOutcome::Reply(1));
+    table.finish(old.slot as usize, old.generation, RequestOutcome::Reply(1));
     assert_eq!(first.try_take().unwrap(), Some(RequestOutcome::Reply(1)));
     let (mut second, publisher) = table.start(deadline, &account, ValueType::Int).unwrap();
     drop(old);
