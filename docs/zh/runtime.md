@@ -15,13 +15,13 @@
 - **有界可复用栈池（`StackPool` / `WorkerFibers`）**：
   - 每个槽位具备固定可用原生栈（256 KiB）与硬件保护页（guard page），按租户预留总容量并在借出执行时净转移至目标进程账户。
   - 正常返回、受管错误或取消均正常回收协程帧供同 worker 后续调用直接复用，避免每次消息触发 `mmap`/`mprotect` 系统调用；超出缓存上限的空闲栈重映射为 `PROT_NONE` 归还物理页。
-- **直接栈快路径与活栈挂起**：无异步让出风险的纯同步短路径可直接执行，需要跨检查点抢占/Effect 挂起的调用运行在池化协程栈上，两者共享相同的步数预算、栈界检查与状态提交语义。
-- **进程内分块 GC（`aot_heap`）**：非移动精确 mark-sweep，每处理 16 个根或堆节点轮询步数预算、取消令牌与调度片让出请求；字节缓冲池支持同进程回收复用以降低系统分配器压力。
+- **直接栈快路径与活栈挂起**：纯标量直线及无环分支 DAG handler 导出零上下文 `DirectScalarEntry`，跳过 `ScalarContext` 构造与 shadow frame，以单次取消原子加载和最坏路径一次性步数扣减执行；短同步调用运行在直接快路径，需要跨检查点抢占或 Effect 挂起的调用运行在池化协程栈上，两者共享相同的步数预算、栈界检查与状态提交语义。
+- **弹性分块 GC 与冷休眠（`RecordHeap` / `aot_heap`）**：非移动精确 mark-sweep 每处理 16 个根或堆节点轮询步数预算、取消令牌与调度片让出请求；字节分配通过 4 槽内联复用池按尺寸精确命中（FIFO 淘汰、配额承压时先于 GC 释放），不可变大字节载荷（`>= 256 B`）跨消息与记录回复复用零拷贝 `Arc<[u8]>`。弹性堆在三级准入下按需翻倍扩容至声明上限；突发扩容后的 Actor 在邮箱排空转入空闲时自动触发冷休眠（亦支持显式调用 `SchedulerHandle::hibernate(pid)`），清扫突发死对象、释放临时/`incoming` 缓冲并收缩回 `min_capacity` 退还多余配额。
 
 ## 无锁快速邮箱与 M:N 调度器
 
 - **单发送者 FIFO 与显式背压**：每个 Actor 拥有固定容量邮箱，满槽立即返回显式 `mailbox_full` 错误，不静默丢消息，也不无限扩张内存。
-- **无锁投递、亲和性与批量快路径**：`Scheduler` 维护 64 字节缓存行对齐且代次绑定的无锁快速邮箱槽位、TTAS 指数自旋退避（`Backoff`）、消费者独占私有预取队列（避免对单写计数执行多余原子 RMW）、按 worker 定向唤醒位图（`WorkerWakeHub`）、优先复用上次 worker 且空闲窃取的亲和路由，以及无竞争时的有界积压批处理（单轮上限 32 条），并将短路径消息与已挂起长任务按 1:1 切片交错推进。
+- **无锁投递、批量窃取与弹性预取**：`Scheduler` 维护 64 字节缓存行对齐且代次绑定的无锁快速邮箱槽位、按 worker 缓存行隔离的完成/失败计数、TTAS 指数自旋退避（`Backoff`）、按需懒分配并在空闲/退役时弹性回收底层内存的消费者私有预取队列（`stash`）、按 worker 定向唤醒位图（`WorkerWakeHub`）、优先复用上次 worker 且支持零堆分配最高负载批量窃取（单次窃取拥堵同侪队列一半、上限 16）的亲和路由，以及无竞争时的有界积压批处理（单轮上限 32 条），并将短路径消息与已挂起长任务按 1:1 切片交错推进。
 - **抢占式公平调度**：
   - 编译代码在分支/循环/调用点扣减 `slice_remaining` 步数片，同时后台计时线程按时间片（quantum）原子置位 `yield_request`。
   - 长计算或死循环 handler 到达安全点后自动挂起活栈并排回就绪队列尾部，同 worker 上的其他健康 Actor 继续获得推进机会。
@@ -43,7 +43,6 @@
 
 ## 可观测性、优雅排水与能力型 Hostcall
 
-- **弹性进程堆与零上下文直通 ABI**：纯标量直线 handler 导出零上下文 `DirectScalarEntry`，跳过 `ScalarContext` 构造与 shadow frame，以单次取消原子加载和一次性步数扣减执行；不可变大字节载荷（`>= 256 B`）跨消息与记录回复复用零拷贝 `Arc<[u8]>` 共享；声明上限大于 32 槽的 `AotHeap` 默认以 32 槽起步（`RecordHeap::new_elastic`），按需翻倍扩容并在 GC 后缩容退账。
 - **统一指标与结构化故障日志**：`SchedulerHandle::metrics()` 返回只读 `SchedulerMetrics` 快照（worker 数、draining/closed 状态、存活/活跃 Actor、排队/完成/失败/拒绝消息数、故障数、`WingsAllocator` 分配与碎片统计及进程 RSS），支持 `to_prometheus_text()` 导出；可选锁竞争观测支持 2 的幂次采样步长（`SchedulerConfig::lock_statistics_sample_stride`）在非采样路径跳过 `Instant::now()` 开销；Actor 异常退出同时写入有界 64 条环形缓冲 `FaultReport`（`recent_faults()` / `drain_faults()`）。`wings-vm serve --http` 暴露 `GET /healthz`（排水时返回 `503`）、`GET /metrics`、`GET /metrics/prometheus` 与 `GET /faults`。
 - **优雅停机排水（`begin_drain` / `drain`）**：进入排水后立即拒绝新入流量，通过 `Condvar` 通知（零轮询）在有界超时内排空已入队消息与在途请求再安全退出；`wings-vm serve --tcp` 与 `--http` 已接入 `SIGTERM` / `SIGINT` 信号触发排水。
 - **能力型 Hostcall（`HostCapabilityRegistry`）**：Actor 可在 handler 中通过 `hostcall(capability, payload, timeout_ms) -> bytes`（`EFFECT_HOSTCALL`）调用宿主注册的外部能力。Actor 默认零授权（空 `CapabilityGrant`），须通过 `SchedulerHandle::grant_actor_capability` 显式授权；执行阶段不持有调度器全局锁，受三级配额、载荷上限、超时与取消检查约束，返回值作为受管 `bytes` 分配到调用方 `AotHeap`（内置 `clock.now_ms`）。
