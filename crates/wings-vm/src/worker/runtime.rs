@@ -43,7 +43,7 @@ impl ScalarWorker {
                 }
                 let message = actor.mailbox.slots[actor.mailbox.head]
                     .as_mut()
-                    .expect("mailbox head");
+                    .ok_or("missing mailbox head message")?;
                 actor.task.start_kind(
                     &message.handler,
                     &message.arguments[..message.count],
@@ -56,7 +56,7 @@ impl ScalarWorker {
                 )?;
                 let message = actor.mailbox.slots[actor.mailbox.head]
                     .take()
-                    .expect("started message");
+                    .ok_or("missing started mailbox message")?;
                 actor.mailbox.head = (actor.mailbox.head + 1) % actor.mailbox.slots.len();
                 actor.mailbox.count -= 1;
                 actor.active = Some(ActiveMessage { message });
@@ -65,13 +65,18 @@ impl ScalarWorker {
             self.expire_requests();
             return match status {
                 Ok(ExecutionStatus::Suspended) => {
-                    let actor = self.slots[index].actor.as_mut().expect("suspended actor");
-                    if let Some(effect) = actor.task.take_effect() {
+                    let effect = self.slots[index]
+                        .actor
+                        .as_mut()
+                        .ok_or("missing suspended actor")?
+                        .task
+                        .take_effect();
+                    if let Some(effect) = effect {
                         let (status, value) = self.apply_effect(pid, effect);
                         self.slots[index]
                             .actor
                             .as_mut()
-                            .expect("effect actor")
+                            .ok_or("missing effect actor")?
                             .task
                             .acknowledge_effect(status, value);
                     }
@@ -81,10 +86,10 @@ impl ScalarWorker {
                     let active = self.slots[index]
                         .actor
                         .as_mut()
-                        .expect("running actor")
+                        .ok_or("missing running actor")?
                         .active
                         .take()
-                        .expect("completed message");
+                        .ok_or("missing completed message")?;
                     match (active.message.request, active.message.external, reply) {
                         (Some(request), None, Some(value)) => {
                             self.finish_request(request, RequestOutcome::Reply(value));
@@ -102,10 +107,10 @@ impl ScalarWorker {
                     let active = self.slots[index]
                         .actor
                         .as_mut()
-                        .expect("running actor")
+                        .ok_or("missing running actor")?
                         .active
                         .take()
-                        .expect("completed message");
+                        .ok_or("missing completed message")?;
                     match (active.message.request, active.message.external) {
                         (Some(request), None) => {
                             self.finish_request(request, RequestOutcome::ReplyList(reply))
@@ -122,10 +127,10 @@ impl ScalarWorker {
                     let active = self.slots[index]
                         .actor
                         .as_mut()
-                        .expect("running actor")
+                        .ok_or("missing running actor")?
                         .active
                         .take()
-                        .expect("completed message");
+                        .ok_or("missing completed message")?;
                     match (active.message.request, active.message.external) {
                         (Some(request), None) => {
                             self.finish_request(request, RequestOutcome::ReplyBytes(reply))
@@ -142,10 +147,10 @@ impl ScalarWorker {
                     let active = self.slots[index]
                         .actor
                         .as_mut()
-                        .expect("running actor")
+                        .ok_or("missing running actor")?
                         .active
                         .take()
-                        .expect("completed message");
+                        .ok_or("missing completed message")?;
                     match (active.message.request, active.message.external) {
                         (Some(request), None) => {
                             self.finish_request(request, RequestOutcome::ReplyString(reply))
@@ -162,10 +167,10 @@ impl ScalarWorker {
                     let active = self.slots[index]
                         .actor
                         .as_mut()
-                        .expect("running actor")
+                        .ok_or("missing running actor")?
                         .active
                         .take()
-                        .expect("completed message");
+                        .ok_or("missing completed message")?;
                     match (active.message.request, active.message.external) {
                         (Some(request), None) => {
                             self.finish_request(request, RequestOutcome::ReplyRecord(reply))
@@ -179,11 +184,14 @@ impl ScalarWorker {
                     Ok(WorkerEvent::Delivered(pid))
                 }
                 Err(reason) => {
-                    let actor = self.slots[index].actor.as_ref().expect("failed actor");
+                    let actor = self.slots[index]
+                        .actor
+                        .as_ref()
+                        .ok_or("missing failed actor")?;
                     let name = &actor
                         .active
                         .as_ref()
-                        .expect("failed message")
+                        .ok_or("missing failed message")?
                         .message
                         .handler
                         .schema()
@@ -191,8 +199,10 @@ impl ScalarWorker {
                     let mut handler = [0; 256];
                     handler[..name.len()].copy_from_slice(name.as_bytes());
                     let state_type = actor.task.module().manifest().state;
-                    let execution_snapshot =
-                        actor.task.snapshot().expect("failed invocation snapshot");
+                    let execution_snapshot = actor
+                        .task
+                        .snapshot()
+                        .ok_or("missing failed invocation snapshot")?;
                     let exit_reason = execution_snapshot
                         .fault
                         .map_or(i64::from(wings_abi::STATUS_INVALID_CONTROL), |fault| {
@@ -308,14 +318,13 @@ impl ScalarWorker {
         pid: Pid,
         effect: crate::execution::ProcessEffect,
     ) -> (u32, i64) {
-        let actor = self.actor(pid).expect("effect actor");
+        let Ok(actor) = self.actor(pid) else {
+            return (wings_abi::STATUS_INVALID_CONTROL, 0);
+        };
         let module = actor.task.module().clone();
-        let budget = actor
-            .active
-            .as_ref()
-            .expect("active effect message")
-            .message
-            .max_steps;
+        let Some(budget) = actor.active.as_ref().map(|active| active.message.max_steps) else {
+            return (wings_abi::STATUS_INVALID_CONTROL, 0);
+        };
         match effect.operation {
             wings_abi::EFFECT_REQUEST | wings_abi::EFFECT_REQUEST_ACTOR => {
                 let result = self.language_request(pid, effect);
@@ -368,10 +377,10 @@ impl ScalarWorker {
                     .ok_or_else(|| String::from("unregistered spawn actor"))
                     .and_then(|m| self.spawn_configured(&m, limits, capacity, heap_records))
                 {
-                    Ok(child) => (
-                        wings_abi::STATUS_OK,
-                        self.actor(child).expect("spawned actor").capability,
-                    ),
+                    Ok(child) => match self.actor(child) {
+                        Ok(spawned) => (wings_abi::STATUS_OK, spawned.capability),
+                        Err(_) => (wings_abi::STATUS_SPAWN_REJECTED, 0),
+                    },
                     Err(_) => (wings_abi::STATUS_SPAWN_REJECTED, 0),
                 }
             }
@@ -527,7 +536,7 @@ impl ScalarWorker {
         let message = self.prepare_message_payload_checked(
             pid, handler, arguments, max_steps, request, allow_pid, true, lists, bytes,
         )?;
-        let actor = self.actor_mut(pid).expect("validated recipient");
+        let actor = self.actor_mut(pid).map_err(|_| crate::VmError::StalePid)?;
         let tail = (actor.mailbox.head + actor.mailbox.count) % actor.mailbox.slots.len();
         actor.mailbox.slots[tail] = Some(message);
         actor.mailbox.count += 1;
@@ -571,7 +580,10 @@ impl ScalarWorker {
             .as_ref()
             .is_some_and(|existing| existing.deadline <= deadline)
         {
-            cursor = &mut cursor.as_mut().expect("timer node").next;
+            match cursor {
+                Some(node) => cursor = &mut node.next,
+                None => break,
+            }
         }
         let next = cursor.take();
         *cursor = Some(Box::new(ScheduledTimer {
@@ -626,11 +638,14 @@ impl ScalarWorker {
     }
 
     pub(super) fn actor_mut(&mut self, pid: Pid) -> Result<&mut Actor, String> {
-        self.actor(pid)?;
-        Ok(self.slots[pid.slot as usize]
-            .actor
-            .as_mut()
-            .expect("validated actor"))
+        if pid.worker != self.identity {
+            return Err("Pid belongs to a different worker".into());
+        }
+        self.slots
+            .get_mut(pid.slot as usize)
+            .filter(|slot| slot.generation == pid.generation)
+            .and_then(|slot| slot.actor.as_mut())
+            .ok_or_else(|| "stale or exited Pid".into())
     }
 
     pub(super) fn remove(&mut self, index: usize) {
@@ -641,32 +656,38 @@ impl ScalarWorker {
         let pid = self.pid(index);
         if let Some(dead_capability) = self.slots[index].actor.as_ref().map(|a| a.capability) {
             self.record_exit(dead_capability, exit_reason);
-            let mut timer_cursor = &mut self.timers;
-            while timer_cursor.is_some() {
-                if timer_cursor.as_ref().expect("timer node").target == pid {
-                    let mut removed = timer_cursor.take().expect("removed timer");
-                    *timer_cursor = removed.next.take();
+            let mut pending_timers = self.timers.take();
+            let mut kept_timers: Option<Box<ScheduledTimer>> = None;
+            let mut kept_timers_tail = &mut kept_timers;
+            while let Some(mut node) = pending_timers {
+                pending_timers = node.next.take();
+                if node.target == pid {
                     self.timer_count -= 1;
-                    drop(removed);
+                    drop(node);
                 } else {
-                    timer_cursor = &mut timer_cursor.as_mut().expect("timer node").next;
+                    let slot = kept_timers_tail.insert(node);
+                    kept_timers_tail = &mut slot.next;
                 }
             }
-            let mut mon_cursor = &mut self.monitors;
-            while mon_cursor.is_some() {
-                if mon_cursor.as_ref().expect("monitor node").owner == pid {
-                    let mut removed = mon_cursor.take().expect("removed monitor");
-                    *mon_cursor = removed.next.take();
+            self.timers = kept_timers;
+
+            let mut pending_monitors = self.monitors.take();
+            let mut kept_monitors: Option<Box<MonitorEntry>> = None;
+            let mut kept_monitors_tail = &mut kept_monitors;
+            while let Some(mut entry) = pending_monitors {
+                pending_monitors = entry.next.take();
+                if entry.owner == pid {
                     self.monitor_count -= 1;
-                    drop(removed);
+                    drop(entry);
                 } else {
-                    let entry = mon_cursor.as_mut().expect("monitor node");
                     if entry.target_capability == dead_capability && entry.reason.is_none() {
                         entry.reason = Some(exit_reason);
                     }
-                    mon_cursor = &mut entry.next;
+                    let slot = kept_monitors_tail.insert(entry);
+                    kept_monitors_tail = &mut slot.next;
                 }
             }
+            self.monitors = kept_monitors;
         }
         for slot in &mut self.requests {
             if let Some(pending) = &mut slot.pending {
@@ -708,16 +729,14 @@ impl ScalarWorker {
 
     pub(super) fn select_request(&mut self, request: RequestId, outcome: RequestOutcome) {
         if self.pending(request).is_ok() {
-            let pending = self.requests[request.slot as usize]
-                .pending
-                .as_mut()
-                .expect("validated request");
-            if pending.outcome.is_none() {
-                pending.outcome = Some(if Instant::now() >= pending.deadline {
-                    RequestOutcome::TimedOut
-                } else {
-                    outcome
-                });
+            if let Some(pending) = self.requests[request.slot as usize].pending.as_mut() {
+                if pending.outcome.is_none() {
+                    pending.outcome = Some(if Instant::now() >= pending.deadline {
+                        RequestOutcome::TimedOut
+                    } else {
+                        outcome
+                    });
+                }
             }
         }
     }
@@ -726,7 +745,9 @@ impl ScalarWorker {
         self.select_request(request, outcome);
         if self.pending(request).is_ok() {
             let slot = &mut self.requests[request.slot as usize];
-            slot.pending.as_mut().expect("validated request").publisher = false;
+            if let Some(pending) = slot.pending.as_mut() {
+                pending.publisher = false;
+            }
             retire_request(slot);
         }
     }
@@ -804,7 +825,7 @@ impl ScalarWorker {
         let budget = actor
             .active
             .as_ref()
-            .expect("request active message")
+            .ok_or(crate::VmError::InvalidArguments("missing active message"))?
             .message
             .max_steps;
         let charge = actor.account.reserve_checked(Resources {
@@ -876,7 +897,9 @@ impl ScalarWorker {
                 continue;
             }
             self.timer_count -= 1;
-            let actor = self.actor_mut(target).expect("timer recipient");
+            let Ok(actor) = self.actor_mut(target) else {
+                continue;
+            };
             let tail = (actor.mailbox.head + actor.mailbox.count) % actor.mailbox.slots.len();
             actor.mailbox.slots[tail] = Some(node.message);
             actor.mailbox.count += 1;
@@ -927,7 +950,9 @@ impl ScalarWorker {
                 bytes: BytePayload::default(),
                 _charge: entry.message_charge,
             };
-            let actor = self.actor_mut(owner).expect("monitor recipient");
+            let Ok(actor) = self.actor_mut(owner) else {
+                continue;
+            };
             let tail = (actor.mailbox.head + actor.mailbox.count) % actor.mailbox.slots.len();
             actor.mailbox.slots[tail] = Some(message);
             actor.mailbox.count += 1;
@@ -953,11 +978,12 @@ impl ScalarWorker {
             if actor.mailbox.count == actor.mailbox.slots.len() {
                 continue;
             }
-            let pending = self.requests[index]
-                .pending
-                .as_mut()
-                .expect("completed request");
-            let completion = pending.completion.take().expect("completion route");
+            let Some(pending) = self.requests[index].pending.as_mut() else {
+                continue;
+            };
+            let Some(completion) = pending.completion.take() else {
+                continue;
+            };
             pending.result_taken = true;
             retire_request(&mut self.requests[index]);
             let mut arguments = [0; MAX_ARGUMENTS];
@@ -974,7 +1000,7 @@ impl ScalarWorker {
                     _ => (None, 3),
                 };
                 let records = &completion.handler.module.manifest().records;
-                let response = crate::RecordReply::completion(
+                let Ok(response) = crate::RecordReply::completion(
                     reply,
                     schema,
                     records,
@@ -983,8 +1009,9 @@ impl ScalarWorker {
                 )
                 .or_else(|_| {
                     crate::RecordReply::completion(None, schema, records, completion.capability, 3)
-                })
-                .expect("validated named record completion");
+                }) else {
+                    continue;
+                };
                 arguments = response.arguments;
                 count = response.count;
                 lists = response.lists;
@@ -1046,7 +1073,9 @@ impl ScalarWorker {
                 bytes,
                 _charge: completion.charge,
             };
-            let actor = self.actor_mut(owner).expect("completion recipient");
+            let Ok(actor) = self.actor_mut(owner) else {
+                continue;
+            };
             let tail = (actor.mailbox.head + actor.mailbox.count) % actor.mailbox.slots.len();
             actor.mailbox.slots[tail] = Some(message);
             actor.mailbox.count += 1;

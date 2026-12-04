@@ -89,15 +89,19 @@ impl WorkerObservation {
     }
 
     pub(super) fn record(&self, pid: SchedulerPid, worker: usize) {
-        let state = self.token.observation().expect("enabled observer");
+        let Some(state) = self.token.observation() else {
+            return;
+        };
         let mut queue = self.lock();
         if state.counters.confirmed != queue.published {
-            queue.record(SchedulerYieldSample {
-                pid,
-                worker,
-                sequence: state.counters.confirmed,
-                observation: state.last_yield.expect("confirmed yield"),
-            });
+            if let Some(observation) = state.last_yield {
+                queue.record(SchedulerYieldSample {
+                    pid,
+                    worker,
+                    sequence: state.counters.confirmed,
+                    observation,
+                });
+            }
         }
         queue.overflowed |= state.counters.overflowed;
     }
@@ -107,7 +111,7 @@ impl WorkerObservation {
     }
 
     pub(super) fn statistics(&self) -> SchedulerYieldStatistics {
-        let preemption = self.token.observation().expect("enabled observer");
+        let preemption = self.token.observation().unwrap_or_default();
         let queue = self.lock();
         SchedulerYieldStatistics {
             preemption,

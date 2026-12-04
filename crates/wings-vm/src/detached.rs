@@ -76,7 +76,10 @@ impl DetachedProcess {
                 "process image requires its original process-accounted stack pool binding".into(),
             );
         }
-        let image = self.image.take().expect("validated process image");
+        let image = self
+            .image
+            .take()
+            .ok_or_else(|| "detached process image already consumed".to_string())?;
         Ok(ScalarProcess {
             module: image.module,
             account: image.account,

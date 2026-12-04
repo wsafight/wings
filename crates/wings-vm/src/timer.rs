@@ -118,14 +118,16 @@ impl DeadlineTimer {
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            while state.startup.is_none() {
+            loop {
+                if let Some(result) = state.startup {
+                    break result;
+                }
                 state = timer
                     .control
                     .changed
                     .wait(state)
                     .unwrap_or_else(|error| error.into_inner());
             }
-            state.startup.expect("timer startup result")
         };
         status?;
         Ok(timer)

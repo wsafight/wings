@@ -222,27 +222,23 @@ impl SchedulerSupervisor {
 
     pub fn current_pid(&self, child: SchedulerChildId) -> Result<SchedulerPid, String> {
         let index = self.child_index(child)?;
-        Ok(self.children[index]
-            .child
-            .as_ref()
-            .expect("validated child")
-            .pid)
+        let Some(entry) = self.children[index].child.as_ref() else {
+            return Err("stale or foreign scheduler child ID".into());
+        };
+        Ok(entry.pid)
     }
 
     pub fn stop(&mut self, child: SchedulerChildId) -> Result<(), String> {
         let index = self.child_index(child)?;
-        let pid = self.children[index]
-            .child
-            .as_ref()
-            .expect("validated child")
-            .pid;
+        let Some(pid) = self.children[index].child.as_ref().map(|entry| entry.pid) else {
+            return Err("stale or foreign scheduler child ID".into());
+        };
         match self.scheduler.handle.stop(pid) {
             Ok(()) => {}
             Err(error) => {
-                let entry = self.children[index]
-                    .child
-                    .as_ref()
-                    .expect("validated child");
+                let Some(entry) = self.children[index].child.as_ref() else {
+                    return Err(error);
+                };
                 if !entry
                     .ticket
                     .outcome
@@ -292,7 +288,9 @@ impl SchedulerSupervisor {
             }
             let termination = outcome.termination;
             drop(outcome);
-            let mut child = self.children[index].child.take().expect("terminal child");
+            let Some(mut child) = self.children[index].child.take() else {
+                continue;
+            };
             let identity = child.identity;
             let pid = child.pid;
             let restart = match termination {

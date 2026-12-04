@@ -245,7 +245,7 @@ impl Adapter {
 
 impl MessageName {
     pub fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.bytes[..self.length]).expect("validated JSON message name")
+        std::str::from_utf8(&self.bytes[..self.length]).unwrap_or("")
     }
 }
 

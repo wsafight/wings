@@ -328,7 +328,7 @@ impl RecordHeap {
         }
         let buffer = self.slots[reference.slot as usize]
             .buffer_mut()
-            .expect("occupied byte buffer");
+            .ok_or_else(|| "missing occupied byte buffer".to_string())?;
         if buffer.len() < SHARED_BYTES_THRESHOLD {
             return Ok(None);
         }
@@ -340,7 +340,10 @@ impl RecordHeap {
         if slot.layout != BYTES_LAYOUT {
             return Err("expected a byte buffer".into());
         }
-        Ok(slot.buffer_ref().expect("occupied byte buffer").as_slice())
+        Ok(slot
+            .buffer_ref()
+            .ok_or_else(|| "missing occupied byte buffer".to_string())?
+            .as_slice())
     }
 
     pub(crate) fn allocate_bytes_chunk(
@@ -374,7 +377,9 @@ impl RecordHeap {
             }
         };
         let buf_bytes = data._charge.amount().bytes;
-        let boxed = try_box(SlotExtra::Buffer(buffer.take().expect("checked buffer")))?;
+        let boxed = try_box(SlotExtra::Buffer(
+            buffer.take().ok_or("missing byte buffer")?,
+        ))?;
         let generation = {
             let slot = &mut self.slots[index];
             slot.extra = Some(boxed);
@@ -402,7 +407,7 @@ impl RecordHeap {
         }
         Ok(slot
             .buffer_ref()
-            .expect("occupied string buffer")
+            .ok_or_else(|| "missing occupied string buffer".to_string())?
             .as_slice())
     }
 

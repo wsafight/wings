@@ -11,7 +11,7 @@ const IO_BYTES: u64 = (INPUT_BYTES + CONTROL_BYTES) as u64;
 
 pub struct Stdio {
     reader: BufReader<File>,
-    writer: Option<BufWriter<File>>,
+    writer: std::mem::ManuallyDrop<BufWriter<File>>,
     _charge: Reservation,
 }
 
@@ -40,24 +40,22 @@ impl Stdio {
         let output = output().map_err(|error| format!("CLI stdout: {error}"))?;
         Ok(Self {
             reader: BufReader::with_capacity(INPUT_BYTES, input),
-            writer: Some(BufWriter::with_capacity(OUTPUT_BYTES, output)),
+            writer: std::mem::ManuallyDrop::new(BufWriter::with_capacity(OUTPUT_BYTES, output)),
             _charge: charge,
         })
     }
 
     pub fn streams(&mut self) -> (&mut BufReader<File>, &mut BufWriter<File>) {
-        (
-            &mut self.reader,
-            self.writer.as_mut().expect("live CLI writer"),
-        )
+        (&mut self.reader, &mut self.writer)
     }
 }
 
 impl Drop for Stdio {
     fn drop(&mut self) {
-        if let Some(writer) = self.writer.take() {
-            drop(writer.into_parts());
-        }
+        // SAFETY: `writer` is never accessed after `Drop`. Taking it via
+        // `into_parts` discards unflushed buffered bytes without touching the fd.
+        let writer = unsafe { std::mem::ManuallyDrop::take(&mut self.writer) };
+        drop(writer.into_parts());
     }
 }
 
@@ -146,7 +144,7 @@ mod tests {
                     let stdio = Stdio::open(&account, open, open).unwrap();
                     assert_eq!(opened.get(), 2);
                     assert_eq!(stdio.reader.capacity(), INPUT_BYTES);
-                    assert_eq!(stdio.writer.as_ref().unwrap().capacity(), OUTPUT_BYTES);
+                    assert_eq!(stdio.writer.capacity(), OUTPUT_BYTES);
                     assert_eq!(stdio._charge.amount(), bytes(IO_BYTES));
                     for (used, previous) in [account.used(), tenant.used(), vm.used()]
                         .into_iter()
