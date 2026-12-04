@@ -1,5 +1,14 @@
 use super::*;
 
+struct BatchTimerGuard<'a>(&'a SharedTimerHandle);
+
+impl Drop for BatchTimerGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.disarm();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_fast_claim(
     shared: &Arc<Shared>,
@@ -33,6 +42,7 @@ pub(super) fn run_fast_claim(
     // into one reservation instead of refunding per message; the merged charge
     // releases once the batch ends (or is handed to a suspended task).
     let mut batch_charge: Option<Reservation> = None;
+    let _batch_timer = BatchTimerGuard(timer);
     let mut batch_completed: u64 = 0;
     // `closed` only transitions once; hoisting the load out of the batch loop
     // lets a closed scheduler finish the current batch (bounded by
@@ -149,7 +159,12 @@ pub(super) fn run_fast_claim(
             } = message;
             let handler = usize::from(handler);
             mailbox.mark_started();
-            if timer.arm_after(shared.config.quantum).is_err() {
+            let arm_result = if yield_observed {
+                timer.arm_after(shared.config.quantum)
+            } else {
+                timer.ensure_armed_for_batch(shared.config.quantum)
+            };
+            if arm_result.is_err() {
                 drop(prepared);
                 finish_process(
                     shared,
@@ -177,7 +192,9 @@ pub(super) fn run_fast_claim(
                 Some(inline_target.clone()),
             );
             let returned_at = started_at.map(|_| Instant::now());
-            timer.disarm();
+            if yield_observed {
+                timer.disarm();
+            }
             (
                 outcome,
                 handler,

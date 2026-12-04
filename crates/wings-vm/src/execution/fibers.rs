@@ -159,7 +159,7 @@ impl WorkerFibers {
     ) -> bool {
         !yield_observed
             && self.native_stack_limit != 0
-            && self.preemption.flag.load(Ordering::Acquire) == 0
+            && self.preemption.flag.load(Ordering::Relaxed) == 0
             && process
                 .module
                 .direct_max_steps(handler_index, process.heap.as_deref())
@@ -178,7 +178,7 @@ impl WorkerFibers {
         !yield_observed
             && !image.is_failed()
             && self.native_stack_limit != 0
-            && self.preemption.flag.load(Ordering::Acquire) == 0
+            && self.preemption.flag.load(Ordering::Relaxed) == 0
             && module
                 .direct_max_steps(handler_index, image.heap_ref())
                 .is_some_and(|bound| bound <= max_steps && bound <= slice_steps)
