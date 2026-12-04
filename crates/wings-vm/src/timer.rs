@@ -329,6 +329,10 @@ pub(crate) struct SharedTimerHandle {
     control: Arc<SharedControl>,
     index: usize,
     preemption: PreemptionToken,
+    // Worker-local mirror of whether this handle currently owns an armed
+    // deadline in `control.slots[index]`, avoiding redundant `disarm_slot`
+    // atomics on already-disarmed paths and enabling batch-level quantum reuse.
+    armed: std::cell::Cell<bool>,
 }
 
 impl SharedDeadlineTimer {
@@ -424,6 +428,7 @@ impl SharedDeadlineTimer {
             control: self.control.clone(),
             index,
             preemption,
+            armed: std::cell::Cell::new(false),
         }
     }
 }
@@ -458,7 +463,10 @@ impl SharedTimerHandle {
             .checked_add(quantum)
             .ok_or("scheduler timer deadline overflow")?;
         let packed = &self.control.slots[self.index].packed;
-        disarm_slot(packed);
+        if self.armed.get() {
+            disarm_slot(packed);
+            self.armed.set(false);
+        }
         self.preemption.clear();
         if deadline <= now {
             self.preemption.request();
@@ -466,6 +474,7 @@ impl SharedTimerHandle {
         }
         let target_ns = offset_ns(self.control.base, deadline);
         packed.store(pack_deadline(target_ns) | ARMED_BIT, Ordering::SeqCst);
+        self.armed.set(true);
         if target_ns < self.control.sleeping_until_ns.load(Ordering::SeqCst) {
             let _state = self
                 .control
@@ -477,9 +486,25 @@ impl SharedTimerHandle {
         Ok(())
     }
 
+    /// Reuses an already-armed quantum deadline across consecutive short
+    /// slices in the same actor batch, eliminating per-message `Instant::now()`
+    /// and `SeqCst` arm/disarm traffic while bounding total batch runtime by
+    /// one `quantum`.
+    #[inline]
+    pub(crate) fn ensure_armed_for_batch(&self, quantum: Duration) -> Result<(), String> {
+        if self.armed.get() && self.preemption.flag.load(Ordering::Relaxed) == 0 {
+            return Ok(());
+        }
+        self.arm_after(quantum)
+    }
+
     pub(crate) fn disarm(&self) {
-        disarm_slot(&self.control.slots[self.index].packed);
-        self.preemption.clear();
+        if self.armed.replace(false) {
+            disarm_slot(&self.control.slots[self.index].packed);
+        }
+        if self.preemption.flag.load(Ordering::Relaxed) != 0 {
+            self.preemption.clear();
+        }
     }
 }
 
@@ -510,7 +535,7 @@ fn run_shared(control: Arc<SharedControl>) {
         let mut fired_any = false;
         let now_ns = offset_ns(control.base, Instant::now());
         for slot in control.slots.iter() {
-            let word = slot.packed.load(Ordering::SeqCst);
+            let word = slot.packed.load(Ordering::Acquire);
             if word & ARMED_BIT == 0 {
                 continue;
             }
@@ -547,7 +572,7 @@ fn run_shared(control: Arc<SharedControl>) {
             control.sleeping_until_ns.store(earliest, Ordering::SeqCst);
             let mut earlier_appeared = false;
             for slot in control.slots.iter() {
-                let recheck = slot.packed.load(Ordering::SeqCst);
+                let recheck = slot.packed.load(Ordering::Acquire);
                 if recheck & ARMED_BIT != 0 && packed_ns(recheck) < earliest {
                     earlier_appeared = true;
                     break;
@@ -699,5 +724,37 @@ mod tests {
         assert_eq!(vm.used(), baseline);
         drop(tenant);
         assert_eq!(vm.used(), bootstrap);
+    }
+
+    #[test]
+    fn shared_timer_batch_reuse_keeps_existing_deadline_and_disarms_cleanly() {
+        let limits = Resources {
+            bytes: 4 << 20,
+            ..Resources::default()
+        };
+        let vm = ResourceAccount::vm_accounted(limits).unwrap();
+        let tenant = vm.tenant_accounted(limits).unwrap();
+        let shared = SharedDeadlineTimer::new(&tenant, 1).unwrap();
+        let token = PreemptionToken::default();
+        let handle = shared.handle(0, token.clone());
+
+        handle
+            .ensure_armed_for_batch(Duration::from_millis(50))
+            .unwrap();
+        let first_word = shared.control.slots[0].packed.load(Ordering::Acquire);
+        assert_ne!(first_word & ARMED_BIT, 0);
+
+        handle
+            .ensure_armed_for_batch(Duration::from_millis(50))
+            .unwrap();
+        let second_word = shared.control.slots[0].packed.load(Ordering::Acquire);
+        assert_eq!(first_word, second_word);
+
+        handle.disarm();
+        assert_eq!(
+            shared.control.slots[0].packed.load(Ordering::Acquire) & ARMED_BIT,
+            0
+        );
+        assert_eq!(token.flag.load(Ordering::Acquire), 0);
     }
 }

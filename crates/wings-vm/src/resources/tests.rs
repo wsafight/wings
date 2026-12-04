@@ -133,6 +133,10 @@ fn node_bytes() -> u64 {
     (std::mem::size_of::<AccountNode>() + 2 * std::mem::size_of::<usize>()) as u64
 }
 
+fn tenant_node_bytes() -> u64 {
+    node_bytes() + SHARD_TABLE_BYTES as u64
+}
+
 fn bytes(amount: u64) -> Resources {
     Resources {
         bytes: amount,
@@ -147,6 +151,7 @@ fn accounted_root_requires_its_bootstrap_budget_and_keeps_it_without_self_reserv
     assert_eq!(
         bootstrap.bytes,
         (std::mem::size_of::<AccountNode>()
+            + SHARD_TABLE_BYTES
             + std::mem::size_of::<Mutex<()>>()
             + 4 * std::mem::size_of::<usize>()
             + crate::native_sync::MUTEX_BYTES) as u64
@@ -185,11 +190,20 @@ fn accounted_root_forces_legacy_child_paths_to_reserve_parent_metadata() {
         .unwrap()
         .used()
         .bytes;
-    let cost = node_bytes();
+    let tenant_cost = tenant_node_bytes();
+    let process_cost = node_bytes();
     for explicit in [false, true] {
         for (root_limit, tenant_limit, expected) in [
-            (bootstrap + 2 * cost - 1, cost, "Vm"),
-            (bootstrap + 2 * cost, cost - 1, "Tenant"),
+            (
+                bootstrap + tenant_cost + process_cost - 1,
+                process_cost,
+                "Vm",
+            ),
+            (
+                bootstrap + tenant_cost + process_cost,
+                process_cost - 1,
+                "Tenant",
+            ),
         ] {
             let vm = ResourceAccount::vm_accounted(bytes(root_limit)).unwrap();
             let tenant = if explicit {
@@ -204,7 +218,7 @@ fn accounted_root_forces_legacy_child_paths_to_reserve_parent_metadata() {
                 tenant.process(bytes(0))
             };
             assert!(result.err().unwrap().contains(expected));
-            assert_eq!(vm.used(), bytes(bootstrap + cost));
+            assert_eq!(vm.used(), bytes(bootstrap + tenant_cost));
             assert_eq!(tenant.used(), Resources::default());
             assert!(vm.process(bytes(0)).is_err());
             assert!(tenant.tenant(bytes(0)).is_err());
@@ -223,7 +237,7 @@ fn accounted_root_and_gate_survive_only_until_the_last_cross_thread_child_ticket
     let tenant = vm.tenant(bytes(1024)).unwrap();
     let process = tenant.process(bytes(7)).unwrap();
     let ticket = process.reserve(bytes(7)).unwrap();
-    let before = bytes(bootstrap + 2 * node_bytes() + 7);
+    let before = bytes(bootstrap + tenant_node_bytes() + node_bytes() + 7);
     assert_eq!(vm.used(), before);
     drop((vm, tenant, process));
     assert_eq!(
@@ -244,8 +258,9 @@ fn accounted_root_bootstrap_cannot_be_transferred_or_readmitted_with_business_ti
         .unwrap()
         .used()
         .bytes;
+    let tenant_cost = tenant_node_bytes();
     let cost = node_bytes();
-    let vm = ResourceAccount::vm_accounted(bytes(bootstrap + 2 * cost + 7)).unwrap();
+    let vm = ResourceAccount::vm_accounted(bytes(bootstrap + tenant_cost + cost + 7)).unwrap();
     let tenant = vm.tenant(bytes(cost + 7)).unwrap();
     let process = tenant.process(bytes(7)).unwrap();
     let mut ticket = process.reserve(bytes(7)).unwrap();
@@ -266,32 +281,35 @@ fn accounted_root_bootstrap_cannot_be_transferred_or_readmitted_with_business_ti
 
 #[test]
 fn accounted_nodes_charge_only_the_parent_path_and_last_owner_releases_it() {
+    let tenant_cost = tenant_node_bytes();
     let cost = node_bytes();
-    let vm = ResourceAccount::vm(bytes(3 * cost));
+    let vm = ResourceAccount::vm(bytes(tenant_cost + 2 * cost));
     let tenant = vm.tenant_accounted(bytes(2 * cost)).unwrap();
-    assert_eq!(vm.used(), bytes(cost));
+    assert_eq!(vm.used(), bytes(tenant_cost));
     assert_eq!(tenant.used(), Resources::default());
     let process = tenant.process_accounted(bytes(0)).unwrap();
-    assert_eq!(vm.used(), bytes(2 * cost));
+    assert_eq!(vm.used(), bytes(tenant_cost + cost));
     assert_eq!(tenant.used(), bytes(cost));
     assert_eq!(process.used(), Resources::default());
     let clone = process.clone();
     let ticket = process.reserve(Resources::default()).unwrap();
     drop((process, clone, tenant));
-    assert_eq!(vm.used(), bytes(2 * cost));
+    assert_eq!(vm.used(), bytes(tenant_cost + cost));
     std::thread::spawn(move || drop(ticket)).join().unwrap();
     assert_eq!(vm.used(), Resources::default());
 }
 
 #[test]
 fn accounted_nodes_reject_each_parent_or_ancestor_limit_before_allocation() {
+    let tenant_cost = tenant_node_bytes();
     let cost = node_bytes();
-    let vm = ResourceAccount::vm(bytes(cost - 1));
+    let vm = ResourceAccount::vm(bytes(tenant_cost - 1));
     assert!(vm.tenant_accounted(bytes(u64::MAX)).is_err());
     assert_eq!(vm.used(), Resources::default());
-    for (root_limit, tenant_limit, error) in
-        [(2 * cost - 1, cost, "Vm"), (2 * cost, cost - 1, "Tenant")]
-    {
+    for (root_limit, tenant_limit, error) in [
+        (tenant_cost + cost - 1, cost, "Vm"),
+        (tenant_cost + cost, cost - 1, "Tenant"),
+    ] {
         let vm = ResourceAccount::vm(bytes(root_limit));
         let tenant = vm.tenant_accounted(bytes(tenant_limit)).unwrap();
         assert!(
@@ -301,7 +319,7 @@ fn accounted_nodes_reject_each_parent_or_ancestor_limit_before_allocation() {
                 .unwrap()
                 .contains(error)
         );
-        assert_eq!(vm.used(), bytes(cost));
+        assert_eq!(vm.used(), bytes(tenant_cost));
         assert_eq!(tenant.used(), Resources::default());
         drop(tenant);
         assert_eq!(vm.used(), Resources::default());
@@ -331,15 +349,16 @@ fn accounted_node_hierarchy_rejection_and_overflow_do_not_change_usage() {
 
 #[test]
 fn transferring_last_ticket_to_parent_releases_child_metadata_after_unlocking() {
+    let tenant_cost = tenant_node_bytes();
     let cost = node_bytes();
-    let vm = ResourceAccount::vm(bytes(3 * cost));
+    let vm = ResourceAccount::vm(bytes(tenant_cost + 2 * cost));
     let tenant = vm.tenant_accounted(bytes(2 * cost)).unwrap();
     let process = tenant.process_accounted(bytes(cost)).unwrap();
     let mut ticket = process.reserve(bytes(cost)).unwrap();
     drop(process);
-    assert_eq!(vm.used(), bytes(3 * cost));
+    assert_eq!(vm.used(), bytes(tenant_cost + 2 * cost));
     ticket.transfer(&tenant).unwrap();
-    assert_eq!(vm.used(), bytes(2 * cost));
+    assert_eq!(vm.used(), bytes(tenant_cost + cost));
     assert_eq!(tenant.used(), bytes(cost));
     drop((ticket, tenant));
     assert_eq!(vm.used(), Resources::default());
@@ -347,7 +366,7 @@ fn transferring_last_ticket_to_parent_releases_child_metadata_after_unlocking() 
 
 #[test]
 fn concurrent_accounted_node_creation_cannot_overrun_shared_metadata_budget() {
-    let cost = node_bytes();
+    let cost = tenant_node_bytes();
     for accounted in [false, true] {
         let bootstrap = if accounted {
             ResourceAccount::vm_accounted(bytes(4096))
@@ -394,4 +413,54 @@ fn concurrent_accounted_node_creation_cannot_overrun_shared_metadata_budget() {
         });
         assert_eq!(vm.used(), bytes(bootstrap));
     }
+}
+
+#[test]
+fn sharded_credit_batching_reclaims_across_threads_and_reports_exact_usage() {
+    let limit = Resources {
+        bytes: 64 * 1024,
+        processes: 16,
+        messages: 100,
+        requests: 100,
+    };
+    let vm = ResourceAccount::vm(limit);
+    let tenant = vm.tenant(limit).unwrap();
+    let process = tenant.process(limit).unwrap();
+
+    // Prime shard credits on one thread, then consume exact full limit from
+    // another thread so cross-shard drain is exercised.
+    let first = process.reserve_envelope(96).unwrap();
+    assert_eq!(
+        vm.used(),
+        Resources {
+            bytes: 96,
+            messages: 1,
+            ..Resources::default()
+        }
+    );
+    let mut held = vec![first];
+    let other_process = process.clone();
+    let more = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        for _ in 0..99 {
+            out.push(other_process.reserve_envelope(96).unwrap());
+        }
+        assert!(other_process.reserve_envelope(96).is_err());
+        out
+    })
+    .join()
+    .unwrap();
+    held.extend(more);
+    assert_eq!(
+        vm.used(),
+        Resources {
+            bytes: 9600,
+            messages: 100,
+            ..Resources::default()
+        }
+    );
+    drop(held);
+    assert_eq!(vm.used(), Resources::default());
+    assert_eq!(tenant.used(), Resources::default());
+    assert_eq!(process.used(), Resources::default());
 }
