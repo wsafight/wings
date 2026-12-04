@@ -137,3 +137,225 @@ actor SessionManager {
   - `monitor(target_pid, on_down_handler)` watches a target actor and delivers `on_down_handler(mon_id: int, reason: int)` once if the target has already exited or terminates later.
   - `hostcall(capability, payload, timeout_ms) -> bytes` invokes an explicitly granted host capability from inside a handler under quota, payload-size, and timeout bounds.
 - **Effect Commit Boundary**: `spawn`, `!` / `.tell`, `.ask`, `send_after`, `monitor`, and `hostcall` take effect and charge quotas immediately at the call site; if the handler subsequently faults, already-dispatched messages and spawned children are not rolled back (no cross-process distributed transactions).
+
+---
+
+## Next-Stage Syntax Evolution Design (`0.1` Plan, Not Yet Implemented)
+
+> **Status Note**: This section specifies the planned `0.1` syntax evolution for `wings-lang`. **None of the features below are implemented in the compiler or runtime yet**; the sections above describe the currently verified `0.0.x` subset enforced in CI.
+
+### Design Principles & Non-Goals
+
+1. **Preserve Runtime Invariants**: All business values remain immutable with zero shared mutable memory across actors; every new value representation must support bounded, exact GC root scanning and cross-message boundary validation.
+2. **Keep the Non-Blocking Event Model (Non-Goal)**: Wings will **not** add blocking selective `receive` or synchronous `await`. Handlers never hold native coroutine stacks across remote waits, preserving 100% stack-pool return for idle microprocesses and keeping resident memory low.
+3. **Keep the Surface Area Restrained (Non-Goal)**: Wings will **not** add traits/inheritance, macro systems, implicit type coercions, or complex lifetime annotations; syntax additions focus strictly on high-frequency, statically verifiable stateful-actor patterns.
+4. **Zero Legacy Baggage**: As `0.1` features land, transitional `0.0.x` forms (raw `status: int` in `on reply`, the `pid?<Actor>` special case, `let _ = 1 / 0` fault triggers) are removed outright rather than maintained in parallel.
+
+### Phased Feature Specification
+
+#### Phase 1: Ergonomic Foundation (Frontend / IR / LSP)
+
+Removes recurring boilerplate and fragile idioms without changing the managed C ABI or VM heap layout:
+
+| Feature | Syntax Example | Semantics & Compile-Time Rules |
+|---|---|---|
+| `struct` field shorthand | `SessionStatus { alive, turns, ..prev }` | Omits `: name` when a field matches a binding of the same name in scope; orthogonal to `..base` functional updates |
+| Duration literals | `10ms`, `500ms`, `2s`, `1m` | Folded at compile time into checked `int` millisecond constants for `send_after`, `.ask(..., timeout: ...)`, and `supervisor` windows; zero runtime cost |
+| Managed fault primitive `fail` | `fail("invalid prompt")` | Replaces `let _ = 1 / 0`; has never type `!` (valid in any expression branch), rolls back uncommitted `state`, keeps already-sent effects, and attaches a bounded diagnostic string |
+| List iteration `for` | `for item in items { ... }` | Read-only traversal over immutable lists; lowered in frontend/IR to a safepoint-checked `while` loop with zero iterator heap allocation |
+
+#### Phase 2: Type-Safety Leap (ADTs, Exhaustive Matching & No Magic Numbers)
+
+Eliminates ad-hoc boolean flags and raw `status == 0` / `reason != 0` integer codes from actor state machines:
+
+1. **Algebraic Data Types (`enum`)**:
+   - Supports unit variants and payload variants (named or positional):
+     ```wings
+     enum WorkerState {
+       Idle,
+       Busy(req_id: req, started_at: int),
+       Crashed(reason: ExitReason),
+     }
+     ```
+   - Bounded by schema and field limits aligned with `struct`; stored on the managed heap as tagged fixed-layout records so the exact GC scans active reference fields by tag.
+2. **Exhaustive `match` Expressions**:
+   - Pattern destructuring and binding over `enum`, `T?`, `bool`, and `int` with mandatory compile-time exhaustiveness and reachability checking:
+     ```wings
+     match res {
+       Reply.Ok(text) => { turns += 1; last_reply = text }
+       Reply.Timeout => { last_reply = "timeout" }
+       Reply.Failed(reason) => { last_reply = f"failed:{reason}" }
+       _ => { last_reply = "unavailable" }
+     }
+     ```
+3. **General Nullable Types `T?` & Null Coalescing `??`**:
+   - Generalizes `pid?<Actor>` to arbitrary value types `T?` (e.g. `pid<SessionWorker>?`, `str?`, `int?`) with `null`, `if let x = opt`, `match`, and short-circuit `opt ?? fallback`; retires the `pid?<Actor>` special-case syntax.
+4. **Typed `Reply<T>` and `ExitReason`**:
+   - Replaces raw integer status codes in `on reply` with `on reply on_done(id: req, res: Reply<T>)` using built-in enums:
+     ```wings
+     enum Reply<T> {
+       Ok(T),
+       Timeout,
+       Dead,
+       Failed(ExitReason),
+       MailboxFull,
+     }
+
+     enum ExitReason {
+       Normal,
+       Fault(str),
+       OutOfMemory,
+       BudgetExceeded,
+       Killed,
+     }
+     ```
+   - Upgrades `monitor` down handlers to `on on_worker_down(dead: pid<SessionWorker>, reason: ExitReason)`.
+
+#### Phase 3: Multi-File Module System (Roadmap M1)
+
+Scales `wings-lang` from single-file programs to modular multi-file applications integrated with `build-app` and `wings-lsp`:
+
+- **Private-by-Default + `pub` Exports**: Top-level `struct`, `enum`, `actor`, and `fn` items are file-private unless marked `pub`.
+- **Static Explicit `import`**:
+  ```wings
+  import "./types.wings" { SessionCommand, SessionStatus }
+  import "./worker.wings" { SessionWorker }
+  ```
+- **Acyclic Module Graph**: Import cycles are rejected at compile time; modules are resolved in topological order with zero dynamic runtime loading overhead.
+- **Toolchain Integration**: Multi-file source tables in `wings-source`, cross-module resolution in `wings-sema`, cross-file go-to-definition/diagnostics in `wings-lsp`, and automatic dependency discovery from entry files in `build-app`.
+
+#### Phase 4: Parameterized Spawn, Declarative Supervision & Generic Lists (Roadmap M2)
+
+Eliminates post-`spawn` half-initialized windows (`boot` / `attach` handshakes), replaces manual `monitor` restart boilerplate, and generalizes list payloads:
+
+1. **Parameterized `spawn` (Actor Constructor Arguments)**:
+   - Actors declare immutable constructor parameters usable directly in `state` initializers:
+     ```wings
+     actor SessionWorker(owner: pid<SessionManager>) {
+       state parent = owner
+       state turns = 0
+     }
+     ```
+   - Callers write `spawn(SessionWorker(self))`; constructor arguments undergo cross-message validation and quota accounting so the child starts fully initialized.
+2. **Declarative `supervisor` Trees**:
+   - Replaces hand-rolled `monitor` + restart counters with declarative supervision specs lowered directly to `wings-vm`'s bounded restart engine:
+     ```wings
+     supervisor SessionSupervisor {
+       strategy: one_for_one
+       max_restarts: 5
+       within: 30s
+
+       child worker: SessionWorker(self) restart: transient
+     }
+     ```
+   - Supports `one_for_one` / `one_for_all` strategies and `permanent` / `transient` / `temporary` child restart policies, propagating termination upward when restart intensity exceeds the configured window.
+3. **Generic Immutable Lists `[T]`**:
+   - Generalizes `[int]` to `[T]` for any managed value type (e.g. `[str]`, `[SessionCommand]`, `[pid<SessionWorker>]`), preserving persistent list semantics, cross-message element bounds, and exact GC traversal.
+
+### Before / After Preview (`SessionService` in `0.1` Target Syntax)
+
+Rewriting the session service example from the top of this page using the planned `0.1` syntax:
+
+```wings
+pub struct SessionCommand {
+  session_id: int,
+  prompt: str,
+}
+
+pub struct SessionStatus {
+  alive: bool,
+  turns: int,
+  restarts: int,
+  ticks: int,
+  last_reply: str,
+}
+
+pub actor SessionWorker(owner: pid<SessionManager>) {
+  state parent = owner
+  state turns = 0
+
+  on step(cmd: SessionCommand) -> str {
+    if cmd.prompt == "boom" {
+      fail("boom requested")
+    }
+    turns += 1
+    f"s{cmd.session_id}#{turns}:{cmd.prompt}"
+  }
+}
+
+pub actor SessionManager {
+  state worker: pid<SessionWorker>? = null
+  state turns = 0
+  state restarts = 0
+  state ticks = 0
+  state last_reply = "idle"
+
+  on boot -> bool {
+    if worker == null {
+      let w = spawn(SessionWorker(self))
+      worker = w
+      w.monitor(on_worker_down)
+      send_after(10ms, heartbeat(1))
+    }
+    true
+  }
+
+  on heartbeat(delta: int) {
+    ticks += delta
+  }
+
+  on dispatch(cmd: SessionCommand) -> bool {
+    if let w = worker {
+      w.ask(step(cmd), timeout: 500ms, then: on_step_done)
+      true
+    } else {
+      false
+    }
+  }
+
+  on reply on_step_done(id: req, res: Reply<str>) {
+    match res {
+      Reply.Ok(text) => {
+        turns += 1
+        last_reply = text
+      }
+      Reply.Timeout => { last_reply = "err:timeout" }
+      Reply.Failed(reason) => { last_reply = f"err:{reason}" }
+      _ => { last_reply = "err:unavailable" }
+    }
+  }
+
+  on on_worker_down(dead: pid<SessionWorker>, reason: ExitReason) {
+    match reason {
+      ExitReason.Normal => {}
+      _ => {
+        if worker == dead {
+          restarts += 1
+          let next = spawn(SessionWorker(self))
+          worker = next
+          next.monitor(on_worker_down)
+        }
+      }
+    }
+  }
+
+  on status -> SessionStatus => SessionStatus {
+    alive: worker != null,
+    turns,
+    restarts,
+    ticks,
+    last_reply,
+  }
+}
+```
+
+### Implementation Sequence & Crate Boundaries
+
+All phases strictly preserve the acyclic workspace graph (`wings-lsp` never depends on IR/Cranelift/VM; `wings-vm` never depends on frontend/sema/IR/Cranelift/`wings-compile`):
+
+| Phase | Target Milestone | Primary Crates | Core Acceptance Criteria |
+|---|---|---|---|
+| Phase 1 | `0.1-alpha` | `wings-syntax`, `wings-sema`, `wings-ir`, `wings-lsp` | End-to-end tests and LSP completion/diagnostics for field shorthand, duration literals, `fail`, and `for` with zero extra runtime allocations |
+| Phase 2 | `0.1-beta` | Full compiler pipeline + `wings-abi`, `wings-vm` | Exact GC root verification for `enum` payloads, static exhaustiveness checks for `match`, and migration of existing examples to `Reply<T>` / `ExitReason` |
+| Phase 3 | M1 | `wings-source`, `wings-syntax`, `wings-sema`, `wings-compile`, `wings-lsp` | Topological multi-file `import`/`pub` compilation, import-cycle rejection, cross-file LSP diagnostics, and `build-app` multi-file bundling |
+| Phase 4 | M2 | Full compiler pipeline + `wings-abi`, `wings-vm` | Quota-checked parameterized `spawn`, bounded restart verification for declarative `supervisor` trees, and exact GC / cross-message codec for `[T]` |
