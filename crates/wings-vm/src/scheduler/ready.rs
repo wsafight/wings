@@ -9,13 +9,17 @@ pub(super) const WAKE_GLOBAL_BIT: u32 = 1 << 31;
 /// Cache-line isolated per-worker run queue (BEAM `ErtsRunQueue` + lock-free
 /// single-slot fast handoff). 0 <-> 1 transitions bypass `lock` and the
 /// heap-backed `VecDeque` completely via `fast_slot`.
-#[repr(align(64))]
+#[repr(C, align(64))]
 pub(super) struct WorkerRunQueue {
     fast_slot: AtomicPtr<SharedMailboxInner>,
     queue_len: AtomicUsize,
     pub(super) active: AtomicU32,
     lock: AtomicBool,
     queue: UnsafeCell<VecDeque<SharedMailbox>>,
+    // Separate cache line for per-worker telemetry counters so hot completions
+    // never bounce across cores or false-share with `fast_slot`/`lock`.
+    completed_messages: CachePadded<AtomicU64>,
+    failed_messages: AtomicU64,
 }
 
 // Safety: `fast_slot` owns an `Arc::into_raw` pointer exchanged atomically;
@@ -47,6 +51,8 @@ impl WorkerRunQueue {
             active: AtomicU32::new(0),
             lock: AtomicBool::new(false),
             queue: UnsafeCell::new(queue),
+            completed_messages: CachePadded(AtomicU64::new(0)),
+            failed_messages: AtomicU64::new(0),
         })
     }
 
@@ -274,9 +280,7 @@ pub(super) struct RunQueues {
     pub(super) next_timer_ns: AtomicU64,
     pub(super) draining: AtomicBool,
     pub(super) closed: AtomicBool,
-    pub(super) completed_messages: AtomicU64,
-    pub(super) failed_messages: AtomicU64,
-    pub(super) rejected_messages: AtomicU64,
+    rejected_messages: CachePadded<AtomicU64>,
     pub(super) changed: WorkerWakeHub,
     drain_wait: (std::sync::Mutex<()>, std::sync::Condvar),
 }
@@ -297,12 +301,53 @@ impl RunQueues {
             next_timer_ns: AtomicU64::new(u64::MAX),
             draining: AtomicBool::new(false),
             closed: AtomicBool::new(false),
-            completed_messages: AtomicU64::new(0),
-            failed_messages: AtomicU64::new(0),
-            rejected_messages: AtomicU64::new(0),
+            rejected_messages: CachePadded(AtomicU64::new(0)),
             changed: WorkerWakeHub::new(),
             drain_wait: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
         }))
+    }
+
+    #[inline]
+    pub(super) fn add_completed(&self, worker: usize, count: u64) {
+        if let Some(queue) = self.queues.get(worker) {
+            queue
+                .completed_messages
+                .0
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(super) fn inc_failed(&self, worker: usize) {
+        if let Some(queue) = self.queues.get(worker) {
+            queue.failed_messages.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(super) fn inc_rejected(&self) {
+        self.rejected_messages.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn total_completed(&self) -> u64 {
+        self.queues
+            .iter()
+            .map(|q| q.completed_messages.0.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    #[inline]
+    pub(super) fn total_failed(&self) -> u64 {
+        self.queues
+            .iter()
+            .map(|q| q.failed_messages.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    #[inline]
+    pub(super) fn total_rejected(&self) -> u64 {
+        self.rejected_messages.0.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -921,5 +966,31 @@ impl State {
     #[cfg(test)]
     pub(super) fn pop_ready(&mut self, worker: usize) -> Option<usize> {
         self.run_queues.pop_ready_slot(worker)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_run_queue_isolates_telemetry_cache_line_and_aggregates_counters() {
+        assert!(std::mem::align_of::<WorkerRunQueue>() >= 64);
+        let rq = RunQueues::new(4, 8).expect("run queues");
+        let base = std::ptr::from_ref(&rq.queues[0].fast_slot) as usize;
+        let telemetry = std::ptr::from_ref(&rq.queues[0].completed_messages) as usize;
+        assert!(
+            telemetry.abs_diff(base) >= 64,
+            "telemetry counters must not share a cache line with fast_slot/lock"
+        );
+        rq.add_completed(0, 10);
+        rq.add_completed(2, 25);
+        rq.add_completed(99, 100); // out-of-range worker is ignored safely
+        rq.inc_failed(1);
+        rq.inc_failed(3);
+        rq.inc_rejected();
+        assert_eq!(rq.total_completed(), 35);
+        assert_eq!(rq.total_failed(), 2);
+        assert_eq!(rq.total_rejected(), 1);
     }
 }

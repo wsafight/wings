@@ -289,10 +289,7 @@ pub(super) fn finish_process(
             };
             drop(exec);
             shared.run_queues.dec_active(index);
-            shared
-                .run_queues
-                .completed_messages
-                .fetch_add(1, Ordering::Relaxed);
+            shared.run_queues.add_completed(index, 1);
             drop(_charge);
             if let Some(worker) = reenqueued_worker {
                 shared.run_queues.push_and_wake(worker, mailbox);
@@ -397,10 +394,7 @@ pub(super) fn finish_process(
                 heap_collections,
                 shared.run_queues.elapsed_ms(),
             ));
-            shared
-                .run_queues
-                .failed_messages
-                .fetch_add(1, Ordering::Relaxed);
+            shared.run_queues.inc_failed(index);
             Some(SchedulerExitSnapshot {
                 pid,
                 worker: index,
