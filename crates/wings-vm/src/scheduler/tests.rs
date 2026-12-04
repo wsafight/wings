@@ -2120,3 +2120,69 @@ fn elastic_mailbox_stash_allocates_lazily_and_reclaims_on_idle() {
     drop((req, mailbox, handle, scheduler, module, tenant));
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn lifo_slot_prioritizes_woken_peer_and_bounds_fifo_starvation() {
+    let limits = Resources {
+        bytes: 32 << 20,
+        processes: 8,
+        messages: 64,
+        requests: 8,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 8,
+            requests: 4,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let module = crate::tests::module();
+    let pids: Vec<_> = (0..5)
+        .map(|_| handle.spawn(&module, limits, 4).unwrap())
+        .collect();
+    let mailboxes: Vec<_> = {
+        let state = handle.shared.lock();
+        pids.iter()
+            .map(|&pid| {
+                state
+                    .actor(handle.shared.identity, pid)
+                    .unwrap()
+                    .mailbox
+                    .clone()
+            })
+            .collect()
+    };
+    let queues = ready::RunQueues::new(1, 8).unwrap();
+
+    // Put pids[0] in FIFO; push pids[1..=4] via LIFO and verify:
+    // - first 3 pops serve LIFO (pids[1], pids[2], pids[3]),
+    // - 4th pop is forced to FIFO (pids[0]) by MAX_LIFO_STREAK = 3,
+    // - 5th pop resumes LIFO (pids[4]).
+    queues.push_deferred(0, mailboxes[0].clone());
+    queues.push_lifo_and_wake(0, mailboxes[1].clone());
+    assert_eq!(queues.pop_ready_slot(0), Some(pids[1].slot as usize));
+    queues.push_lifo_and_wake(0, mailboxes[2].clone());
+    assert_eq!(queues.pop_ready_slot(0), Some(pids[2].slot as usize));
+    queues.push_lifo_and_wake(0, mailboxes[3].clone());
+    assert_eq!(queues.pop_ready_slot(0), Some(pids[3].slot as usize));
+    queues.push_lifo_and_wake(0, mailboxes[4].clone());
+    assert_eq!(queues.pop_ready_slot(0), Some(pids[0].slot as usize));
+    assert_eq!(queues.pop_ready_slot(0), Some(pids[4].slot as usize));
+    assert_eq!(queues.pop_ready_slot(0), None);
+
+    // Pushing two LIFO items back-to-back demotes the first to FIFO instead of losing it.
+    queues.push_lifo_and_wake(0, mailboxes[1].clone());
+    queues.push_lifo_and_wake(0, mailboxes[2].clone());
+    assert_eq!(queues.pop_ready_slot(0), Some(pids[2].slot as usize));
+    assert_eq!(queues.pop_ready_slot(0), Some(pids[1].slot as usize));
+    assert_eq!(queues.pop_ready_slot(0), None);
+
+    drop((queues, mailboxes, handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}

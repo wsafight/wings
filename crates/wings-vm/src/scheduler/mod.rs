@@ -609,14 +609,21 @@ pub(crate) struct EffectSendTarget {
     shared: Arc<Shared>,
     mailbox: SharedMailbox,
     capability: i64,
+    worker_index: usize,
 }
 
 impl EffectSendTarget {
-    pub(crate) fn new(shared: &Arc<Shared>, mailbox: &SharedMailbox, capability: i64) -> Self {
+    pub(crate) fn new(
+        shared: &Arc<Shared>,
+        mailbox: &SharedMailbox,
+        capability: i64,
+        worker_index: usize,
+    ) -> Self {
         Self {
             shared: shared.clone(),
             mailbox: mailbox.clone(),
             capability,
+            worker_index,
         }
     }
 
@@ -754,7 +761,9 @@ impl EffectSendTarget {
                     outcome
                 };
                 if let Some(target) = to_enqueue {
-                    self.shared.run_queues.enqueue_fast_pushed(target);
+                    self.shared
+                        .run_queues
+                        .enqueue_lifo_pushed(self.worker_index, target);
                 }
                 Some(status)
             }
