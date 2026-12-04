@@ -152,7 +152,7 @@ const copy =
           {
             step: 'STAGE 04 · MICROPROCESS VM',
             title: 'wings-vm 抢占运行时',
-            items: ['无锁快速邮箱 + 每轮 8 条批处理', '256 KiB 协程栈池 + 定时器/监控', 'VM → Tenant → Process 准入'],
+            items: ['无锁快速邮箱 + 每轮 32 条批处理', '256 KiB 协程栈池 + 定时器/监控', 'VM → Tenant → Process 准入'],
           },
         ],
         pillarsKicker: 'CORE MECHANISMS',
@@ -175,7 +175,7 @@ const copy =
             tag: 'Stack Pool & M:N Scheduler',
             metric: '256 KiB Pooled Stacks',
             title: '空闲零原生栈与无锁快速邮箱',
-            body: '休眠微进程不持有原生执行栈，激活时按需借用池化协程栈或走直接栈快路径；搭配代次绑定的无锁快速邮箱与有界消息批处理（每轮上限 8 条）。',
+            body: '休眠微进程不持有原生执行栈，激活时按需借用池化协程栈或走直接栈快路径；搭配 64B 对齐的无锁快速邮箱与有界消息批处理（每轮上限 32 条）。',
           },
           {
             tag: 'Admission & Supervision',
@@ -307,7 +307,7 @@ const copy =
           {
             step: 'STAGE 04 · MICROPROCESS VM',
             title: 'wings-vm Preemptive Runtime',
-            items: ['Lock-free mailboxes (batch ≤ 8)', '256 KiB stack pool + timers/monitors', 'VM → Tenant → Process ledger'],
+            items: ['Lock-free mailboxes (batch ≤ 32)', '256 KiB stack pool + timers/monitors', 'VM → Tenant → Process ledger'],
           },
         ],
         pillarsKicker: 'CORE MECHANISMS',
