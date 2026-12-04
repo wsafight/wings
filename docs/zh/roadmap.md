@@ -24,7 +24,7 @@
 
 ## 主要风险与应对
 
-1. **热点队列微秒级绝对延迟差距**：通过按 worker 唤醒位图、亲和路由与无锁批处理，Linux `cgroup v2` 下 `hot-queue` 服务 p99 已降至约 `16 µs`（通过 `< 100 µs` 门禁），但绝对值仍高于 BEAM 进程内归约循环（约 `5 µs`），后续继续基于 `--observe-locks` 归因压缩。
+1. **macOS 热点队列尾延迟差距**：通过按 worker 唤醒位图、亲和路由与无锁批处理，Linux `cgroup v2` 下 `hot-queue` 服务 p99 已降至约 `4.9 µs`（低于 BEAM 约 `8.7 µs`），但 macOS AArch64 下 `hot-queue` 服务 p99（约 `22.0 µs`）仍略高于 BEAM（约 `19.8 µs`），后续继续基于 `--observe-locks` 归因针对 ARM64 压缩。
 2. **系统动态装载器元数据边界**：受管堆、栈池、邮箱、模块段跨度与全局 Rust 堆分配/碎片（`WingsAllocator`）已显式追踪，系统动态装载器（`dyld`/`ld.so`）内部结构通过 `native_memory_ledger` 与 OS 进程树 RSS / physical footprint / PSS 联合对账。
 3. **专用语言迁移成本**：`wings-lang` 不透明复用任意 Rust 库。通过完善现代语法表达力、`wings-lsp` 即时诊断补全与开箱即用的 `--http` / `--tcp` JSON-RPC 服务模式降低试用门槛。
 

@@ -24,7 +24,7 @@ Deferred beyond MVP: hot code swapping, transparent hibernation compaction, mult
 
 ## Key Risks & Mitigations
 
-1. **Hot-Queue Microsecond Gap vs. BEAM**: Per-worker wake bitmasks, sticky affinity, and lock-free batching brought Linux `cgroup v2` `hot-queue` service p99 down to `~16 µs` (passing the sub-`100 µs` gate), though BEAM's single-process reduction loop remains lower (`~5 µs`). Further narrowing stays guided by `--observe-locks` attribution.
+1. **macOS Hot-Queue Tail Gap vs. BEAM**: Per-worker wake bitmasks, sticky affinity, and lock-free batching brought Linux `cgroup v2` `hot-queue` service p99 down to `~4.9 µs` (below BEAM's `~8.7 µs`), while macOS AArch64 `hot-queue` service p99 (`~22.0 µs`) remains slightly above BEAM (`~19.8 µs`). Further ARM64 narrowing stays guided by `--observe-locks` attribution.
 2. **Dynamic Loader Metadata Outside Global Allocator**: Managed heaps, stack pools, mailboxes, Mach-O/ELF image spans, and global Rust heap allocations/fragmentation (`WingsAllocator`) are tracked explicitly, while OS dynamic-loader (`dyld`/`ld.so`) internal metadata is audited alongside OS process-tree RSS / physical footprint / PSS (`native_memory_ledger`).
 3. **Domain Language Adoption Cost**: `wings-lang` does not transparently embed arbitrary Rust crates. We mitigate adoption friction with expressive v2 syntax, zero-compiler-bloat `wings-lsp` tooling, and turnkey `--http` / `--tcp` JSON-RPC serving.
 
