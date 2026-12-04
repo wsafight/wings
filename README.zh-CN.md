@@ -15,7 +15,7 @@ Wings 用 Rust 实现运行时，通过 Cranelift 将 `wings-lang` 业务代码 
 
 ## 当前能力概览
 
-- **语言与前端**：支持 `actor` 与顶层/局部不可变 `struct`、多 `state` 绑定、`int` / `bool` / `unit` / `[int]` / `bytes` / `str`、类型化 `pid<Actor>` 与可空 `pid?<Actor>`、分支与 `while` 循环、受管栈帧内的有界函数递归（含互递归），以及配套 `wings-lsp` 语言服务器（诊断、悬停、跳转、引用查找、文档符号、重命名、补全）。
+- **语言与前端**：支持 `actor` 与顶层/局部不可变 `struct`、多 `state` 绑定、`int` / `bool` / `unit` / `[int]` / `bytes` / `str`、类型化可空 `pid<Actor>`、分支与 `while` 循环、受管栈帧内的有界函数递归（含互递归），以及配套 `wings-lsp` 语言服务器（诊断、悬停、跳转、引用查找、文档符号、重命名、补全）。
 - **Actor 交互与容错**：支持 `spawn(Actor)`、单向消息（`!` / `.tell`）、带超时回调的异步请求（`.ask(..., timeout: ..., then: ...)`）、延时自定时消息（`send_after`）以及进程监控通知（`monitor`）。
 - **编译与运行时**：支持精确 CFG GC 根计算、进程内分块非移动 mark-sweep GC、O(1) `slot + generation` 能力寻址、可复用协程栈池、缓存行对齐无锁快速邮箱、多 worker 抢占式 `Scheduler`、`VM -> Tenant -> Process` 三级资源准入，以及全局分配器与 OS 物理内存对账（`WingsAllocator` / `native_memory_ledger`）。
 - **应用打包与网络接入**：支持 `wings-compile build-app` 打包多 Actor 应用，并通过 `wings-vm serve` 提供事件驱动（`poll(2)` + 可复用连接线程池 + `Condvar` 优雅排水）的 `stdio`、`--tcp`（JSON Lines）与 `--http`（JSON-RPC + `/healthz`、`/metrics`、`/faults`）服务入口。

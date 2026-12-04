@@ -605,9 +605,26 @@ impl Lowerer<'_> {
                         );
                     }
                 }
-                let left = self.expression(left)?;
-                let right = self.expression(right)?;
-                self.apply_binary_op(*operator, left, right)
+                let mut chain: Vec<(BinaryOperator, &Expr)> = Vec::new();
+                let mut current = expression;
+                while let ExprKind::Binary {
+                    operator,
+                    left,
+                    right,
+                } = &current.kind
+                {
+                    if matches!(operator, BinaryOperator::And | BinaryOperator::Or) {
+                        break;
+                    }
+                    chain.push((*operator, right));
+                    current = left;
+                }
+                let mut acc = self.expression(current)?;
+                for (op, rhs) in chain.into_iter().rev() {
+                    let right_reg = self.expression(rhs)?;
+                    acc = self.apply_binary_op(op, acc, right_reg)?;
+                }
+                Ok(acc)
             }
             ExprKind::Error => Err("cannot lower an invalid expression".into()),
         }

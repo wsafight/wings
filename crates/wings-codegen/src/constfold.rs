@@ -117,4 +117,288 @@ mod tests {
             Operation::Binary(Operator::Divide, 2, 4)
         ));
     }
+
+    fn inst(ty: ValueType, operation: Operation) -> Instruction {
+        Instruction { ty, operation }
+    }
+
+    fn int(operation: Operation) -> Instruction {
+        inst(ValueType::Int, operation)
+    }
+
+    #[test]
+    fn folds_subtract_multiply_divide_remainder_and_negate_when_safe() {
+        let mut function = Function {
+            instructions: vec![
+                int(Operation::Constant(10)),
+                int(Operation::Constant(3)),
+                int(Operation::Binary(Operator::Subtract, 0, 1)),
+                int(Operation::Binary(Operator::Multiply, 0, 1)),
+                int(Operation::Binary(Operator::Divide, 0, 1)),
+                int(Operation::Binary(Operator::Remainder, 0, 1)),
+                int(Operation::Negate(0)),
+            ],
+            state: 2,
+            reply: 2,
+        };
+        fold_constants(&mut function);
+        assert!(matches!(
+            function.instructions[2].operation,
+            Operation::Constant(7)
+        ));
+        assert!(matches!(
+            function.instructions[3].operation,
+            Operation::Constant(30)
+        ));
+        assert!(matches!(
+            function.instructions[4].operation,
+            Operation::Constant(3)
+        ));
+        assert!(matches!(
+            function.instructions[5].operation,
+            Operation::Constant(1)
+        ));
+        assert!(matches!(
+            function.instructions[6].operation,
+            Operation::Constant(-10)
+        ));
+    }
+
+    #[test]
+    fn never_folds_add_subtract_or_multiply_overflow() {
+        let mut function = Function {
+            instructions: vec![
+                int(Operation::Constant(i64::MAX)),
+                int(Operation::Constant(1)),
+                int(Operation::Binary(Operator::Add, 0, 1)),
+                int(Operation::Constant(i64::MIN)),
+                int(Operation::Binary(Operator::Subtract, 3, 1)),
+                int(Operation::Constant(i64::MAX)),
+                int(Operation::Binary(Operator::Multiply, 5, 5)),
+            ],
+            state: 2,
+            reply: 2,
+        };
+        fold_constants(&mut function);
+        assert!(matches!(
+            function.instructions[2].operation,
+            Operation::Binary(Operator::Add, 0, 1)
+        ));
+        assert!(matches!(
+            function.instructions[4].operation,
+            Operation::Binary(Operator::Subtract, 3, 1)
+        ));
+        assert!(matches!(
+            function.instructions[6].operation,
+            Operation::Binary(Operator::Multiply, 5, 5)
+        ));
+    }
+
+    #[test]
+    fn never_folds_min_negation_or_min_divide_or_remainder_by_negative_one() {
+        let mut function = Function {
+            instructions: vec![
+                int(Operation::Constant(i64::MIN)),
+                int(Operation::Negate(0)),
+                int(Operation::Constant(-1)),
+                int(Operation::Binary(Operator::Divide, 0, 2)),
+                int(Operation::Binary(Operator::Remainder, 0, 2)),
+            ],
+            state: 1,
+            reply: 1,
+        };
+        fold_constants(&mut function);
+        assert!(matches!(
+            function.instructions[1].operation,
+            Operation::Negate(0)
+        ));
+        assert!(matches!(
+            function.instructions[3].operation,
+            Operation::Binary(Operator::Divide, 0, 2)
+        ));
+        assert!(matches!(
+            function.instructions[4].operation,
+            Operation::Binary(Operator::Remainder, 0, 2)
+        ));
+    }
+
+    #[test]
+    fn never_folds_division_or_remainder_by_zero() {
+        let mut function = Function {
+            instructions: vec![
+                int(Operation::Constant(10)),
+                int(Operation::Constant(0)),
+                int(Operation::Binary(Operator::Divide, 0, 1)),
+                int(Operation::Binary(Operator::Remainder, 0, 1)),
+            ],
+            state: 2,
+            reply: 2,
+        };
+        fold_constants(&mut function);
+        assert!(matches!(
+            function.instructions[2].operation,
+            Operation::Binary(Operator::Divide, 0, 1)
+        ));
+        assert!(matches!(
+            function.instructions[3].operation,
+            Operation::Binary(Operator::Remainder, 0, 1)
+        ));
+    }
+
+    #[test]
+    fn folds_every_comparison_operator() {
+        let mut function = Function {
+            instructions: vec![
+                int(Operation::Constant(5)),
+                int(Operation::Constant(3)),
+                inst(ValueType::Bool, Operation::Compare(Comparison::Equal, 0, 0)),
+                inst(
+                    ValueType::Bool,
+                    Operation::Compare(Comparison::NotEqual, 0, 1),
+                ),
+                inst(ValueType::Bool, Operation::Compare(Comparison::Less, 0, 1)),
+                inst(
+                    ValueType::Bool,
+                    Operation::Compare(Comparison::LessEqual, 0, 0),
+                ),
+                inst(
+                    ValueType::Bool,
+                    Operation::Compare(Comparison::Greater, 0, 1),
+                ),
+                inst(
+                    ValueType::Bool,
+                    Operation::Compare(Comparison::GreaterEqual, 1, 0),
+                ),
+            ],
+            state: 0,
+            reply: 2,
+        };
+        fold_constants(&mut function);
+        let expected = [1i64, 1, 0, 1, 1, 0];
+        for (position, value) in expected.into_iter().enumerate() {
+            assert!(
+                matches!(
+                    function.instructions[position + 2].operation,
+                    Operation::Constant(v) if v == value
+                ),
+                "comparison {} should fold to {value}",
+                position + 2
+            );
+        }
+    }
+
+    #[test]
+    fn folding_propagates_through_chained_dependent_operations() {
+        let mut function = Function {
+            instructions: vec![
+                int(Operation::Constant(2)),
+                int(Operation::Constant(3)),
+                int(Operation::Binary(Operator::Add, 0, 1)),
+                int(Operation::Constant(4)),
+                int(Operation::Binary(Operator::Multiply, 2, 3)),
+                int(Operation::Negate(4)),
+                inst(ValueType::Bool, Operation::Compare(Comparison::Less, 5, 0)),
+            ],
+            state: 5,
+            reply: 6,
+        };
+        fold_constants(&mut function);
+        assert!(matches!(
+            function.instructions[4].operation,
+            Operation::Constant(20)
+        ));
+        assert!(matches!(
+            function.instructions[5].operation,
+            Operation::Constant(-20)
+        ));
+        // -20 < 2 is true.
+        assert!(matches!(
+            function.instructions[6].operation,
+            Operation::Constant(1)
+        ));
+    }
+
+    #[test]
+    fn folds_null_pid_and_comparisons_over_it() {
+        let mut function = Function {
+            instructions: vec![
+                inst(ValueType::Pid, Operation::NullPid),
+                inst(ValueType::Pid, Operation::NullPid),
+                inst(ValueType::Bool, Operation::Compare(Comparison::Equal, 0, 1)),
+            ],
+            state: 2,
+            reply: 2,
+        };
+        fold_constants(&mut function);
+        // NullPid itself keeps its operation form; its zero value only
+        // propagates into dependent folds.
+        assert!(matches!(
+            function.instructions[0].operation,
+            Operation::NullPid
+        ));
+        assert!(matches!(
+            function.instructions[2].operation,
+            Operation::Constant(1)
+        ));
+    }
+
+    #[test]
+    fn leaves_operations_with_unknown_operands_and_non_scalar_ops_untouched() {
+        let mut function = Function {
+            instructions: vec![
+                int(Operation::Constant(2)),
+                int(Operation::State),
+                int(Operation::Binary(Operator::Add, 0, 1)),
+                inst(ValueType::ListRef, Operation::EmptyInts),
+                int(Operation::HeadInt(3)),
+                int(Operation::Binary(Operator::Add, 0, 4)),
+            ],
+            state: 1,
+            reply: 5,
+        };
+        let before = function.instructions.len();
+        fold_constants(&mut function);
+        assert_eq!(function.instructions.len(), before);
+        assert!(matches!(
+            function.instructions[2].operation,
+            Operation::Binary(Operator::Add, 0, 1)
+        ));
+        assert!(matches!(
+            function.instructions[4].operation,
+            Operation::HeadInt(3)
+        ));
+        assert!(matches!(
+            function.instructions[5].operation,
+            Operation::Binary(Operator::Add, 0, 4)
+        ));
+    }
+
+    #[test]
+    fn preserves_instruction_count_and_positions() {
+        let mut function = Function {
+            instructions: vec![
+                int(Operation::Constant(1)),
+                int(Operation::Constant(2)),
+                int(Operation::Binary(Operator::Add, 0, 1)),
+                int(Operation::Constant(0)),
+                int(Operation::Binary(Operator::Divide, 2, 3)),
+            ],
+            state: 2,
+            reply: 4,
+        };
+        fold_constants(&mut function);
+        assert_eq!(function.instructions.len(), 5);
+        assert_eq!(function.state, 2);
+        assert_eq!(function.reply, 4);
+        // The folded add becomes a constant in place; the divide-by-zero stays
+        // a binary operation at the same index so fault reporting is exact.
+        assert!(matches!(
+            function.instructions[2].operation,
+            Operation::Constant(3)
+        ));
+        assert!(matches!(
+            function.instructions[4].operation,
+            Operation::Binary(Operator::Divide, 2, 3)
+        ));
+    }
 }

@@ -8,18 +8,12 @@
 
 ## 完整示例：多 Actor 会话服务
 
-以下示例（源自 [`examples/session-service.wings`](../../examples/session-service.wings)）展示了共享 `struct`、可空 `pid?<Actor>` 状态、`spawn`、`monitor`、`send_after` 与异步 `.ask` 回调：
+以下示例（源自 [`examples/session-service.wings`](../../examples/session-service.wings)）展示了共享 `struct`、可空 `pid<Actor>` 状态、`spawn`、`monitor`、`send_after` 与异步 `.ask` 回调：
 
 ```wings
 struct SessionCommand {
   session_id: int,
   prompt: str,
-}
-
-struct SessionReply {
-  session_id: int,
-  turn: int,
-  output: str,
 }
 
 struct SessionStatus {
@@ -32,23 +26,33 @@ struct SessionStatus {
 
 actor SessionWorker {
   state turns = 0
+  state parent: pid = null
 
-  on step(cmd: SessionCommand) -> SessionReply {
+  on attach(owner: pid) -> pid {
+    parent = owner
+    self
+  }
+
+  on step(cmd: SessionCommand) -> str {
     if cmd.prompt == "boom" {
-      let crash = 1 / 0
+      let _ = 1 / 0
     }
     turns += 1
-    SessionReply {
-      session_id: cmd.session_id,
-      turn: turns,
-      output: f"s{cmd.session_id}#{turns}:{cmd.prompt}",
+    f"s{cmd.session_id}#{turns}:{cmd.prompt}"
+  }
+
+  on ping_parent {
+    if !parent.is_null() {
+      send_after(5, noop)
     }
   }
+
+  on noop {}
 }
 
 actor SessionManager {
-  state worker: pid?<SessionWorker> = null
-  state worker_mon = 0
+  state worker: pid<SessionWorker> = null
+  state bound_ok = false
   state turns = 0
   state restarts = 0
   state ticks = 0
@@ -56,45 +60,56 @@ actor SessionManager {
 
   on boot -> bool {
     if worker.is_null() {
-      let child = spawn(SessionWorker)
-      worker = child
-      worker_mon = monitor(child, on_worker_down)
-      let _t = send_after(10, heartbeat(1))
+      let w = spawn(SessionWorker)
+      worker = w
+      w.monitor(on_worker_down)
+      let _ = w.ask(attach(self), timeout: 500, then: on_attached)
+      send_after(10, heartbeat)
     }
     true
   }
 
-  on heartbeat(delta: int) {
-    ticks += delta
+  on heartbeat {
+    ticks += 1
+  }
+
+  on reply on_attached(id: req, status: int, who: pid) {
+    if status == 0 && who == worker {
+      bound_ok = true
+      worker ! ping_parent
+    }
+  }
+
+  on on_worker_down(dead: pid<SessionWorker>, reason: int) {
+    if dead == worker && reason != 0 {
+      restarts += 1
+      let next = spawn(SessionWorker)
+      worker = next
+      next.monitor(on_worker_down)
+      let _ = next.ask(attach(self), timeout: 500, then: on_attached)
+    }
   }
 
   on dispatch(cmd: SessionCommand) -> bool {
-    if let w = worker {
-      w.ask(step(cmd), timeout: 1000, then: on_step_done)
-      true
-    } else {
+    if worker.is_null() {
       false
+    } else {
+      let _ = worker.ask(step(cmd), timeout: 500, then: on_step_done)
+      true
     }
   }
 
-  on reply on_step_done(id: req, status: int, reply: SessionReply) {
+  on reply on_step_done(id: req, status: int, text: str) {
     if status == 0 {
       turns += 1
-      last_reply = reply.output
-    }
-  }
-
-  on on_worker_down(mon_id: int, reason: int) {
-    if mon_id == worker_mon {
-      restarts += 1
-      let replacement = spawn(SessionWorker)
-      worker = replacement
-      worker_mon = monitor(replacement, on_worker_down)
+      last_reply = text
+    } else {
+      last_reply = f"err:{status}"
     }
   }
 
   on status -> SessionStatus => SessionStatus {
-    alive: worker.is_some(),
+    alive: !worker.is_null() && bound_ok,
     turns: turns,
     restarts: restarts,
     ticks: ticks,
@@ -114,7 +129,7 @@ actor SessionManager {
 | `bytes` | 不可变字节序列 | 单值 `0..=64 KiB`，支持 `bytes.fill(len, byte)`、`.len()`、`.get(i)`、`.set(i, b)`、64 位大小端读写、切片与拼接 |
 | `[int]` | 不可变持久化整数链表 | 支持 `[a, b, ..tail]`、`.is_empty()`、`.head()`、`.tail()`、`.prepend(v)`；跨消息/回复最多 64 个元素 |
 | `struct` | 顶层共享或 Actor 内具名不可变记录 | 名义类型等价；每 Actor 最多 32 种 schema、每种最多 8 个字段；支持具名构造与 `Struct { field: v, ..base }` 更新 |
-| `pid<Actor>` / `pid?<Actor>` | 静态类型化进程引用 / 可空进程引用 | 支持 `null`、`.is_null()`、`.is_some()` 及 `if let p = opt_pid { ... }` 解包 |
+| `pid` / `pid<Actor>` | 无类型 / 静态类型化进程引用（可空） | 接受 `null`，支持 `.is_null()` 与 `==` / `!=` 比较 |
 | `req` | 异步请求关联句柄 | 用于 `.ask` 返回值与 `on reply` 完成回调匹配 |
 
 ## 状态、函数与控制流
@@ -134,7 +149,7 @@ actor SessionManager {
   - `target.ask(msg(args...), timeout: ms, then: on_done)` 发起非阻塞请求，目标完成、失败或超时后向当前 Actor 投递 `on reply on_done(id: req, status: int, value: ReplyType)` 事件。
 - **延时消息、监控与 Hostcall**：
   - `send_after(delay_ms, msg(args...))` 在指定毫秒后向 `self` 投递单向消息。
-  - `monitor(target_pid, on_down_handler)` 监控目标 Actor 生命周期；若目标已退出或后续异常/正常终止，向当前 Actor 投递一次 `on_down_handler(mon_id: int, reason: int)` 通知。
+  - `target.monitor(on_down_handler)`（或 `monitor(target_pid, on_down_handler)`）返回 `()`，监控目标 Actor 生命周期；若目标已退出或后续异常/正常终止，向当前 Actor 投递一次 `on_down_handler(dead: pid<TargetActor>, reason: int)` 通知。
   - `hostcall(capability, payload, timeout_ms) -> bytes` 在 handler 中受授权、配额、载荷上限与超时约束地调用宿主注册能力并返回受管 `bytes`。
 - **副作用边界**：`spawn`、`!` / `.tell`、`.ask`、`send_after`、`monitor` 与 `hostcall` 在调用点立即生效并扣费；后续若当前 handler 发生受管失败，已发出的消息或创建的子进程不会撤回（不承诺跨进程事务）。
 
@@ -149,7 +164,7 @@ actor SessionManager {
 1. **守住运行时不变量**：所有业务值继续保持不可变、微进程之间无共享可变内存；每个新增值类型都必须支持 O(1) 或有界步长的精确 GC 扫描与跨消息边界校验。
 2. **坚持非阻塞事件模型（反设计）**：**不引入**阻塞式 `receive` 或同步 `await`。在等待远端回复期间不保留原生协程栈，确保空闲微进程 100% 归还栈池，维持低常驻内存基线。
 3. **保持语言面克制（反设计）**：**不引入** trait/继承体系、宏系统、隐式类型转换或复杂生命周期标注；优先提供面向有状态 Actor 业务的高频、可静态验证语法。
-4. **零历史兼容包袱**：`0.1` 特性落地后直接移除早期过渡写法（例如 `on reply` 裸 `status: int`、`pid?<Actor>` 特例语法、手工 `1 / 0` 触发失败等），不保留双轨语法。
+4. **零历史兼容包袱**：`0.1` 特性落地后直接移除早期过渡写法（例如 `on reply` 裸 `status: int`、隐式可空 `pid<Actor> = null`、手工 `1 / 0` 触发失败等），不保留双轨语法。
 
 ### 分阶段特性规范
 
@@ -189,7 +204,7 @@ actor SessionManager {
      }
      ```
 3. **通用可空类型 `T?` 与空值合并 `??`**：
-   - 将当前仅限进程句柄的 `pid?<Actor>` 统一泛化为任意值类型的 `T?`（例如 `pid<SessionWorker>?`、`str?`、`int?`），支持 `null`、`if let x = opt`、`match` 与短路空值合并 `opt ?? fallback`；同时废弃 `pid?<Actor>` 旧写法。
+   - 将当前隐式可空的 `pid<Actor> = null` 替换为适用于任意值类型的显式 `T?`（例如 `pid<SessionWorker>?`、`str?`、`int?`），支持 `null`、`if let x = opt`、`match` 与短路空值合并 `opt ?? fallback`。
 4. **类型化 `Reply<T>` 与 `ExitReason`**：
    - 异步回复回调签名统一收口为 `on reply on_done(id: req, res: Reply<T>)`，内置标准枚举：
      ```wings

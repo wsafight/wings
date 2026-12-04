@@ -611,9 +611,17 @@ pub(super) fn collect_assigned_expr(
                 collect_assigned_block(&arm.body, &mut arm_shadow, out);
             }
         }
-        ExprKind::Binary { left, right, .. } => {
-            collect_assigned_expr(left, shadowed, out);
-            collect_assigned_expr(right, shadowed, out);
+        ExprKind::Binary { .. } => {
+            let mut rhs_stack = Vec::new();
+            let mut current = expr;
+            while let ExprKind::Binary { left, right, .. } = &current.kind {
+                rhs_stack.push(right);
+                current = left;
+            }
+            collect_assigned_expr(current, shadowed, out);
+            for right in rhs_stack.into_iter().rev() {
+                collect_assigned_expr(right, shadowed, out);
+            }
         }
         _ => {}
     }

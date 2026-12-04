@@ -394,4 +394,393 @@ mod tests {
         assert_eq!(analysis.forwarded[10], None);
         assert_eq!(analysis.forwarded[11], Some(1));
     }
+
+    fn inst(ty: ValueType, operation: Operation) -> Instruction {
+        Instruction { ty, operation }
+    }
+
+    #[test]
+    fn bytes_and_string_length_reads_are_deduplicated_in_straight_line_code() {
+        let function = Function {
+            instructions: vec![
+                inst(ValueType::BytesRef, Operation::Argument(0)),
+                inst(ValueType::Int, Operation::BytesLen(0)),
+                inst(ValueType::Int, Operation::BytesLen(0)),
+                inst(ValueType::StringRef, Operation::StringLiteral("x".into())),
+                inst(ValueType::Int, Operation::StringLen(3)),
+                inst(ValueType::Int, Operation::StringLen(3)),
+            ],
+            state: 1,
+            reply: 5,
+        };
+        let analysis = RecordAnalysis::analyze(&function);
+        assert_eq!(analysis.forwarded[1], None);
+        assert_eq!(analysis.forwarded[2], Some(1));
+        assert_eq!(analysis.forwarded[4], None);
+        assert_eq!(analysis.forwarded[5], Some(4));
+    }
+
+    #[test]
+    fn is_empty_ints_reads_are_deduplicated() {
+        let function = Function {
+            instructions: vec![
+                inst(ValueType::ListRef, Operation::EmptyInts),
+                inst(ValueType::Bool, Operation::IsEmptyInts(0)),
+                inst(ValueType::Bool, Operation::IsEmptyInts(0)),
+            ],
+            state: 2,
+            reply: 2,
+        };
+        let analysis = RecordAnalysis::analyze(&function);
+        assert_eq!(analysis.forwarded[1], None);
+        assert_eq!(analysis.forwarded[2], Some(1));
+    }
+
+    #[test]
+    fn distinct_fields_of_the_same_record_are_tracked_independently() {
+        let function = Function {
+            instructions: vec![
+                inst(ValueType::RecordRef(0), Operation::Argument(0)),
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 0, field: 0 },
+                ),
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 0, field: 1 },
+                ),
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 0, field: 0 },
+                ),
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 0, field: 1 },
+                ),
+            ],
+            state: 4,
+            reply: 4,
+        };
+        let analysis = RecordAnalysis::analyze(&function);
+        assert_eq!(analysis.forwarded[1], None);
+        assert_eq!(analysis.forwarded[2], None);
+        assert_eq!(analysis.forwarded[3], Some(1));
+        assert_eq!(analysis.forwarded[4], Some(2));
+    }
+
+    #[test]
+    fn nested_record_field_reads_forward_transitively_through_chains() {
+        // inner = RecordNew [10]; outer = RecordNew [inner]; both reads collapse
+        // straight to the original constant register.
+        let function = Function {
+            instructions: vec![
+                inst(ValueType::Int, Operation::Constant(10)),
+                inst(
+                    ValueType::RecordRef(0),
+                    Operation::RecordNew {
+                        schema: 0,
+                        arguments: vec![0],
+                    },
+                ),
+                inst(
+                    ValueType::RecordRef(1),
+                    Operation::RecordNew {
+                        schema: 1,
+                        arguments: vec![1],
+                    },
+                ),
+                inst(
+                    ValueType::RecordRef(0),
+                    Operation::RecordField { value: 2, field: 0 },
+                ),
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 3, field: 0 },
+                ),
+            ],
+            state: 4,
+            reply: 4,
+        };
+        let analysis = RecordAnalysis::analyze(&function);
+        assert_eq!(analysis.forwarded[3], Some(1));
+        assert_eq!(analysis.forwarded[4], Some(0));
+        assert!(analysis.elided[1]);
+        assert!(analysis.elided[2]);
+    }
+
+    #[test]
+    fn record_flowing_out_of_a_branch_escapes_and_is_not_elided() {
+        // A record carried out of a conditional through EndIf merge values is
+        // consumed by non-forwarded control-flow operands and must escape.
+        let function = Function {
+            instructions: vec![
+                inst(ValueType::Int, Operation::Constant(1)),
+                inst(
+                    ValueType::RecordRef(0),
+                    Operation::RecordNew {
+                        schema: 0,
+                        arguments: vec![0],
+                    },
+                ),
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 1, field: 0 },
+                ),
+                inst(ValueType::Bool, Operation::Constant(1)),
+                inst(ValueType::Unit, Operation::If(3)),
+                inst(ValueType::Unit, Operation::Else(vec![1])),
+                inst(ValueType::RecordRef(0), Operation::EndIf(vec![1])),
+            ],
+            state: 2,
+            reply: 6,
+        };
+        let analysis = RecordAnalysis::analyze(&function);
+        assert!(!analysis.elided[1]);
+    }
+
+    #[test]
+    fn record_consumed_as_value_escapes_and_is_not_elided() {
+        let function = Function {
+            instructions: vec![
+                inst(ValueType::Int, Operation::Constant(1)),
+                inst(
+                    ValueType::RecordRef(0),
+                    Operation::RecordNew {
+                        schema: 0,
+                        arguments: vec![0],
+                    },
+                ),
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 1, field: 0 },
+                ),
+                // Nested RecordNew captures the record by value -> escape.
+                inst(
+                    ValueType::RecordRef(1),
+                    Operation::RecordNew {
+                        schema: 1,
+                        arguments: vec![1],
+                    },
+                ),
+            ],
+            state: 2,
+            reply: 3,
+        };
+        let analysis = RecordAnalysis::analyze(&function);
+        assert_eq!(analysis.forwarded[2], Some(0));
+        assert!(!analysis.elided[1]);
+    }
+
+    #[test]
+    fn cse_inside_loop_does_not_leak_but_pre_loop_reads_still_dominate() {
+        let function = Function {
+            instructions: vec![
+                inst(ValueType::RecordRef(0), Operation::State),
+                // Pre-loop read of field 0 dominates everything after.
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 0, field: 0 },
+                ),
+                inst(ValueType::Int, Operation::Constant(0)),
+                inst(ValueType::Int, Operation::Loop(vec![2])),
+                inst(ValueType::Bool, Operation::Constant(1)),
+                inst(ValueType::Unit, Operation::While(4)),
+                // First read of field 1 inside the loop.
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 0, field: 1 },
+                ),
+                // Dominated by the in-loop read above.
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 0, field: 1 },
+                ),
+                inst(ValueType::Int, Operation::EndLoop(vec![3])),
+                // In-loop reads must not leak past EndLoop.
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 0, field: 1 },
+                ),
+                // The pre-loop read of field 0 still dominates after the loop.
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 0, field: 0 },
+                ),
+            ],
+            state: 0,
+            reply: 10,
+        };
+        let analysis = RecordAnalysis::analyze(&function);
+        assert_eq!(analysis.forwarded[6], None);
+        assert_eq!(analysis.forwarded[7], Some(6));
+        assert_eq!(analysis.forwarded[9], None);
+        assert_eq!(analysis.forwarded[10], Some(1));
+    }
+
+    #[test]
+    fn record_field_read_after_else_is_not_forwarded_from_then_branch() {
+        let function = Function {
+            instructions: vec![
+                inst(ValueType::RecordRef(0), Operation::State),
+                inst(ValueType::Bool, Operation::Constant(1)),
+                inst(ValueType::Unit, Operation::If(1)),
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 0, field: 0 },
+                ),
+                inst(ValueType::Unit, Operation::Else(vec![3])),
+                inst(ValueType::Int, Operation::Constant(0)),
+                inst(ValueType::Int, Operation::EndIf(vec![5])),
+                // Neither branch dominates the merge: no forwarding.
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 0, field: 0 },
+                ),
+            ],
+            state: 0,
+            reply: 7,
+        };
+        let analysis = RecordAnalysis::analyze(&function);
+        assert_eq!(analysis.forwarded[3], None);
+        assert_eq!(analysis.forwarded[7], None);
+    }
+
+    #[test]
+    fn reads_identical_in_both_branch_arms_still_do_not_forward_at_merge() {
+        // Even when both arms read the same field, neither individual read
+        // dominates the merge point, so no forwarding may occur.
+        let function = Function {
+            instructions: vec![
+                inst(ValueType::RecordRef(0), Operation::State),
+                inst(ValueType::Bool, Operation::Constant(1)),
+                inst(ValueType::Unit, Operation::If(1)),
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 0, field: 0 },
+                ),
+                inst(ValueType::Unit, Operation::Else(vec![3])),
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 0, field: 0 },
+                ),
+                inst(ValueType::Int, Operation::EndIf(vec![5])),
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 0, field: 0 },
+                ),
+            ],
+            state: 0,
+            reply: 7,
+        };
+        let analysis = RecordAnalysis::analyze(&function);
+        assert_eq!(analysis.forwarded[3], None);
+        assert_eq!(analysis.forwarded[5], None);
+        assert_eq!(analysis.forwarded[7], None);
+    }
+
+    #[test]
+    fn rewrite_root_plan_is_a_no_op_without_forwarding_or_elision() {
+        let function = Function {
+            instructions: vec![
+                inst(ValueType::ListRef, Operation::EmptyInts),
+                inst(ValueType::Int, Operation::Constant(3)),
+                inst(ValueType::ListRef, Operation::PrependInt(1, 0)),
+            ],
+            state: 2,
+            reply: 2,
+        };
+        let analysis = RecordAnalysis::analyze(&function);
+        assert!(analysis.forwarded.iter().all(Option::is_none));
+        assert!(analysis.elided.iter().all(|&flag| !flag));
+        let original = function.root_plan();
+        let mut plan = function.root_plan();
+        analysis.rewrite_root_plan(&function, &mut plan);
+        assert_eq!(plan.capacity, original.capacity);
+        assert_eq!(plan.at.len(), original.at.len());
+        for (rewritten, expected) in plan.at.iter().zip(original.at.iter()) {
+            assert_eq!(rewritten, expected);
+        }
+    }
+
+    #[test]
+    fn partially_forwarded_record_field_out_of_bounds_reads_heap() {
+        // Field 1 is out of bounds for a single-field record: the analysis
+        // must not forward it anywhere.
+        let function = Function {
+            instructions: vec![
+                inst(ValueType::Int, Operation::Constant(1)),
+                inst(
+                    ValueType::RecordRef(0),
+                    Operation::RecordNew {
+                        schema: 0,
+                        arguments: vec![0],
+                    },
+                ),
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 1, field: 0 },
+                ),
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 1, field: 1 },
+                ),
+            ],
+            state: 2,
+            reply: 2,
+        };
+        let analysis = RecordAnalysis::analyze(&function);
+        assert_eq!(analysis.forwarded[2], Some(0));
+        assert_eq!(analysis.forwarded[3], None);
+    }
+
+    #[test]
+    fn is_no_op_heap_marks_forwarded_reads_and_elided_allocations() {
+        let function = Function {
+            instructions: vec![
+                inst(ValueType::Int, Operation::Constant(1)),
+                inst(
+                    ValueType::RecordRef(0),
+                    Operation::RecordNew {
+                        schema: 0,
+                        arguments: vec![0],
+                    },
+                ),
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 1, field: 0 },
+                ),
+            ],
+            state: 2,
+            reply: 2,
+        };
+        let analysis = RecordAnalysis::analyze(&function);
+        assert!(analysis.is_no_op_heap(1));
+        assert!(analysis.is_no_op_heap(2));
+        assert!(!analysis.is_no_op_heap(0));
+    }
+
+    #[test]
+    fn record_replying_as_state_escapes_even_with_forwarded_reads() {
+        let function = Function {
+            instructions: vec![
+                inst(ValueType::Int, Operation::Constant(1)),
+                inst(
+                    ValueType::RecordRef(0),
+                    Operation::RecordNew {
+                        schema: 0,
+                        arguments: vec![0],
+                    },
+                ),
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 1, field: 0 },
+                ),
+            ],
+            state: 1,
+            reply: 2,
+        };
+        let analysis = RecordAnalysis::analyze(&function);
+        assert!(!analysis.elided[1]);
+        assert_eq!(analysis.forwarded[2], Some(0));
+    }
 }

@@ -2,6 +2,21 @@ use super::*;
 
 impl Checker {
     pub(super) fn expression(&mut self, expression: &Expr, scope: &HashMap<String, usize>) -> Type {
+        if self.expr_depth >= MAX_EXPR_DEPTH {
+            self.error(
+                "T021",
+                "expression nesting exceeds the 64-level analysis limit",
+                expression.span,
+            );
+            return Type::Unknown;
+        }
+        self.expr_depth += 1;
+        let ty = self.expression_inner(expression, scope);
+        self.expr_depth -= 1;
+        ty
+    }
+
+    fn expression_inner(&mut self, expression: &Expr, scope: &HashMap<String, usize>) -> Type {
         match &expression.kind {
             ExprKind::Integer(_) => Type::Int,
             ExprKind::String(_) => Type::String,
@@ -778,71 +793,85 @@ impl Checker {
                 self.require(&actual, &Type::Bool, value.span);
                 Type::Bool
             }
-            ExprKind::Binary {
-                operator,
-                left,
-                right,
-            } => {
-                let left_type = self.expression(left, scope);
-                let right_type = self.expression(right, scope);
-                match operator {
-                    BinaryOperator::And | BinaryOperator::Or => {
-                        self.require(&left_type, &Type::Bool, left.span);
-                        self.require(&right_type, &Type::Bool, right.span);
-                        Type::Bool
+            ExprKind::Binary { .. } => self.check_binary_chain(expression, scope),
+            ExprKind::Error => Type::Unknown,
+        }
+    }
+
+    fn check_binary_chain(&mut self, expression: &Expr, scope: &HashMap<String, usize>) -> Type {
+        // Flatten left-associative binary chains iteratively so long flat
+        // expressions (e.g. 1 + 1 + ...) do not blow small worker thread stacks.
+        let mut chain: Vec<(BinaryOperator, Span, &Expr, Span)> = Vec::new();
+        let mut current = expression;
+        while let ExprKind::Binary {
+            operator,
+            left,
+            right,
+        } = &current.kind
+        {
+            chain.push((*operator, left.span, right, current.span));
+            current = left;
+        }
+        let mut left_type = self.expression(current, scope);
+        for (operator, left_span, right, expr_span) in chain.into_iter().rev() {
+            let right_type = self.expression(right, scope);
+            left_type = match operator {
+                BinaryOperator::And | BinaryOperator::Or => {
+                    self.require(&left_type, &Type::Bool, left_span);
+                    self.require(&right_type, &Type::Bool, right.span);
+                    Type::Bool
+                }
+                BinaryOperator::Equal | BinaryOperator::NotEqual => {
+                    if left_type == Type::NullPid
+                        && matches!(right_type, Type::Pid | Type::ActorPid(_))
+                    {
+                        // null == pid is valid
+                    } else {
+                        self.require(&right_type, &left_type, right.span);
                     }
-                    BinaryOperator::Equal | BinaryOperator::NotEqual => {
-                        if left_type == Type::NullPid
-                            && matches!(right_type, Type::Pid | Type::ActorPid(_))
-                        {
-                            // null == pid is valid
-                        } else {
-                            self.require(&right_type, &left_type, right.span);
-                        }
-                        if matches!(
-                            left_type,
-                            Type::Struct(_) | Type::IntList | Type::Bytes | Type::RequestId
-                        ) || matches!(
-                            right_type,
-                            Type::Struct(_) | Type::IntList | Type::Bytes | Type::RequestId
-                        ) {
-                            self.error(
-                                "T015",
-                                "heap references and request capabilities cannot be compared with == or !=",
-                                expression.span,
-                            );
-                        }
-                        Type::Bool
+                    if matches!(
+                        left_type,
+                        Type::Struct(_) | Type::IntList | Type::Bytes | Type::RequestId
+                    ) || matches!(
+                        right_type,
+                        Type::Struct(_) | Type::IntList | Type::Bytes | Type::RequestId
+                    ) {
+                        self.error(
+                            "T015",
+                            "heap references and request capabilities cannot be compared with == or !=",
+                            expr_span,
+                        );
                     }
-                    BinaryOperator::Add => {
-                        if left_type == Type::String {
-                            self.require(&right_type, &Type::String, right.span);
-                            Type::String
-                        } else {
-                            self.require(&left_type, &Type::Int, left.span);
-                            self.require(&right_type, &Type::Int, right.span);
-                            Type::Int
-                        }
-                    }
-                    BinaryOperator::Less
-                    | BinaryOperator::LessEqual
-                    | BinaryOperator::Greater
-                    | BinaryOperator::GreaterEqual => {
-                        self.require(&left_type, &Type::Int, left.span);
-                        self.require(&right_type, &Type::Int, right.span);
-                        Type::Bool
-                    }
-                    BinaryOperator::Subtract
-                    | BinaryOperator::Multiply
-                    | BinaryOperator::Divide
-                    | BinaryOperator::Remainder => {
-                        self.require(&left_type, &Type::Int, left.span);
+                    Type::Bool
+                }
+                BinaryOperator::Add => {
+                    if left_type == Type::String {
+                        self.require(&right_type, &Type::String, right.span);
+                        Type::String
+                    } else {
+                        self.require(&left_type, &Type::Int, left_span);
                         self.require(&right_type, &Type::Int, right.span);
                         Type::Int
                     }
                 }
-            }
-            ExprKind::Error => Type::Unknown,
+                BinaryOperator::Less
+                | BinaryOperator::LessEqual
+                | BinaryOperator::Greater
+                | BinaryOperator::GreaterEqual => {
+                    self.require(&left_type, &Type::Int, left_span);
+                    self.require(&right_type, &Type::Int, right.span);
+                    Type::Bool
+                }
+                BinaryOperator::Subtract
+                | BinaryOperator::Multiply
+                | BinaryOperator::Divide
+                | BinaryOperator::Remainder => {
+                    self.require(&left_type, &Type::Int, left_span);
+                    self.require(&right_type, &Type::Int, right.span);
+                    Type::Int
+                }
+            };
         }
+        left_type
     }
 }

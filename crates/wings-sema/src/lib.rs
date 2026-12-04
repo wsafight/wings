@@ -219,6 +219,7 @@ pub fn analyze(text: &str) -> Analysis {
         handlers: HashMap::new(),
         effects_allowed: false,
         structs: HashMap::new(),
+        expr_depth: 0,
     };
     let mut actor_names = HashMap::new();
     for actor in &parsed.program.actors {
@@ -650,6 +651,8 @@ fn is_reserved_name(name: &str) -> bool {
 
 type StructMap = HashMap<String, (usize, Vec<(String, Type)>)>;
 
+const MAX_EXPR_DEPTH: usize = 64;
+
 struct Checker {
     diagnostics: Vec<Diagnostic>,
     symbols: Vec<Symbol>,
@@ -664,4 +667,5 @@ struct Checker {
     handlers: HashMap<String, usize>,
     effects_allowed: bool,
     structs: StructMap,
+    expr_depth: usize,
 }

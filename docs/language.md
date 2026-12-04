@@ -8,18 +8,12 @@
 
 ## Complete Example: Multi-Actor Session Service
 
-The following example (from [`examples/session-service.wings`](../examples/session-service.wings)) demonstrates shared `struct` definitions, nullable `pid?<Actor>` state, `spawn`, `monitor`, `send_after`, and asynchronous `.ask` reply callbacks:
+The following example (from [`examples/session-service.wings`](../examples/session-service.wings)) demonstrates shared `struct` definitions, nullable `pid<Actor>` state, `spawn`, `monitor`, `send_after`, and asynchronous `.ask` reply callbacks:
 
 ```wings
 struct SessionCommand {
   session_id: int,
   prompt: str,
-}
-
-struct SessionReply {
-  session_id: int,
-  turn: int,
-  output: str,
 }
 
 struct SessionStatus {
@@ -32,23 +26,33 @@ struct SessionStatus {
 
 actor SessionWorker {
   state turns = 0
+  state parent: pid = null
 
-  on step(cmd: SessionCommand) -> SessionReply {
+  on attach(owner: pid) -> pid {
+    parent = owner
+    self
+  }
+
+  on step(cmd: SessionCommand) -> str {
     if cmd.prompt == "boom" {
-      let crash = 1 / 0
+      let _ = 1 / 0
     }
     turns += 1
-    SessionReply {
-      session_id: cmd.session_id,
-      turn: turns,
-      output: f"s{cmd.session_id}#{turns}:{cmd.prompt}",
+    f"s{cmd.session_id}#{turns}:{cmd.prompt}"
+  }
+
+  on ping_parent {
+    if !parent.is_null() {
+      send_after(5, noop)
     }
   }
+
+  on noop {}
 }
 
 actor SessionManager {
-  state worker: pid?<SessionWorker> = null
-  state worker_mon = 0
+  state worker: pid<SessionWorker> = null
+  state bound_ok = false
   state turns = 0
   state restarts = 0
   state ticks = 0
@@ -56,45 +60,56 @@ actor SessionManager {
 
   on boot -> bool {
     if worker.is_null() {
-      let child = spawn(SessionWorker)
-      worker = child
-      worker_mon = monitor(child, on_worker_down)
-      let _t = send_after(10, heartbeat(1))
+      let w = spawn(SessionWorker)
+      worker = w
+      w.monitor(on_worker_down)
+      let _ = w.ask(attach(self), timeout: 500, then: on_attached)
+      send_after(10, heartbeat)
     }
     true
   }
 
-  on heartbeat(delta: int) {
-    ticks += delta
+  on heartbeat {
+    ticks += 1
+  }
+
+  on reply on_attached(id: req, status: int, who: pid) {
+    if status == 0 && who == worker {
+      bound_ok = true
+      worker ! ping_parent
+    }
+  }
+
+  on on_worker_down(dead: pid<SessionWorker>, reason: int) {
+    if dead == worker && reason != 0 {
+      restarts += 1
+      let next = spawn(SessionWorker)
+      worker = next
+      next.monitor(on_worker_down)
+      let _ = next.ask(attach(self), timeout: 500, then: on_attached)
+    }
   }
 
   on dispatch(cmd: SessionCommand) -> bool {
-    if let w = worker {
-      w.ask(step(cmd), timeout: 1000, then: on_step_done)
-      true
-    } else {
+    if worker.is_null() {
       false
+    } else {
+      let _ = worker.ask(step(cmd), timeout: 500, then: on_step_done)
+      true
     }
   }
 
-  on reply on_step_done(id: req, status: int, reply: SessionReply) {
+  on reply on_step_done(id: req, status: int, text: str) {
     if status == 0 {
       turns += 1
-      last_reply = reply.output
-    }
-  }
-
-  on on_worker_down(mon_id: int, reason: int) {
-    if mon_id == worker_mon {
-      restarts += 1
-      let replacement = spawn(SessionWorker)
-      worker = replacement
-      worker_mon = monitor(replacement, on_worker_down)
+      last_reply = text
+    } else {
+      last_reply = f"err:{status}"
     }
   }
 
   on status -> SessionStatus => SessionStatus {
-    alive: worker.is_some(),
+    alive: !worker.is_null() && bound_ok,
     turns: turns,
     restarts: restarts,
     ticks: ticks,
@@ -114,7 +129,7 @@ actor SessionManager {
 | `bytes` | Immutable byte buffer | `0..=64 KiB` per value; supports `bytes.fill(len, byte)`, `.len()`, `.get(i)`, `.set(i, b)`, 64-bit endian reads/writes, slicing, and concatenation |
 | `[int]` | Immutable persistent `i64` list | Supports `[a, b, ..tail]`, `.is_empty()`, `.head()`, `.tail()`, `.prepend(v)`; up to 64 elements across message/reply boundaries |
 | `struct` | Top-level shared or actor-local record | Nominal typing; up to 32 schemas per actor and 8 fields per schema; supports named literals and `Struct { field: v, ..base }` functional updates |
-| `pid<Actor>` / `pid?<Actor>` | Statically typed / nullable process handle | Supports `null`, `.is_null()`, `.is_some()`, and `if let p = opt_pid { ... }` narrowing |
+| `pid` / `pid<Actor>` | Untyped / statically typed process handle (nullable) | Accepts `null`, supports `.is_null()` and `==` / `!=` comparison |
 | `req` | Async request correlation token | Returned by `.ask` and matched inside `on reply` completion handlers |
 
 ## State, Functions & Control Flow
@@ -134,7 +149,7 @@ actor SessionManager {
   - `target.ask(msg(args...), timeout: ms, then: on_done)` issues a non-blocking request and delivers `on reply on_done(id: req, status: int, value: ReplyType)` upon completion, failure, or timeout.
 - **Timers, Monitors & Hostcalls**:
   - `send_after(delay_ms, msg(args...))` schedules a delayed one-way message to `self`.
-  - `monitor(target_pid, on_down_handler)` watches a target actor and delivers `on_down_handler(mon_id: int, reason: int)` once if the target has already exited or terminates later.
+  - `target.monitor(on_down_handler)` (or `monitor(target_pid, on_down_handler)`) returns `()`, watches a target actor, and delivers `on_down_handler(dead: pid<TargetActor>, reason: int)` once if the target has already exited or terminates later.
   - `hostcall(capability, payload, timeout_ms) -> bytes` invokes an explicitly granted host capability from inside a handler under quota, payload-size, and timeout bounds.
 - **Effect Commit Boundary**: `spawn`, `!` / `.tell`, `.ask`, `send_after`, `monitor`, and `hostcall` take effect and charge quotas immediately at the call site; if the handler subsequently faults, already-dispatched messages and spawned children are not rolled back (no cross-process distributed transactions).
 
@@ -149,7 +164,7 @@ actor SessionManager {
 1. **Preserve Runtime Invariants**: All business values remain immutable with zero shared mutable memory across actors; every new value representation must support bounded, exact GC root scanning and cross-message boundary validation.
 2. **Keep the Non-Blocking Event Model (Non-Goal)**: Wings will **not** add blocking selective `receive` or synchronous `await`. Handlers never hold native coroutine stacks across remote waits, preserving 100% stack-pool return for idle microprocesses and keeping resident memory low.
 3. **Keep the Surface Area Restrained (Non-Goal)**: Wings will **not** add traits/inheritance, macro systems, implicit type coercions, or complex lifetime annotations; syntax additions focus strictly on high-frequency, statically verifiable stateful-actor patterns.
-4. **Zero Legacy Baggage**: As `0.1` features land, transitional `0.0.x` forms (raw `status: int` in `on reply`, the `pid?<Actor>` special case, `let _ = 1 / 0` fault triggers) are removed outright rather than maintained in parallel.
+4. **Zero Legacy Baggage**: As `0.1` features land, transitional `0.0.x` forms (raw `status: int` in `on reply`, implicitly nullable `pid<Actor> = null`, `let _ = 1 / 0` fault triggers) are removed outright rather than maintained in parallel.
 
 ### Phased Feature Specification
 
@@ -189,7 +204,7 @@ Eliminates ad-hoc boolean flags and raw `status == 0` / `reason != 0` integer co
      }
      ```
 3. **General Nullable Types `T?` & Null Coalescing `??`**:
-   - Generalizes `pid?<Actor>` to arbitrary value types `T?` (e.g. `pid<SessionWorker>?`, `str?`, `int?`) with `null`, `if let x = opt`, `match`, and short-circuit `opt ?? fallback`; retires the `pid?<Actor>` special-case syntax.
+   - Replaces implicitly nullable `pid<Actor> = null` with explicit `T?` across arbitrary value types (e.g. `pid<SessionWorker>?`, `str?`, `int?`), supporting `null`, `if let x = opt`, `match`, and short-circuit `opt ?? fallback`.
 4. **Typed `Reply<T>` and `ExitReason`**:
    - Replaces raw integer status codes in `on reply` with `on reply on_done(id: req, res: Reply<T>)` using built-in enums:
      ```wings
