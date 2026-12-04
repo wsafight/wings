@@ -2112,12 +2112,11 @@ fn elastic_mailbox_stash_allocates_lazily_and_reclaims_on_idle() {
         req.wait(Duration::from_secs(2)).unwrap(),
         Some(RequestOutcome::Reply(16))
     );
-    // Once the burst drains and the actor returns to idle, stash is reclaimed.
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while mailbox.stash_capacity() != 0 && Instant::now() < deadline {
-        std::thread::yield_now();
-    }
+    // Drain the scheduler so all workers are idle before inspecting stash capacity.
+    assert!(handle.drain(Duration::from_secs(2)).drained);
+    let _exec = mailbox.exec_lock();
     assert_eq!(mailbox.stash_capacity(), 0);
+    drop(_exec);
     drop((req, mailbox, handle, scheduler, module, tenant));
     assert_eq!(vm.used(), Resources::default());
 }
