@@ -61,25 +61,30 @@ impl<T> std::ops::DerefMut for CachePadded<T> {
     }
 }
 
+/// Cache-line-partitioned actor mailbox + execution control block.
+///
+/// `#[repr(C, align(64))]` prevents Rust field reordering from collapsing the
+/// read-mostly header, producer `tail`, consumer `head`/`stash`, and
+/// scheduling/control flags onto the same 64-byte cache line.
+#[repr(C, align(64))]
 pub(super) struct SharedMailboxInner {
-    pub(super) pid: SchedulerPid,
-    pub(super) capability: i64,
-    pub(super) module: ScalarModule,
-    pub(super) account: ResourceAccount,
-    pub(super) cancellation: CancellationToken,
-    pub(super) capacity: usize,
-    // MPSC bounded ring: producers reserve a position with a `tail` CAS and
-    // publish through the per-slot sequence; the owning worker is the only
-    // consumer, so `head` lives in a plain cell mirrored by `head_atomic` for
-    // capacity/emptiness readers. A slot holding position `p` reads `seq ==
-    // p` when free and `seq == p + 1` once its envelope is visible.
-    // `tail` sits on its own cache line so producer CAS traffic does not false-
-    // share with the consumer's `head`/`stash`/`claimed` fields.
+    // --- Cache line 0: immutable / read-mostly hot header (MESI Shared) ---
     pub(super) slots: Box<[SeqSlot]>,
     // Daniel Lemire FastMod reciprocal: `ceil(2^64 / slots.len())` so hot-path
     // ring indexing compiles to two multiplies instead of a 64-bit hardware div.
     pub(super) slot_recip: u64,
+    pub(super) capacity: usize,
+    pub(super) pid: SchedulerPid,
+    pub(super) capability: i64,
+    pub(super) account: ResourceAccount,
+
+    // --- Cache line 1: producer-hot CAS counter ---
+    // MPSC bounded ring: producers reserve a position with a `tail` CAS and
+    // publish through the per-slot sequence. Isolated on its own cache line so
+    // producer CAS traffic never invalidates the read-only header or consumer.
     pub(super) tail: CachePadded<AtomicUsize>,
+
+    // --- Cache line 2: consumer-hot fields (owning worker only) ---
     pub(super) head: UnsafeCell<usize>,
     pub(super) head_atomic: AtomicUsize,
     // Owner-side stash for `restore` and prefetch: rolled-back messages are
@@ -88,23 +93,28 @@ pub(super) struct SharedMailboxInner {
     // pop local memory instead of touching the shared `head_atomic` line per
     // message. Only the owner writes; `stash_count` publishes the length for
     // capacity/emptiness readers.
-    pub(super) stash: UnsafeCell<VecDeque<Envelope>>,
     pub(super) stash_count: AtomicUsize,
     // Messages popped into a claim whose handler has not started yet. Counted
     // toward occupancy so a claim → rollback cycle cannot widen admission
     // beyond `capacity` (the legacy `in_flight` reservation's role).
     pub(super) claimed: AtomicUsize,
-    // Separate the producer/scheduler control flags from the consumer's
-    // `head`/`stash`/`claimed` cache line so ring pops do not invalidate
-    // producers polling `active_or_queued` or `last_worker_hint`.
+    pub(super) stash: UnsafeCell<VecDeque<Envelope>>,
+
+    // --- Cache line 3+: scheduling control & execution state ---
+    // Separated from consumer `head`/`stash`/`claimed` so ring pops do not
+    // invalidate producers polling `active_or_queued` or `last_worker_hint`.
     pub(super) active_or_queued: CachePadded<AtomicBool>,
     pub(super) stopping: AtomicBool,
     pub(super) retired: AtomicBool,
+    pub(super) exec_locked: AtomicBool,
     pub(super) last_worker_hint: AtomicUsize,
+    pub(super) exec: UnsafeCell<ActorExecState>,
+
+    // --- Cold tail: metadata & diagnostic/inspection state ---
+    pub(super) module: ScalarModule,
+    pub(super) cancellation: CancellationToken,
     pub(super) live_execution_locked: AtomicBool,
     pub(super) live_execution: UnsafeCell<Option<ExecutionSnapshot>>,
-    pub(super) exec_locked: AtomicBool,
-    pub(super) exec: UnsafeCell<ActorExecState>,
     pub(super) contention_observation: Option<Arc<locks::LockContentionObservation>>,
 }
 
