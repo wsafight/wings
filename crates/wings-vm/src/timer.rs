@@ -134,10 +134,11 @@ impl DeadlineTimer {
     }
 
     fn disarm_bits(&self) {
+        let mut backoff = crate::scheduler::locks::Backoff::new();
         loop {
             let word = self.control.packed.load(Ordering::Acquire);
             if word & FIRING_BIT != 0 {
-                std::hint::spin_loop();
+                backoff.snooze();
                 continue;
             }
             if word & ARMED_BIT == 0 {
@@ -248,7 +249,7 @@ fn run(control: Arc<Control>, preemption: PreemptionToken) {
             control.sleeping_until_ns.store(target_ns, Ordering::SeqCst);
             let recheck = control.packed.load(Ordering::SeqCst);
             if recheck & ARMED_BIT != 0 && packed_ns(recheck) < target_ns {
-                control.sleeping_until_ns.store(0, Ordering::SeqCst);
+                control.sleeping_until_ns.store(0, Ordering::Release);
                 continue;
             }
             let now_ns = offset_ns(control.base, Instant::now());
@@ -260,7 +261,7 @@ fn run(control: Arc<Control>, preemption: PreemptionToken) {
                         .unwrap_or_else(|poisoned| poisoned.into_inner()),
                 );
             }
-            control.sleeping_until_ns.store(0, Ordering::SeqCst);
+            control.sleeping_until_ns.store(0, Ordering::Release);
         } else {
             let state = control
                 .state
@@ -276,7 +277,7 @@ fn run(control: Arc<Control>, preemption: PreemptionToken) {
                     .store(coaster_until_ns, Ordering::SeqCst);
                 let recheck = control.packed.load(Ordering::SeqCst);
                 if recheck & ARMED_BIT != 0 && packed_ns(recheck) < coaster_until_ns {
-                    control.sleeping_until_ns.store(0, Ordering::SeqCst);
+                    control.sleeping_until_ns.store(0, Ordering::Release);
                     continue;
                 }
                 drop(
@@ -285,7 +286,7 @@ fn run(control: Arc<Control>, preemption: PreemptionToken) {
                         .wait_timeout(state, Duration::from_nanos(coaster_until_ns - now_ns))
                         .unwrap_or_else(|poisoned| poisoned.into_inner()),
                 );
-                control.sleeping_until_ns.store(0, Ordering::SeqCst);
+                control.sleeping_until_ns.store(0, Ordering::Release);
                 continue;
             }
             coaster_until_ns = 0;
@@ -293,7 +294,7 @@ fn run(control: Arc<Control>, preemption: PreemptionToken) {
                 .sleeping_until_ns
                 .store(DISARMED_NS, Ordering::SeqCst);
             if control.packed.load(Ordering::SeqCst) & ARMED_BIT != 0 {
-                control.sleeping_until_ns.store(0, Ordering::SeqCst);
+                control.sleeping_until_ns.store(0, Ordering::Release);
                 continue;
             }
             drop(
@@ -302,7 +303,7 @@ fn run(control: Arc<Control>, preemption: PreemptionToken) {
                     .wait(state)
                     .unwrap_or_else(|poisoned| poisoned.into_inner()),
             );
-            control.sleeping_until_ns.store(0, Ordering::SeqCst);
+            control.sleeping_until_ns.store(0, Ordering::Release);
         }
     }
 }

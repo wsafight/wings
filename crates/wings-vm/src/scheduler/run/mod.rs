@@ -377,12 +377,13 @@ pub(super) fn worker(
                     }
                     || shared.run_queues.timer_due()
             };
+            let mut backoff = super::locks::Backoff::new();
             while !has_work() {
-                for _ in 0..32 {
+                for _ in 0..8 {
                     if has_work() {
                         break;
                     }
-                    std::hint::spin_loop();
+                    backoff.spin();
                 }
                 if has_work() {
                     break;
