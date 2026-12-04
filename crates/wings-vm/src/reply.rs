@@ -1,7 +1,9 @@
 use std::fmt;
 use std::sync::Arc;
 
-use wings_abi::{STATUS_HEAP_EXHAUSTED, STATUS_INVALID_STRING, ScalarContext, ValueType};
+#[cfg(test)]
+use wings_abi::ScalarContext;
+use wings_abi::{STATUS_HEAP_EXHAUSTED, STATUS_INVALID_STRING, ValueType};
 
 use crate::message_values::{BytePayload, MAX_LIST_ELEMENTS, MAX_MESSAGE_BYTES};
 use crate::{RecordReply, Reservation, ResourceAccount, ResourceLevel, Resources};
@@ -108,6 +110,7 @@ pub(crate) enum BufferReply {
 }
 
 impl StringReply {
+    #[cfg(test)]
     pub(crate) fn from_payload(
         account: &ResourceAccount,
         mut payload: BytePayload,
@@ -133,6 +136,26 @@ impl StringReply {
             };
             offset += length;
         }
+        payload.string_mask = 0;
+        Ok(Self {
+            bytes: BytesReply::from_payload(account, payload).map_err(|_| STATUS_HEAP_EXHAUSTED)?,
+        })
+    }
+
+    /// Fast path for payloads exported directly from a managed `STRING_LAYOUT`
+    /// heap slot whose UTF-8 validity is enforced at allocation time.
+    pub(crate) fn from_validated_payload(
+        account: &ResourceAccount,
+        mut payload: BytePayload,
+    ) -> Result<Self, u32> {
+        let total_len = payload.as_slice().len();
+        if payload.string_mask != 1 || total_len > MAX_MESSAGE_BYTES {
+            return Err(STATUS_INVALID_STRING);
+        }
+        debug_assert!(
+            std::str::from_utf8(payload.as_slice()).is_ok(),
+            "validated string payload must contain valid UTF-8"
+        );
         payload.string_mask = 0;
         Ok(Self {
             bytes: BytesReply::from_payload(account, payload).map_err(|_| STATUS_HEAP_EXHAUSTED)?,
@@ -321,6 +344,42 @@ mod tests {
             drop(cloned);
             assert_eq!(vm.used(), Resources::default());
         }
+    }
+
+    #[test]
+    fn validated_string_reply_skips_rescan_and_enforces_mask_and_quota() {
+        let cap = limits(1 << 20);
+        let vm = ResourceAccount::vm(cap);
+        let tenant = vm.tenant(cap).unwrap();
+        let process = tenant.process(cap).unwrap();
+        for text in ["", "hello", "中😀\0", &"😀".repeat(16384)] {
+            let reply =
+                StringReply::from_validated_payload(&process, payload(&process, text.as_bytes()))
+                    .unwrap();
+            assert_eq!(reply.as_str(), text);
+            drop(reply);
+            assert_eq!(vm.used(), Resources::default());
+        }
+        let mut wrong_mask = payload(&process, b"hello");
+        wrong_mask.string_mask = 0;
+        assert_eq!(
+            StringReply::from_validated_payload(&process, wrong_mask).err(),
+            Some(STATUS_INVALID_STRING)
+        );
+        assert_eq!(vm.used(), Resources::default());
+        let data = payload(&process, b"hello");
+        let guard = process
+            .reserve(Resources {
+                bytes: cap.bytes - 5,
+                ..Resources::default()
+            })
+            .unwrap();
+        assert_eq!(
+            StringReply::from_validated_payload(&process, data).err(),
+            Some(STATUS_HEAP_EXHAUSTED)
+        );
+        drop(guard);
+        assert_eq!(vm.used(), Resources::default());
     }
 
     #[test]
