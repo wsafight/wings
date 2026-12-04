@@ -208,6 +208,42 @@ impl AotHeap {
         self.heap.bytes(reference).ok().map(<[u8]>::len)
     }
 
+    pub(crate) fn hibernate(&mut self) -> Result<bool, String> {
+        if self.incoming_mask != 0 || !self.roots.is_empty() {
+            return Ok(false);
+        }
+        self.heap.clear_hibernate_needed();
+        let mut reclaimed = false;
+        if self.incoming.take().is_some() {
+            reclaimed = true;
+        }
+        if self.heap.has_spare_buffers() || self.heap.has_spare_overflow() {
+            self.heap.drop_spare_buffer();
+            reclaimed = true;
+        }
+        let live_floor = usize::from(self.committed.is_some());
+        if self.heap.stats().allocated > live_floor || self.heap.is_expanded() {
+            self.roots.replace(&[self.committed]);
+            let collect_result = self.heap.collect(&self.roots);
+            self.roots.replace(&[]);
+            let stats = collect_result?;
+            if stats.reclaimed > 0 {
+                reclaimed = true;
+            }
+            while self.heap.try_shrink()? {
+                reclaimed = true;
+            }
+        }
+        Ok(reclaimed)
+    }
+
+    #[inline]
+    pub(crate) fn hibernate_if_expanded(&mut self) {
+        if self.heap.needs_hibernation() && self.incoming_mask == 0 && self.roots.is_empty() {
+            let _ = self.hibernate();
+        }
+    }
+
     pub(crate) fn commit_list(&mut self, encoded: i64) -> Result<(), String> {
         let reference = self.list_reference(encoded as u64)?;
         self.committed = Some(reference);

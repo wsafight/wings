@@ -44,6 +44,28 @@ impl DetachedProcess {
         self.image.as_ref()?.heap.as_deref()
     }
 
+    pub(crate) fn hibernate(&mut self) -> Result<bool, String> {
+        let Some(heap) = self
+            .image
+            .as_mut()
+            .and_then(|image| image.heap.as_deref_mut())
+        else {
+            return Ok(false);
+        };
+        heap.hibernate()
+    }
+
+    #[inline]
+    pub(crate) fn hibernate_if_expanded(&mut self) {
+        if let Some(heap) = self
+            .image
+            .as_mut()
+            .and_then(|image| image.heap.as_deref_mut())
+        {
+            heap.hibernate_if_expanded();
+        }
+    }
+
     pub(crate) fn byte_state_snapshot(&self) -> Option<crate::ByteStateSnapshot> {
         let image = self.image.as_ref()?;
         if image.module.manifest().state != wings_abi::ValueType::BytesRef {

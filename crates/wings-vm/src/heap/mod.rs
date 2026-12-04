@@ -221,6 +221,7 @@ pub struct RecordHeap {
     account: ResourceAccount,
     charge: Reservation,
     overflow_bytes: u64,
+    hibernate_needed: bool,
 }
 
 pub(crate) enum ByteStorage {
@@ -394,6 +395,7 @@ impl RecordHeap {
             account: account.clone(),
             charge,
             overflow_bytes: 0,
+            hibernate_needed: false,
         })
     }
 
@@ -454,6 +456,7 @@ impl RecordHeap {
             account: account.clone(),
             charge,
             overflow_bytes: 0,
+            hibernate_needed: false,
         })
     }
 
@@ -514,6 +517,7 @@ impl RecordHeap {
         self.free_bits = new_free_bits;
         self.charge.merge(delta_charge);
         self.free_hint = self.free_hint.min(old_cap);
+        self.hibernate_needed = true;
         Ok(new_cap)
     }
 
@@ -797,6 +801,26 @@ impl RecordHeap {
 
     pub(crate) fn has_free_slot(&self) -> bool {
         self.allocated + self.retired < self.slots.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_expanded(&self) -> bool {
+        self.slots.len() > self.min_capacity
+    }
+
+    #[inline]
+    pub(crate) fn needs_hibernation(&self) -> bool {
+        self.hibernate_needed && self.is_expanded()
+    }
+
+    #[inline]
+    pub(crate) fn clear_hibernate_needed(&mut self) {
+        self.hibernate_needed = false;
+    }
+
+    #[inline]
+    pub(crate) fn has_spare_overflow(&self) -> bool {
+        self.spare_overflow.is_some()
     }
 
     fn schema(&self, layout: RecordLayout) -> Result<&Schema, String> {
