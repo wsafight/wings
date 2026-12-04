@@ -313,12 +313,14 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                 if base.is_some() {
                     self.error("duplicate '..' base in struct literal");
                 }
-                base = Some(Box::new(self.expression(0, true, true)));
-                if self.at(TokenKind::Comma) {
-                    self.bump();
+                let expr = self.expression(0, true, true);
+                if base.is_none() {
+                    base = Some(Box::new(expr));
                 }
-                break;
             } else {
+                if base.is_some() {
+                    self.error("'..' base must be the last item in struct literal");
+                }
                 let field_name = self.name();
                 let value = if self.at(TokenKind::Colon) {
                     self.bump();
@@ -465,7 +467,12 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
             let arm_start = self.current().span.start;
             let previous = self.cursor;
             let pattern = self.match_pattern();
-            let arrow = self.expect(TokenKind::FatArrow, "expected '=>' after match pattern");
+            let arrow = if self.at(TokenKind::Arrow) {
+                self.error("expected '=>' after match pattern");
+                self.bump()
+            } else {
+                self.expect(TokenKind::FatArrow, "expected '=>' after match pattern")
+            };
             let body = if self.at(TokenKind::LeftBrace) {
                 self.block()
             } else {

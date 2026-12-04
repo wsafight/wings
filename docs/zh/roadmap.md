@@ -15,7 +15,7 @@
 | 1 | 同线程活栈让出与恢复 | 强制检查点挂起恢复、保留原生栈与活跃值、取消/丢弃不跨 ABI unwind | 已完成 |
 | 2 | 受管执行与语言基础 | 精确 CFG shadow stack、原生栈界检查、分支/循环/有界递归、双平台唤醒 | 已完成 |
 | 3 | 多进程与有界邮箱 | `spawn`、单向发送、异步 `ask` 回复与超时、单发送者 FIFO、满槽显式背压 | 已完成 |
-| 4 | 业务值、GC 与三级账本 | `str`/`bytes`/`[int]`/具名 `struct`、可空 `pid?<Actor>`、分块精确 GC、三级预留 + `WingsAllocator` 与 OS 内存对账 | 已完成（`dlopen` 系统装载器元数据按整进程物理内存观测） |
+| 4 | 业务值、GC 与三级账本 | `str`/`bytes`/`[int]`/具名 `struct`、可空 `pid<Actor>`、分块精确 GC、三级预留 + `WingsAllocator` 与 OS 内存对账 | 已完成（`dlopen` 系统装载器元数据按整进程物理内存观测） |
 | 5 | 公平调度与网络服务 | M:N 抢占调度、`send_after` 定时、`wings-vm serve`（`stdio`/`--tcp`/`--http`） | 已完成 |
 | 6 | 故障隔离、监控与监督 | 受管错误回滚未提交状态、`monitor` 退出通知、宿主有界重启强度控制与诊断快照 | 已完成 |
 | 7 | 双平台业务与性能门禁 | macOS AArch64 与 Linux x86-64 同机对照 BEAM，在硬 CPU 配额下同时验收吞吐与内存优势 | **配对 CI 门禁已通过**（裸金属 30s/60s 长稳与 hot-queue 微秒级进一步压缩持续推进） |

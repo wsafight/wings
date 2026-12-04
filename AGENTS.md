@@ -15,7 +15,7 @@ This document applies to the entire repository. / 本文件适用于整个仓库
 ### Current Capabilities & Remaining Boundaries
 
 - **Implemented & Verified**:
-  - `wings-lang` frontend and single-file `wings-lsp` (`actor`, `struct`, multi-`state`, scalars/`[int]`/`bytes`/`str`, nullable `pid?<Actor>`, branching, loops, bounded direct/mutual recursion within managed stack frames).
+  - `wings-lang` frontend and single-file `wings-lsp` (`actor`, `struct`, multi-`state`, scalars/`[int]`/`bytes`/`str`, nullable `pid<Actor>`, branching, loops, bounded direct/mutual recursion within managed stack frames).
   - Cranelift AOT backend (precise CFG GC root liveness, superblock/call-site safepoints, single-actor `build`, and multi-actor `build-app` bundles).
   - `wings-vm` runtime: O(1) `slot + generation` capability addressing, reusable coroutine stack pool, lock-free fast mailboxes, multi-worker preemptive `Scheduler` (per-worker wake bitmasks, sticky affinity, and interleaved direct fast claims), `send_after` timers, `monitor` lifecycle notifications with bounded supervision restarts, three-level resource admission (`VM -> Tenant -> Process`), global Rust heap accounting (`WingsAllocator`) + OS footprint ledger (`native_memory_ledger`), and `wings-vm serve` (`stdio` / `--tcp` / `--http` JSON-RPC).
   - Dual-platform paired BEAM & CPU-quota benchmark suite (`.github/workflows/benchmark.yml`): passes `hot-queue`, `sparse-256` (10,000 actors), `mixed-4k`, and `fairness` on both Linux x86-64 under `cgroup v2` hard CPU quotas (`20000 / 10000`) and macOS AArch64 (`macos-15`).
@@ -56,7 +56,7 @@ This document applies to the entire repository. / 本文件适用于整个仓库
 ### 当前进度与保留边界
 
 - **已跑通并纳入自动化门禁**：
-  - `wings-lang` 前端与单文件 LSP（`actor`、`struct`、多 `state`、标量/`[int]`/`bytes`/`str`、可空 `pid?<Actor>`、分支、循环、受管栈帧内的有界直接/互递归）。
+  - `wings-lang` 前端与单文件 LSP（`actor`、`struct`、多 `state`、标量/`[int]`/`bytes`/`str`、可空 `pid<Actor>`、分支、循环、受管栈帧内的有界直接/互递归）。
   - Cranelift AOT 编译（精确 CFG GC 根、超块与调用点检查、单 Actor 产物 `build` 与多 Actor 应用包 `build-app`）。
   - `wings-vm` 运行时：O(1) `slot + generation` 能力寻址、可复用协程栈池、无锁快速邮箱、多 worker 抢占式 `Scheduler`（按 worker 定向唤醒位图、亲和窃取路由、短消息快路径与挂起任务 1:1 切片交错）、`send_after` 定时器、`monitor` 生命周期通知与有界监督重启、三级资源账户（`VM -> Tenant -> Process`）、全局 Rust 堆分配与碎片统计（`WingsAllocator`）及 OS 物理内存对账（`native_memory_ledger`），以及 `wings-vm serve`（`stdio` / `--tcp` / `--http` JSON-RPC）。
   - 双平台配对基准与硬配额门禁（`.github/workflows/benchmark.yml`）：Linux x86-64（`cgroup v2` 硬 2-vCPU 配额 `20000 / 10000`）与 macOS AArch64（`macos-15`）均通过 `hot-queue`、`sparse-256`（10,000 Actor）、`mixed-4k` 与 `fairness` 四组 BEAM 对照门禁。

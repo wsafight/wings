@@ -123,11 +123,15 @@ impl Checker {
     }
 
     pub(super) fn message_nodes(&self, ty: &Type) -> Option<usize> {
+        // Saturate at 65 nodes once the budget is exceeded instead of reporting
+        // the type as unresolvable: `None` is reserved for struct types missing
+        // from the schema map, so oversized expansions still surface at the
+        // call site as T016 rather than being silently skipped.
         pub(super) fn visit(structs: &StructMap, ty: &Type, nodes: &mut usize) -> bool {
-            *nodes += 1;
             if *nodes > 64 {
-                return false;
+                return true;
             }
+            *nodes += 1;
             if let Type::Struct(name) = ty {
                 let Some((_, fields)) = structs.get(name) else {
                     return false;

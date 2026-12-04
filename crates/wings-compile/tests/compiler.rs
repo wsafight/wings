@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use wings_compile::{build, build_with_frame_limit, check, render_diagnostics};
+use wings_compile::{build, build_app, build_with_frame_limit, check, render_diagnostics};
 use wings_source::{Diagnostic, Span};
 
 const SOURCE: &str =
@@ -390,4 +390,227 @@ fn hostcall_builtin_compiles_to_aot_artifact() {
     "#;
     build(source, &directory.artifact()).unwrap();
     assert!(directory.artifact().join("manifest.json").is_file());
+}
+
+// ---------------------------------------------------------------------------
+// Frontend robustness and diagnostic surface tests.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn check_reports_diagnostics_for_invalid_programs_without_panicking() {
+    for (source, code) in [
+        ("actor P { state count: int = false }", "T005"),
+        (
+            "actor P { state n = 0 on t -> int { unknown_variable } }",
+            "T006",
+        ),
+        ("actor P { state n = 0 on t -> int { 1 + true } }", "T005"),
+        ("actor P { state n = 0 on t { let x: str = 1 } }", "T005"),
+        ("actor P { state n = 0 on t { n = \"wrong\" } }", "T005"),
+    ] {
+        let analysis = check(source);
+        assert!(
+            analysis
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == code),
+            "expected diagnostic {code} for {source:?}, got {:?}",
+            analysis.diagnostics
+        );
+        let rendered = render_diagnostics("input.wings", source, &analysis);
+        assert!(rendered.contains("error["), "{rendered}");
+    }
+}
+
+#[test]
+fn check_reports_syntax_errors_for_truncated_and_garbled_sources() {
+    for source in [
+        "actor P {",
+        "not valid wings source at all",
+        "actor",
+        "actor P { state = 0 }",
+        "actor P { on t( {",
+        "actor P { state n = 0 on t -> int { (1 } }",
+    ] {
+        let analysis = check(source);
+        assert!(
+            !analysis.diagnostics.is_empty(),
+            "expected diagnostics for {source:?}"
+        );
+        let rendered = render_diagnostics("input.wings", source, &analysis);
+        assert!(rendered.contains("input.wings"), "{rendered}");
+    }
+}
+
+#[test]
+fn check_enforces_frontend_limits_without_crashing() {
+    // Deep nesting beyond the 64-level parser limit produces diagnostics
+    // instead of a stack overflow.
+    let nested = format!("{}1{}", "(".repeat(500), ")".repeat(500));
+    let source = format!("actor P {{ state n = 0 on t -> int {{ {nested} }} }}");
+    let analysis = check(&source);
+    assert!(!analysis.diagnostics.is_empty());
+
+    // Long flat operator chains stay within frontend node limits and compile.
+    let chain = std::iter::repeat_n("1", 64).collect::<Vec<_>>().join(" + ");
+    let source = format!("actor P {{ state n = 0 on t -> int {{ {chain} }} }}");
+    assert!(check(&source).diagnostics.is_empty());
+
+    // Handlers beyond the 64-parameter limit are rejected.
+    let wide = format!(
+        "actor P {{ state n = 0 on wide({}) {{ }} }}",
+        (0..65)
+            .map(|index| format!("a{index}: int"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let analysis = check(&wide);
+    assert!(
+        analysis
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "T016"),
+        "{:?}",
+        analysis.diagnostics
+    );
+
+    // Exactly 64 parameters remain accepted.
+    let wide = format!(
+        "actor P {{ state n = 0 on wide({}) {{ n = a0 }} }}",
+        (0..64)
+            .map(|index| format!("a{index}: int"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    assert!(check(&wide).diagnostics.is_empty());
+}
+
+#[test]
+fn check_accepts_every_language_feature_example() {
+    for example in [
+        "branches.wings",
+        "loops.wings",
+        "comparisons.wings",
+        "functions.wings",
+        "bytes.wings",
+        "lists.wings",
+        "string-values.wings",
+        "records.wings",
+        "scalar-completions.wings",
+        "self-send.wings",
+        "multi-actor-app.wings",
+        "session-service.wings",
+        "named-records.wings",
+        "record-loops.wings",
+        "string-slicing.wings",
+        "showcase.wings",
+        "string-equality.wings",
+    ] {
+        let example_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples")
+            .join(example);
+        let text = fs::read_to_string(&example_path)
+            .unwrap_or_else(|error| panic!("missing example {}: {error}", example_path.display()));
+        let analysis = check(&text);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{example}: {:?}",
+            analysis.diagnostics
+        );
+    }
+}
+
+#[test]
+fn build_app_reports_lowering_failures_without_invoking_codegen() {
+    let directory = Directory::new();
+    assert!(
+        build_app("", &directory.artifact())
+            .unwrap_err()
+            .contains("1..=32 actors")
+    );
+    let actors: String = (0..33)
+        .map(|index| format!("actor A{index} {{ on x {{ }} }}\n"))
+        .collect();
+    assert!(
+        build_app(&actors, &directory.artifact())
+            .unwrap_err()
+            .contains("1..=32 actors")
+    );
+    assert!(
+        build_app(
+            "actor P { state count: int = false }",
+            &directory.artifact()
+        )
+        .unwrap_err()
+        .contains("error[T005]")
+    );
+    assert!(!directory.artifact().exists());
+}
+
+#[test]
+fn build_reports_type_and_semantic_errors_before_creating_output() {
+    let directory = Directory::new();
+    for source in [
+        "actor P { state count: int = false }",
+        "actor P { state n = 0 on t -> int { unknown_variable } }",
+        "actor P { state n = 0 on t { n = \"wrong\" } }",
+    ] {
+        let error = build(source, &directory.artifact()).unwrap_err();
+        assert!(error.contains("error["), "{error}");
+        assert!(!directory.artifact().exists());
+    }
+}
+
+#[test]
+fn check_accepts_nullable_pid_state_and_messaging_matrix() {
+    let source = r#"
+    actor Matrix {
+      state count = 0
+      state peer: pid<Matrix> = null
+
+      fn twice(v: int) -> int => v + v
+      fn is_even(v: int) -> bool => if v == 0 { true } else { !is_even(v - 1) }
+
+      on add(v: int) { count += v }
+      on reply done(id: req, status: int, value: int) { count += value }
+
+      on boot -> int {
+        let child = spawn(Matrix)
+        peer = child
+        child.monitor(on_down)
+        child ! add(1)
+        child.send_after(100, add(2))
+        let pending = child.ask(twice_it(21), timeout: 1000, then: done)
+        pending.cancel()
+        let matches = match count {
+          0 => 1,
+          _ => 2,
+        }
+        count += twice(matches)
+        count
+      }
+
+      on twice_it(v: int) -> int { twice(v) }
+      on on_down(dead: pid, reason: int) { count = reason }
+    }
+    "#;
+    let analysis = check(source);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "{:?}",
+        analysis.diagnostics
+    );
+}
+
+#[test]
+fn cli_check_reports_specific_error_positions_for_multiline_sources() {
+    let directory = Directory::new();
+    let source =
+        directory.source("actor P {\n  state n = 0\n  on t -> int {\n    n + \"x\"\n  }\n}\n");
+    let output = cli(&[OsStr::new("check"), source.as_os_str()]);
+    assert_exit(&output, 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("error[T005]"), "{stderr}");
+    // The offending expression is on line 4.
+    assert!(stderr.contains(":4:"), "{stderr}");
 }

@@ -16,6 +16,9 @@ use crate::check;
 mod expr;
 mod stmt;
 
+#[cfg(test)]
+mod lowering_tests;
+
 use stmt::{collect_assigned_block, collect_assigned_expr};
 
 fn collect_actor_records(

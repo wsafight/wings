@@ -28,28 +28,27 @@ actor Worker {
 }
 
 actor Supervisor {
-  state worker: pid?<Worker> = null
-  state mon_id = 0
+  state worker: pid<Worker> = null
   state restarts = 0
 
   on boot -> bool {
     if worker.is_null() {
       let child = spawn(Worker)
       worker = child
-      mon_id = monitor(child, on_down)
-      let _t = send_after(1000, tick(1))
+      child.monitor(on_down)
+      send_after(1000, tick(1))
     }
     true
   }
 
   on tick(n: int) { /* periodic heartbeat */ }
 
-  on on_down(id: int, reason: int) {
-    if id == mon_id {
+  on on_down(dead: pid<Worker>, reason: int) {
+    if dead == worker && reason != 0 {
       restarts += 1
       let next = spawn(Worker)
       worker = next
-      mon_id = monitor(next, on_down)
+      next.monitor(on_down)
     }
   }
 }`;
@@ -137,7 +136,7 @@ const copy =
           {
             step: 'STAGE 01 · FRONTEND',
             title: 'wings-lang 静态前端',
-            items: ['actor / struct / 多 state', '可空 pid?<Actor> 与消息契约', '零后端重依赖 wings-lsp'],
+            items: ['actor / struct / 多 state', '可空 pid<Actor> 与消息契约', '零后端重依赖 wings-lsp'],
           },
           {
             step: 'STAGE 02 · AOT COMPILER',
@@ -163,7 +162,7 @@ const copy =
             tag: 'Language & LSP',
             metric: 'Zero Blocking Receive',
             title: '静态不可变值与编译期消息契约',
-            body: '一等公民 actor、共享不可变 struct、多 state、可空 pid?<Actor>、str / bytes / [int] 与受管栈帧有界递归；采用非阻塞 .ask(..., timeout, then) 回调，配套轻量 wings-lsp。',
+            body: '一等公民 actor、共享不可变 struct、多 state、可空 pid<Actor>、str / bytes / [int] 与受管栈帧有界递归；采用非阻塞 .ask(..., timeout, then) 回调，配套轻量 wings-lsp。',
           },
           {
             tag: 'Cranelift AOT & Precise GC',
@@ -292,7 +291,7 @@ const copy =
           {
             step: 'STAGE 01 · FRONTEND',
             title: 'wings-lang Static Frontend',
-            items: ['actor / struct / multi-state', 'Nullable pid?<Actor> contracts', 'Zero-backend-dep wings-lsp'],
+            items: ['actor / struct / multi-state', 'Nullable pid<Actor> contracts', 'Zero-backend-dep wings-lsp'],
           },
           {
             step: 'STAGE 02 · AOT COMPILER',
@@ -319,7 +318,7 @@ const copy =
             tag: 'Language & LSP',
             metric: 'Zero Blocking Receive',
             title: 'Static Immutable Values & Typed Protocols',
-            body: 'First-class actors, shared immutable structs, multi-state bindings, nullable pid?<Actor>, str / bytes / [int], and bounded recursion—paired with non-blocking .ask(..., timeout, then) continuations and wings-lsp.',
+            body: 'First-class actors, shared immutable structs, multi-state bindings, nullable pid<Actor>, str / bytes / [int], and bounded recursion—paired with non-blocking .ask(..., timeout, then) continuations and wings-lsp.',
           },
           {
             tag: 'Cranelift AOT & Precise GC',
