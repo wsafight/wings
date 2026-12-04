@@ -445,3 +445,37 @@ fn supports_paths_with_spaces_and_non_ascii_characters() {
     Manifest::read(&artifact).unwrap();
     assert!(artifact.join(library_name()).is_file());
 }
+
+#[test]
+fn direct_scalar_dag_emits_direct_handler_for_branchy_scalar_handler() {
+    let directory = Directory::new();
+    let mut program = program();
+    // if arg0 > 0 { state + arg0 } else { state - arg0 }
+    program.handlers[0].function = Function {
+        instructions: vec![
+            instruction(ValueType::Int, Operation::State),
+            instruction(ValueType::Int, Operation::Argument(0)),
+            instruction(ValueType::Int, Operation::Constant(0)),
+            instruction(
+                ValueType::Bool,
+                Operation::Compare(wings_ir::Comparison::Greater, 1, 2),
+            ),
+            instruction(ValueType::Unit, Operation::If(3)),
+            instruction(ValueType::Int, Operation::Binary(Operator::Add, 0, 1)),
+            instruction(ValueType::Unit, Operation::Else(vec![5])),
+            instruction(ValueType::Int, Operation::Binary(Operator::Subtract, 0, 1)),
+            instruction(ValueType::Int, Operation::EndIf(vec![7])),
+        ],
+        state: 8,
+        reply: 8,
+    };
+    program.validate().unwrap();
+    build(&program, &directory.artifact()).unwrap();
+    let lib_bytes = fs::read(directory.artifact().join(library_name())).unwrap();
+    let symbol = wings_artifact::direct_handler_symbol(0);
+    let needle = symbol.as_bytes();
+    assert!(
+        lib_bytes.windows(needle.len()).any(|w| w == needle),
+        "branchy pure-scalar DAG handler should emit DirectScalarEntry"
+    );
+}
