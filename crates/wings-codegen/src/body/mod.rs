@@ -1,8 +1,42 @@
+mod calls;
+mod effects;
+mod literals;
+
 use super::*;
 use crate::emit::{
-    call_heap, emit_heap_op, emit_pure_scalar, fail_if_to, is_pure_scalar, needs_inline_roots,
-    poll_control, publish_roots,
+    emit_heap_op, emit_pure_scalar, is_pure_scalar, needs_inline_roots, poll_control, publish_roots,
 };
+
+fn is_heap_op(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::RecordNew { .. }
+            | Operation::RecordField { .. }
+            | Operation::Collect
+            | Operation::EmptyInts
+            | Operation::PrependInt(_, _)
+            | Operation::HeadInt(_)
+            | Operation::TailInts(_)
+            | Operation::IsEmptyInts(_)
+            | Operation::FillBytes(_, _)
+            | Operation::BytesLen(_)
+            | Operation::ByteAt(_, _)
+            | Operation::ReplaceByte(_)
+            | Operation::ReadI64Be(_, _)
+            | Operation::ReplaceI64Be(_)
+            | Operation::StringFromBytes(_)
+            | Operation::StringBytes(_)
+            | Operation::StringLen(_)
+            | Operation::StringAt(_, _)
+            | Operation::StringSlice(_)
+            | Operation::ConcatStrings(_, _)
+            | Operation::EqualStrings(_, _)
+            | Operation::StringLiteral(_)
+            | Operation::BytesLiteral(_)
+            | Operation::IntToString(_)
+            | Operation::BoolToString(_)
+    )
+}
 
 pub(super) fn compile_body(
     module: &mut ObjectModule,
@@ -31,32 +65,7 @@ pub(super) fn compile_body(
         .iter()
         .map(|identifier| module.declare_func_in_func(*identifier, &mut context.func))
         .collect();
-    let mut literals = Vec::with_capacity(function.instructions.len());
-    for instruction in &function.instructions {
-        let raw_bytes: Option<&[u8]> = match &instruction.operation {
-            Operation::StringLiteral(value) => Some(value.as_bytes()),
-            Operation::BytesLiteral(value) => Some(value.as_slice()),
-            _ => None,
-        };
-        let literal = if let Some(bytes) = raw_bytes {
-            let identifier = module
-                .declare_anonymous_data(false, false)
-                .map_err(|error| error.to_string())?;
-            let mut data = DataDescription::new();
-            data.define(if bytes.is_empty() {
-                vec![0].into_boxed_slice()
-            } else {
-                bytes.into()
-            });
-            module
-                .define_data(identifier, &data)
-                .map_err(|error| error.to_string())?;
-            Some(module.declare_data_in_func(identifier, &mut context.func))
-        } else {
-            None
-        };
-        literals.push(literal);
-    }
+    let literals = literals::declare_literals(module, &mut context.func, function)?;
     let mut builder_context = FunctionBuilderContext::new();
     let mut slow_signature = module.make_signature();
     slow_signature.params.push(AbiParam::new(pointer_type));
@@ -84,35 +93,7 @@ pub(super) fn compile_body(
         .iter()
         .enumerate()
         .any(|(index, instruction)| {
-            !analysis.is_no_op_heap(index)
-                && matches!(
-                    instruction.operation,
-                    Operation::RecordNew { .. }
-                        | Operation::RecordField { .. }
-                        | Operation::Collect
-                        | Operation::EmptyInts
-                        | Operation::PrependInt(_, _)
-                        | Operation::HeadInt(_)
-                        | Operation::TailInts(_)
-                        | Operation::IsEmptyInts(_)
-                        | Operation::FillBytes(_, _)
-                        | Operation::BytesLen(_)
-                        | Operation::ByteAt(_, _)
-                        | Operation::ReplaceByte(_)
-                        | Operation::ReadI64Be(_, _)
-                        | Operation::ReplaceI64Be(_)
-                        | Operation::StringFromBytes(_)
-                        | Operation::StringBytes(_)
-                        | Operation::StringLen(_)
-                        | Operation::StringAt(_, _)
-                        | Operation::StringSlice(_)
-                        | Operation::ConcatStrings(_, _)
-                        | Operation::EqualStrings(_, _)
-                        | Operation::StringLiteral(_)
-                        | Operation::BytesLiteral(_)
-                        | Operation::IntToString(_)
-                        | Operation::BoolToString(_)
-                )
+            !analysis.is_no_op_heap(index) && is_heap_op(&instruction.operation)
         });
     let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
     let slow_signature = builder.import_signature(slow_signature);
@@ -208,25 +189,7 @@ pub(super) fn compile_body(
     let effect_arguments = function
         .instructions
         .iter()
-        .any(|instruction| {
-            matches!(
-                instruction.operation,
-                Operation::SendSelf { .. }
-                    | Operation::SendAfterSelf { .. }
-                    | Operation::Send { .. }
-                    | Operation::SendActor { .. }
-                    | Operation::SendAfter { .. }
-                    | Operation::SendAfterActor { .. }
-                    | Operation::Monitor { .. }
-                    | Operation::Hostcall { .. }
-                    | Operation::SelfPid
-                    | Operation::SpawnSelf
-                    | Operation::SpawnActor(_)
-                    | Operation::Request { .. }
-                    | Operation::RequestActor { .. }
-                    | Operation::CancelRequest(_)
-            )
-        })
+        .any(|instruction| effects::is_effect_op(&instruction.operation))
         .then(|| {
             let slot = builder.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
@@ -454,10 +417,6 @@ pub(super) fn compile_body(
             }
             _ => 0usize,
         };
-        // Safepoint-less straight-line operations (every `needs_inline_roots`
-        // op: sends, calls, allocations, effect requests) fold their step
-        // charge into the next polling instruction instead of paying a full
-        // safepoint sequence each.
         let no_op_heap = analysis.is_no_op_heap(index);
         if (needs_inline_roots(&instruction.operation) || no_op_heap)
             && deferred_steps < DEFER_POLL_MAX
@@ -501,31 +460,15 @@ pub(super) fn compile_body(
             Operation::Call {
                 function,
                 ref arguments,
-            } => {
-                let output = call_storage.ok_or("missing managed call storage")?;
-                let buffer = builder.ins().iadd_imm(output, 16);
-                for (index, register) in arguments.iter().enumerate() {
-                    builder.ins().store(
-                        MemFlags::new(),
-                        registers[*register],
-                        buffer,
-                        (index * 8) as i32,
-                    );
-                }
-                let state = builder.ins().iconst(types::I64, 0);
-                let call = builder
-                    .ins()
-                    .call(callees[function], &[state, buffer, output, parameters[3]]);
-                let status = builder.inst_results(call)[0];
-                let success = builder.ins().icmp_imm(IntCC::Equal, status, 0);
-                let continuation = builder.create_block();
-                let failure = builder.create_block();
-                builder.ins().brif(success, continuation, &[], failure, &[]);
-                builder.switch_to_block(failure);
-                builder.ins().jump(exit, &[status]);
-                builder.switch_to_block(continuation);
-                builder.ins().load(types::I64, MemFlags::new(), output, 8)
-            }
+            } => calls::emit_managed_call(
+                &mut builder,
+                callees[function],
+                parameters[3],
+                call_storage,
+                arguments,
+                &registers,
+                exit,
+            )?,
             Operation::SendSelf { .. }
             | Operation::SendAfterSelf { .. }
             | Operation::Send { .. }
@@ -539,222 +482,17 @@ pub(super) fn compile_body(
             | Operation::SpawnActor(_)
             | Operation::Request { .. }
             | Operation::RequestActor { .. }
-            | Operation::CancelRequest(_) => {
-                let (operation, handler, arguments): (_, _, &[usize]) = match &instruction.operation
-                {
-                    Operation::SendSelf { handler, arguments } => {
-                        (wings_abi::EFFECT_SEND_SELF, *handler, arguments)
-                    }
-                    Operation::SendAfterSelf {
-                        handler, arguments, ..
-                    } => (wings_abi::EFFECT_SEND_AFTER_SELF, *handler, arguments),
-                    Operation::Send {
-                        handler, arguments, ..
-                    } => (wings_abi::EFFECT_SEND, *handler, arguments),
-                    Operation::SendActor {
-                        actor,
-                        handler,
-                        arguments,
-                        ..
-                    } => (
-                        wings_abi::EFFECT_SEND_ACTOR,
-                        wings_abi::encode_actor_handler(*actor, *handler)? as usize,
-                        arguments,
-                    ),
-                    Operation::SendAfter {
-                        handler, arguments, ..
-                    } => (wings_abi::EFFECT_SEND_AFTER, *handler, arguments),
-                    Operation::SendAfterActor {
-                        actor,
-                        handler,
-                        arguments,
-                        ..
-                    } => (
-                        wings_abi::EFFECT_SEND_AFTER_ACTOR,
-                        wings_abi::encode_actor_handler(*actor, *handler)? as usize,
-                        arguments,
-                    ),
-                    Operation::Monitor { handler, .. } => {
-                        (wings_abi::EFFECT_MONITOR, *handler, &[])
-                    }
-                    Operation::Hostcall { arguments, .. } => {
-                        (wings_abi::EFFECT_HOSTCALL, 0, arguments)
-                    }
-                    Operation::SelfPid => (wings_abi::EFFECT_SELF_PID, 0, &[]),
-                    Operation::SpawnSelf => (wings_abi::EFFECT_SPAWN_SELF, 0, &[]),
-                    Operation::SpawnActor(actor) => (wings_abi::EFFECT_SPAWN_ACTOR, *actor, &[]),
-                    Operation::Request {
-                        handler, arguments, ..
-                    } => (wings_abi::EFFECT_REQUEST, *handler, arguments),
-                    Operation::RequestActor {
-                        actor,
-                        handler,
-                        arguments,
-                        ..
-                    } => (
-                        wings_abi::EFFECT_REQUEST_ACTOR,
-                        wings_abi::encode_actor_handler(*actor, *handler)? as usize,
-                        arguments,
-                    ),
-                    Operation::CancelRequest(_) => (wings_abi::EFFECT_CANCEL_REQUEST, 0, &[]),
-                    _ => unreachable!(),
-                };
-                let request = effect_arguments.ok_or("missing effect argument storage")?;
-                let list_mask =
-                    arguments
-                        .iter()
-                        .enumerate()
-                        .fold(0u64, |mask, (index, register)| {
-                            mask | (u64::from(
-                                function.instructions[*register].ty
-                                    == wings_abi::ValueType::ListRef,
-                            ) << index)
-                        });
-                let list_mask = builder.ins().iconst(types::I64, list_mask as i64);
-                builder.ins().store(
-                    MemFlags::new(),
-                    list_mask,
-                    request,
-                    std::mem::offset_of!(wings_abi::EffectRequest, list_mask) as i32,
-                );
-                let bytes_mask =
-                    arguments
-                        .iter()
-                        .enumerate()
-                        .fold(0u64, |mask, (index, register)| {
-                            mask | (u64::from(
-                                function.instructions[*register].ty
-                                    == wings_abi::ValueType::BytesRef,
-                            ) << index)
-                        });
-                let bytes_mask = builder.ins().iconst(types::I64, bytes_mask as i64);
-                builder.ins().store(
-                    MemFlags::new(),
-                    bytes_mask,
-                    request,
-                    std::mem::offset_of!(wings_abi::EffectRequest, bytes_mask) as i32,
-                );
-                let string_mask =
-                    arguments
-                        .iter()
-                        .enumerate()
-                        .fold(0u64, |mask, (index, register)| {
-                            mask | (u64::from(
-                                function.instructions[*register].ty
-                                    == wings_abi::ValueType::StringRef,
-                            ) << index)
-                        });
-                let string_mask = builder.ins().iconst(types::I64, string_mask as i64);
-                builder.ins().store(
-                    MemFlags::new(),
-                    string_mask,
-                    request,
-                    std::mem::offset_of!(wings_abi::EffectRequest, string_mask) as i32,
-                );
-                let buffer = builder
-                    .ins()
-                    .iadd_imm(request, i64::from(EFFECT_ARGUMENT_OFFSET));
-                let output = builder
-                    .ins()
-                    .iadd_imm(request, i64::from(EFFECT_RESULT_OFFSET));
-                for (index, register) in arguments.iter().enumerate() {
-                    builder.ins().store(
-                        MemFlags::new(),
-                        registers[*register],
-                        buffer,
-                        (index * 8) as i32,
-                    );
-                }
-                let callback = builder.ins().load(
-                    pointer_type,
-                    MemFlags::new().with_readonly(),
-                    parameters[3],
-                    std::mem::offset_of!(ScalarContext, effect_call) as i32,
-                );
-                let missing = builder.ins().icmp_imm(IntCC::Equal, callback, 0);
-                fail_if_to(&mut builder, missing, STATUS_INVALID_CONTROL, exit);
-                let target = builder.ins().iconst(types::I32, handler as i64);
-                let operation = builder.ins().iconst(types::I32, i64::from(operation));
-                let pid = match &instruction.operation {
-                    Operation::Send { target, .. }
-                    | Operation::SendActor { target, .. }
-                    | Operation::SendAfter { target, .. }
-                    | Operation::SendAfterActor { target, .. }
-                    | Operation::Monitor { target, .. }
-                    | Operation::Request { target, .. }
-                    | Operation::RequestActor { target, .. } => registers[*target],
-                    Operation::CancelRequest(target) => registers[*target],
-                    _ => builder.ins().iconst(types::I64, 0),
-                };
-                let count = builder.ins().iconst(pointer_type, arguments.len() as i64);
-                let (completion, timeout) = match &instruction.operation {
-                    Operation::Request {
-                        callback, timeout, ..
-                    }
-                    | Operation::RequestActor {
-                        callback, timeout, ..
-                    } => (*callback, registers[*timeout]),
-                    Operation::SendAfterSelf { delay, .. }
-                    | Operation::SendAfter { delay, .. }
-                    | Operation::SendAfterActor { delay, .. } => (0, registers[*delay]),
-                    Operation::Hostcall { timeout, .. } => (0, registers[*timeout]),
-                    _ => (0, builder.ins().iconst(types::I64, 0)),
-                };
-                let completion = builder.ins().iconst(types::I32, completion as i64);
-                builder.ins().store(
-                    MemFlags::new(),
-                    completion,
-                    request,
-                    std::mem::offset_of!(wings_abi::EffectRequest, callback) as i32,
-                );
-                builder.ins().store(
-                    MemFlags::new(),
-                    timeout,
-                    request,
-                    std::mem::offset_of!(wings_abi::EffectRequest, timeout_ms) as i32,
-                );
-                builder.ins().store(
-                    MemFlags::new(),
-                    operation,
-                    request,
-                    std::mem::offset_of!(wings_abi::EffectRequest, operation) as i32,
-                );
-                builder.ins().store(
-                    MemFlags::new(),
-                    target,
-                    request,
-                    std::mem::offset_of!(wings_abi::EffectRequest, handler) as i32,
-                );
-                builder.ins().store(
-                    MemFlags::new(),
-                    pid,
-                    request,
-                    std::mem::offset_of!(wings_abi::EffectRequest, target) as i32,
-                );
-                builder.ins().store(
-                    MemFlags::new(),
-                    buffer,
-                    request,
-                    std::mem::offset_of!(wings_abi::EffectRequest, arguments) as i32,
-                );
-                builder.ins().store(
-                    MemFlags::new(),
-                    count,
-                    request,
-                    std::mem::offset_of!(wings_abi::EffectRequest, count) as i32,
-                );
-                let call = builder.ins().call_indirect(
-                    effect_signature,
-                    callback,
-                    &[parameters[3], request, output],
-                );
-                let status = builder.inst_results(call)[0];
-                let failed = builder.ins().icmp_imm(IntCC::NotEqual, status, 0);
-                let continued = builder.create_block();
-                builder.ins().brif(failed, exit, &[status], continued, &[]);
-                builder.switch_to_block(continued);
-                builder.ins().load(types::I64, MemFlags::new(), output, 0)
-            }
+            | Operation::CancelRequest(_) => effects::emit_effect_op(
+                &mut builder,
+                pointer_type,
+                parameters[3],
+                effect_signature,
+                effect_arguments,
+                function,
+                &instruction.operation,
+                &registers,
+                exit,
+            )?,
             Operation::Loop(_) => builder.ins().iconst(types::I64, 0),
             Operation::While(condition) => {
                 let (_, after, header_index, arity) =
@@ -817,65 +555,48 @@ pub(super) fn compile_body(
                 exit,
                 None,
             ),
-            Operation::StringLiteral(ref value) => {
-                let output = heap_output.ok_or("missing literal heap scratch")?;
-                let address = builder
-                    .ins()
-                    .global_value(pointer_type, literals[index].ok_or("missing literal data")?);
-                builder.ins().store(MemFlags::new(), address, output, 0);
-                let length = builder.ins().iconst(types::I64, value.len() as i64);
-                builder.ins().store(MemFlags::new(), length, output, 8);
-                let unused = builder.ins().iconst(types::I64, 0);
-                builder.ins().store(MemFlags::new(), unused, output, 16);
-                call_heap(
-                    &mut builder,
-                    pointer_type,
-                    parameters[3],
-                    heap_signature,
-                    wings_abi::HEAP_STRING_LITERAL,
-                    output,
-                    output,
-                    exit,
-                )
-            }
-            Operation::BytesLiteral(ref value) => {
-                let output = heap_output.ok_or("missing literal heap scratch")?;
-                let address = builder
-                    .ins()
-                    .global_value(pointer_type, literals[index].ok_or("missing literal data")?);
-                builder.ins().store(MemFlags::new(), address, output, 0);
-                let length = builder.ins().iconst(types::I64, value.len() as i64);
-                builder.ins().store(MemFlags::new(), length, output, 8);
-                let unused = builder.ins().iconst(types::I64, 0);
-                builder.ins().store(MemFlags::new(), unused, output, 16);
-                call_heap(
-                    &mut builder,
-                    pointer_type,
-                    parameters[3],
-                    heap_signature,
-                    wings_abi::HEAP_BYTES_LITERAL,
-                    output,
-                    output,
-                    exit,
-                )
-            }
-            Operation::IntToString(operand) | Operation::BoolToString(operand) => {
-                let op = if matches!(instruction.operation, Operation::IntToString(_)) {
-                    wings_abi::HEAP_INT_TO_STRING
-                } else {
-                    wings_abi::HEAP_BOOL_TO_STRING
-                };
-                call_heap(
-                    &mut builder,
-                    pointer_type,
-                    parameters[3],
-                    heap_signature,
-                    op,
-                    registers[operand],
-                    heap_output.ok_or("missing heap operation scratch")?,
-                    exit,
-                )
-            }
+            Operation::StringLiteral(ref value) => literals::emit_literal_op(
+                &mut builder,
+                pointer_type,
+                parameters[3],
+                heap_signature,
+                heap_output,
+                literals[index],
+                wings_abi::HEAP_STRING_LITERAL,
+                value.len(),
+                exit,
+            )?,
+            Operation::BytesLiteral(ref value) => literals::emit_literal_op(
+                &mut builder,
+                pointer_type,
+                parameters[3],
+                heap_signature,
+                heap_output,
+                literals[index],
+                wings_abi::HEAP_BYTES_LITERAL,
+                value.len(),
+                exit,
+            )?,
+            Operation::IntToString(operand) => literals::emit_to_string_op(
+                &mut builder,
+                pointer_type,
+                parameters[3],
+                heap_signature,
+                heap_output,
+                wings_abi::HEAP_INT_TO_STRING,
+                registers[operand],
+                exit,
+            )?,
+            Operation::BoolToString(operand) => literals::emit_to_string_op(
+                &mut builder,
+                pointer_type,
+                parameters[3],
+                heap_signature,
+                heap_output,
+                wings_abi::HEAP_BOOL_TO_STRING,
+                registers[operand],
+                exit,
+            )?,
             Operation::FillBytes(_, _)
             | Operation::BytesLen(_)
             | Operation::ByteAt(_, _)
