@@ -25,6 +25,7 @@ pub fn parse(
         tokens: &filtered,
         cursor: 0,
         expression_nodes: 0,
+        expression_depth: 0,
         block_depth: 0,
         diagnostics,
     };
@@ -50,6 +51,7 @@ struct Parser<'source, 'tokens> {
     tokens: &'tokens [&'tokens Token],
     cursor: usize,
     expression_nodes: usize,
+    expression_depth: usize,
     block_depth: usize,
     diagnostics: Vec<Diagnostic>,
 }

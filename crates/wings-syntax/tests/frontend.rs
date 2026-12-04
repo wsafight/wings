@@ -608,3 +608,28 @@ fn trivia_and_empty_input_are_valid_empty_programs() {
         );
     }
 }
+
+#[test]
+fn deeply_nested_parentheses_and_blocks_do_not_overflow_parser_stack() {
+    let deep_parens = format!("{}{}{}", "(".repeat(512), "1", ")".repeat(512));
+    let parsed_parens = parse(&format!(
+        "actor P {{ state n = 0; on deep -> int {{ {deep_parens} }} }}"
+    ));
+    assert!(
+        parsed_parens
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("64-level"))
+    );
+
+    let deep_blocks = format!("{}{}{}", "if true { ".repeat(80), "1", " }".repeat(80));
+    let parsed_blocks = parse(&format!(
+        "actor P {{ state n = 0; on deep -> int {{ {deep_blocks} }} }}"
+    ));
+    assert!(
+        parsed_blocks
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("64-level"))
+    );
+}
