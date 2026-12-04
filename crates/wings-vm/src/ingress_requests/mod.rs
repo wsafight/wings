@@ -213,6 +213,16 @@ impl ReplyTable {
     }
 
     #[inline]
+    fn notify_slot_after_seqcst(&self, index: usize) {
+        // Paired with the waiter's `has_waiter.store(true, SeqCst)` followed by
+        // `phase.load(SeqCst)`: after a `SeqCst` phase store/CAS, a `SeqCst`
+        // load of `has_waiter` completes the Dekker pair without an extra fence.
+        if self.slots[index].has_waiter.load(Ordering::SeqCst) {
+            self.wake_slot_waiter(index);
+        }
+    }
+
+    #[inline]
     fn notify_slot(&self, index: usize) {
         std::sync::atomic::fence(Ordering::SeqCst);
         if self.slots[index].has_waiter.load(Ordering::Relaxed) {
@@ -316,7 +326,7 @@ impl ReplyTable {
                 )
                 .is_ok()
             {
-                self.notify_slot(index);
+                self.notify_slot_after_seqcst(index);
                 return;
             }
         }
@@ -457,9 +467,19 @@ impl IngressRequest {
     }
 
     pub fn wait(&mut self, max_wait: Duration) -> Result<Option<RequestOutcome>, String> {
-        let end = Instant::now()
-            .checked_add(max_wait)
-            .ok_or("ingress result wait deadline overflow")?;
+        // Guard against pathological overflow (e.g. `Duration::MAX`) while
+        // deferring the `Instant::now()` clock read until we actually miss the
+        // fast ready/spin paths.
+        const MAX_SAFE_WAIT: Duration = Duration::from_secs(3600 * 24 * 365 * 100);
+        let mut cached_end = if max_wait > MAX_SAFE_WAIT {
+            Some(
+                Instant::now()
+                    .checked_add(max_wait)
+                    .ok_or("ingress result wait deadline overflow")?,
+            )
+        } else {
+            None
+        };
         if !self.active {
             return Err(crate::VmError::RequestAlreadyConsumed.into());
         }
@@ -474,12 +494,18 @@ impl IngressRequest {
             return Ok(None);
         }
         let mut backoff = crate::scheduler::locks::Backoff::new();
-        for _ in 0..8 {
+        for _ in 0..16 {
             backoff.spin();
             if slot_ref.is_ready(Ordering::Acquire) {
                 return self.try_take();
             }
         }
+        let end = match cached_end.take() {
+            Some(end) => end,
+            None => Instant::now()
+                .checked_add(max_wait)
+                .ok_or("ingress result wait deadline overflow")?,
+        };
         let current = std::thread::current();
         struct WaiterGuard<'slot>(&'slot ReplySlot);
         impl Drop for WaiterGuard<'_> {
