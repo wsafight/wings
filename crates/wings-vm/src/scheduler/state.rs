@@ -383,13 +383,12 @@ impl State {
                     continue;
                 }
                 let message = Envelope {
-                    handler: entry.handler_index,
+                    handler: entry.handler_index as u16,
+                    fast_eligible: entry.fast_eligible,
                     arguments: MessageArguments::from_inline(&[entry.target_capability, reason]),
                     max_steps: entry.max_steps,
-                    lists: None,
-                    bytes: None,
+                    payload: None,
                     reply: Reply::None,
-                    fast_eligible: entry.fast_eligible,
                     _charge: entry.envelope_charge,
                 };
                 match self
@@ -555,13 +554,12 @@ impl State {
             }
             let fast_eligible = envelope_fast_eligible(&completion.handler, &lists, &bytes);
             let message = Envelope {
-                handler: completion.handler.index,
+                handler: completion.handler.index as u16,
+                fast_eligible,
                 arguments: message_arguments,
                 max_steps: completion.max_steps,
-                lists: box_list_payload(lists),
-                bytes: box_byte_payload(bytes),
+                payload: box_envelope_payload(lists, bytes),
                 reply: Reply::None,
-                fast_eligible,
                 _charge: crate::resources::EnvelopeCharge::from_reservation(completion.charge),
             };
             match self

@@ -98,23 +98,12 @@ pub struct ResourceAccount {
 }
 
 #[repr(align(64))]
-struct AlignedCounter(AtomicU64);
-
-impl std::ops::Deref for AlignedCounter {
-    type Target = AtomicU64;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
 struct AccountNode {
     level: ResourceLevel,
     accounted_root: bool,
     limit: Resources,
     // `[0]` packs bytes + messages + requests, `[1]` holds processes.
-    used: [AlignedCounter; 2],
+    used: [AtomicU64; 2],
     gate: Arc<Mutex<()>>,
     parent: Option<Reservation>,
 }
@@ -572,10 +561,7 @@ impl ResourceAccount {
                     requests: limit.requests.min(REQUESTS_FIELD_MAX),
                 },
                 parent,
-                used: [
-                    AlignedCounter(AtomicU64::new(bootstrap)),
-                    AlignedCounter(AtomicU64::new(0)),
-                ],
+                used: [AtomicU64::new(bootstrap), AtomicU64::new(0)],
                 gate,
             }),
         }

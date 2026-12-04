@@ -535,6 +535,9 @@ struct SharedMailboxInner {
     // `tail` sits on its own cache line so producer CAS traffic does not false-
     // share with the consumer's `head`/`stash`/`claimed` fields.
     slots: Box<[SeqSlot]>,
+    // Daniel Lemire FastMod reciprocal: `ceil(2^64 / slots.len())` so hot-path
+    // ring indexing compiles to two multiplies instead of a 64-bit hardware div.
+    slot_recip: u64,
     tail: CachePadded<AtomicUsize>,
     head: UnsafeCell<usize>,
     head_atomic: AtomicUsize,
@@ -567,6 +570,19 @@ struct SharedMailboxInner {
 unsafe impl Send for SharedMailboxInner {}
 unsafe impl Sync for SharedMailboxInner {}
 
+impl SharedMailboxInner {
+    #[inline(always)]
+    fn slot_index(&self, pos: usize) -> usize {
+        let n = self.slots.len();
+        if pos <= u32::MAX as usize && n <= u32::MAX as usize {
+            let lowbits = self.slot_recip.wrapping_mul(pos as u64);
+            ((u128::from(lowbits) * u128::from(n as u64)) >> 64) as usize
+        } else {
+            pos % n
+        }
+    }
+}
+
 struct SeqSlot {
     seq: AtomicUsize,
     data: UnsafeCell<std::mem::MaybeUninit<Envelope>>,
@@ -584,12 +600,11 @@ impl Drop for SharedMailboxInner {
     fn drop(&mut self) {
         let mut stash = std::mem::take(self.stash.get_mut());
         stash.clear();
-        let n = self.slots.len();
         let head = *self.head.get_mut();
         let tail = *self.tail.get_mut();
         let mut pending = None;
         for pos in head..tail {
-            let slot = &self.slots[pos % n];
+            let slot = &self.slots[self.slot_index(pos)];
             if slot.seq.load(Ordering::Relaxed) == pos + 1 {
                 let message = unsafe { (*slot.data.get()).assume_init_read() };
                 pending = Some(message);
@@ -601,25 +616,58 @@ impl Drop for SharedMailboxInner {
     }
 }
 
+pub(crate) struct EnvelopePayload {
+    pub(crate) lists: Option<ListPayload>,
+    pub(crate) bytes: Option<BytePayload>,
+}
+
 pub(crate) struct Envelope {
-    handler: usize,
+    handler: u16,
+    fast_eligible: bool,
     arguments: MessageArguments,
     max_steps: u64,
     // List/byte payloads stay boxed behind `None` for scalar messages so the
     // envelope copies at claim, restore, and batch-pop time stay small.
-    lists: Option<Box<ListPayload>>,
-    bytes: Option<Box<BytePayload>>,
+    payload: Option<Box<EnvelopePayload>>,
     reply: Reply,
-    fast_eligible: bool,
     _charge: crate::resources::EnvelopeCharge,
 }
 
-fn box_list_payload(payload: ListPayload) -> Option<Box<ListPayload>> {
-    (payload.mask != 0 || !payload.is_empty()).then(|| Box::new(payload))
+impl Envelope {
+    #[inline]
+    pub(crate) fn handler_index(&self) -> usize {
+        usize::from(self.handler)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn lists(&self) -> &ListPayload {
+        self.payload
+            .as_deref()
+            .and_then(|p| p.lists.as_ref())
+            .unwrap_or(ListPayload::empty_ref())
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn bytes(&self) -> &BytePayload {
+        self.payload
+            .as_deref()
+            .and_then(|p| p.bytes.as_ref())
+            .unwrap_or(BytePayload::empty_ref())
+    }
 }
 
-fn box_byte_payload(payload: BytePayload) -> Option<Box<BytePayload>> {
-    (!payload.is_trivially_empty()).then(|| Box::new(payload))
+fn box_envelope_payload(lists: ListPayload, bytes: BytePayload) -> Option<Box<EnvelopePayload>> {
+    let has_lists = lists.mask != 0 || !lists.is_empty();
+    let has_bytes = !bytes.is_trivially_empty();
+    if !has_lists && !has_bytes {
+        return None;
+    }
+    Some(Box::new(EnvelopePayload {
+        lists: has_lists.then_some(lists),
+        bytes: has_bytes.then_some(bytes),
+    }))
 }
 
 fn envelope_fast_eligible(handler: &HandlerId, lists: &ListPayload, bytes: &BytePayload) -> bool {
@@ -1194,13 +1242,12 @@ impl SchedulerHandle {
                                     Err(error) => return Some(Err(String::from(error))),
                                 };
                             let message = Envelope {
-                                handler: handler.index,
+                                handler: handler.index as u16,
+                                fast_eligible: meta.fast_scalar(),
                                 arguments: message_arguments,
                                 max_steps,
-                                lists: None,
-                                bytes: None,
+                                payload: None,
                                 reply: Reply::None,
-                                fast_eligible: meta.fast_scalar(),
                                 _charge: charge,
                             };
                             match mailbox.try_push_fast(&self.shared.run_queues.closed, message) {
@@ -1310,13 +1357,12 @@ impl SchedulerHandle {
                                 Err(error) => return Some(Err(error)),
                             };
                             let message = Envelope {
-                                handler: handler.index,
+                                handler: handler.index as u16,
+                                fast_eligible: meta.fast_scalar(),
                                 arguments: message_arguments,
                                 max_steps,
-                                lists: None,
-                                bytes: None,
+                                payload: None,
                                 reply: Reply::External(publisher),
-                                fast_eligible: meta.fast_scalar(),
                                 _charge: charge,
                             };
                             match mailbox.try_push_fast(&self.shared.run_queues.closed, message) {
@@ -1890,13 +1936,12 @@ impl EffectSendTarget {
                     };
                     let fast_eligible = envelope_fast_eligible(&handler, &lists, &bytes);
                     let message = Envelope {
-                        handler: handler.index,
+                        handler: handler.index as u16,
+                        fast_eligible,
                         arguments,
                         max_steps: budget,
-                        lists: box_list_payload(lists),
-                        bytes: box_byte_payload(bytes),
+                        payload: box_envelope_payload(lists, bytes),
                         reply: Reply::None,
-                        fast_eligible,
                         _charge: charge,
                     };
                     match target.try_push_fast(&self.shared.run_queues.closed, message) {
@@ -1998,6 +2043,7 @@ impl SharedMailbox {
         // stash bound — the same headroom the legacy `count + in_flight`
         // reservation reserved for a message between pop and handler start.
         let capacity = slots.len() - 1;
+        let slot_recip = (u64::MAX / (slots.len() as u64)).wrapping_add(1);
         Self {
             inner: Arc::new(SharedMailboxInner {
                 pid,
@@ -2007,6 +2053,7 @@ impl SharedMailbox {
                 cancellation,
                 capacity,
                 slots,
+                slot_recip,
                 tail: CachePadded(AtomicUsize::new(0)),
                 head: UnsafeCell::new(0),
                 head_atomic: AtomicUsize::new(0),
@@ -2135,7 +2182,7 @@ impl SharedMailbox {
         let mut drained = Vec::new();
         let _ = drained.try_reserve_exact(tail - head);
         for pos in head..tail {
-            let slot = &self.inner.slots[pos % n];
+            let slot = &self.inner.slots[self.inner.slot_index(pos)];
             // A live producer that reserved `pos` publishes imminently; spin
             // until the envelope is visible rather than dropping it silently.
             while slot.seq.load(Ordering::Acquire) != pos + 1 {
@@ -2217,12 +2264,11 @@ impl SharedMailbox {
             .contention_observation
             .as_deref()
             .map(|observation| &observation.mailbox);
-        let n = self.inner.slots.len();
         let mut pos = self.inner.tail.load(Ordering::Relaxed);
         let mut failures = 0u64;
         let mut contended_at = None;
         let result = loop {
-            let slot = &self.inner.slots[pos % n];
+            let slot = &self.inner.slots[self.inner.slot_index(pos)];
             let seq = slot.seq.load(Ordering::Acquire);
             if seq == pos {
                 match self.inner.tail.compare_exchange_weak(
@@ -2256,7 +2302,7 @@ impl SharedMailbox {
     /// # Safety
     /// `pos` must come from a successful `reserve_position` on this mailbox.
     unsafe fn publish_position(&self, pos: usize, message: Envelope) {
-        let slot = &self.inner.slots[pos % self.inner.slots.len()];
+        let slot = &self.inner.slots[self.inner.slot_index(pos)];
         unsafe {
             (*slot.data.get()).write(message);
         }
@@ -2346,7 +2392,7 @@ impl SharedMailbox {
         }
         let n = self.inner.slots.len();
         let pos = unsafe { *self.inner.head.get() };
-        let slot = &self.inner.slots[pos % n];
+        let slot = &self.inner.slots[self.inner.slot_index(pos)];
         let mut spins = 0u32;
         while slot.seq.load(Ordering::Acquire) != pos + 1 {
             std::hint::spin_loop();
@@ -2380,7 +2426,7 @@ impl SharedMailbox {
         }
         let n = self.inner.slots.len();
         let pos = unsafe { *self.inner.head.get() };
-        let slot = &self.inner.slots[pos % n];
+        let slot = &self.inner.slots[self.inner.slot_index(pos)];
         let mut spins = 0u32;
         while slot.seq.load(Ordering::Acquire) != pos + 1 {
             std::hint::spin_loop();
@@ -2415,7 +2461,7 @@ impl SharedMailbox {
         let stash = unsafe { &mut *self.inner.stash.get() };
         let limit = self.inner.capacity.min(CLAIM_PREFETCH);
         for pos in head..head.saturating_add(limit).min(tail) {
-            let slot = &self.inner.slots[pos % n];
+            let slot = &self.inner.slots[self.inner.slot_index(pos)];
             if slot.seq.load(Ordering::Acquire) != pos + 1 {
                 break;
             }
@@ -2465,9 +2511,8 @@ impl SharedMailbox {
                 return Some(stashed);
             }
         }
-        let n = self.inner.slots.len();
         let pos = unsafe { *self.inner.head.get() };
-        let slot = &self.inner.slots[pos % n];
+        let slot = &self.inner.slots[self.inner.slot_index(pos)];
         if slot.seq.load(Ordering::Acquire) != pos + 1 {
             return None;
         }
@@ -2512,11 +2557,7 @@ impl SharedMailbox {
         if stash_len == 0 && threshold == 1 {
             let n = self.inner.slots.len();
             let pos = unsafe { *self.inner.head.get() };
-            let slot = &self.inner.slots[if n.is_power_of_two() {
-                pos & (n - 1)
-            } else {
-                pos % n
-            }];
+            let slot = &self.inner.slots[self.inner.slot_index(pos)];
             if slot.seq.load(Ordering::Acquire) != pos + 1 {
                 return None;
             }
@@ -2554,7 +2595,7 @@ impl SharedMailbox {
         }
         let n = self.inner.slots.len();
         let pos = unsafe { *self.inner.head.get() };
-        let slot = &self.inner.slots[pos % n];
+        let slot = &self.inner.slots[self.inner.slot_index(pos)];
         let mut spins = 0u32;
         while slot.seq.load(Ordering::Acquire) != pos + 1 {
             std::hint::spin_loop();
@@ -2586,11 +2627,7 @@ impl SharedMailbox {
     #[cfg(test)]
     pub(super) fn with_slot0_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
         let slot = &self.inner.slots[0];
-        f(&unsafe { (*slot.data.get()).assume_init_ref() }
-            .bytes
-            .as_deref()
-            .unwrap_or(BytePayload::empty_ref())
-            .data)
+        f(&unsafe { (*slot.data.get()).assume_init_ref() }.bytes().data)
     }
 }
 
@@ -2676,13 +2713,12 @@ fn envelope_precopied(
     let arguments = MessageArguments::try_from_slice(arguments).map_err(String::from)?;
     let fast_eligible = handler.fast_meta().fast_scalar();
     Ok(Envelope {
-        handler: handler.index,
+        handler: handler.index as u16,
+        fast_eligible,
         arguments,
         max_steps,
-        lists: None,
-        bytes: None,
+        payload: None,
         reply,
-        fast_eligible,
         _charge: charge,
     })
 }
@@ -2739,13 +2775,12 @@ fn delayed_envelope_checked(
     let arguments = MessageArguments::try_from_slice(arguments).map_err(crate::VmError::Other)?;
     let fast_eligible = envelope_fast_eligible(handler, &lists, &bytes);
     Ok(Envelope {
-        handler: handler.index,
+        handler: handler.index as u16,
+        fast_eligible,
         arguments,
         max_steps,
-        lists: box_list_payload(lists),
-        bytes: box_byte_payload(bytes),
+        payload: box_envelope_payload(lists, bytes),
         reply,
-        fast_eligible,
         _charge: charge,
     })
 }

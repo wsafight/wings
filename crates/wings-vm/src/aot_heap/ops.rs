@@ -688,7 +688,10 @@ pub(crate) unsafe extern "C" fn heap_call(
                     return STATUS_INVALID_ROOT;
                 };
             }
-            unsafe { allocate_managed(context, named.layout, &values[..named.count]) }
+            let layout = unsafe { &*pointer }
+                .heap
+                .layout_for_index(named.layout_index);
+            unsafe { allocate_managed(context, layout, &values[..named.count]) }
         } else {
             let reference = unsafe { *arguments.add(1) };
             let field = unsafe { *arguments.add(2) };

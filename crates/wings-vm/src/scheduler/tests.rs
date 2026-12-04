@@ -273,8 +273,8 @@ fn reference_completion_keeps_full_mailbox_route_until_delivery_or_owner_retirem
                             )
                         ]
                     );
-                    let lists = message.lists.as_deref().unwrap_or(ListPayload::empty_ref());
-                    let bytes = message.bytes.as_deref().unwrap_or(BytePayload::empty_ref());
+                    let lists = message.lists();
+                    let bytes = message.bytes();
                     if reply_type == ValueType::ListRef {
                         assert!(lists.valid(&message.arguments[..3], 4));
                         assert_eq!(lists.values[..2], [i64::MIN, i64::MAX]);
@@ -360,6 +360,7 @@ pub(super) fn module() -> ScalarModule {
             entries: vec![entry as wings_abi::ScalarEntry; 4].into_boxed_slice(),
             direct_entries: Box::new([]),
             direct_meta: Box::new([]),
+            aot_layouts: std::sync::OnceLock::new(),
             _library: None,
             lease: None,
         }),
@@ -1953,6 +1954,7 @@ fn scheduler_hostcall_metrics_and_graceful_drain_end_to_end() {
             entries: vec![hostcall_entry as wings_abi::ScalarEntry].into_boxed_slice(),
             direct_entries: Box::new([]),
             direct_meta: Box::new([]),
+            aot_layouts: std::sync::OnceLock::new(),
             _library: None,
             lease: None,
         }),
