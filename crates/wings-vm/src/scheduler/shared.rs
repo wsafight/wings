@@ -199,7 +199,7 @@ impl Shared {
                     if is_after {
                         if schema.reply.is_some()
                             || !(0..=86_400_000).contains(&effect.timeout_ms)
-                            || state.timer_count >= MAX_TIMERS
+                            || state.timers.len() >= MAX_TIMERS
                         {
                             return Err(crate::VmError::InvalidArguments(
                                 "invalid send_after parameters or timer capacity",
@@ -223,24 +223,19 @@ impl Shared {
                             effect.bytes,
                             Reply::None,
                         )?;
-                        let mut cursor = &mut state.timers;
-                        let mut inserted_at_head = true;
-                        while cursor
-                            .as_ref()
-                            .is_some_and(|existing| existing.deadline <= deadline)
-                        {
-                            inserted_at_head = false;
-                            cursor = &mut cursor.as_mut().expect("timer node").next;
-                        }
-                        let next = cursor.take();
-                        *cursor = Some(Box::new(ScheduledTimer {
+                        let inserted_at_head = state
+                            .timers
+                            .peek()
+                            .is_none_or(|head| deadline < head.0.deadline);
+                        let seq = state.timer_seq;
+                        state.timer_seq = state.timer_seq.wrapping_add(1);
+                        state.timers.push(TimerEntry(Box::new(ScheduledTimer {
                             target,
                             deadline,
+                            seq,
                             envelope: message,
                             _node_charge: node_charge,
-                            next,
-                        }));
-                        state.timer_count += 1;
+                        })));
                         if effect.timeout_ms == 0 {
                             wake = state.maintain(self.identity);
                         } else if inserted_at_head && effect.timeout_ms <= 1 {

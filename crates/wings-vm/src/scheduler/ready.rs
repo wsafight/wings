@@ -1171,8 +1171,9 @@ impl State {
     }
 
     pub(super) fn next_park_timeout(&self, default: Duration) -> Duration {
-        match self.timers.as_ref() {
+        match self.timers.peek() {
             Some(head) => head
+                .0
                 .deadline
                 .saturating_duration_since(Instant::now())
                 .min(default),

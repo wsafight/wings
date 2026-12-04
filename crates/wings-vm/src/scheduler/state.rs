@@ -199,18 +199,17 @@ impl State {
                 }
             }
         }
-        let mut retired_timers: Option<Box<ScheduledTimer>> = None;
-        let mut timer_cursor = &mut self.timers;
-        while timer_cursor.is_some() {
-            if timer_cursor.as_ref().expect("timer node").target == pid {
-                let mut removed = timer_cursor.take().expect("removed timer");
-                *timer_cursor = removed.next.take();
-                self.timer_count -= 1;
-                removed.next = retired_timers;
-                retired_timers = Some(removed);
-            } else {
-                timer_cursor = &mut timer_cursor.as_mut().expect("timer node").next;
+        let mut retired_timers = Vec::new();
+        if !self.timers.is_empty() {
+            let mut kept = std::collections::BinaryHeap::with_capacity(self.timers.len());
+            for entry in self.timers.drain() {
+                if entry.0.target == pid {
+                    retired_timers.push(entry);
+                } else {
+                    kept.push(entry);
+                }
             }
+            self.timers = kept;
         }
         let mut retired_monitors: Option<Box<MonitorEntry>> = None;
         let mut pending_monitors = self.pending_monitors.take();
@@ -303,39 +302,41 @@ impl State {
     }
 
     pub(super) fn maintain(&mut self, identity: u64) -> WakeSignal {
-        if self.requests.is_empty_fast() && self.timers.is_none() && self.pending_monitors.is_none()
+        if self.requests.is_empty_fast()
+            && self.timers.is_empty()
+            && self.pending_monitors.is_none()
         {
             return WakeSignal::NONE;
         }
         let mut wake = WakeSignal::NONE;
         let now = Instant::now();
+        if self
+            .timers
+            .peek()
+            .is_some_and(|head| head.0.deadline <= now)
         {
-            let mut pending = self.timers.take();
-            let mut kept_head: Option<Box<ScheduledTimer>> = None;
-            let mut kept_tail = &mut kept_head;
-            while let Some(mut node) = pending {
-                if node.deadline > now {
-                    *kept_tail = Some(node);
-                    break;
-                }
-                pending = node.next.take();
-                let target = node.target;
+            let mut deferred = Vec::new();
+            while self
+                .timers
+                .peek()
+                .is_some_and(|head| head.0.deadline <= now)
+            {
+                let mut entry = self.timers.pop().expect("due timer entry");
+                let target = entry.0.target;
                 let can_deliver = match self.actor(identity, target) {
                     Ok(actor) => {
                         !actor.stopping && actor.mailbox.count() < actor.mailbox.capacity()
                     }
                     Err(_) => {
-                        self.timer_count -= 1;
-                        drop(node);
+                        drop(entry);
                         continue;
                     }
                 };
                 if !can_deliver {
-                    let slot = kept_tail.insert(node);
-                    kept_tail = &mut slot.next;
+                    deferred.push(entry);
                     continue;
                 }
-                let envelope = node.envelope;
+                let envelope = entry.0.envelope;
                 match self
                     .actor_mut(identity, target)
                     .expect("timer target")
@@ -343,17 +344,17 @@ impl State {
                     .push_admitted(envelope)
                 {
                     None => {
-                        self.timer_count -= 1;
                         wake = wake.combine(self.enqueue(target));
                     }
                     Some(envelope) => {
-                        node.envelope = envelope;
-                        let slot = kept_tail.insert(node);
-                        kept_tail = &mut slot.next;
+                        entry.0.envelope = envelope;
+                        deferred.push(entry);
                     }
                 }
             }
-            self.timers = kept_head;
+            for entry in deferred {
+                self.timers.push(entry);
+            }
         }
         {
             let mut pending = self.pending_monitors.take();
