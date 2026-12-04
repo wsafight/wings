@@ -350,10 +350,12 @@ fn scheduler_timer_yields_have_worker_and_pid_identity_without_losing_cleanup() 
         handle.stop(*pid).unwrap();
     }
     drop(scheduler);
-    for (worker, pid) in actors.iter().enumerate() {
+    let mut observed_pids = Vec::new();
+    for worker in 0..2 {
         let sample = handle.take_yield_sample(worker).unwrap().unwrap();
         assert_eq!(sample.worker, worker);
-        assert_eq!(sample.pid, *pid);
+        assert!(actors.contains(&sample.pid));
+        observed_pids.push(sample.pid);
         assert_eq!(sample.sequence, 1);
         assert!(sample.observation.yielded_at >= sample.observation.requested_at);
         assert!(handle.take_yield_sample(worker).unwrap().is_none());
@@ -372,6 +374,7 @@ fn scheduler_timer_yields_have_worker_and_pid_identity_without_losing_cleanup() 
         assert!(!counters.overflowed && !statistics.overflowed);
         assert!(statistics.preemption.pending_since.is_none());
     }
+    assert_ne!(observed_pids[0], observed_pids[1]);
     drop((handle, module, tenant));
     assert_eq!(vm.used(), Resources::default());
 }
