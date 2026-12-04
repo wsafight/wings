@@ -60,6 +60,8 @@ impl Server {
                         "textDocumentSync": { "openClose": true, "change": 1 },
                         "hoverProvider": true,
                         "definitionProvider": true,
+                        "referencesProvider": true,
+                        "documentSymbolProvider": true,
                         "completionProvider": { "resolveProvider": false }
                     },
                     "serverInfo": { "name": "wings-lsp", "version": env!("CARGO_PKG_VERSION") }
@@ -96,7 +98,55 @@ impl Server {
                 }
             }
             "initialized" | "$/cancelRequest" | "$/setTrace" => Vec::new(),
-            "textDocument/hover" | "textDocument/definition" | "textDocument/completion" => {
+            "textDocument/documentSymbol" => {
+                let Some(id) = id else {
+                    return Vec::new();
+                };
+                let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+                    return vec![error(id, -32602, "expected textDocument.uri")];
+                };
+                let Some(document) = self.documents.get(uri) else {
+                    return vec![error(id, -32602, "expected an open document")];
+                };
+                let symbols: Vec<Value> = document
+                    .analysis
+                    .symbols
+                    .iter()
+                    .filter(|symbol| {
+                        matches!(
+                            symbol.kind,
+                            SymbolKind::Actor
+                                | SymbolKind::Struct
+                                | SymbolKind::Handler
+                                | SymbolKind::Function
+                                | SymbolKind::State
+                        )
+                    })
+                    .map(|symbol| {
+                        let lsp_kind = match symbol.kind {
+                            SymbolKind::Actor => 5,     // Class
+                            SymbolKind::Struct => 23,   // Struct
+                            SymbolKind::Handler => 6,   // Method
+                            SymbolKind::Function => 12, // Function
+                            SymbolKind::State => 8,     // Field
+                            _ => 13,                    // Variable
+                        };
+                        let sym_range = range(&document.source, symbol.span);
+                        json!({
+                            "name": symbol.name,
+                            "detail": symbol.ty.to_string(),
+                            "kind": lsp_kind,
+                            "range": sym_range,
+                            "selectionRange": sym_range,
+                        })
+                    })
+                    .collect();
+                vec![response(id, Value::Array(symbols))]
+            }
+            "textDocument/hover"
+            | "textDocument/definition"
+            | "textDocument/references"
+            | "textDocument/completion" => {
                 let Some(id) = id else {
                     return Vec::new();
                 };
@@ -114,6 +164,48 @@ impl Server {
                     "textDocument/definition" => document.analysis.symbol_at(offset).map_or(Value::Null, |symbol| json!({
                         "uri": uri, "range": range(&document.source, symbol.span)
                     })),
+                    "textDocument/references" => {
+                        let include_decl = params
+                            .pointer("/context/includeDeclaration")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        let target_index = document
+                            .analysis
+                            .references
+                            .iter()
+                            .find(|reference| reference.span.contains(offset))
+                            .map(|reference| reference.symbol)
+                            .or_else(|| {
+                                document
+                                    .analysis
+                                    .symbols
+                                    .iter()
+                                    .position(|symbol| symbol.span.contains(offset))
+                            });
+                        match target_index {
+                            Some(sym_idx) => {
+                                let mut locations = Vec::new();
+                                if include_decl {
+                                    if let Some(symbol) = document.analysis.symbols.get(sym_idx) {
+                                        locations.push(json!({
+                                            "uri": uri,
+                                            "range": range(&document.source, symbol.span),
+                                        }));
+                                    }
+                                }
+                                for reference in &document.analysis.references {
+                                    if reference.symbol == sym_idx {
+                                        locations.push(json!({
+                                            "uri": uri,
+                                            "range": range(&document.source, reference.span),
+                                        }));
+                                    }
+                                }
+                                Value::Array(locations)
+                            }
+                            None => Value::Array(Vec::new()),
+                        }
+                    }
                     _ => {
                         let mut labels = HashMap::new();
                         for keyword in ["actor", "struct", "state", "on", "reply", "fn", "let", "if", "else", "while", "for", "in", "match", "self", "spawn", "null", "true", "false"] {
