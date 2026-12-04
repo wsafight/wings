@@ -492,8 +492,20 @@ fn run_active_slice(
             timer.disarm();
             if matches!(result, Ok(ExecutionStatus::Suspended)) {
                 if let Some(effect) = active.task.take_effect() {
-                    let (status, value) = shared.effect(active.pid, effect, active.max_steps, pool);
-                    active.task.acknowledge_effect(status, value);
+                    if effect.operation == wings_abi::EFFECT_HOSTCALL {
+                        match shared.execute_hostcall(active.pid, effect) {
+                            Ok(bytes) => {
+                                active
+                                    .task
+                                    .acknowledge_effect_bytes(wings_abi::STATUS_OK, bytes);
+                            }
+                            Err(status) => active.task.acknowledge_effect(status, 0),
+                        }
+                    } else {
+                        let (status, value) =
+                            shared.effect(active.pid, effect, active.max_steps, pool);
+                        active.task.acknowledge_effect(status, value);
+                    }
                 }
                 let snapshot = active.task.snapshot();
                 active.mailbox.set_live_execution(snapshot);
@@ -882,8 +894,17 @@ fn run_fast_claim(
                     observer.record(pid, index);
                 }
                 if let Some(effect) = task.take_effect() {
-                    let (status, value) = shared.effect(pid, effect, max_steps, pool);
-                    task.acknowledge_effect(status, value);
+                    if effect.operation == wings_abi::EFFECT_HOSTCALL {
+                        match shared.execute_hostcall(pid, effect) {
+                            Ok(bytes) => {
+                                task.acknowledge_effect_bytes(wings_abi::STATUS_OK, bytes);
+                            }
+                            Err(status) => task.acknowledge_effect(status, 0),
+                        }
+                    } else {
+                        let (status, value) = shared.effect(pid, effect, max_steps, pool);
+                        task.acknowledge_effect(status, value);
+                    }
                 }
                 let snapshot = task.snapshot();
                 mailbox.set_live_execution(snapshot);

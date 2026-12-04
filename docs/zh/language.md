@@ -132,7 +132,8 @@ actor SessionManager {
   - `spawn(TargetActor)` 创建子进程并返回 `pid<TargetActor>`（Actor 内置 `self` 为当前进程引用）。
   - `target ! msg(args...)` 或 `target.tell(msg(args...))` 发送异步单向消息。
   - `target.ask(msg(args...), timeout: ms, then: on_done)` 发起非阻塞请求，目标完成、失败或超时后向当前 Actor 投递 `on reply on_done(id: req, status: int, value: ReplyType)` 事件。
-- **延时消息与监控**：
+- **延时消息、监控与 Hostcall**：
   - `send_after(delay_ms, msg(args...))` 在指定毫秒后向 `self` 投递单向消息。
   - `monitor(target_pid, on_down_handler)` 监控目标 Actor 生命周期；若目标已退出或后续异常/正常终止，向当前 Actor 投递一次 `on_down_handler(mon_id: int, reason: int)` 通知。
-- **副作用边界**：`spawn`、`!` / `.tell`、`.ask`、`send_after`、`monitor` 在调用点立即生效并扣费；后续若当前 handler 发生受管失败，已发出的消息或创建的子进程不会撤回（不承诺跨进程事务）。
+  - `hostcall(capability, payload, timeout_ms) -> bytes` 在 handler 中受授权、配额、载荷上限与超时约束地调用宿主注册能力并返回受管 `bytes`。
+- **副作用边界**：`spawn`、`!` / `.tell`、`.ask`、`send_after`、`monitor` 与 `hostcall` 在调用点立即生效并扣费；后续若当前 handler 发生受管失败，已发出的消息或创建的子进程不会撤回（不承诺跨进程事务）。

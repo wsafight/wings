@@ -16,7 +16,7 @@ pub(super) struct FiberStart {
 pub(super) enum FiberCommand {
     Start(FiberStart),
     Run(u64),
-    Effect(u32, i64, u64),
+    Effect(u32, i64, Option<Box<[u8]>>, u64),
     Cancel,
     Shutdown,
 }

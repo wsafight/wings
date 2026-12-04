@@ -31,8 +31,8 @@ mod ops;
 mod tests;
 mod transfer;
 
-pub(crate) use ops::heap_call;
 use ops::string_literal;
+pub(crate) use ops::{allocate_host_bytes, heap_call};
 #[cfg(test)]
 pub(crate) use transfer::export_bytes;
 pub(crate) use transfer::{export_buffers, export_lists, export_record_reply, import_arguments};
@@ -75,7 +75,11 @@ impl AotHeap {
         if records.len() > 32 {
             return Err("record schema count exceeds 32".into());
         }
-        let mut heap = RecordHeap::new(account, capacity, 2 + records.len())?;
+        let mut heap = if capacity > 32 {
+            RecordHeap::new_elastic(account, 32, capacity, 2 + records.len())?
+        } else {
+            RecordHeap::new(account, capacity, 2 + records.len())?
+        };
         let metadata = account.reserve(Resources {
             bytes: (std::mem::size_of::<Self>()
                 + std::mem::size_of::<[Option<HeapRef>; 64]>()
@@ -405,6 +409,7 @@ pub(super) unsafe fn collect_managed_recycling(
                 .is_some()
         };
         if finished {
+            let _ = unsafe { &mut *pointer }.heap.try_shrink();
             return Ok(recycled);
         }
     }

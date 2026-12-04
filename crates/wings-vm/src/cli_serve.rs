@@ -1,9 +1,9 @@
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -23,6 +23,40 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 const CONNECTION_THREAD_STACK: usize = 512 << 10;
 const CONNECTION_QUOTA_BYTES: u64 = 2 << 20;
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_shutdown_signal_handlers() {
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    let handler = handle_shutdown_signal as *const () as libc::sighandler_t;
+    unsafe {
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGINT, handler);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_shutdown_signal_handlers() {
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+}
+
+fn finish_graceful_drain(handle: &SchedulerHandle, active: &AtomicUsize) {
+    handle.begin_drain();
+    let deadline = Instant::now() + GRACEFUL_DRAIN_TIMEOUT;
+    while active.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+        thread::sleep(ACCEPT_POLL_INTERVAL);
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let _ = handle.drain(remaining.max(Duration::from_millis(50)));
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,12 +117,27 @@ pub fn serve_tcp(
 ) -> Result<(), String> {
     let listener =
         TcpListener::bind(addr).map_err(|e| format!("failed to bind TCP {addr}: {e}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("failed to configure TCP listener: {e}"))?;
+    install_shutdown_signal_handlers();
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
     announce_listening("tcp", local_addr)?;
     let active = Arc::new(AtomicUsize::new(0));
-    for incoming in listener.incoming() {
-        let mut stream = match incoming {
-            Ok(stream) => stream,
+    loop {
+        if SHUTDOWN_REQUESTED.load(Ordering::Acquire) || handle.is_draining() {
+            break;
+        }
+        let mut stream = match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                stream
+            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(ACCEPT_POLL_INTERVAL);
+                continue;
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(_) => continue,
         };
         if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CONNECTIONS {
@@ -140,6 +189,7 @@ pub fn serve_tcp(
             active.fetch_sub(1, Ordering::AcqRel);
         }
     }
+    finish_graceful_drain(handle, &active);
     Ok(())
 }
 
@@ -153,12 +203,27 @@ pub fn serve_http(
 ) -> Result<(), String> {
     let listener =
         TcpListener::bind(addr).map_err(|e| format!("failed to bind HTTP {addr}: {e}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("failed to configure HTTP listener: {e}"))?;
+    install_shutdown_signal_handlers();
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
     announce_listening("http", local_addr)?;
     let active = Arc::new(AtomicUsize::new(0));
-    for incoming in listener.incoming() {
-        let mut stream = match incoming {
-            Ok(stream) => stream,
+    loop {
+        if SHUTDOWN_REQUESTED.load(Ordering::Acquire) || handle.is_draining() {
+            break;
+        }
+        let mut stream = match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                stream
+            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(ACCEPT_POLL_INTERVAL);
+                continue;
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(_) => continue,
         };
         if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CONNECTIONS {
@@ -228,6 +293,7 @@ pub fn serve_http(
             active.fetch_sub(1, Ordering::AcqRel);
         }
     }
+    finish_graceful_drain(handle, &active);
     Ok(())
 }
 

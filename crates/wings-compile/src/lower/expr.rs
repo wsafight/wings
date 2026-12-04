@@ -517,6 +517,21 @@ impl Lowerer<'_> {
                 }
                 match callee.text.as_str() {
                     "gc" => self.push(ValueType::Unit, Operation::Collect),
+                    "hostcall" => {
+                        if arguments.len() != 3 {
+                            return Err("hostcall expects 3 arguments".into());
+                        }
+                        let capability = self.expression(&arguments[0])?;
+                        let payload = self.expression(&arguments[1])?;
+                        let timeout = self.expression(&arguments[2])?;
+                        self.push(
+                            ValueType::BytesRef,
+                            Operation::Hostcall {
+                                timeout,
+                                arguments: vec![capability, payload],
+                            },
+                        )
+                    }
                     _ => Err(format!("unsupported builtin call '{}'", callee.text)),
                 }
             }

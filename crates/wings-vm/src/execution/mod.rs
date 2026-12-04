@@ -96,6 +96,7 @@ pub enum ExecutionFault {
     SendRejected,
     SpawnRejected,
     RequestRejected,
+    HostcallRejected,
     UnknownStatus(u32),
 }
 
@@ -119,6 +120,7 @@ impl ExecutionFault {
             wings_abi::STATUS_SEND_REJECTED => Self::SendRejected,
             wings_abi::STATUS_SPAWN_REJECTED => Self::SpawnRejected,
             wings_abi::STATUS_REQUEST_REJECTED => Self::RequestRejected,
+            wings_abi::STATUS_HOSTCALL_REJECTED => Self::HostcallRejected,
             other => Self::UnknownStatus(other),
         })
     }
@@ -143,6 +145,7 @@ impl ExecutionFault {
             Self::SendRejected => i64::from(wings_abi::STATUS_SEND_REJECTED),
             Self::SpawnRejected => i64::from(wings_abi::STATUS_SPAWN_REJECTED),
             Self::RequestRejected => i64::from(wings_abi::STATUS_REQUEST_REJECTED),
+            Self::HostcallRejected => i64::from(wings_abi::STATUS_HOSTCALL_REJECTED),
             Self::UnknownStatus(other) => i64::from(other),
         }
     }
@@ -244,9 +247,11 @@ impl ExecutionStatus {
     }
 }
 
+type EffectAcknowledgement = (u32, i64, Option<Box<[u8]>>);
+
 enum ResumeCommand {
     Run(u64),
-    Effect(u32, i64, u64),
+    Effect(u32, i64, Option<Box<[u8]>>, u64),
     Cancel,
 }
 
@@ -268,7 +273,7 @@ struct Invocation {
     backend: Option<InvocationBackend>,
     snapshot: ExecutionSnapshot,
     effect: Option<Box<ProcessEffect>>,
-    acknowledgement: Option<(u32, i64)>,
+    acknowledgement: Option<EffectAcknowledgement>,
     preemption: PreemptionToken,
     _charge: Option<Reservation>,
 }
@@ -379,7 +384,14 @@ impl ScalarTask {
         self.invocation
             .as_mut()
             .expect("active effect invocation")
-            .acknowledgement = Some((status, value));
+            .acknowledgement = Some((status, value, None));
+    }
+
+    pub(crate) fn acknowledge_effect_bytes(&mut self, status: u32, bytes: Box<[u8]>) {
+        self.invocation
+            .as_mut()
+            .expect("active effect invocation")
+            .acknowledgement = Some((status, 0, Some(bytes)));
     }
 
     pub fn module(&self) -> &ScalarModule {

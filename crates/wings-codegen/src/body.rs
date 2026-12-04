@@ -218,6 +218,7 @@ pub(super) fn compile_body(
                     | Operation::SendAfter { .. }
                     | Operation::SendAfterActor { .. }
                     | Operation::Monitor { .. }
+                    | Operation::Hostcall { .. }
                     | Operation::SelfPid
                     | Operation::SpawnSelf
                     | Operation::SpawnActor(_)
@@ -531,6 +532,7 @@ pub(super) fn compile_body(
             | Operation::SendAfter { .. }
             | Operation::SendAfterActor { .. }
             | Operation::Monitor { .. }
+            | Operation::Hostcall { .. }
             | Operation::SelfPid
             | Operation::SpawnSelf
             | Operation::SpawnActor(_)
@@ -573,6 +575,9 @@ pub(super) fn compile_body(
                     ),
                     Operation::Monitor { handler, .. } => {
                         (wings_abi::EFFECT_MONITOR, *handler, &[])
+                    }
+                    Operation::Hostcall { arguments, .. } => {
+                        (wings_abi::EFFECT_HOSTCALL, 0, arguments)
                     }
                     Operation::SelfPid => (wings_abi::EFFECT_SELF_PID, 0, &[]),
                     Operation::SpawnSelf => (wings_abi::EFFECT_SPAWN_SELF, 0, &[]),
@@ -691,6 +696,7 @@ pub(super) fn compile_body(
                     Operation::SendAfterSelf { delay, .. }
                     | Operation::SendAfter { delay, .. }
                     | Operation::SendAfterActor { delay, .. } => (0, registers[*delay]),
+                    Operation::Hostcall { timeout, .. } => (0, registers[*timeout]),
                     _ => (0, builder.ins().iconst(types::I64, 0)),
                 };
                 let completion = builder.ins().iconst(types::I32, completion as i64);

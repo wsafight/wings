@@ -1316,6 +1316,7 @@ impl ScalarWorker {
                     Err(_) => (wings_abi::STATUS_REQUEST_REJECTED, 0),
                 }
             }
+            wings_abi::EFFECT_HOSTCALL => (wings_abi::STATUS_HOSTCALL_REJECTED, 0),
             wings_abi::EFFECT_SEND_SELF
             | wings_abi::EFFECT_SEND
             | wings_abi::EFFECT_SEND_ACTOR

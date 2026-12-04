@@ -39,12 +39,23 @@ pub struct CapabilityGrant {
     max_response_bytes: usize,
 }
 
+impl Default for CapabilityGrant {
+    fn default() -> Self {
+        Self::new(std::iter::empty::<&str>())
+    }
+}
+
 impl CapabilityGrant {
     pub fn new(capabilities: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
             allowed: capabilities.into_iter().map(Into::into).collect(),
             max_response_bytes: MAX_HOSTCALL_PAYLOAD_BYTES,
         }
+    }
+
+    pub fn allow(mut self, capability: impl Into<String>) -> Self {
+        self.allowed.insert(capability.into());
+        self
     }
 
     pub fn with_max_response_bytes(mut self, bytes: usize) -> Self {

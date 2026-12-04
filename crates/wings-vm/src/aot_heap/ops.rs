@@ -160,6 +160,37 @@ unsafe fn byte_call(
     Err(STATUS_HEAP_EXHAUSTED)
 }
 
+pub(crate) unsafe fn allocate_host_bytes(
+    context: &mut ScalarContext,
+    bytes: &[u8],
+) -> Result<u64, u32> {
+    if context.heap_data.is_null() {
+        return Err(STATUS_INVALID_CONTROL);
+    }
+    let pointer = context.heap_data.cast::<AotHeap>();
+    let mut buffer = unsafe { acquire_managed_buffer(context, bytes.len()) }?;
+    buffer.as_mut_vec().extend_from_slice(bytes);
+    let mut buffer = Some(buffer);
+    for attempt in 0..2 {
+        let mut cursor = 0;
+        loop {
+            crate::execution::runtime_checkpoint(context, true)?;
+            let result = unsafe { &mut *pointer }
+                .heap
+                .allocate_bytes_chunk(&mut buffer, &mut cursor);
+            match result {
+                Ok(Some(reference)) => return Ok(reference.encoded()),
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+        if attempt == 0 {
+            unsafe { collect_managed(context) }?;
+        }
+    }
+    Err(STATUS_HEAP_EXHAUSTED)
+}
+
 unsafe fn string_count(
     context: &mut ScalarContext,
     reference: HeapRef,

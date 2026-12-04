@@ -40,3 +40,10 @@
 - **运行入口**：
   - `wings-vm run --trusted <artifact-dir>`：单 Actor 原生标准输入/输出 JSON Lines 执行器。
   - `wings-vm serve --trusted <dir> [--workers N] [--tcp ADDR | --http ADDR]`：支持单模块或多 Actor 应用包（`bundle.json`），内置有界连接与请求体限制，支持结构化 JSON 参数自动展开为具名 `struct` / `str` / `bytes` / `[int]` 消息并流式序列化具名记录回复。
+
+## 可观测性、优雅排水与能力型 Hostcall
+
+- **弹性进程堆与零上下文直通 ABI**：纯标量直线 handler 导出零上下文 `DirectScalarEntry`，跳过 `ScalarContext` 构造与 shadow frame，以单次取消原子加载和一次性步数扣减执行；不可变大字节载荷（`>= 256 B`）跨消息与记录回复复用零拷贝 `Arc<[u8]>` 共享；声明上限大于 32 槽的 `AotHeap` 默认以 32 槽起步（`RecordHeap::new_elastic`），按需翻倍扩容并在 GC 后缩容退账。
+- **统一指标与结构化故障日志**：`SchedulerHandle::metrics()` 返回只读 `SchedulerMetrics` 快照（worker 数、draining/closed 状态、存活/活跃 Actor、排队/完成/失败/拒绝消息数、故障数、`WingsAllocator` 分配与碎片统计及进程 RSS），支持 `to_prometheus_text()` 导出；Actor 异常退出同时写入有界 64 条环形缓冲 `FaultReport`（`recent_faults()` / `drain_faults()`）。`wings-vm serve --http` 暴露 `GET /healthz`（排水时返回 `503`）、`GET /metrics`、`GET /metrics/prometheus` 与 `GET /faults`。
+- **优雅停机排水（`begin_drain` / `drain`）**：进入排水后立即拒绝新入流量，在有界超时内排空已入队消息与在途请求再安全退出；`wings-vm serve --tcp` 与 `--http` 已接入 `SIGTERM` / `SIGINT` 信号触发排水。
+- **能力型 Hostcall（`HostCapabilityRegistry`）**：Actor 可在 handler 中通过 `hostcall(capability, payload, timeout_ms) -> bytes`（`EFFECT_HOSTCALL`）调用宿主注册的外部能力。Actor 默认零授权（空 `CapabilityGrant`），须通过 `SchedulerHandle::grant_actor_capability` 显式授权；执行阶段不持有调度器全局锁，受三级配额、载荷上限、超时与取消检查约束，返回值作为受管 `bytes` 分配到调用方 `AotHeap`（内置 `clock.now_ms`）。

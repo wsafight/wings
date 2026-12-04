@@ -228,6 +228,13 @@ fn remap_operation(operation: &Operation, map: &[usize]) -> Operation {
             target: map[target],
             handler,
         },
+        Operation::Hostcall {
+            timeout,
+            ref arguments,
+        } => Operation::Hostcall {
+            timeout: map[timeout],
+            arguments: remap_vec(arguments, map),
+        },
         Operation::SelfPid => Operation::SelfPid,
         Operation::SpawnSelf => Operation::SpawnSelf,
         Operation::SpawnActor(actor) => Operation::SpawnActor(actor),

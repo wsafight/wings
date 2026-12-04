@@ -127,6 +127,7 @@ impl Server {
                             ("spawn", "([Actor]) -> pid<Actor>"),
                             ("send_after", "(int, msg) -> ()"),
                             ("monitor", "(pid, handler) -> ()"),
+                            ("hostcall", "(str, bytes, int) -> bytes"),
                             ("bytes::fill", "(int, int) -> bytes"),
                         ] {
                             labels.insert(name.to_owned(), json!({ "label": name, "kind": 3, "detail": detail }));

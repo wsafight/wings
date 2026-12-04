@@ -488,6 +488,9 @@ fn check_status(status: u32) -> Result<(), String> {
         wings_abi::STATUS_REQUEST_REJECTED => {
             Err("managed request rejected by protocol, capacity, identity or quota".into())
         }
+        wings_abi::STATUS_HOSTCALL_REJECTED => {
+            Err("managed hostcall rejected by capability, timeout, payload or quota".into())
+        }
         _ => Err(format!("unknown scalar ABI status {status}")),
     }
 }

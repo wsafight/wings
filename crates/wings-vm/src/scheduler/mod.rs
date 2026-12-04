@@ -146,6 +146,7 @@ pub(crate) struct Shared {
     lock_observations: Box<[locks::WorkerLockObservation]>,
     contention_observation: Option<Arc<locks::LockContentionObservation>>,
     fault_log: crate::telemetry::FaultLog,
+    host_capabilities: crate::HostCapabilityRegistry,
     _charge: Reservation,
 }
 
@@ -230,6 +231,7 @@ struct Actor {
     account: ResourceAccount,
     stopping: bool,
     capability: i64,
+    capability_grant: crate::CapabilityGrant,
     heap_records: Option<usize>,
     mailbox: ActorMailbox,
     _charge: Reservation,
@@ -801,6 +803,7 @@ impl Scheduler {
             )?,
             contention_observation,
             fault_log: crate::telemetry::FaultLog::default(),
+            host_capabilities: crate::HostCapabilityRegistry::with_builtins(),
             _charge: charge,
         });
         let mut scheduler = Self {
@@ -1103,6 +1106,7 @@ impl SchedulerHandle {
                 account,
                 stopping: false,
                 capability,
+                capability_grant: crate::CapabilityGrant::default(),
                 heap_records,
                 mailbox: ActorMailbox(shared_mailbox),
                 _charge: charge,
@@ -1636,6 +1640,22 @@ impl SchedulerHandle {
         self.shared.fault_log.drain()
     }
 
+    pub fn register_host_capability(&self, capability: Arc<dyn crate::HostCapability>) {
+        self.shared.host_capabilities.register(capability);
+    }
+
+    pub fn grant_actor_capability(
+        &self,
+        pid: SchedulerPid,
+        capability: &str,
+    ) -> Result<(), String> {
+        let mut state = self.shared.lock();
+        state.open()?;
+        let actor = state.actor_mut(self.shared.identity, pid)?;
+        actor.capability_grant = actor.capability_grant.clone().allow(capability);
+        Ok(())
+    }
+
     pub fn byte_state_snapshot(
         &self,
         pid: SchedulerPid,
@@ -1655,6 +1675,57 @@ impl SchedulerHandle {
 }
 
 impl Shared {
+    pub(super) fn execute_hostcall(
+        &self,
+        pid: SchedulerPid,
+        effect: crate::execution::ProcessEffect,
+    ) -> Result<Box<[u8]>, u32> {
+        let args = effect.arguments.as_slice();
+        if args.len() != 2
+            || effect.timeout_ms < 0
+            || !effect.bytes.valid(args, 0b11)
+            || effect.bytes.string_mask != 0b01
+        {
+            return Err(wings_abi::STATUS_INVALID_CONTROL);
+        }
+        let raw = effect.bytes.as_slice();
+        let (cap_start, cap_len) = ListPayload::segment(args[0]);
+        let (pay_start, pay_len) = ListPayload::segment(args[1]);
+        let capability = std::str::from_utf8(&raw[cap_start..cap_start + cap_len])
+            .map_err(|_| wings_abi::STATUS_INVALID_STRING)?;
+        let payload = &raw[pay_start..pay_start + pay_len];
+        let (account, grant) = {
+            let state = self.lock();
+            if state.closed {
+                return Err(wings_abi::STATUS_CANCELLED);
+            }
+            let Ok(actor) = state.actor(self.identity, pid) else {
+                return Err(wings_abi::STATUS_HOSTCALL_REJECTED);
+            };
+            if actor.stopping {
+                return Err(wings_abi::STATUS_CANCELLED);
+            }
+            (actor.account.clone(), actor.capability_grant.clone())
+        };
+        let cancellation = crate::CancellationToken::default();
+        let timeout = Duration::from_millis(effect.timeout_ms as u64);
+        match self.host_capabilities.call(
+            &grant,
+            &account,
+            &cancellation,
+            timeout,
+            capability,
+            payload,
+        ) {
+            Ok(response) => Ok(response.as_slice().to_vec().into_boxed_slice()),
+            Err(crate::HostcallError::Cancelled) => Err(wings_abi::STATUS_CANCELLED),
+            Err(crate::HostcallError::ResourceExhausted(_)) => {
+                Err(wings_abi::STATUS_HEAP_EXHAUSTED)
+            }
+            Err(_) => Err(wings_abi::STATUS_HOSTCALL_REJECTED),
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }

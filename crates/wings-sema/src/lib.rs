@@ -644,6 +644,7 @@ fn is_reserved_name(name: &str) -> bool {
             | "null"
             | "send_after"
             | "monitor"
+            | "hostcall"
     )
 }
 
