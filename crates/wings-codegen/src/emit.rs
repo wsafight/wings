@@ -47,10 +47,15 @@ pub(super) fn needs_inline_roots(operation: &Operation) -> bool {
         )
 }
 
+pub(super) enum ScalarParams<'a> {
+    Handler { state: Value, args_ptr: Value },
+    Procedure(&'a [Value]),
+}
+
 pub(super) fn emit_pure_scalar(
     builder: &mut FunctionBuilder<'_>,
     operation: &Operation,
-    parameters: &[Value],
+    parameters: ScalarParams<'_>,
     registers: &[Value],
     exit: Block,
     fast_step: Option<(Value, Value, Value, i64)>,
@@ -58,13 +63,18 @@ pub(super) fn emit_pure_scalar(
     match *operation {
         Operation::Constant(value) => builder.ins().iconst(types::I64, value),
         Operation::NullPid => builder.ins().iconst(types::I64, 0),
-        Operation::State => parameters[0],
-        Operation::Argument(index) => builder.ins().load(
-            types::I64,
-            MemFlags::new(),
-            parameters[1],
-            (index * 8) as i32,
-        ),
+        Operation::State => match parameters {
+            ScalarParams::Handler { state, .. } => state,
+            ScalarParams::Procedure(_) => unreachable!("procedures cannot read actor state"),
+        },
+        Operation::Argument(index) => match parameters {
+            ScalarParams::Handler { args_ptr, .. } => {
+                builder
+                    .ins()
+                    .load(types::I64, MemFlags::new(), args_ptr, (index * 8) as i32)
+            }
+            ScalarParams::Procedure(args) => args[index],
+        },
         Operation::Negate(value) => {
             let zero = builder.ins().iconst(types::I64, 0);
             let (result, overflow) = builder.ins().ssub_overflow(zero, registers[value]);

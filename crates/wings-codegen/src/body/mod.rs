@@ -4,9 +4,15 @@ mod literals;
 
 use super::*;
 use crate::emit::{
-    emit_heap_op, emit_pure_scalar, is_deferrable_op, is_pure_scalar, needs_inline_roots,
-    poll_control, publish_roots,
+    ScalarParams, emit_heap_op, emit_pure_scalar, is_deferrable_op, is_pure_scalar,
+    needs_inline_roots, poll_control, publish_roots,
 };
+
+#[derive(Clone, Copy)]
+pub(super) enum BodyKind {
+    Handler,
+    Procedure(usize),
+}
 
 fn is_heap_op(operation: &Operation) -> bool {
     matches!(
@@ -43,18 +49,27 @@ pub(super) fn compile_body(
     module: &mut ObjectModule,
     name: &str,
     function: &Function,
+    kind: BodyKind,
     max_frame_bytes: u32,
     procedures: &[FuncId],
 ) -> Result<(FuncId, u32), String> {
     let mut context = module.make_context();
     let pointer_type = module.target_config().pointer_type();
-    context.func.signature.params = vec![
-        AbiParam::new(types::I64),
-        AbiParam::new(pointer_type),
-        AbiParam::new(pointer_type),
-        AbiParam::new(pointer_type),
-    ];
-    context.func.signature.returns = vec![AbiParam::new(types::I32)];
+    match kind {
+        BodyKind::Handler => {
+            context.func.signature.params = vec![
+                AbiParam::new(types::I64),
+                AbiParam::new(pointer_type),
+                AbiParam::new(pointer_type),
+            ];
+            context.func.signature.returns = vec![AbiParam::new(types::I32)];
+        }
+        BodyKind::Procedure(arity) => {
+            context.func.signature.params = vec![AbiParam::new(types::I64); arity];
+            context.func.signature.returns =
+                vec![AbiParam::new(types::I32), AbiParam::new(types::I64)];
+        }
+    }
     let identifier = module
         .declare_function(
             &format!("{name}_body"),
@@ -104,17 +119,18 @@ pub(super) fn compile_body(
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
     let parameters = builder.block_params(entry).to_vec();
+    let context_ptr = builder.ins().get_pinned_reg(pointer_type);
     let readonly = MemFlags::new().with_readonly();
     let cancellation_ptr = builder.ins().load(
         pointer_type,
         readonly,
-        parameters[3],
+        context_ptr,
         std::mem::offset_of!(ScalarContext, cancellation) as i32,
     );
     let yield_request_ptr = builder.ins().load(
         pointer_type,
         readonly,
-        parameters[3],
+        context_ptr,
         std::mem::offset_of!(ScalarContext, yield_request) as i32,
     );
     let control_flags = (cancellation_ptr, yield_request_ptr);
@@ -135,7 +151,7 @@ pub(super) fn compile_body(
         let previous = builder.ins().load(
             pointer_type,
             MemFlags::new(),
-            parameters[3],
+            context_ptr,
             std::mem::offset_of!(ScalarContext, roots) as i32,
         );
         builder.ins().store(
@@ -160,7 +176,7 @@ pub(super) fn compile_body(
         builder.ins().store(
             MemFlags::new(),
             frame,
-            parameters[3],
+            context_ptr,
             std::mem::offset_of!(ScalarContext, roots) as i32,
         );
         Some((frame, slots, previous))
@@ -200,25 +216,6 @@ pub(super) fn compile_body(
             builder.ins().stack_addr(pointer_type, slot, 0)
         });
     let mut registers = Vec::new();
-    let call_storage = function
-        .instructions
-        .iter()
-        .filter_map(|instruction| {
-            if let Operation::Call { arguments, .. } = &instruction.operation {
-                Some(arguments.len())
-            } else {
-                None
-            }
-        })
-        .max()
-        .map(|arguments| {
-            let slot = builder.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                (16 + arguments * 8) as u32,
-                3,
-            ));
-            builder.ins().stack_addr(pointer_type, slot, 0)
-        });
     let mut branches = Vec::new();
     let mut loops = Vec::new();
     // Straight-line operations that own no internal branch or suspension do
@@ -239,7 +236,7 @@ pub(super) fn compile_body(
                 poll_control(
                     &mut builder,
                     pointer_type,
-                    parameters[3],
+                    context_ptr,
                     control_flags,
                     slow_signature,
                     exit,
@@ -270,13 +267,13 @@ pub(super) fn compile_body(
                 let remaining = builder.ins().load(
                     types::I64,
                     MemFlags::new(),
-                    parameters[3],
+                    context_ptr,
                     std::mem::offset_of!(ScalarContext, remaining_steps) as i32,
                 );
                 let slice = builder.ins().load(
                     types::I64,
                     MemFlags::new(),
-                    parameters[3],
+                    context_ptr,
                     std::mem::offset_of!(ScalarContext, slice_remaining) as i32,
                 );
                 let min_budget = builder.ins().umin(remaining, slice);
@@ -309,10 +306,16 @@ pub(super) fn compile_body(
                         emit_pure_scalar(
                             &mut builder,
                             &function.instructions[current].operation,
-                            &parameters,
+                            match kind {
+                                BodyKind::Handler => ScalarParams::Handler {
+                                    state: parameters[0],
+                                    args_ptr: parameters[1],
+                                },
+                                BodyKind::Procedure(_) => ScalarParams::Procedure(&parameters),
+                            },
                             &registers,
                             exit,
-                            Some((parameters[3], remaining, slice, (offset + 1) as i64)),
+                            Some((context_ptr, remaining, slice, (offset + 1) as i64)),
                         )
                     };
                     registers.push(value);
@@ -321,14 +324,14 @@ pub(super) fn compile_body(
                 builder.ins().store(
                     MemFlags::new(),
                     next_remaining,
-                    parameters[3],
+                    context_ptr,
                     std::mem::offset_of!(ScalarContext, remaining_steps) as i32,
                 );
                 let next_slice = builder.ins().iadd_imm(slice, -(total_steps as i64));
                 builder.ins().store(
                     MemFlags::new(),
                     next_slice,
-                    parameters[3],
+                    context_ptr,
                     std::mem::offset_of!(ScalarContext, slice_remaining) as i32,
                 );
                 builder.ins().jump(join_block, &registers[index..end]);
@@ -339,7 +342,7 @@ pub(super) fn compile_body(
                     poll_control(
                         &mut builder,
                         pointer_type,
-                        parameters[3],
+                        context_ptr,
                         control_flags,
                         slow_signature,
                         exit,
@@ -356,7 +359,13 @@ pub(super) fn compile_body(
                         emit_pure_scalar(
                             &mut builder,
                             &function.instructions[current].operation,
-                            &parameters,
+                            match kind {
+                                BodyKind::Handler => ScalarParams::Handler {
+                                    state: parameters[0],
+                                    args_ptr: parameters[1],
+                                },
+                                BodyKind::Procedure(_) => ScalarParams::Procedure(&parameters),
+                            },
                             &registers,
                             exit,
                             None,
@@ -368,7 +377,7 @@ pub(super) fn compile_body(
                     poll_control(
                         &mut builder,
                         pointer_type,
-                        parameters[3],
+                        context_ptr,
                         control_flags,
                         slow_signature,
                         exit,
@@ -426,7 +435,7 @@ pub(super) fn compile_body(
             poll_control(
                 &mut builder,
                 pointer_type,
-                parameters[3],
+                context_ptr,
                 control_flags,
                 slow_signature,
                 exit,
@@ -463,12 +472,10 @@ pub(super) fn compile_body(
             } => calls::emit_managed_call(
                 &mut builder,
                 callees[function],
-                parameters[3],
-                call_storage,
                 arguments,
                 &registers,
                 exit,
-            )?,
+            ),
             Operation::SendSelf { .. }
             | Operation::SendAfterSelf { .. }
             | Operation::Send { .. }
@@ -485,7 +492,7 @@ pub(super) fn compile_body(
             | Operation::CancelRequest(_) => effects::emit_effect_op(
                 &mut builder,
                 pointer_type,
-                parameters[3],
+                context_ptr,
                 effect_signature,
                 effect_arguments,
                 function,
@@ -550,7 +557,13 @@ pub(super) fn compile_body(
             | Operation::Binary(_, _, _) => emit_pure_scalar(
                 &mut builder,
                 &instruction.operation,
-                &parameters,
+                match kind {
+                    BodyKind::Handler => ScalarParams::Handler {
+                        state: parameters[0],
+                        args_ptr: parameters[1],
+                    },
+                    BodyKind::Procedure(_) => ScalarParams::Procedure(&parameters),
+                },
                 &registers,
                 exit,
                 None,
@@ -558,7 +571,7 @@ pub(super) fn compile_body(
             Operation::StringLiteral(ref value) => literals::emit_literal_op(
                 &mut builder,
                 pointer_type,
-                parameters[3],
+                context_ptr,
                 heap_signature,
                 heap_output,
                 literals[index],
@@ -569,7 +582,7 @@ pub(super) fn compile_body(
             Operation::BytesLiteral(ref value) => literals::emit_literal_op(
                 &mut builder,
                 pointer_type,
-                parameters[3],
+                context_ptr,
                 heap_signature,
                 heap_output,
                 literals[index],
@@ -580,7 +593,7 @@ pub(super) fn compile_body(
             Operation::IntToString(operand) => literals::emit_to_string_op(
                 &mut builder,
                 pointer_type,
-                parameters[3],
+                context_ptr,
                 heap_signature,
                 heap_output,
                 wings_abi::HEAP_INT_TO_STRING,
@@ -590,7 +603,7 @@ pub(super) fn compile_body(
             Operation::BoolToString(operand) => literals::emit_to_string_op(
                 &mut builder,
                 pointer_type,
-                parameters[3],
+                context_ptr,
                 heap_signature,
                 heap_output,
                 wings_abi::HEAP_BOOL_TO_STRING,
@@ -620,7 +633,7 @@ pub(super) fn compile_body(
             | Operation::EmptyInts => emit_heap_op(
                 &mut builder,
                 pointer_type,
-                parameters[3],
+                context_ptr,
                 heap_signature,
                 heap_output.ok_or("missing heap operation scratch")?,
                 function,
@@ -640,7 +653,7 @@ pub(super) fn compile_body(
         poll_control(
             &mut builder,
             pointer_type,
-            parameters[3],
+            context_ptr,
             control_flags,
             slow_signature,
             exit,
@@ -650,25 +663,53 @@ pub(super) fn compile_body(
             (deferred_steps + 1) as i64,
         );
     }
-    builder
-        .ins()
-        .store(MemFlags::new(), registers[function.state], parameters[2], 0);
-    builder
-        .ins()
-        .store(MemFlags::new(), registers[function.reply], parameters[2], 8);
-    let status = builder.ins().iconst(types::I32, 0);
-    builder.ins().jump(exit, &[status]);
-    builder.switch_to_block(exit);
-    let status = builder.block_params(exit)[0];
-    if let Some((_, _, previous)) = roots {
-        builder.ins().store(
-            MemFlags::new(),
-            previous,
-            parameters[3],
-            std::mem::offset_of!(ScalarContext, roots) as i32,
-        );
+    match kind {
+        BodyKind::Handler => {
+            builder
+                .ins()
+                .store(MemFlags::new(), registers[function.state], parameters[2], 0);
+            builder
+                .ins()
+                .store(MemFlags::new(), registers[function.reply], parameters[2], 8);
+            let status = builder.ins().iconst(types::I32, 0);
+            builder.ins().jump(exit, &[status]);
+            builder.switch_to_block(exit);
+            let status = builder.block_params(exit)[0];
+            if let Some((_, _, previous)) = roots {
+                builder.ins().store(
+                    MemFlags::new(),
+                    previous,
+                    context_ptr,
+                    std::mem::offset_of!(ScalarContext, roots) as i32,
+                );
+            }
+            builder.ins().return_(&[status]);
+        }
+        BodyKind::Procedure(_) => {
+            if let Some((_, _, previous)) = roots {
+                builder.ins().store(
+                    MemFlags::new(),
+                    previous,
+                    context_ptr,
+                    std::mem::offset_of!(ScalarContext, roots) as i32,
+                );
+            }
+            let ok = builder.ins().iconst(types::I32, 0);
+            builder.ins().return_(&[ok, registers[function.reply]]);
+            builder.switch_to_block(exit);
+            let status = builder.block_params(exit)[0];
+            if let Some((_, _, previous)) = roots {
+                builder.ins().store(
+                    MemFlags::new(),
+                    previous,
+                    context_ptr,
+                    std::mem::offset_of!(ScalarContext, roots) as i32,
+                );
+            }
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.ins().return_(&[status, zero]);
+        }
     }
-    builder.ins().return_(&[status]);
     builder.seal_all_blocks();
     builder.finalize();
     module

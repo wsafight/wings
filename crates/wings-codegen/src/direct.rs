@@ -7,7 +7,7 @@ use cranelift_object::ObjectModule;
 use wings_abi::{STATUS_BUDGET_EXHAUSTED, STATUS_CANCELLED};
 use wings_ir::{Function, Operation};
 
-use crate::emit::{emit_pure_scalar, is_pure_scalar};
+use crate::emit::{ScalarParams, emit_pure_scalar, is_pure_scalar};
 use crate::sra::RecordAnalysis;
 
 fn is_direct_scalar_op(operation: &Operation) -> bool {
@@ -198,7 +198,10 @@ pub(super) fn try_compile_direct_scalar(
                 let value = emit_pure_scalar(
                     &mut builder,
                     &instruction.operation,
-                    &scalar_params,
+                    ScalarParams::Handler {
+                        state: scalar_params[0],
+                        args_ptr: scalar_params[1],
+                    },
                     &registers,
                     fault_exit,
                     None,
