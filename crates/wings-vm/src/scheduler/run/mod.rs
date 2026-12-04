@@ -8,7 +8,7 @@ use super::locks::LockPhase;
 use super::ready::{WAKE_GLOBAL_BIT, WakeSignal};
 use super::*;
 use crate::execution::{PreparedDirect, WorkerFibers};
-use crate::timer::DeadlineTimer;
+use crate::timer::SharedTimerHandle;
 use crate::{ExecutionStatus, PreemptionToken, RequestOutcome, ScalarProcess, ScalarTask};
 use std::collections::VecDeque;
 
@@ -80,6 +80,8 @@ fn complete_external(publisher: ReplyPublisher, outcome: RequestOutcome) {
 pub(super) fn worker(
     shared: Arc<Shared>,
     index: usize,
+    preemption: PreemptionToken,
+    timer: SharedTimerHandle,
     ready: mpsc::SyncSender<Result<(), String>>,
     stack_check: fn(usize) -> Result<(), &'static str>,
 ) {
@@ -88,11 +90,6 @@ pub(super) fn worker(
         .get(index)
         .map(|observer| observer.cpu.begin());
     let _exit = WorkerExit(shared.clone());
-    let preemption = shared
-        .observations
-        .get(index)
-        .map(|observer| observer.token.clone())
-        .unwrap_or_default();
     let setup = (|| {
         stack_check(THREAD_STACK + 65536)?;
         let native_stack_limit = crate::native_stack::current_managed_limit()?;
@@ -102,7 +99,6 @@ pub(super) fn worker(
             shared.config.capacity,
             2.min(shared.config.capacity),
         )?;
-        let timer = DeadlineTimer::new(&shared.tenant, &preemption)?;
         let initial_local_cap = shared.config.capacity.min(64);
         let mut local = VecDeque::new();
         local
@@ -112,9 +108,9 @@ pub(super) fn worker(
             return Err("allocator changed scheduler active queue capacity".into());
         }
         let fibers = WorkerFibers::new(&pool, &preemption, native_stack_limit);
-        Ok::<_, String>((pool, timer, local, fibers))
+        Ok::<_, String>((pool, local, fibers))
     })();
-    let (pool, timer, mut local, mut fibers): (_, _, VecDeque<Running>, _) = match setup {
+    let (pool, mut local, mut fibers): (_, VecDeque<Running>, _) = match setup {
         Ok(value) => {
             let _ = ready.send(Ok(()));
             value
@@ -473,7 +469,7 @@ fn run_active_slice(
     index: usize,
     mut active: Running,
     pool: &StackPool,
-    timer: &DeadlineTimer,
+    timer: &SharedTimerHandle,
     fibers: &mut WorkerFibers,
     local: &mut VecDeque<Running>,
     allow_continue: bool,
