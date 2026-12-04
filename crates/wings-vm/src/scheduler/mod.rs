@@ -171,8 +171,8 @@ pub(crate) struct State {
     /// completion-delivery scan in `maintain` so plain in-flight requests do
     /// not cost a bitmap sweep per lock acquisition.
     completions_pending: u32,
-    timers: Option<Box<ScheduledTimer>>,
-    timer_count: usize,
+    timers: std::collections::BinaryHeap<TimerEntry>,
+    timer_seq: u64,
     monitors: Option<Box<MonitorEntry>>,
     pending_monitors: Option<Box<MonitorEntry>>,
     monitor_count: usize,
@@ -185,9 +185,37 @@ pub(crate) struct State {
 struct ScheduledTimer {
     target: SchedulerPid,
     deadline: Instant,
+    seq: u64,
     envelope: Envelope,
     _node_charge: Reservation,
-    next: Option<Box<ScheduledTimer>>,
+}
+
+/// Min-heap wrapper for `ScheduledTimer` ordered by `(deadline, seq)` so
+/// earliest deadlines fire first and equal deadlines preserve FIFO order.
+struct TimerEntry(Box<ScheduledTimer>);
+
+impl PartialEq for TimerEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.deadline == other.0.deadline && self.0.seq == other.0.seq
+    }
+}
+
+impl Eq for TimerEntry {}
+
+impl PartialOrd for TimerEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TimerEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .0
+            .deadline
+            .cmp(&self.0.deadline)
+            .then_with(|| other.0.seq.cmp(&self.0.seq))
+    }
 }
 
 struct MonitorEntry {
@@ -204,7 +232,7 @@ struct MonitorEntry {
 
 struct RetiredActor {
     actor: Actor,
-    timers: Option<Box<ScheduledTimer>>,
+    timers: Vec<TimerEntry>,
     monitors: Option<Box<MonitorEntry>>,
 }
 
@@ -217,10 +245,8 @@ impl RetiredActor {
     }
 }
 
-fn clear_timers(head: &mut Option<Box<ScheduledTimer>>) {
-    while let Some(mut node) = head.take() {
-        *head = node.next.take();
-    }
+fn clear_timers(timers: &mut Vec<TimerEntry>) {
+    timers.clear();
 }
 
 fn clear_monitors(head: &mut Option<Box<MonitorEntry>>) {
@@ -378,8 +404,8 @@ impl Scheduler {
                     pending: None,
                 })?),
                 completions_pending: 0,
-                timers: None,
-                timer_count: 0,
+                timers: std::collections::BinaryHeap::new(),
+                timer_seq: 0,
                 monitors: None,
                 pending_monitors: None,
                 monitor_count: 0,
@@ -486,15 +512,14 @@ impl Drop for Scheduler {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
         }
-        let mut timers = state.timers.take();
-        state.timer_count = 0;
+        let timers = std::mem::take(&mut state.timers);
         let mut monitors = state.monitors.take();
         let mut pending_monitors = state.pending_monitors.take();
         state.monitor_count = 0;
         state.requests.clear_all();
         state.completions_pending = 0;
         drop(state);
-        clear_timers(&mut timers);
+        drop(timers);
         clear_monitors(&mut monitors);
         clear_monitors(&mut pending_monitors);
         let mut state = self
@@ -586,7 +611,7 @@ impl Shared {
             }
         }
         self.run_queues
-            .publish_next_timer(state.timers.as_ref().map(|head| head.deadline));
+            .publish_next_timer(state.timers.peek().map(|head| head.0.deadline));
     }
 
     fn close(&self) {
