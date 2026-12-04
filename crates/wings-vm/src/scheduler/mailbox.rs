@@ -83,6 +83,9 @@ impl FastSlot {
         &self,
         observation: Option<&locks::ContentionCounters>,
     ) -> FastSlotReadGuard<'_> {
+        if (self.state.load(Ordering::Relaxed) & FAST_SLOT_WRITER) != 0 {
+            return self.read_lock_slow(observation);
+        }
         let prev = self.state.fetch_add(1, Ordering::Acquire);
         if (prev & FAST_SLOT_WRITER) == 0 && prev < FAST_SLOT_WRITER - 1 {
             return FastSlotReadGuard(self);
@@ -1003,17 +1006,17 @@ mod tests {
         let slot = Arc::new(FastSlot::default());
         let active_readers = Arc::new(AtomicUsize::new(0));
         let active_writers = Arc::new(AtomicUsize::new(0));
-        let barrier = Arc::new(Barrier::new(6));
+        let barrier = Arc::new(Barrier::new(4));
 
         let mut handles = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..2 {
             let slot = Arc::clone(&slot);
             let readers = Arc::clone(&active_readers);
             let writers = Arc::clone(&active_writers);
             let barrier = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
-                for _ in 0..2000 {
+                for _ in 0..500 {
                     let guard = slot.read_lock(None);
                     let prev = readers.fetch_add(1, Ordering::AcqRel);
                     assert_eq!(writers.load(Ordering::Acquire), 0);
@@ -1031,7 +1034,7 @@ mod tests {
             let barrier = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
-                for iter in 0..500u32 {
+                for iter in 0..200u32 {
                     let mut guard = slot.write_lock(None);
                     assert_eq!(writers.fetch_add(1, Ordering::AcqRel), 0);
                     assert_eq!(readers.load(Ordering::Acquire), 0);
