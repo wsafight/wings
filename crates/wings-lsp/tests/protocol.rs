@@ -407,3 +407,65 @@ fn exchange(messages: &[Value]) -> (bool, Vec<Value>) {
     let clean = run(Cursor::new(input), &mut output).unwrap();
     (clean, decode_frames(&output))
 }
+
+#[test]
+fn document_symbol_and_references_cover_declarations_and_uses() {
+    let mut srv = server();
+    let text = "struct Pair { a: int, b: int }\nactor Counter { state n = 0; fn inc(x: int) -> int => x + 1; on add(v: int) -> int { n = n + inc(v); n } }";
+    let diags = open(&mut srv, URI, 1, text);
+    assert_eq!(diags[0]["params"]["diagnostics"], json!([]));
+
+    // 1. documentSymbol lists struct, actor, state, fn, handler.
+    let sym_resp = srv.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 200,
+        "method": "textDocument/documentSymbol",
+        "params": { "textDocument": { "uri": URI } }
+    }));
+    let names: Vec<&str> = sym_resp[0]["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    for expected in ["Pair", "Counter", "n", "inc", "add"] {
+        assert!(
+            names.contains(&expected),
+            "expected symbol '{expected}' in {names:?}"
+        );
+    }
+
+    // 2. references on `n` (line 1) finds declaration + both uses when includeDeclaration=true,
+    //    and only uses when includeDeclaration=false.
+    let line1 = text.lines().nth(1).unwrap();
+    let n_col = line1.find("state n").unwrap() + "state ".len();
+    let refs_with_decl = srv.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 201,
+        "method": "textDocument/references",
+        "params": {
+            "textDocument": { "uri": URI },
+            "position": { "line": 1, "character": n_col },
+            "context": { "includeDeclaration": true }
+        }
+    }));
+    let with_decl = refs_with_decl[0]["result"].as_array().unwrap();
+    assert_eq!(
+        with_decl.len(),
+        4,
+        "expected 1 decl + 3 uses: {with_decl:?}"
+    );
+
+    let refs_no_decl = srv.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 202,
+        "method": "textDocument/references",
+        "params": {
+            "textDocument": { "uri": URI },
+            "position": { "line": 1, "character": n_col },
+            "context": { "includeDeclaration": false }
+        }
+    }));
+    let without_decl = refs_no_decl[0]["result"].as_array().unwrap();
+    assert_eq!(without_decl.len(), 3, "expected 3 uses: {without_decl:?}");
+}

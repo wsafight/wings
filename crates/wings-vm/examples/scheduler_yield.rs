@@ -30,6 +30,7 @@ fn main() {
             yield_samples: 1,
             slice_samples: 0,
             lock_statistics: false,
+            ..SchedulerConfig::default()
         },
     )
     .unwrap();

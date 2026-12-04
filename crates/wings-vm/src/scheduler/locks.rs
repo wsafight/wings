@@ -270,7 +270,6 @@ impl Counters {
 impl WorkerLockObservation {
     /// Sets the timing sample stride (rounded up to a power of two; `1` = sample every lock).
     /// Non-sampled acquisitions still increment `acquisitions` without calling `Instant::now()`.
-    #[allow(dead_code)]
     pub(super) fn set_sample_stride(&self, stride: u64) {
         let mask = stride.max(1).next_power_of_two().saturating_sub(1);
         self.sample_mask.store(mask, Ordering::Relaxed);

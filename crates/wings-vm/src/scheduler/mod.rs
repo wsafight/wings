@@ -64,6 +64,7 @@ pub struct SchedulerConfig {
     pub yield_samples: usize,
     pub slice_samples: usize,
     pub lock_statistics: bool,
+    pub lock_statistics_sample_stride: u64,
 }
 
 impl Default for SchedulerConfig {
@@ -77,6 +78,7 @@ impl Default for SchedulerConfig {
             yield_samples: 0,
             slice_samples: 0,
             lock_statistics: false,
+            lock_statistics_sample_stride: 1,
         }
     }
 }
@@ -397,7 +399,11 @@ impl Scheduler {
                 } else {
                     0
                 },
-                locks::WorkerLockObservation::default,
+                || {
+                    let observer = locks::WorkerLockObservation::default();
+                    observer.set_sample_stride(config.lock_statistics_sample_stride);
+                    observer
+                },
             )?,
             contention_observation,
             fault_log: crate::telemetry::FaultLog::default(),
