@@ -30,13 +30,22 @@ pub(super) unsafe fn acquire_managed_buffer(
         }
         match unsafe { heap_ref(pointer) }.heap.prepare_bytes(length) {
             Ok(buffer) => Ok(buffer),
-            Err(_) => match unsafe { collect_managed_recycling(context, length) }? {
-                Some(recycled) => Ok(recycled),
-                None => unsafe { heap_ref(pointer) }
-                    .heap
-                    .prepare_bytes(length)
-                    .map_err(|_| STATUS_HEAP_EXHAUSTED),
-            },
+            Err(_) => {
+                let heap = unsafe { heap_mut(pointer) };
+                if heap.heap.has_spare_buffers() {
+                    heap.heap.drop_spare_buffer();
+                    if let Ok(buffer) = heap.heap.prepare_bytes(length) {
+                        return Ok(buffer);
+                    }
+                }
+                match unsafe { collect_managed_recycling(context, length) }? {
+                    Some(recycled) => Ok(recycled),
+                    None => unsafe { heap_ref(pointer) }
+                        .heap
+                        .prepare_bytes(length)
+                        .map_err(|_| STATUS_HEAP_EXHAUSTED),
+                }
+            }
         }
     }
 }

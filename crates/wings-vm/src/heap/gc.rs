@@ -44,15 +44,17 @@ impl RecordHeap {
         match collection.phase {
             CollectionPhase::Clear => {
                 if collection.cursor == 0 {
-                    if let Some(mut spare) = self.spare_buffer.take() {
-                        if recycled.is_none()
-                            && recycle_len != 0
-                            && spare.is_owned_with_capacity(recycle_len)
-                            && spare._charge.amount().bytes == recycle_len as u64
-                        {
-                            spare.clear_if_owned();
-                            spare.heap = self.identity;
-                            *recycled = Some(spare);
+                    for slot in &mut self.spare_buffers {
+                        if let Some(mut spare) = slot.take() {
+                            if recycled.is_none()
+                                && recycle_len != 0
+                                && spare.is_owned_with_capacity(recycle_len)
+                                && spare._charge.amount().bytes == recycle_len as u64
+                            {
+                                spare.clear_if_owned();
+                                spare.heap = self.identity;
+                                *recycled = Some(spare);
+                            }
                         }
                     }
                 }
@@ -188,12 +190,36 @@ impl RecordHeap {
         }
     }
 
+    #[inline]
+    pub(crate) fn has_spare_buffers(&self) -> bool {
+        self.spare_buffers.iter().any(Option::is_some)
+    }
+
     pub(crate) fn drop_spare_buffer(&mut self) {
-        self.spare_buffer = None;
+        for slot in &mut self.spare_buffers {
+            *slot = None;
+        }
         if let Some(overflow) = self.spare_overflow.take() {
             self.overflow_bytes -= OVERFLOW_FIELD_BYTES;
             drop(overflow);
         }
+    }
+
+    pub(super) fn push_spare_buffer(&mut self, mut buffer: ByteBuffer) {
+        if buffer._charge.amount().bytes == 0 || !buffer.clear_if_owned() {
+            return;
+        }
+        buffer.heap = self.identity;
+        for slot in &mut self.spare_buffers {
+            if slot.is_none() {
+                *slot = Some(buffer);
+                return;
+            }
+        }
+        // Pool is full: evict oldest slot (FIFO) and append the newly recycled buffer.
+        self.spare_buffers[0] = None;
+        self.spare_buffers.rotate_left(1);
+        self.spare_buffers[SPARE_BUFFER_SLOTS - 1] = Some(buffer);
     }
 
     pub(super) fn layout_is_leaf(&self, layout: u16) -> bool {
@@ -206,17 +232,22 @@ impl RecordHeap {
     }
 
     pub(crate) fn take_spare_bytes(&mut self, length: usize) -> Option<ByteBuffer> {
-        let mut buf = self.spare_buffer.take()?;
-        if length != 0
-            && buf.is_owned_with_capacity(length)
-            && buf._charge.amount().bytes == length as u64
-        {
-            buf.clear_if_owned();
-            buf.heap = self.identity;
-            Some(buf)
-        } else {
-            None
+        if length == 0 {
+            return None;
         }
+        let wanted_bytes = length as u64;
+        for slot in &mut self.spare_buffers {
+            let matches = slot.as_ref().is_some_and(|buf| {
+                buf.is_owned_with_capacity(length) && buf._charge.amount().bytes == wanted_bytes
+            });
+            if matches {
+                let mut buf = slot.take()?;
+                buf.clear_if_owned();
+                buf.heap = self.identity;
+                return Some(buf);
+            }
+        }
+        None
     }
 
     pub(crate) fn try_recycle_sole_leaf(&mut self, old_ref: HeapRef, new_ref: HeapRef) {
@@ -241,12 +272,9 @@ impl RecordHeap {
                 self.spare_overflow = Some(extra);
             } else {
                 match *extra {
-                    SlotExtra::Buffer(mut buffer) => {
+                    SlotExtra::Buffer(buffer) => {
                         self.buffer_bytes -= buffer._charge.amount().bytes;
-                        if buffer.clear_if_owned() {
-                            buffer.heap = self.identity;
-                            self.spare_buffer = Some(buffer);
-                        }
+                        self.push_spare_buffer(buffer);
                     }
                     SlotExtra::Overflow(overflow) => {
                         self.overflow_bytes -= OVERFLOW_FIELD_BYTES;
