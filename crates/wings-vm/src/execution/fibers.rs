@@ -634,7 +634,7 @@ impl PreparedFiber {
         };
         let primed = coroutine.resume(FiberCommand::Start(start));
         if !matches!(primed, CoroutineResult::Yield(FiberEvent::Primed)) {
-            std::process::abort();
+            return Err((process, "reusable fiber failed to prime".into()));
         }
         let invocation = Invocation {
             handler,
@@ -770,7 +770,18 @@ impl PreparedFiber {
                 }))
             }
             CoroutineResult::Yield(FiberEvent::Primed) | CoroutineResult::Return(()) => {
-                std::process::abort()
+                let snapshot = ExecutionSnapshot {
+                    phase: ExecutionPhase::Failed,
+                    fault: Some(ExecutionFault::InvalidControl),
+                    max_steps,
+                    remaining_steps: max_steps,
+                    heap: initial_heap,
+                };
+                Ok((
+                    process,
+                    snapshot,
+                    Err("reusable fiber terminated unexpectedly".into()),
+                ))
             }
         }
     }

@@ -724,29 +724,21 @@ impl SharedMailbox {
         let stash_len = self.inner.stash_count.load(Ordering::Relaxed);
         if stash_len > 0 {
             let stash = unsafe { &mut *self.inner.stash.get() };
-            if let Some(front) = stash.front() {
-                let direct = try_direct(front);
+            if let Some(message) = stash.pop_front() {
+                let direct = try_direct(&message);
                 if direct.is_none() {
                     self.inner.claimed.fetch_add(1, Ordering::Acquire);
                 }
-                self.inner
-                    .stash_count
-                    .store(stash_len - 1, Ordering::Relaxed);
-                let message = stash.pop_front().expect("checked stashed message");
+                self.inner.stash_count.store(stash.len(), Ordering::Relaxed);
                 return (message, direct);
             }
         }
         let n = self.inner.slots.len();
         let pos = unsafe { *self.inner.head.get() };
         let slot = &self.inner.slots[self.inner.slot_index(pos)];
-        let mut spins = 0u32;
+        let mut backoff = locks::Backoff::new();
         while slot.seq.load(Ordering::Acquire) != pos + 1 {
-            std::hint::spin_loop();
-            spins += 1;
-            if spins > 256 {
-                std::thread::yield_now();
-                spins = 0;
-            }
+            backoff.snooze();
         }
         let front = unsafe { (*slot.data.get()).assume_init_ref() };
         let direct = try_direct(front);
@@ -773,14 +765,9 @@ impl SharedMailbox {
         let n = self.inner.slots.len();
         let pos = unsafe { *self.inner.head.get() };
         let slot = &self.inner.slots[self.inner.slot_index(pos)];
-        let mut spins = 0u32;
+        let mut backoff = locks::Backoff::new();
         while slot.seq.load(Ordering::Acquire) != pos + 1 {
-            std::hint::spin_loop();
-            spins += 1;
-            if spins > 256 {
-                std::thread::yield_now();
-                spins = 0;
-            }
+            backoff.snooze();
         }
         let message = unsafe { (*slot.data.get()).assume_init_read() };
         slot.seq.store(pos + n, Ordering::Relaxed);
@@ -826,7 +813,7 @@ impl SharedMailbox {
         unsafe {
             *self.inner.head.get() = head + moved;
         }
-        self.inner.stash_count.fetch_add(moved, Ordering::Relaxed);
+        self.inner.stash_count.store(stash.len(), Ordering::Relaxed);
         self.inner
             .head_atomic
             .store(head + moved, Ordering::Release);
@@ -942,14 +929,9 @@ impl SharedMailbox {
         let n = self.inner.slots.len();
         let pos = unsafe { *self.inner.head.get() };
         let slot = &self.inner.slots[self.inner.slot_index(pos)];
-        let mut spins = 0u32;
+        let mut backoff = locks::Backoff::new();
         while slot.seq.load(Ordering::Acquire) != pos + 1 {
-            std::hint::spin_loop();
-            spins += 1;
-            if spins > 256 {
-                std::thread::yield_now();
-                spins = 0;
-            }
+            backoff.snooze();
         }
         let message = unsafe { (*slot.data.get()).assume_init_read() };
         slot.seq.store(pos + n, Ordering::Relaxed);
@@ -961,12 +943,14 @@ impl SharedMailbox {
     /// restored message lands ahead of any prefetched ones because it was
     /// popped before them in queue order.
     pub(super) fn restore(&self, message: Envelope) {
-        unsafe {
-            (*self.inner.stash.get()).push_front(message);
-        }
+        let new_len = unsafe {
+            let stash = &mut *self.inner.stash.get();
+            stash.push_front(message);
+            stash.len()
+        };
         // The stash publishes before the claim releases so `count()` never
         // briefly under-counts the restored message.
-        self.inner.stash_count.fetch_add(1, Ordering::Release);
+        self.inner.stash_count.store(new_len, Ordering::Release);
         self.inner.claimed.fetch_sub(1, Ordering::AcqRel);
     }
 
