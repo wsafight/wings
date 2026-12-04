@@ -134,6 +134,7 @@ impl SchedulerExitSnapshot {
 pub struct Scheduler {
     handle: SchedulerHandle,
     threads: Vec<JoinHandle<()>>,
+    _shared_timer: crate::timer::SharedDeadlineTimer,
     _threads_charge: Reservation,
 }
 
@@ -412,9 +413,11 @@ impl Scheduler {
             host_capabilities: crate::HostCapabilityRegistry::with_builtins(),
             _charge: charge,
         });
+        let shared_timer = crate::timer::SharedDeadlineTimer::new(tenant, config.workers)?;
         let mut scheduler = Self {
             handle: SchedulerHandle { shared },
             threads: Vec::new(),
+            _shared_timer: shared_timer,
             _threads_charge: threads_charge,
         };
         scheduler
@@ -424,11 +427,17 @@ impl Scheduler {
         let (ready_sender, ready_receiver) = mpsc::sync_channel(config.workers);
         for index in 0..config.workers {
             let shared = scheduler.handle.shared.clone();
+            let preemption = shared
+                .observations
+                .get(index)
+                .map(|observer| observer.token.clone())
+                .unwrap_or_default();
+            let timer = scheduler._shared_timer.handle(index, preemption.clone());
             let ready = ready_sender.clone();
             let thread = std::thread::Builder::new()
                 .name(format!("wings-worker-{index}"))
                 .stack_size(THREAD_STACK)
-                .spawn(move || run::worker(shared, index, ready, stack_check))
+                .spawn(move || run::worker(shared, index, preemption, timer, ready, stack_check))
                 .map_err(|error| format!("scheduler thread startup: {error}"))?;
             scheduler.threads.push(thread);
         }

@@ -930,7 +930,7 @@ fn scheduler_configuration_and_startup_admission_roll_back() {
         assert!(Scheduler::new(&tenant, config).is_err());
         assert_eq!(vm.used(), baseline);
     }
-    for bytes in [4 << 20, 9 << 19] {
+    for bytes in [4 << 20, 17 << 18] {
         let small = vm.tenant_accounted(limits(bytes)).unwrap();
         let baseline = vm.used();
         assert!(

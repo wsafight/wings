@@ -6,7 +6,7 @@ pub(super) fn run_fast_claim(
     index: usize,
     mut claim: Claim,
     pool: &StackPool,
-    timer: &DeadlineTimer,
+    timer: &SharedTimerHandle,
     fibers: &mut WorkerFibers,
     local: &mut VecDeque<Running>,
     yield_observed: bool,
