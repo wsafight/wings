@@ -150,7 +150,7 @@ fn named_layout_capacity_and_failed_initialization_preserve_accounting() {
 
 fn raw_bytes(heap: &mut AotHeap, data: &[u8]) -> u64 {
     let mut buffer = heap.heap.prepare_bytes(data.len()).unwrap();
-    buffer.data.extend_from_slice(data);
+    buffer.as_mut_vec().extend_from_slice(data);
     heap.heap
         .allocate_bytes_chunk(&mut Some(buffer), &mut 0)
         .unwrap()
@@ -1005,7 +1005,7 @@ fn string_exports_retain_types_and_enforce_combined_limits_and_cleanup() {
     let payload = unsafe { export_buffers(&mut context, &mut arguments, 0, 1) }.unwrap();
     assert_eq!(payload.string_mask, 1);
     assert!(payload.valid(&arguments, 1));
-    assert_eq!(payload.data, text.as_bytes());
+    assert_eq!(payload.as_slice(), text.as_bytes());
     assert_eq!(vm.used().bytes, baseline.bytes + 65536);
     drop(heap);
     assert_eq!(vm.used().bytes, 65536);
@@ -1181,7 +1181,7 @@ fn byte_exports_are_independent_accounted_and_bounded_before_publication() {
     let mut arguments = [source as i64];
     let payload = unsafe { export_bytes(&mut context, &mut arguments, 1) }.unwrap();
     assert!(payload.valid(&arguments, 1));
-    assert_eq!(payload.data, vec![201; MAX_MESSAGE_BYTES]);
+    assert_eq!(payload.as_slice(), vec![201; MAX_MESSAGE_BYTES].as_slice());
     assert_eq!(vm.used().bytes, baseline.bytes + MAX_MESSAGE_BYTES as u64);
     let mut arguments = [source as i64, source as i64];
     assert!(matches!(
@@ -1208,7 +1208,7 @@ fn byte_exports_are_independent_accounted_and_bounded_before_publication() {
     heap.committed = None;
     unsafe { heap.collect(std::ptr::null()) }.unwrap();
     assert_eq!(heap.stats().allocated, 0);
-    assert_eq!(payload.data, vec![201; MAX_MESSAGE_BYTES]);
+    assert_eq!(payload.as_slice(), vec![201; MAX_MESSAGE_BYTES].as_slice());
     drop(heap);
     assert_eq!(vm.used().bytes, MAX_MESSAGE_BYTES as u64);
     drop(payload);

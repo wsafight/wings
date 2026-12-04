@@ -1,4 +1,5 @@
 use std::alloc::{Layout, alloc};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{Reservation, ResourceAccount, ResourceLevel, Resources};
@@ -12,6 +13,7 @@ const WORK_CHUNK: usize = 16;
 const BYTES_LAYOUT: u16 = u16::MAX;
 const STRING_LAYOUT: u16 = u16::MAX - 1;
 pub(crate) const MAX_BYTES: usize = 65536;
+pub(crate) const SHARED_BYTES_THRESHOLD: usize = 256;
 static NEXT_HEAP: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +133,7 @@ pub struct ByteStateSnapshot {
 pub struct RecordHeap {
     identity: u64,
     slots: Box<[Slot]>,
+    free_bits: Box<[u64]>,
     schemas: Box<[Schema]>,
     worklist: Box<[usize]>,
     buffers: Box<[Option<ByteBuffer>]>,
@@ -147,10 +150,61 @@ pub struct RecordHeap {
     overflow_bytes: u64,
 }
 
+pub(crate) enum ByteStorage {
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
 pub(crate) struct ByteBuffer {
-    pub(crate) data: Vec<u8>,
+    pub(crate) storage: ByteStorage,
     heap: u64,
     _charge: Reservation,
+}
+
+impl ByteBuffer {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match &self.storage {
+            ByteStorage::Owned(vec) => vec.as_slice(),
+            ByteStorage::Shared(arc) => arc.as_ref(),
+        }
+    }
+
+    pub(crate) fn as_mut_vec(&mut self) -> &mut Vec<u8> {
+        match &mut self.storage {
+            ByteStorage::Owned(vec) => vec,
+            ByteStorage::Shared(_) => unreachable!("shared byte buffer is read-only"),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    fn is_owned_with_capacity(&self, capacity: usize) -> bool {
+        matches!(&self.storage, ByteStorage::Owned(vec) if vec.capacity() == capacity)
+    }
+
+    fn clear_if_owned(&mut self) -> bool {
+        match &mut self.storage {
+            ByteStorage::Owned(vec) => {
+                vec.clear();
+                true
+            }
+            ByteStorage::Shared(_) => false,
+        }
+    }
+
+    fn promote_shared(&mut self) -> Arc<[u8]> {
+        match &mut self.storage {
+            ByteStorage::Shared(arc) => Arc::clone(arc),
+            ByteStorage::Owned(vec) => {
+                let owned = std::mem::take(vec);
+                let shared: Arc<[u8]> = Arc::from(owned);
+                self.storage = ByteStorage::Shared(Arc::clone(&shared));
+                shared
+            }
+        }
+    }
 }
 
 pub struct ShadowRoots {
@@ -199,11 +253,13 @@ impl RecordHeap {
         if !(1..=MAX_RECORDS).contains(&capacity) || !(1..=MAX_LAYOUTS).contains(&layout_capacity) {
             return Err("record heap requires 1..=1024 records and 1..=128 layouts".into());
         }
+        let bitmap_words = capacity.div_ceil(64);
         let bytes = std::mem::size_of::<Self>()
             + capacity
                 * (std::mem::size_of::<Slot>()
                     + std::mem::size_of::<usize>()
                     + std::mem::size_of::<Option<ByteBuffer>>())
+            + bitmap_words * std::mem::size_of::<u64>()
             + layout_capacity * std::mem::size_of::<Schema>();
         let charge = account.reserve(Resources {
             bytes: bytes as u64,
@@ -218,6 +274,11 @@ impl RecordHeap {
             return Err("allocator changed record slot capacity".into());
         }
         slots.resize_with(capacity, Slot::empty);
+        let mut free_bits = allocate_array(bitmap_words, u64::MAX)?;
+        let tail_bits = capacity & 63;
+        if tail_bits != 0 {
+            free_bits[bitmap_words - 1] = (1u64 << tail_bits) - 1;
+        }
         let schemas = allocate_array(
             layout_capacity,
             Schema {
@@ -237,6 +298,7 @@ impl RecordHeap {
         Ok(Self {
             identity,
             slots: slots.into_boxed_slice(),
+            free_bits,
             schemas,
             worklist,
             buffers: buffers.into_boxed_slice(),
@@ -303,6 +365,50 @@ impl RecordHeap {
         }
     }
 
+    #[inline]
+    fn mark_slot_occupied(&mut self, index: usize) {
+        self.free_bits[index >> 6] &= !(1u64 << (index & 63));
+    }
+
+    #[inline]
+    fn mark_slot_free(&mut self, index: usize) {
+        self.free_bits[index >> 6] |= 1u64 << (index & 63);
+    }
+
+    #[inline]
+    fn find_free_slot(&self, start: usize, end: usize) -> Option<usize> {
+        if start == 0 {
+            if self.free_hint < self.slots.len()
+                && (self.free_bits[self.free_hint >> 6] & (1u64 << (self.free_hint & 63))) != 0
+            {
+                return Some(self.free_hint);
+            }
+            for (word_idx, &word) in self.free_bits.iter().enumerate() {
+                if word != 0 {
+                    return Some((word_idx << 6) + word.trailing_zeros() as usize);
+                }
+            }
+            return None;
+        }
+        let mut idx = start;
+        while idx < end {
+            let word_idx = idx >> 6;
+            let bit = idx & 63;
+            let width = (end - idx).min(64 - bit);
+            let mask = if width == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << width) - 1) << bit
+            };
+            let masked = self.free_bits[word_idx] & mask;
+            if masked != 0 {
+                return Some((word_idx << 6) + masked.trailing_zeros() as usize);
+            }
+            idx += width;
+        }
+        None
+    }
+
     pub(crate) fn allocate_chunk(
         &mut self,
         layout: RecordLayout,
@@ -327,19 +433,7 @@ impl RecordHeap {
             };
         }
         let end = (*cursor + WORK_CHUNK).min(self.slots.len());
-        let found = if *cursor == 0
-            && self.free_hint < end
-            && !self.slots[self.free_hint].occupied
-            && self.slots[self.free_hint].generation != 0
-        {
-            Some(self.free_hint)
-        } else {
-            self.slots[*cursor..end]
-                .iter()
-                .position(|slot| !slot.occupied && slot.generation != 0)
-                .map(|offset| *cursor + offset)
-        };
-        let Some(index) = found else {
+        let Some(index) = self.find_free_slot(*cursor, end) else {
             *cursor = end;
             return if end == self.slots.len() {
                 Err("record heap capacity exhausted".into())
@@ -370,10 +464,14 @@ impl RecordHeap {
                 self.overflow_bytes += OVERFLOW_FIELD_BYTES;
             }
         }
-        let slot = &mut self.slots[index];
-        slot.set_fields(&fields);
-        slot.layout = layout.index;
-        slot.occupied = true;
+        let generation = {
+            let slot = &mut self.slots[index];
+            slot.set_fields(&fields);
+            slot.layout = layout.index;
+            slot.occupied = true;
+            slot.generation
+        };
+        self.mark_slot_occupied(index);
         self.allocated += 1;
         if self.free_hint == index {
             self.free_hint = index + 1;
@@ -381,7 +479,7 @@ impl RecordHeap {
         Ok(Some(HeapRef {
             heap: self.identity,
             slot: index as u32,
-            generation: slot.generation,
+            generation,
         }))
     }
 
@@ -480,10 +578,10 @@ impl RecordHeap {
                     if let Some(mut spare) = self.spare_buffer.take() {
                         if recycled.is_none()
                             && recycle_len != 0
-                            && spare.data.capacity() == recycle_len
+                            && spare.is_owned_with_capacity(recycle_len)
                             && spare._charge.amount().bytes == recycle_len as u64
                         {
-                            spare.data.clear();
+                            spare.clear_if_owned();
                             spare.heap = self.identity;
                             *recycled = Some(spare);
                         }
@@ -547,21 +645,21 @@ impl RecordHeap {
                         if let Some(mut buffer) = self.buffers[collection.cursor + index].take() {
                             if recycled.is_none()
                                 && recycle_len != 0
-                                && buffer.data.capacity() == recycle_len
+                                && buffer.is_owned_with_capacity(recycle_len)
                                 && buffer._charge.amount().bytes == recycle_len as u64
                             {
                                 self.buffer_bytes -= buffer._charge.amount().bytes;
-                                buffer.data.clear();
+                                buffer.clear_if_owned();
                                 buffer.heap = self.identity;
                                 *recycled = Some(buffer);
                             } else {
                                 let ByteBuffer {
-                                    data,
+                                    storage,
                                     heap: _,
                                     _charge: charge,
                                 } = buffer;
                                 self.buffer_bytes -= charge.amount().bytes;
-                                drop(data);
+                                drop(storage);
                                 match &mut reclaimed_charge {
                                     Some(combined) => combined.merge(charge),
                                     None => reclaimed_charge = Some(charge),
@@ -580,13 +678,15 @@ impl RecordHeap {
                                 }
                             }
                         }
+                        let slot_index = collection.cursor + index;
                         slot.occupied = false;
                         slot.generation = slot.generation.checked_add(1).unwrap_or(0);
                         self.allocated -= 1;
                         if slot.generation == 0 {
                             self.retired += 1;
                         } else {
-                            self.free_hint = self.free_hint.min(collection.cursor + index);
+                            self.free_bits[slot_index >> 6] |= 1u64 << (slot_index & 63);
+                            self.free_hint = self.free_hint.min(slot_index);
                         }
                     }
                 }
@@ -633,10 +733,10 @@ impl RecordHeap {
     pub(crate) fn take_spare_bytes(&mut self, length: usize) -> Option<ByteBuffer> {
         let mut buf = self.spare_buffer.take()?;
         if length != 0
-            && buf.data.capacity() == length
+            && buf.is_owned_with_capacity(length)
             && buf._charge.amount().bytes == length as u64
         {
-            buf.data.clear();
+            buf.clear_if_owned();
             buf.heap = self.identity;
             Some(buf)
         } else {
@@ -663,9 +763,10 @@ impl RecordHeap {
         }
         if let Some(mut buffer) = self.buffers[old_idx].take() {
             self.buffer_bytes -= buffer._charge.amount().bytes;
-            buffer.data.clear();
-            buffer.heap = self.identity;
-            self.spare_buffer = Some(buffer);
+            if buffer.clear_if_owned() {
+                buffer.heap = self.identity;
+                self.spare_buffer = Some(buffer);
+            }
         }
         let slot = &mut self.slots[old_idx];
         if let Some(overflow) = slot.overflow_fields.take() {
@@ -676,13 +777,18 @@ impl RecordHeap {
                 drop(overflow);
             }
         }
-        slot.occupied = false;
-        slot.marked = false;
-        slot.generation = slot.generation.checked_add(1).unwrap_or(0);
+        let retired = {
+            let slot = &mut self.slots[old_idx];
+            slot.occupied = false;
+            slot.marked = false;
+            slot.generation = slot.generation.checked_add(1).unwrap_or(0);
+            slot.generation == 0
+        };
         self.allocated -= 1;
-        if slot.generation == 0 {
+        if retired {
             self.retired += 1;
         } else {
+            self.mark_slot_free(old_idx);
             self.free_hint = self.free_hint.min(old_idx);
         }
     }
@@ -702,10 +808,53 @@ impl RecordHeap {
             return Err("allocator changed byte buffer capacity".into());
         }
         Ok(ByteBuffer {
-            data,
+            storage: ByteStorage::Owned(data),
             heap: self.identity,
             _charge: charge,
         })
+    }
+
+    pub(crate) fn prepare_shared_bytes(&self, shared: Arc<[u8]>) -> Result<ByteBuffer, String> {
+        let length = shared.len();
+        if length > MAX_BYTES {
+            return Err("byte buffer exceeds 65536 bytes".into());
+        }
+        let charge = self.account.reserve(Resources {
+            bytes: length as u64,
+            ..Resources::default()
+        })?;
+        Ok(ByteBuffer {
+            storage: ByteStorage::Shared(shared),
+            heap: self.identity,
+            _charge: charge,
+        })
+    }
+
+    pub(crate) fn share_bytes(
+        &mut self,
+        reference: HeapRef,
+        is_string: bool,
+    ) -> Result<Option<Arc<[u8]>>, String> {
+        let slot = self.validate(reference)?;
+        let expected = if is_string {
+            STRING_LAYOUT
+        } else {
+            BYTES_LAYOUT
+        };
+        if slot.layout != expected {
+            return Err(if is_string {
+                "expected a UTF-8 string".into()
+            } else {
+                "expected a byte buffer".into()
+            });
+        }
+        let buffer = self.buffers[reference.slot as usize]
+            .as_mut()
+            .expect("occupied byte buffer");
+        if buffer.len() < SHARED_BYTES_THRESHOLD {
+            return Ok(None);
+        }
+        Ok(Some(buffer.promote_shared()))
     }
 
     pub(crate) fn bytes(&self, reference: HeapRef) -> Result<&[u8], String> {
@@ -713,10 +862,10 @@ impl RecordHeap {
         if slot.layout != BYTES_LAYOUT {
             return Err("expected a byte buffer".into());
         }
-        Ok(&self.buffers[reference.slot as usize]
+        Ok(self.buffers[reference.slot as usize]
             .as_ref()
             .expect("occupied byte buffer")
-            .data)
+            .as_slice())
     }
 
     pub(crate) fn allocate_bytes_chunk(
@@ -728,23 +877,11 @@ impl RecordHeap {
         if data.heap != self.identity {
             return Err("byte buffer belongs to a different heap".into());
         }
-        if data.data.len() as u64 != data._charge.amount().bytes {
+        if data.len() as u64 != data._charge.amount().bytes {
             return Err("incomplete byte buffer".into());
         }
         let end = (*cursor + WORK_CHUNK).min(self.slots.len());
-        let found = if *cursor == 0
-            && self.free_hint < end
-            && !self.slots[self.free_hint].occupied
-            && self.slots[self.free_hint].generation != 0
-        {
-            Some(self.free_hint)
-        } else {
-            self.slots[*cursor..end]
-                .iter()
-                .position(|slot| !slot.occupied && slot.generation != 0)
-                .map(|offset| *cursor + offset)
-        };
-        let Some(index) = found else {
+        let Some(index) = self.find_free_slot(*cursor, end) else {
             *cursor = end;
             return if end == self.slots.len() {
                 Err("record heap capacity exhausted".into())
@@ -752,9 +889,13 @@ impl RecordHeap {
                 Ok(None)
             };
         };
-        let slot = &mut self.slots[index];
-        slot.layout = BYTES_LAYOUT;
-        slot.occupied = true;
+        let generation = {
+            let slot = &mut self.slots[index];
+            slot.layout = BYTES_LAYOUT;
+            slot.occupied = true;
+            slot.generation
+        };
+        self.mark_slot_occupied(index);
         self.buffer_bytes += data._charge.amount().bytes;
         self.buffers[index] = buffer.take();
         self.allocated += 1;
@@ -764,7 +905,7 @@ impl RecordHeap {
         Ok(Some(HeapRef {
             heap: self.identity,
             slot: index as u32,
-            generation: slot.generation,
+            generation,
         }))
     }
 
@@ -772,10 +913,10 @@ impl RecordHeap {
         if self.validate(reference)?.layout != STRING_LAYOUT {
             return Err("expected a UTF-8 string".into());
         }
-        Ok(&self.buffers[reference.slot as usize]
+        Ok(self.buffers[reference.slot as usize]
             .as_ref()
             .expect("occupied string buffer")
-            .data)
+            .as_slice())
     }
 
     pub(crate) fn allocate_string_chunk(
@@ -970,7 +1111,7 @@ mod tests {
         heap.collect(&roots).unwrap();
         let baseline = vm.used();
         let mut buffer = heap.prepare_bytes(MAX_BYTES).unwrap();
-        buffer.data.resize(MAX_BYTES, 255);
+        buffer.as_mut_vec().resize(MAX_BYTES, 255);
         assert_eq!(vm.used().bytes, baseline.bytes + MAX_BYTES as u64);
         let mut pending = Some(buffer);
         let bytes = heap
@@ -1033,7 +1174,7 @@ mod tests {
             assert_eq!(levels.map(|account| account.used()), full);
             drop(guard);
             let mut pending = heap.prepare_bytes(16).unwrap();
-            pending.data.extend_from_slice(&[1; 8]);
+            pending.as_mut_vec().extend_from_slice(&[1; 8]);
             assert!(
                 heap.allocate_bytes_chunk(&mut Some(pending), &mut 0)
                     .is_err()
@@ -1060,7 +1201,7 @@ mod tests {
         let baseline = vm.used();
         let target_before = target_account.used();
         let mut data = source.prepare_bytes(16).unwrap();
-        data.data.resize(16, 7);
+        data.as_mut_vec().resize(16, 7);
         let mut pending = Some(data);
         assert!(target.allocate_bytes_chunk(&mut pending, &mut 0).is_err());
         assert!(pending.is_some());
@@ -1233,6 +1374,52 @@ mod tests {
         heap.drop_spare_buffer();
         assert_eq!(heap.stats().charged_bytes, after_first);
         drop(heap);
+        assert_eq!(vm.used(), Resources::default());
+    }
+
+    #[test]
+    fn shared_large_bytes_reuse_backing_storage_across_heaps_and_refund_cleanly() {
+        let limit = Resources {
+            bytes: 1 << 20,
+            processes: 4,
+            messages: 4,
+            requests: 4,
+        };
+        let vm = ResourceAccount::vm(limit);
+        let tenant = vm.tenant(limit).unwrap();
+        let proc_a = tenant.process(limit).unwrap();
+        let proc_b = tenant.process(limit).unwrap();
+        let mut heap_a = RecordHeap::new(&proc_a, 16, 4).unwrap();
+        let mut heap_b = RecordHeap::new(&proc_b, 16, 4).unwrap();
+
+        let mut buf = heap_a.prepare_bytes(1024).unwrap();
+        buf.as_mut_vec().resize(1024, 0xAB);
+        let mut pending = Some(buf);
+        let mut cursor = 0;
+        let ref_a = heap_a
+            .allocate_bytes_chunk(&mut pending, &mut cursor)
+            .unwrap()
+            .unwrap();
+
+        let shared1 = heap_a.share_bytes(ref_a, false).unwrap().unwrap();
+        let shared2 = heap_a.share_bytes(ref_a, false).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&shared1, &shared2));
+
+        let shared_buf = heap_b.prepare_shared_bytes(shared1).unwrap();
+        let mut pending_b = Some(shared_buf);
+        let mut cursor_b = 0;
+        let ref_b = heap_b
+            .allocate_bytes_chunk(&mut pending_b, &mut cursor_b)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            heap_a.bytes(ref_a).unwrap().as_ptr(),
+            heap_b.bytes(ref_b).unwrap().as_ptr()
+        );
+        assert_eq!(heap_b.bytes(ref_b).unwrap(), &[0xAB; 1024]);
+
+        drop(shared2);
+        drop((heap_a, heap_b));
         assert_eq!(vm.used(), Resources::default());
     }
 }

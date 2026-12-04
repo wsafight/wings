@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use wings_abi::ValueType;
 
 use crate::{Reservation, ResourceAccount, Resources};
@@ -161,6 +163,7 @@ pub(crate) struct BytePayload {
     pub mask: u64,
     pub string_mask: u64,
     pub data: Vec<u8>,
+    pub shared: Option<Arc<[u8]>>,
     charge: Option<Reservation>,
     reply: Option<crate::BytesReply>,
     record_reply: Option<crate::RecordReply>,
@@ -176,6 +179,7 @@ impl BytePayload {
             mask: 0,
             string_mask: 0,
             data: Vec::new(),
+            shared: None,
             charge: None,
             reply: None,
             record_reply: None,
@@ -202,6 +206,32 @@ impl BytePayload {
             mask,
             string_mask: 0,
             data,
+            shared: None,
+            charge: Some(charge),
+            reply: None,
+            record_reply: None,
+            completion: false,
+        })
+    }
+
+    pub(crate) fn from_shared(
+        account: &ResourceAccount,
+        mask: u64,
+        string_mask: u64,
+        shared: Arc<[u8]>,
+    ) -> Result<Self, String> {
+        if mask == 0 || shared.len() > MAX_MESSAGE_BYTES {
+            return Err("invalid shared byte message capacity or mask".into());
+        }
+        let charge = account.reserve(Resources {
+            bytes: shared.len() as u64,
+            ..Resources::default()
+        })?;
+        Ok(Self {
+            mask,
+            string_mask,
+            data: Vec::new(),
+            shared: Some(shared),
             charge: Some(charge),
             reply: None,
             record_reply: None,
@@ -248,9 +278,9 @@ impl BytePayload {
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
-        self.reply
-            .as_ref()
-            .map(crate::BytesReply::as_slice)
+        self.shared
+            .as_deref()
+            .or_else(|| self.reply.as_ref().map(crate::BytesReply::as_slice))
             .or_else(|| self.record_reply.as_ref().map(crate::RecordReply::bytes))
             .unwrap_or(&self.data)
     }
@@ -264,6 +294,7 @@ impl BytePayload {
             && self.string_mask == 0
             && self.data.is_empty()
             && self.data.capacity() == 0
+            && self.shared.is_none()
             && self.charge.is_none()
             && self.reply.is_none()
             && self.record_reply.is_none()
@@ -276,6 +307,7 @@ impl BytePayload {
             || self.string_mask & !self.mask != 0
             || self.as_slice().len() > MAX_MESSAGE_BYTES
             || self.data.capacity() != self.data.len()
+            || (self.shared.is_some() && (!self.data.is_empty() || self.completion))
             || (arguments.len() < 64 && self.mask >> arguments.len() != 0)
             || (self.completion
                 && (!self.data.is_empty()
@@ -292,7 +324,7 @@ impl BytePayload {
             || (!self.completion && self.record_reply.is_some())
             || (!self.completion
                 && self.charge.as_ref().map(|charge| charge.amount().bytes)
-                    != (self.mask != 0).then_some(self.data.len() as u64))
+                    != (self.mask != 0).then_some(self.as_slice().len() as u64))
         {
             return false;
         }

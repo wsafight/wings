@@ -24,6 +24,7 @@ use wings_ir::{Comparison, Function, Operation, Operator, Program};
 
 mod body;
 mod emit;
+mod inline;
 mod sra;
 
 use body::compile_body;
@@ -172,10 +173,12 @@ pub fn build_with_frame_limit(
             break;
         }
     }
+    let inlined_initializer =
+        inline::inline_small_leaf_calls(&program.initializer, &program.functions);
     compile_function(
         &mut module,
         INITIALIZER_SYMBOL,
-        &program.initializer,
+        &inlined_initializer,
         max_frame_bytes,
         Linkage::Export,
         None,
@@ -183,17 +186,19 @@ pub fn build_with_frame_limit(
     )?;
     let mut direct_meta_bytes = Vec::with_capacity(program.handlers.len() * 16);
     for (index, handler) in program.handlers.iter().enumerate() {
+        let inlined_handler =
+            inline::inline_small_leaf_calls(&handler.function, &program.functions);
         let (_, entry_frame) = compile_function(
             &mut module,
             &handler_symbol(index),
-            &handler.function,
+            &inlined_handler,
             max_frame_bytes,
             Linkage::Export,
             None,
             &procedures,
         )?;
         let summary =
-            summarize_direct_function(&handler.function, entry_frame, &procedure_summaries);
+            summarize_direct_function(&inlined_handler, entry_frame, &procedure_summaries);
         let (word0, word1) = summary.encode();
         direct_meta_bytes.extend_from_slice(&word0.to_ne_bytes());
         direct_meta_bytes.extend_from_slice(&word1.to_ne_bytes());

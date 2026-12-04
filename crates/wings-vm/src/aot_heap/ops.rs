@@ -98,18 +98,18 @@ unsafe fn byte_call(
             if let Some(source) = source {
                 let heap = unsafe { &*pointer };
                 let bytes = heap.heap.bytes(source).map_err(|_| STATUS_INVALID_ROOT)?;
-                buffer.data.extend_from_slice(bytes);
+                buffer.as_mut_vec().extend_from_slice(bytes);
             } else {
-                buffer.data.resize(length, value as u8);
+                buffer.as_mut_vec().resize(length, value as u8);
             }
         } else {
             let mut end = first_batch.saturating_mul(256).min(length);
             if let Some(source) = source {
                 let heap = unsafe { &*pointer };
                 let bytes = heap.heap.bytes(source).map_err(|_| STATUS_INVALID_ROOT)?;
-                buffer.data.extend_from_slice(&bytes[..end]);
+                buffer.as_mut_vec().extend_from_slice(&bytes[..end]);
             } else {
-                buffer.data.resize(end, value as u8);
+                buffer.as_mut_vec().resize(end, value as u8);
             }
             let mut start = end;
             while start < length {
@@ -123,19 +123,20 @@ unsafe fn byte_call(
                 if let Some(source) = source {
                     let heap = unsafe { &*pointer };
                     let bytes = heap.heap.bytes(source).map_err(|_| STATUS_INVALID_ROOT)?;
-                    buffer.data.extend_from_slice(&bytes[start..end]);
+                    buffer.as_mut_vec().extend_from_slice(&bytes[start..end]);
                 } else {
-                    buffer.data.resize(end, value as u8);
+                    buffer.as_mut_vec().resize(end, value as u8);
                 }
                 start = end;
             }
         }
     }
     if source.is_some() {
+        let data = buffer.as_mut_vec();
         if width == 8 {
-            buffer.data[index..index + 8].copy_from_slice(&value.to_be_bytes());
+            data[index..index + 8].copy_from_slice(&value.to_be_bytes());
         } else {
-            buffer.data[index] = value as u8;
+            data[index] = value as u8;
         }
     }
     let mut buffer = Some(buffer);
@@ -374,7 +375,7 @@ unsafe fn string_call(
                 }
                 .map_err(|_| STATUS_INVALID_ROOT)?;
                 buffer
-                    .data
+                    .as_mut_vec()
                     .extend_from_slice(&data[source_offset + chunk_offset..source_offset + end]);
                 chunk_offset = end;
             }
@@ -435,7 +436,7 @@ pub(super) unsafe fn string_literal(
             }
             Err(_) => return Err(wings_abi::STATUS_INVALID_STRING),
         };
-        buffer.data.extend_from_slice(valid.as_bytes());
+        buffer.as_mut_vec().extend_from_slice(valid.as_bytes());
         offset += valid.len();
     }
     let mut buffer = Some(buffer);
@@ -483,7 +484,7 @@ unsafe fn allocate_short_string(context: &mut ScalarContext, text: &[u8]) -> Res
     let pointer = context.heap_data.cast::<AotHeap>();
     let mut buffer = unsafe { acquire_managed_buffer(context, length) }?;
     crate::execution::runtime_checkpoint(context, true)?;
-    buffer.data.extend_from_slice(text);
+    buffer.as_mut_vec().extend_from_slice(text);
     let mut buffer = Some(buffer);
     for attempt in 0..2 {
         let mut cursor = 0;
@@ -524,7 +525,7 @@ unsafe fn bytes_literal(context: &mut ScalarContext, arguments: [i64; 3]) -> Res
         let end = offset
             .saturating_add(batch_chunks.saturating_mul(256))
             .min(length);
-        buffer.data.extend_from_slice(&data[offset..end]);
+        buffer.as_mut_vec().extend_from_slice(&data[offset..end]);
         offset = end;
     }
     let mut buffer = Some(buffer);

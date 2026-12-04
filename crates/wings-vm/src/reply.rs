@@ -36,7 +36,7 @@ pub struct BytesReply {
 }
 
 struct ByteContents {
-    bytes: Vec<u8>,
+    bytes: crate::heap::ByteStorage,
     _storage: Reservation,
     _control: Reservation,
 }
@@ -46,16 +46,11 @@ impl BytesReply {
         account: &ResourceAccount,
         mut payload: BytePayload,
     ) -> Result<Self, String> {
+        let len = payload.as_slice().len();
         if account.level() != ResourceLevel::Process
             || payload.mask != 1
             || payload.string_mask != 0
-            || !payload.valid(
-                &[crate::message_values::ListPayload::encode(
-                    0,
-                    payload.data.len(),
-                )],
-                1,
-            )
+            || !payload.valid(&[crate::message_values::ListPayload::encode(0, len)], 1)
         {
             return Err("invalid byte reply payload".into());
         }
@@ -64,9 +59,13 @@ impl BytesReply {
             ..Resources::default()
         })?;
         let storage = payload.take_charge().ok_or("unaccounted byte reply")?;
+        let bytes = match payload.shared {
+            Some(shared) => crate::heap::ByteStorage::Shared(shared),
+            None => crate::heap::ByteStorage::Owned(payload.data),
+        };
         Ok(Self {
             inner: Arc::new(ByteContents {
-                bytes: payload.data,
+                bytes,
                 _storage: storage,
                 _control: control,
             }),
@@ -74,7 +73,10 @@ impl BytesReply {
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        &self.inner.bytes
+        match &self.inner.bytes {
+            crate::heap::ByteStorage::Owned(vec) => vec.as_slice(),
+            crate::heap::ByteStorage::Shared(arc) => arc.as_ref(),
+        }
     }
 }
 
@@ -111,17 +113,18 @@ impl StringReply {
         mut payload: BytePayload,
         context: &mut ScalarContext,
     ) -> Result<Self, u32> {
-        if payload.string_mask != 1 || payload.data.len() > MAX_MESSAGE_BYTES {
+        let total_len = payload.as_slice().len();
+        if payload.string_mask != 1 || total_len > MAX_MESSAGE_BYTES {
             return Err(STATUS_INVALID_STRING);
         }
         let mut offset = 0;
-        while offset < payload.data.len() {
+        while offset < total_len {
             crate::execution::runtime_checkpoint(context, true)?;
-            let end = (offset + 256).min(payload.data.len());
-            let chunk = &payload.data[offset..end];
+            let end = (offset + 256).min(total_len);
+            let chunk = &payload.as_slice()[offset..end];
             let length = match std::str::from_utf8(chunk) {
                 Ok(text) => text.len(),
-                Err(error) if error.error_len().is_none() && end < payload.data.len() => {
+                Err(error) if error.error_len().is_none() && end < total_len => {
                     std::str::from_utf8(&chunk[..error.valid_up_to()])
                         .map_err(|_| STATUS_INVALID_STRING)?
                         .len()

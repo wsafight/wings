@@ -265,8 +265,11 @@ pub(super) fn compile_body(
     let mut deferred_steps = 0usize;
     let mut index = 0;
     let mut tail_polled = false;
+    let is_superblock_op = |idx: usize| -> bool {
+        is_pure_scalar(&function.instructions[idx].operation) || analysis.is_no_op_heap(idx)
+    };
     while index < function.instructions.len() {
-        if is_pure_scalar(&function.instructions[index].operation) {
+        if is_superblock_op(index) {
             if deferred_steps > 0 {
                 poll_control(
                     &mut builder,
@@ -284,7 +287,7 @@ pub(super) fn compile_body(
             }
             let max_end = (index + 32).min(function.instructions.len());
             let mut end = index + 1;
-            while end < max_end && is_pure_scalar(&function.instructions[end].operation) {
+            while end < max_end && is_superblock_op(end) {
                 end += 1;
             }
             let is_tail = end == function.instructions.len() && (end - index) < 32;
@@ -306,23 +309,18 @@ pub(super) fn compile_body(
                     parameters[3],
                     std::mem::offset_of!(ScalarContext, remaining_steps) as i32,
                 );
-                let enough_remaining = builder.ins().icmp_imm(
-                    IntCC::UnsignedGreaterThanOrEqual,
-                    remaining,
-                    total_steps as i64,
-                );
                 let slice = builder.ins().load(
                     types::I64,
                     MemFlags::new(),
                     parameters[3],
                     std::mem::offset_of!(ScalarContext, slice_remaining) as i32,
                 );
-                let enough_slice = builder.ins().icmp_imm(
+                let min_budget = builder.ins().umin(remaining, slice);
+                let enough_budget = builder.ins().icmp_imm(
                     IntCC::UnsignedGreaterThanOrEqual,
-                    slice,
+                    min_budget,
                     total_steps as i64,
                 );
-                let enough_budget = builder.ins().band(enough_remaining, enough_slice);
                 let can_fast = builder.ins().band(clean_flags, enough_budget);
                 let fast_block = builder.create_block();
                 let slow_block = builder.create_block();
@@ -337,14 +335,21 @@ pub(super) fn compile_body(
                 builder.switch_to_block(fast_block);
                 registers.truncate(index);
                 for offset in 0..(end - index) {
-                    let value = emit_pure_scalar(
-                        &mut builder,
-                        &function.instructions[index + offset].operation,
-                        &parameters,
-                        &registers,
-                        exit,
-                        Some((parameters[3], remaining, slice, (offset + 1) as i64)),
-                    );
+                    let current = index + offset;
+                    let value = if let Some(target) = analysis.forwarded[current] {
+                        registers[target]
+                    } else if analysis.elided[current] {
+                        builder.ins().iconst(types::I64, 0)
+                    } else {
+                        emit_pure_scalar(
+                            &mut builder,
+                            &function.instructions[current].operation,
+                            &parameters,
+                            &registers,
+                            exit,
+                            Some((parameters[3], remaining, slice, (offset + 1) as i64)),
+                        )
+                    };
                     registers.push(value);
                 }
                 let next_remaining = builder.ins().iadd_imm(remaining, -(total_steps as i64));
@@ -378,14 +383,20 @@ pub(super) fn compile_body(
                         &registers,
                         1,
                     );
-                    let value = emit_pure_scalar(
-                        &mut builder,
-                        &function.instructions[current].operation,
-                        &parameters,
-                        &registers,
-                        exit,
-                        None,
-                    );
+                    let value = if let Some(target) = analysis.forwarded[current] {
+                        registers[target]
+                    } else if analysis.elided[current] {
+                        builder.ins().iconst(types::I64, 0)
+                    } else {
+                        emit_pure_scalar(
+                            &mut builder,
+                            &function.instructions[current].operation,
+                            &parameters,
+                            &registers,
+                            exit,
+                            None,
+                        )
+                    };
                     registers.push(value);
                 }
                 if is_tail {
