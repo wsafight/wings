@@ -62,6 +62,8 @@ struct Counters {
 pub(super) struct WorkerLockObservation {
     pub(super) cpu: super::cpu::WorkerCpuObservation,
     phases: [Counters; 4],
+    sample_mask: AtomicU64,
+    sample_seq: AtomicU64,
 }
 
 #[derive(Default)]
@@ -249,6 +251,10 @@ impl Counters {
         self.max_held_ns.fetch_max(held, Ordering::Relaxed);
     }
 
+    fn record_unsampled(&self) {
+        self.add(&self.acquisitions, 1);
+    }
+
     fn snapshot(&self) -> SchedulerLockMetrics {
         SchedulerLockMetrics {
             acquisitions: self.acquisitions.load(Ordering::Relaxed),
@@ -262,6 +268,23 @@ impl Counters {
 }
 
 impl WorkerLockObservation {
+    /// Sets the timing sample stride (rounded up to a power of two; `1` = sample every lock).
+    /// Non-sampled acquisitions still increment `acquisitions` without calling `Instant::now()`.
+    #[allow(dead_code)]
+    pub(super) fn set_sample_stride(&self, stride: u64) {
+        let mask = stride.max(1).next_power_of_two().saturating_sub(1);
+        self.sample_mask.store(mask, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn should_sample_timing(&self) -> bool {
+        let mask = self.sample_mask.load(Ordering::Relaxed);
+        if mask == 0 {
+            return true;
+        }
+        (self.sample_seq.fetch_add(1, Ordering::Relaxed) & mask) == 0
+    }
+
     pub(super) fn snapshot(&self) -> SchedulerLockStatistics {
         SchedulerLockStatistics {
             worker_cpu: self.cpu.snapshot(),
@@ -289,17 +312,27 @@ impl Shared {
     pub(super) fn worker_lock(&self, worker: usize, phase: LockPhase) -> WorkerStateGuard<'_> {
         match self.lock_observations.get(worker) {
             Some(observer) => {
-                let requested = Instant::now();
-                let state = self.lock();
-                let acquired = Instant::now();
-                WorkerStateGuard {
-                    shared: self,
-                    state: Some(state),
-                    measurement: Some(Measurement {
-                        counters: &observer.phases[phase as usize],
-                        wait: acquired.duration_since(requested),
-                        acquired,
-                    }),
+                let counters = &observer.phases[phase as usize];
+                if observer.should_sample_timing() {
+                    let requested = Instant::now();
+                    let state = self.lock();
+                    let acquired = Instant::now();
+                    WorkerStateGuard {
+                        shared: self,
+                        state: Some(state),
+                        measurement: Some(Measurement {
+                            counters,
+                            wait: acquired.duration_since(requested),
+                            acquired,
+                        }),
+                    }
+                } else {
+                    counters.record_unsampled();
+                    WorkerStateGuard {
+                        shared: self,
+                        state: Some(self.lock()),
+                        measurement: None,
+                    }
                 }
             }
             None => WorkerStateGuard {
@@ -652,5 +685,26 @@ mod tests {
         }
         drop(tenant);
         assert_eq!(vm.used(), Resources::default());
+    }
+
+    #[test]
+    fn lock_observation_sampling_preserves_acquisition_counts() {
+        let observer = WorkerLockObservation::default();
+        observer.set_sample_stride(8);
+        let mut sampled = 0u64;
+        for _ in 0..64 {
+            if observer.should_sample_timing() {
+                sampled += 1;
+                observer.phases[LockPhase::Claim as usize]
+                    .record(Duration::from_nanos(10), Duration::from_nanos(20));
+            } else {
+                observer.phases[LockPhase::Claim as usize].record_unsampled();
+            }
+        }
+        assert_eq!(sampled, 8);
+        let stats = observer.snapshot().claim;
+        assert_eq!(stats.acquisitions, 64);
+        assert_eq!(stats.wait_ns, 80);
+        assert_eq!(stats.held_ns, 160);
     }
 }
