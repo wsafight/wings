@@ -145,6 +145,7 @@ pub(crate) struct Shared {
     slice_observations: Box<[slices::WorkerSliceObservation]>,
     lock_observations: Box<[locks::WorkerLockObservation]>,
     contention_observation: Option<Arc<locks::LockContentionObservation>>,
+    fault_log: crate::telemetry::FaultLog,
     _charge: Reservation,
 }
 
@@ -799,6 +800,7 @@ impl Scheduler {
                 locks::WorkerLockObservation::default,
             )?,
             contention_observation,
+            fault_log: crate::telemetry::FaultLog::default(),
             _charge: charge,
         });
         let mut scheduler = Self {
@@ -1141,6 +1143,13 @@ impl SchedulerHandle {
         arguments: &[i64],
         max_steps: u64,
     ) -> Result<(), String> {
+        if self.shared.run_queues.draining.load(Ordering::Acquire) {
+            self.shared
+                .run_queues
+                .rejected_messages
+                .fetch_add(1, Ordering::Relaxed);
+            return Err("scheduler is draining".into());
+        }
         if !self.shared.run_queues.closed.load(Ordering::Acquire)
             && self.shared.identity == pid.scheduler
         {
@@ -1232,6 +1241,13 @@ impl SchedulerHandle {
         max_steps: u64,
         timeout: Duration,
     ) -> Result<IngressRequest, String> {
+        if self.shared.run_queues.draining.load(Ordering::Acquire) {
+            self.shared
+                .run_queues
+                .rejected_messages
+                .fetch_add(1, Ordering::Relaxed);
+            return Err("scheduler is draining".into());
+        }
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or("request deadline overflow")?;
@@ -1384,6 +1400,13 @@ impl SchedulerHandle {
         values: &[MessageValue<'_>],
         max_steps: u64,
     ) -> Result<(), String> {
+        if self.shared.run_queues.draining.load(Ordering::Acquire) {
+            self.shared
+                .run_queues
+                .rejected_messages
+                .fetch_add(1, Ordering::Relaxed);
+            return Err("scheduler is draining".into());
+        }
         let message = self.host_message(pid, handler, values, false)?;
         self.publish_values(pid, handler, message, max_steps, None)?;
         Ok(())
@@ -1397,6 +1420,13 @@ impl SchedulerHandle {
         max_steps: u64,
         timeout: Duration,
     ) -> Result<IngressRequest, String> {
+        if self.shared.run_queues.draining.load(Ordering::Acquire) {
+            self.shared
+                .run_queues
+                .rejected_messages
+                .fetch_add(1, Ordering::Relaxed);
+            return Err("scheduler is draining".into());
+        }
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or("request deadline overflow")?;
@@ -1514,6 +1544,96 @@ impl SchedulerHandle {
 
     pub fn last_exit(&self) -> Option<SchedulerExitSnapshot> {
         self.shared.lock().last_exit
+    }
+
+    pub fn metrics(&self) -> crate::SchedulerMetrics {
+        let (live_actors, queued_messages, closed) = {
+            let state = self.shared.lock();
+            let mut live = 0usize;
+            let mut queued = 0usize;
+            for slot in &state.slots {
+                if let Some(actor) = &slot.actor {
+                    live += 1;
+                    queued = queued.saturating_add(actor.mailbox.count());
+                }
+            }
+            (live, queued, state.closed)
+        };
+        let alloc = crate::global_allocator_stats();
+        let rss = crate::sample_process_memory().map(|m| m.resident_bytes);
+        crate::SchedulerMetrics {
+            workers: self.shared.run_queues.worker_count(),
+            draining: self.shared.run_queues.draining.load(Ordering::Acquire),
+            closed: closed || self.shared.run_queues.closed.load(Ordering::Acquire),
+            live_actors,
+            active_actors: self.shared.run_queues.total_active(),
+            queued_messages,
+            completed_messages: self
+                .shared
+                .run_queues
+                .completed_messages
+                .load(Ordering::Relaxed),
+            failed_messages: self
+                .shared
+                .run_queues
+                .failed_messages
+                .load(Ordering::Relaxed),
+            rejected_messages: self
+                .shared
+                .run_queues
+                .rejected_messages
+                .load(Ordering::Relaxed),
+            fault_reports_recorded: self.shared.fault_log.total(),
+            allocator_requested_bytes: alloc.requested_bytes,
+            allocator_usable_bytes: alloc.usable_bytes,
+            allocator_slack_bytes: alloc.fragmentation_bytes,
+            process_rss_bytes: rss,
+        }
+    }
+
+    pub fn begin_drain(&self) {
+        self.shared
+            .run_queues
+            .draining
+            .store(true, Ordering::Release);
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.shared.run_queues.draining.load(Ordering::Acquire)
+    }
+
+    pub fn drain(&self, timeout: Duration) -> crate::DrainReport {
+        self.begin_drain();
+        let started = Instant::now();
+        let deadline = started.checked_add(timeout);
+        loop {
+            let snapshot = self.metrics();
+            if snapshot.active_actors == 0 && snapshot.queued_messages == 0 {
+                return crate::DrainReport {
+                    drained: true,
+                    elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                    remaining_active: 0,
+                    remaining_queued: 0,
+                };
+            }
+            if deadline.is_none_or(|limit| Instant::now() >= limit) {
+                return crate::DrainReport {
+                    drained: false,
+                    elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                    remaining_active: snapshot.active_actors,
+                    remaining_queued: snapshot.queued_messages,
+                };
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    pub fn recent_faults(&self) -> Vec<crate::FaultReport> {
+        self.shared.fault_log.snapshot()
+    }
+
+    pub fn drain_faults(&self) -> Vec<crate::FaultReport> {
+        self.shared.fault_log.drain()
     }
 
     pub fn byte_state_snapshot(

@@ -419,7 +419,47 @@ fn handle_http_connection(
         }
         let path = raw_target.split('?').next().unwrap_or(raw_target);
         if method == "GET" && path == "/healthz" {
-            write_http_response(&mut writer, 200, "OK", b"{\"ok\":true}\n", close_conn)?;
+            if handle.is_draining() {
+                write_http_response(
+                    &mut writer,
+                    503,
+                    "Service Unavailable",
+                    b"{\"ok\":false,\"draining\":true}\n",
+                    close_conn,
+                )?;
+            } else {
+                write_http_response(&mut writer, 200, "OK", b"{\"ok\":true}\n", close_conn)?;
+            }
+            if close_conn {
+                break;
+            }
+            continue;
+        }
+        if method == "GET" && path == "/metrics" {
+            let metrics = handle.metrics();
+            out.clear();
+            let _ = serde_json::to_writer(&mut out, &metrics);
+            out.push(b'\n');
+            write_http_response(&mut writer, 200, "OK", &out, close_conn)?;
+            if close_conn {
+                break;
+            }
+            continue;
+        }
+        if method == "GET" && path == "/metrics/prometheus" {
+            let text = handle.metrics().to_prometheus_text();
+            write_http_text_response(&mut writer, 200, "OK", text.as_bytes(), close_conn)?;
+            if close_conn {
+                break;
+            }
+            continue;
+        }
+        if method == "GET" && path == "/faults" {
+            let faults = handle.recent_faults();
+            out.clear();
+            let _ = serde_json::to_writer(&mut out, &faults);
+            out.push(b'\n');
+            write_http_response(&mut writer, 200, "OK", &out, close_conn)?;
             if close_conn {
                 break;
             }
@@ -537,10 +577,38 @@ fn write_http_response(
     body: &[u8],
     close: bool,
 ) -> Result<(), String> {
+    write_http_typed_response(writer, status, reason, "application/json", body, close)
+}
+
+fn write_http_text_response(
+    writer: &mut impl Write,
+    status: u16,
+    reason: &str,
+    body: &[u8],
+    close: bool,
+) -> Result<(), String> {
+    write_http_typed_response(
+        writer,
+        status,
+        reason,
+        "text/plain; version=0.0.4; charset=utf-8",
+        body,
+        close,
+    )
+}
+
+fn write_http_typed_response(
+    writer: &mut impl Write,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    close: bool,
+) -> Result<(), String> {
     let conn = if close { "close" } else { "keep-alive" };
     write!(
         writer,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
         body.len()
     )
     .and_then(|_| writer.write_all(body))

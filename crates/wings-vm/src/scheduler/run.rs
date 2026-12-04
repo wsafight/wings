@@ -1186,6 +1186,10 @@ fn finish_process(
             };
             drop(exec);
             shared.run_queues.dec_active(index);
+            shared
+                .run_queues
+                .completed_messages
+                .fetch_add(1, Ordering::Relaxed);
             drop(_charge);
             if let Some(worker) = reenqueued_worker {
                 shared.run_queues.push_and_wake(worker, mailbox);
@@ -1264,6 +1268,37 @@ fn finish_process(
             let name = &actor.module.manifest().handlers[handler].name;
             let mut handler_name = [0; 256];
             handler_name[..name.len()].copy_from_slice(name.as_bytes());
+            let reason_text = result.as_ref().err().cloned().unwrap_or_default();
+            let (fault, steps_consumed, max_steps, heap_allocated, heap_collections) =
+                match snapshot {
+                    Some(exec_snap) => (
+                        exec_snap.fault,
+                        exec_snap
+                            .max_steps
+                            .saturating_sub(exec_snap.remaining_steps),
+                        exec_snap.max_steps,
+                        exec_snap.heap.map(|h| h.allocated),
+                        exec_snap.heap.map(|h| h.collections),
+                    ),
+                    None => (None, 0, 0, None, None),
+                };
+            shared.fault_log.record(crate::FaultReport::new(
+                pid.slot,
+                pid.generation,
+                actor.module.manifest().process.clone(),
+                Some(name.clone()),
+                reason_text,
+                fault,
+                steps_consumed,
+                max_steps,
+                heap_allocated,
+                heap_collections,
+                shared.run_queues.elapsed_ms(),
+            ));
+            shared
+                .run_queues
+                .failed_messages
+                .fetch_add(1, Ordering::Relaxed);
             Some(SchedulerExitSnapshot {
                 pid,
                 worker: index,

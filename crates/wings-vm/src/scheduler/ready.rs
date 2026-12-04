@@ -272,7 +272,11 @@ pub(super) struct RunQueues {
     pub(super) ready_mask: CachePadded<AtomicU32>,
     epoch: Instant,
     pub(super) next_timer_ns: AtomicU64,
+    pub(super) draining: AtomicBool,
     pub(super) closed: AtomicBool,
+    pub(super) completed_messages: AtomicU64,
+    pub(super) failed_messages: AtomicU64,
+    pub(super) rejected_messages: AtomicU64,
     pub(super) changed: WorkerWakeHub,
 }
 
@@ -290,9 +294,31 @@ impl RunQueues {
             ready_mask: CachePadded(AtomicU32::new(0)),
             epoch: Instant::now(),
             next_timer_ns: AtomicU64::new(u64::MAX),
+            draining: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            completed_messages: AtomicU64::new(0),
+            failed_messages: AtomicU64::new(0),
+            rejected_messages: AtomicU64::new(0),
             changed: WorkerWakeHub::new(),
         }))
+    }
+
+    #[inline]
+    pub(super) fn worker_count(&self) -> usize {
+        self.queues.len()
+    }
+
+    #[inline]
+    pub(super) fn elapsed_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    #[inline]
+    pub(super) fn total_active(&self) -> usize {
+        self.queues
+            .iter()
+            .map(|q| q.active.load(Ordering::Acquire) as usize)
+            .sum()
     }
 
     #[inline]

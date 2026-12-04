@@ -141,6 +141,8 @@ pub struct RecordHeap {
     spare_overflow: Option<Box<OverflowFields>>,
     buffer_bytes: u64,
     layout_count: usize,
+    min_capacity: usize,
+    max_capacity: usize,
     collections: u64,
     allocated: usize,
     retired: usize,
@@ -242,25 +244,43 @@ impl RecordHeap {
         self.validate(reference)?;
         Ok(reference)
     }
-    pub fn new(
-        account: &ResourceAccount,
-        capacity: usize,
-        layout_capacity: usize,
-    ) -> Result<Self, String> {
-        if account.level() != ResourceLevel::Process {
-            return Err("record heap requires a process resource account".into());
-        }
-        if !(1..=MAX_RECORDS).contains(&capacity) || !(1..=MAX_LAYOUTS).contains(&layout_capacity) {
-            return Err("record heap requires 1..=1024 records and 1..=128 layouts".into());
-        }
+    fn table_bytes(capacity: usize, layout_capacity: usize) -> usize {
         let bitmap_words = capacity.div_ceil(64);
-        let bytes = std::mem::size_of::<Self>()
+        std::mem::size_of::<Self>()
             + capacity
                 * (std::mem::size_of::<Slot>()
                     + std::mem::size_of::<usize>()
                     + std::mem::size_of::<Option<ByteBuffer>>())
             + bitmap_words * std::mem::size_of::<u64>()
-            + layout_capacity * std::mem::size_of::<Schema>();
+            + layout_capacity * std::mem::size_of::<Schema>()
+    }
+
+    pub fn new(
+        account: &ResourceAccount,
+        capacity: usize,
+        layout_capacity: usize,
+    ) -> Result<Self, String> {
+        Self::new_elastic(account, capacity, capacity, layout_capacity)
+    }
+
+    pub fn new_elastic(
+        account: &ResourceAccount,
+        initial_capacity: usize,
+        max_capacity: usize,
+        layout_capacity: usize,
+    ) -> Result<Self, String> {
+        if account.level() != ResourceLevel::Process {
+            return Err("record heap requires a process resource account".into());
+        }
+        if !(1..=MAX_RECORDS).contains(&initial_capacity)
+            || !(initial_capacity..=MAX_RECORDS).contains(&max_capacity)
+            || !(1..=MAX_LAYOUTS).contains(&layout_capacity)
+        {
+            return Err("record heap requires 1..=1024 records and 1..=128 layouts".into());
+        }
+        let capacity = initial_capacity;
+        let bitmap_words = capacity.div_ceil(64);
+        let bytes = Self::table_bytes(capacity, layout_capacity);
         let charge = account.reserve(Resources {
             bytes: bytes as u64,
             ..Resources::default()
@@ -306,6 +326,8 @@ impl RecordHeap {
             spare_overflow: None,
             buffer_bytes: 0,
             layout_count: 0,
+            min_capacity: initial_capacity,
+            max_capacity,
             collections: 0,
             allocated: 0,
             retired: 0,
@@ -314,6 +336,127 @@ impl RecordHeap {
             charge,
             overflow_bytes: 0,
         })
+    }
+
+    pub fn grow(&mut self) -> Result<usize, String> {
+        let old_cap = self.slots.len();
+        if old_cap >= self.max_capacity {
+            return Err("record heap capacity exhausted".into());
+        }
+        let new_cap = (old_cap.saturating_mul(2)).min(self.max_capacity);
+        let old_bytes = Self::table_bytes(old_cap, self.schemas.len());
+        let new_bytes = Self::table_bytes(new_cap, self.schemas.len());
+        let delta_bytes = new_bytes.saturating_sub(old_bytes) as u64;
+        let delta_charge = self.account.reserve(Resources {
+            bytes: delta_bytes,
+            ..Resources::default()
+        })?;
+
+        let mut new_slots = Vec::new();
+        new_slots
+            .try_reserve_exact(new_cap)
+            .map_err(|error| error.to_string())?;
+        let mut new_buffers = Vec::new();
+        new_buffers
+            .try_reserve_exact(new_cap)
+            .map_err(|error| error.to_string())?;
+        let new_worklist = allocate_array(new_cap, 0)?;
+        let new_bitmap_words = new_cap.div_ceil(64);
+        let mut new_free_bits = allocate_array(new_bitmap_words, u64::MAX)?;
+        let tail_bits = new_cap & 63;
+        if tail_bits != 0 {
+            new_free_bits[new_bitmap_words - 1] = (1u64 << tail_bits) - 1;
+        }
+        for (idx, &word) in self.free_bits.iter().enumerate() {
+            new_free_bits[idx] = word;
+        }
+        // Set newly added bits in the partial old tail word (if any).
+        let old_tail = old_cap & 63;
+        if old_tail != 0 {
+            let tail_word = old_cap >> 6;
+            let new_bits_in_word = if (new_cap >> 6) == tail_word {
+                ((1u64 << (new_cap & 63)) - 1) & !((1u64 << old_tail) - 1)
+            } else {
+                !((1u64 << old_tail) - 1)
+            };
+            new_free_bits[tail_word] |= new_bits_in_word;
+        }
+
+        let old_slots = std::mem::take(&mut self.slots);
+        new_slots.extend(old_slots.into_vec());
+        new_slots.resize_with(new_cap, Slot::empty);
+
+        let old_buffers = std::mem::take(&mut self.buffers);
+        new_buffers.extend(old_buffers.into_vec());
+        new_buffers.resize_with(new_cap, || None);
+
+        self.slots = new_slots.into_boxed_slice();
+        self.buffers = new_buffers.into_boxed_slice();
+        self.worklist = new_worklist;
+        self.free_bits = new_free_bits;
+        self.charge.merge(delta_charge);
+        self.free_hint = self.free_hint.min(old_cap);
+        Ok(new_cap)
+    }
+
+    pub fn try_shrink(&mut self) -> Result<bool, String> {
+        let old_cap = self.slots.len();
+        if old_cap <= self.min_capacity {
+            return Ok(false);
+        }
+        let target_cap = (old_cap / 2).max(self.min_capacity);
+        if target_cap >= old_cap {
+            return Ok(false);
+        }
+        let upper_clean = self.slots[target_cap..]
+            .iter()
+            .all(|s| !s.occupied && s.generation != 0 && s.overflow_fields.is_none())
+            && self.buffers[target_cap..].iter().all(Option::is_none);
+        if !upper_clean {
+            return Ok(false);
+        }
+
+        let new_bytes = Self::table_bytes(target_cap, self.schemas.len()) as u64;
+        let mut new_slots = Vec::new();
+        new_slots
+            .try_reserve_exact(target_cap)
+            .map_err(|error| error.to_string())?;
+        let mut new_buffers = Vec::new();
+        new_buffers
+            .try_reserve_exact(target_cap)
+            .map_err(|error| error.to_string())?;
+        let new_worklist = allocate_array(target_cap, 0)?;
+        let new_bitmap_words = target_cap.div_ceil(64);
+        let mut new_free_bits = allocate_array(new_bitmap_words, 0)?;
+        new_free_bits.copy_from_slice(&self.free_bits[..new_bitmap_words]);
+        let tail_bits = target_cap & 63;
+        if tail_bits != 0 {
+            new_free_bits[new_bitmap_words - 1] &= (1u64 << tail_bits) - 1;
+        }
+
+        let old_slots = std::mem::take(&mut self.slots);
+        new_slots.extend(old_slots.into_vec().into_iter().take(target_cap));
+        let old_buffers = std::mem::take(&mut self.buffers);
+        new_buffers.extend(old_buffers.into_vec().into_iter().take(target_cap));
+
+        self.slots = new_slots.into_boxed_slice();
+        self.buffers = new_buffers.into_boxed_slice();
+        self.worklist = new_worklist;
+        self.free_bits = new_free_bits;
+        self.free_hint = self.free_hint.min(target_cap);
+        self.drop_spare_buffer();
+
+        // Replace charge with exact smaller reservation, refunding the delta.
+        let old_charge = std::mem::replace(
+            &mut self.charge,
+            self.account.reserve(Resources::default())?,
+        );
+        drop(old_charge);
+        self.charge = self.account.reserve(Resources {
+            bytes: new_bytes,
+            ..Resources::default()
+        })?;
+        Ok(true)
     }
 
     pub fn register_layout(&mut self, fields: &[FieldType]) -> Result<RecordLayout, String> {
@@ -433,13 +576,22 @@ impl RecordHeap {
             };
         }
         let end = (*cursor + WORK_CHUNK).min(self.slots.len());
-        let Some(index) = self.find_free_slot(*cursor, end) else {
-            *cursor = end;
-            return if end == self.slots.len() {
-                Err("record heap capacity exhausted".into())
-            } else {
-                Ok(None)
-            };
+        let index = match self.find_free_slot(*cursor, end) {
+            Some(index) => index,
+            None => {
+                *cursor = end;
+                if end == self.slots.len() {
+                    if self.slots.len() < self.max_capacity {
+                        self.grow()?;
+                        self.find_free_slot(0, self.slots.len())
+                            .ok_or("record heap capacity exhausted")?
+                    } else {
+                        return Err("record heap capacity exhausted".into());
+                    }
+                } else {
+                    return Ok(None);
+                }
+            }
         };
         if schema.count > INLINE_RECORD_FIELDS && self.slots[index].overflow_fields.is_none() {
             if let Some(overflow) = self.spare_overflow.take() {
@@ -881,13 +1033,22 @@ impl RecordHeap {
             return Err("incomplete byte buffer".into());
         }
         let end = (*cursor + WORK_CHUNK).min(self.slots.len());
-        let Some(index) = self.find_free_slot(*cursor, end) else {
-            *cursor = end;
-            return if end == self.slots.len() {
-                Err("record heap capacity exhausted".into())
-            } else {
-                Ok(None)
-            };
+        let index = match self.find_free_slot(*cursor, end) {
+            Some(index) => index,
+            None => {
+                *cursor = end;
+                if end == self.slots.len() {
+                    if self.slots.len() < self.max_capacity {
+                        self.grow()?;
+                        self.find_free_slot(0, self.slots.len())
+                            .ok_or("record heap capacity exhausted")?
+                    } else {
+                        return Err("record heap capacity exhausted".into());
+                    }
+                } else {
+                    return Ok(None);
+                }
+            }
         };
         let generation = {
             let slot = &mut self.slots[index];
@@ -1420,6 +1581,49 @@ mod tests {
 
         drop(shared2);
         drop((heap_a, heap_b));
+        assert_eq!(vm.used(), Resources::default());
+    }
+
+    #[test]
+    fn elastic_heap_grows_on_demand_preserves_handles_and_shrinks_with_full_refund() {
+        let limit = Resources {
+            bytes: 1 << 20,
+            processes: 4,
+            messages: 4,
+            requests: 4,
+        };
+        let vm = ResourceAccount::vm(limit);
+        let tenant = vm.tenant(limit).unwrap();
+        let process = tenant.process(limit).unwrap();
+        let mut heap = RecordHeap::new_elastic(&process, 8, 64, 4).unwrap();
+        let mut roots = ShadowRoots::new(&heap, 64).unwrap();
+        let layout = heap.register_layout(&[FieldType::Int]).unwrap();
+        let initial_bytes = heap.stats().charged_bytes;
+        assert_eq!(heap.stats().capacity, 8);
+
+        let mut handles = Vec::new();
+        for value in 0..20 {
+            handles.push(heap.allocate(layout, &[RecordValue::Int(value)]).unwrap());
+        }
+        assert_eq!(heap.stats().capacity, 32);
+        assert!(heap.stats().charged_bytes > initial_bytes);
+        for (i, &h) in handles.iter().enumerate() {
+            assert_eq!(heap.get(h, 0).unwrap(), RecordValue::Int(i as i64));
+        }
+
+        // Keep only the first 2 handles alive, collect, then shrink back to 8.
+        roots.replace(&[Some(handles[0]), Some(handles[1])]);
+        heap.collect(&roots).unwrap();
+        assert_eq!(heap.stats().allocated, 2);
+        assert!(heap.try_shrink().unwrap());
+        assert_eq!(heap.stats().capacity, 16);
+        assert!(heap.try_shrink().unwrap());
+        assert_eq!(heap.stats().capacity, 8);
+        assert_eq!(heap.stats().charged_bytes, initial_bytes);
+        assert_eq!(heap.get(handles[0], 0).unwrap(), RecordValue::Int(0));
+        assert_eq!(heap.get(handles[1], 0).unwrap(), RecordValue::Int(1));
+
+        drop((heap, roots));
         assert_eq!(vm.used(), Resources::default());
     }
 }
