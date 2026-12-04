@@ -15,6 +15,7 @@ const MAX_RECORDS: usize = 1024;
 const MAX_LAYOUTS: usize = 128;
 const MAX_ROOTS: usize = 64;
 const WORK_CHUNK: usize = 16;
+const SPARE_BUFFER_SLOTS: usize = 4;
 const BYTES_LAYOUT: u16 = u16::MAX;
 const STRING_LAYOUT: u16 = u16::MAX - 1;
 pub(crate) const MAX_BYTES: usize = 65536;
@@ -207,7 +208,7 @@ pub struct RecordHeap {
     free_bits: Box<[u64]>,
     schemas: SchemaTable,
     worklist: Box<[u16]>,
-    spare_buffer: Option<ByteBuffer>,
+    spare_buffers: [Option<ByteBuffer>; SPARE_BUFFER_SLOTS],
     spare_overflow: Option<Box<SlotExtra>>,
     buffer_bytes: u64,
     layout_count: usize,
@@ -380,7 +381,7 @@ impl RecordHeap {
             free_bits,
             schemas: SchemaTable::Owned(schemas),
             worklist,
-            spare_buffer: None,
+            spare_buffers: [const { None }; SPARE_BUFFER_SLOTS],
             spare_overflow: None,
             buffer_bytes: 0,
             layout_count: 0,
@@ -440,7 +441,7 @@ impl RecordHeap {
             free_bits,
             schemas: SchemaTable::Shared(schemas),
             worklist,
-            spare_buffer: None,
+            spare_buffers: [const { None }; SPARE_BUFFER_SLOTS],
             spare_overflow: None,
             buffer_bytes: 0,
             layout_count,
@@ -715,8 +716,8 @@ impl RecordHeap {
                 };
                 let charge = match self.account.reserve(overflow_req) {
                     Ok(charge) => charge,
-                    Err(_) if self.spare_buffer.is_some() => {
-                        self.spare_buffer = None;
+                    Err(_) if self.has_spare_buffers() => {
+                        self.drop_spare_buffer();
                         self.account.reserve(overflow_req)?
                     }
                     Err(error) => return Err(error),
@@ -775,10 +776,12 @@ impl RecordHeap {
     }
 
     pub fn stats(&self) -> HeapStats {
-        let spare_bytes = self
-            .spare_buffer
-            .as_ref()
-            .map_or(0, |buffer| buffer._charge.amount().bytes);
+        let spare_bytes: u64 = self
+            .spare_buffers
+            .iter()
+            .flatten()
+            .map(|buffer| buffer._charge.amount().bytes)
+            .sum();
         HeapStats {
             capacity: self.slots.len(),
             allocated: self.allocated,

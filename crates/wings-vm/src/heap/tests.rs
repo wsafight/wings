@@ -361,3 +361,99 @@ fn elastic_heap_grows_on_demand_preserves_handles_and_shrinks_with_full_refund()
     drop((heap, roots));
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn multi_slot_spare_buffer_pool_reuses_alternating_sizes_and_reclaims_cleanly() {
+    let limit = Resources {
+        bytes: 1 << 20,
+        processes: 4,
+        messages: 4,
+        requests: 4,
+    };
+    let vm = ResourceAccount::vm(limit);
+    let tenant = vm.tenant(limit).unwrap();
+    let process = tenant.process(limit).unwrap();
+    let mut heap = RecordHeap::new(&process, 16, 4).unwrap();
+    let base_bytes = heap.stats().charged_bytes;
+
+    let alloc_bytes = |heap: &mut RecordHeap, len: usize, byte: u8| -> HeapRef {
+        let mut buf = heap
+            .take_spare_bytes(len)
+            .unwrap_or_else(|| heap.prepare_bytes(len).unwrap());
+        buf.as_mut_vec().resize(len, byte);
+        let mut pending = Some(buf);
+        let mut cursor = 0;
+        loop {
+            if let Some(r) = heap
+                .allocate_bytes_chunk(&mut pending, &mut cursor)
+                .unwrap()
+            {
+                return r;
+            }
+        }
+    };
+
+    // Prime the multi-slot pool with 3 distinct sizes (64, 128, 256) via sole-leaf recycling.
+    let mut current = alloc_bytes(&mut heap, 64, 1);
+    for &(len, tag) in &[(128, 2u8), (256, 3u8), (64, 4u8)] {
+        let next = alloc_bytes(&mut heap, len, tag);
+        heap.try_recycle_sole_leaf(current, next);
+        current = next;
+    }
+    // Pool now holds 128 and 256 while 64 is live.
+    assert_eq!(heap.stats().allocated, 1);
+    assert_eq!(heap.stats().collections, 0);
+    assert_eq!(heap.stats().charged_bytes, base_bytes + 64 + 128 + 256);
+
+    // Alternating across all 3 sizes hits the pool on every step without dropping siblings.
+    for round in 0..12usize {
+        let len = match round % 3 {
+            0 => 128,
+            1 => 256,
+            _ => 64,
+        };
+        assert!(
+            heap.has_spare_buffers(),
+            "pool should stay warm across alternating sizes"
+        );
+        let mut buf = heap
+            .take_spare_bytes(len)
+            .expect("exact size should hit multi-slot spare buffer pool");
+        buf.as_mut_vec().resize(len, round as u8);
+        let mut pending = Some(buf);
+        let mut cursor = 0;
+        let next = loop {
+            if let Some(r) = heap
+                .allocate_bytes_chunk(&mut pending, &mut cursor)
+                .unwrap()
+            {
+                break r;
+            }
+        };
+        heap.try_recycle_sole_leaf(current, next);
+        current = next;
+    }
+    assert_eq!(heap.stats().collections, 0);
+    assert_eq!(heap.stats().charged_bytes, base_bytes + 64 + 128 + 256);
+
+    // FIFO eviction caps the pool at SPARE_BUFFER_SLOTS (4) entries.
+    for size in [32usize, 48, 80, 96, 112] {
+        let next = alloc_bytes(&mut heap, size, 0xAA);
+        heap.try_recycle_sole_leaf(current, next);
+        current = next;
+    }
+    // Live is 112; pool holds the 4 most recently recycled sizes (32, 48, 80, 96).
+    assert_eq!(
+        heap.stats().charged_bytes,
+        base_bytes + 112 + 32 + 48 + 80 + 96
+    );
+    assert!(heap.take_spare_bytes(64).is_none());
+    assert!(heap.take_spare_bytes(96).is_some());
+
+    heap.drop_spare_buffer();
+    assert!(!heap.has_spare_buffers());
+    assert_eq!(heap.stats().charged_bytes, base_bytes + 112);
+
+    drop(heap);
+    assert_eq!(vm.used(), Resources::default());
+}
