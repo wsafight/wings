@@ -24,7 +24,7 @@
 
 ## 主要风险与应对
 
-1. **云端共享 Runner 抖动与裸金属长稳覆盖**：通过无锁 epoch `FastSlot`、线程分片配额批次、批量抢占配额复用与 ARM64 Dekker 唤醒配对，Linux `cgroup v2` 下 `hot-queue` 服务 p99 已降至约 `5.7 µs`（BEAM 约 `11.4 µs`），本机 Apple Silicon 上 `hot-queue` 服务 p99 亦降至约 `5.4 µs`（BEAM 约 `14.5 µs`），原先的 macOS 裸金属热点队列尾延迟差距已反超；但共享虚拟化 `macos-15` 云端 runner（3 vCPU）仍存在宿主机调度抖动，权威长稳验收仍依赖独占裸金属 30s/60s 五对脚本。
+1. **云端共享 Runner 抖动与裸金属长稳覆盖**：通过无锁 epoch `FastSlot`、扁平堆池、FBIP 原地 `Bytes` 更新、寄存器传参 ABI、批处理 `DirectBatchContext` 复用与 ARM64 Dekker 唤醒配对，Linux `cgroup v2` 下 `hot-queue` 服务 p99 已降至约 `4.0 µs`（BEAM 约 `5.7 µs`，`mixed-4k` 约 `3.6 µs` vs `5.4 µs`），本机 Apple Silicon 上 `hot-queue` 服务 p99 亦降至约 `5.4 µs`（BEAM 约 `14.5 µs`），原先的 macOS 裸金属热点队列尾延迟差距已反超；但共享虚拟化 `macos-15` 云端 runner（3 vCPU）仍存在宿主机调度抖动，权威长稳验收仍依赖独占裸金属 30s/60s 五对脚本。
 2. **系统动态装载器元数据边界**：受管堆、栈池、邮箱、模块段跨度与全局 Rust 堆分配/碎片（`WingsAllocator`）已显式追踪，系统动态装载器（`dyld`/`ld.so`）内部结构通过 `native_memory_ledger` 与 OS 进程树 RSS / physical footprint / PSS 联合对账。
 3. **专用语言迁移成本**：`wings-lang` 不透明复用任意 Rust 库。通过完善现代语法表达力、`wings-lsp` 即时诊断补全与开箱即用的 `--http` / `--tcp` JSON-RPC 服务模式降低试用门槛。
 
