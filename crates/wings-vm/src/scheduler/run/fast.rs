@@ -36,6 +36,7 @@ pub(super) fn run_fast_claim(
     let capability = mailbox.inner.capability;
     let mut inline: Option<EffectSendTarget> = None;
     let mut cached_direct = claim.fused_direct;
+    let mut batch_ctx = crate::execution::DirectBatchContext::new();
     let mut current_message = Some(claim.message);
     let mut prechecked_direct = claim.prechecked_direct;
     // Envelope charges of messages that complete inside this batch are merged
@@ -124,6 +125,7 @@ pub(super) fn run_fast_claim(
                 shared.config.slice_steps,
                 &mailbox.inner.cancellation,
                 direct_inline,
+                &mut batch_ctx,
             );
             let returned_at = started_at.map(|_| Instant::now());
             (
@@ -136,6 +138,7 @@ pub(super) fn run_fast_claim(
                 returned_at,
             )
         } else {
+            batch_ctx.invalidate();
             let prepared = match fibers.prepare(&process, &mailbox.inner.account) {
                 Ok(prepared) => prepared,
                 Err(_) => {
@@ -215,7 +218,7 @@ pub(super) fn run_fast_claim(
         let (step_result, handler, max_steps, mut reply, _charge, started_at, returned_at) = step;
 
         match step_result {
-            Ok((next_process, snapshot, result)) => {
+            Ok((next_process, mut snapshot, result)) => {
                 process = next_process;
                 if let (Some(started_at), Some(returned_at)) = (started_at, returned_at) {
                     shared.slice_observations[index].record(
@@ -300,6 +303,9 @@ pub(super) fn run_fast_claim(
                                     _ => RequestOutcome::Failed,
                                 };
                                 let next_msg = mailbox.pop_for_claim();
+                                if snapshot.heap.is_none() {
+                                    snapshot.heap = process.heap_stats();
+                                }
                                 {
                                     let mut exec = mailbox.exec_lock();
                                     exec.execution = Some(snapshot);
@@ -330,6 +336,9 @@ pub(super) fn run_fast_claim(
                                 _ => RequestOutcome::Failed,
                             };
                             let next_msg = mailbox.pop_for_claim();
+                            if snapshot.heap.is_none() {
+                                snapshot.heap = process.heap_stats();
+                            }
                             {
                                 let mut exec = mailbox.exec_lock();
                                 exec.execution = Some(snapshot);
@@ -360,6 +369,9 @@ pub(super) fn run_fast_claim(
                 drop(batch_charge);
                 // Suspended work in `local` must interleave with the hot
                 // actor, so only fuse when no older task is queued behind it.
+                if snapshot.heap.is_none() {
+                    snapshot.heap = process.heap_stats();
+                }
                 let continued = finish_process(
                     shared,
                     index,

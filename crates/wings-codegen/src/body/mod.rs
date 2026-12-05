@@ -13,6 +13,7 @@ use crate::emit::{
 #[derive(Clone, Copy)]
 pub(super) enum BodyKind {
     Handler,
+    LeafHandler,
     Procedure(usize),
 }
 
@@ -30,6 +31,15 @@ pub(super) fn compile_body(
         BodyKind::Handler => {
             context.func.signature.params = vec![
                 AbiParam::new(types::I64),
+                AbiParam::new(pointer_type),
+                AbiParam::new(pointer_type),
+            ];
+            context.func.signature.returns = vec![AbiParam::new(types::I32)];
+        }
+        BodyKind::LeafHandler => {
+            context.func.signature.params = vec![
+                AbiParam::new(types::I64),
+                AbiParam::new(pointer_type),
                 AbiParam::new(pointer_type),
                 AbiParam::new(pointer_type),
             ];
@@ -72,7 +82,10 @@ pub(super) fn compile_body(
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
     let parameters = builder.block_params(entry).to_vec();
-    let context_ptr = builder.ins().get_pinned_reg(pointer_type);
+    let context_ptr = match kind {
+        BodyKind::LeafHandler => parameters[3],
+        BodyKind::Handler | BodyKind::Procedure(_) => builder.ins().get_pinned_reg(pointer_type),
+    };
     let readonly = MemFlags::new().with_readonly();
     let cancellation_ptr = builder.ins().load(
         pointer_type,
@@ -379,7 +392,7 @@ pub(super) fn compile_body(
                 &mut builder,
                 &instruction.operation,
                 match kind {
-                    BodyKind::Handler => ScalarParams::Handler {
+                    BodyKind::Handler | BodyKind::LeafHandler => ScalarParams::Handler {
                         state: parameters[0],
                         args_ptr: parameters[1],
                     },
