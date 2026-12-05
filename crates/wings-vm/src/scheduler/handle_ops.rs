@@ -52,6 +52,13 @@ impl SchedulerHandle {
             self.shared.run_queues.inc_rejected();
             return Err(crate::VmError::SchedulerDraining.into());
         }
+        if let Some(result) = self.try_send_values_fast(pid, handler, values, max_steps) {
+            let to_enqueue = result?;
+            if let Some(mailbox) = to_enqueue {
+                self.shared.run_queues.enqueue_fast_pushed(mailbox);
+            }
+            return Ok(());
+        }
         let message = self.host_message(pid, handler, values, false)?;
         self.publish_values(pid, handler, message, max_steps, None)?;
         Ok(())
@@ -72,9 +79,183 @@ impl SchedulerHandle {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or(crate::VmError::RequestDeadlineOverflow)?;
+        if let Some(result) =
+            self.try_request_values_fast(pid, handler, values, max_steps, deadline)
+        {
+            let (request, to_enqueue) = result?;
+            if let Some(mailbox) = to_enqueue {
+                self.shared.run_queues.enqueue_fast_pushed(mailbox);
+            }
+            return Ok(request);
+        }
         let message = self.host_message(pid, handler, values, true)?;
         self.publish_values(pid, handler, message, max_steps, Some(deadline))?
             .ok_or_else(|| "host request result was not created".into())
+    }
+
+    fn try_send_values_fast(
+        &self,
+        pid: SchedulerPid,
+        handler: &HandlerId,
+        values: &[MessageValue<'_>],
+        max_steps: u64,
+    ) -> Option<Result<Option<SharedMailbox>, String>> {
+        if self.shared.run_queues.closed.load(Ordering::Acquire)
+            || self.shared.identity != pid.scheduler
+        {
+            return None;
+        }
+        self.shared
+            .fast_slots
+            .get(pid.slot as usize)?
+            .with_mailbox(
+                pid.generation,
+                self.shared.fast_slot_contention(),
+                |mailbox| {
+                    let schema = handler.schema();
+                    if !Arc::ptr_eq(&mailbox.inner.module.inner, &handler.module.inner)
+                        || schema.is_completion()
+                        || schema.reply.is_some()
+                    {
+                        return Some(Err(
+                            "host message module, phase or handler mode mismatch".into()
+                        ));
+                    }
+                    if mailbox.occupancy_hint() >= mailbox.capacity() {
+                        if let Err(err) = HostMessage::validate(handler, values) {
+                            return Some(Err(err));
+                        }
+                        return None;
+                    }
+                    let message = match HostMessage::copy(handler, values, &mailbox.inner.account) {
+                        Ok(message) => message,
+                        Err(err) => return Some(Err(err)),
+                    };
+                    let arguments = &message.arguments[..message.count];
+                    let charge = match mailbox.inner.account.reserve_envelope(
+                        std::mem::size_of::<Envelope>() as u64
+                            + MessageArguments::overflow_bytes(arguments.len())
+                            + message.lists.overflow_bytes(),
+                    ) {
+                        Ok(charge) => charge,
+                        Err(err) => return Some(Err(String::from(err))),
+                    };
+                    let message_arguments = match MessageArguments::try_from_slice(arguments) {
+                        Ok(arguments) => arguments,
+                        Err(err) => return Some(Err(String::from(err))),
+                    };
+                    let fast_eligible =
+                        envelope_fast_eligible(handler, &message.lists, &message.bytes);
+                    let envelope = Envelope {
+                        handler: handler.index as u16,
+                        fast_eligible,
+                        arguments: message_arguments,
+                        max_steps,
+                        payload: box_envelope_payload(message.lists, message.bytes),
+                        reply: Reply::None,
+                        _charge: charge,
+                    };
+                    match mailbox.try_push_fast(&self.shared.run_queues.closed, envelope) {
+                        Ok(true) => Some(Ok(None)),
+                        Ok(false) => Some(Ok(Some(mailbox.clone()))),
+                        Err(FastPushError::MailboxFull) => {
+                            Some(Err(crate::VmError::MailboxFull.into()))
+                        }
+                        Err(FastPushError::ClosedOrStopped) => None,
+                    }
+                },
+            )
+            .flatten()
+    }
+
+    fn try_request_values_fast(
+        &self,
+        pid: SchedulerPid,
+        handler: &HandlerId,
+        values: &[MessageValue<'_>],
+        max_steps: u64,
+        deadline: Instant,
+    ) -> Option<Result<(IngressRequest, Option<SharedMailbox>), String>> {
+        if self.shared.run_queues.closed.load(Ordering::Acquire)
+            || self.shared.identity != pid.scheduler
+        {
+            return None;
+        }
+        self.shared
+            .fast_slots
+            .get(pid.slot as usize)?
+            .with_mailbox(
+                pid.generation,
+                self.shared.fast_slot_contention(),
+                |mailbox| {
+                    let schema = handler.schema();
+                    if !Arc::ptr_eq(&mailbox.inner.module.inner, &handler.module.inner)
+                        || schema.is_completion()
+                    {
+                        return Some(Err(
+                            "host message module, phase or handler mode mismatch".into()
+                        ));
+                    }
+                    let Some(reply_type) = schema.reply else {
+                        return Some(Err(
+                            "host message module, phase or handler mode mismatch".into()
+                        ));
+                    };
+                    if mailbox.occupancy_hint() >= mailbox.capacity() {
+                        if let Err(err) = HostMessage::validate(handler, values) {
+                            return Some(Err(err));
+                        }
+                        return None;
+                    }
+                    let message = match HostMessage::copy(handler, values, &mailbox.inner.account) {
+                        Ok(message) => message,
+                        Err(err) => return Some(Err(err)),
+                    };
+                    let arguments = &message.arguments[..message.count];
+                    let message_arguments = match MessageArguments::try_from_slice(arguments) {
+                        Ok(arguments) => arguments,
+                        Err(err) => return Some(Err(String::from(err))),
+                    };
+                    let (charge, request_charge) =
+                        match mailbox.inner.account.reserve_request_envelope(
+                            std::mem::size_of::<Envelope>() as u64
+                                + MessageArguments::overflow_bytes(arguments.len())
+                                + message.lists.overflow_bytes(),
+                        ) {
+                            Ok(charges) => charges,
+                            Err(err) => return Some(Err(String::from(err))),
+                        };
+                    let (request, publisher) = match self.shared.replies.start_with_charge(
+                        deadline,
+                        &mailbox.inner.account,
+                        reply_type,
+                        request_charge,
+                    ) {
+                        Ok(pair) => pair,
+                        Err(err) => return Some(Err(err)),
+                    };
+                    let fast_eligible =
+                        envelope_fast_eligible(handler, &message.lists, &message.bytes);
+                    let envelope = Envelope {
+                        handler: handler.index as u16,
+                        fast_eligible,
+                        arguments: message_arguments,
+                        max_steps,
+                        payload: box_envelope_payload(message.lists, message.bytes),
+                        reply: Reply::external(publisher),
+                        _charge: charge,
+                    };
+                    match mailbox.try_push_fast(&self.shared.run_queues.closed, envelope) {
+                        Ok(true) => Some(Ok((request, None))),
+                        Ok(false) => Some(Ok((request, Some(mailbox.clone())))),
+                        Err(FastPushError::MailboxFull) => {
+                            Some(Err(crate::VmError::MailboxFull.into()))
+                        }
+                        Err(FastPushError::ClosedOrStopped) => None,
+                    }
+                },
+            )
+            .flatten()
     }
 
     pub(super) fn host_message(
