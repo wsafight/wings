@@ -223,9 +223,13 @@ fn control_context_layout_matches_the_native_codegen_contract() {
     assert_eq!(offset_of!(ScalarContext, heap_call), 64);
     assert_eq!(offset_of!(ScalarContext, heap_data), 72);
     assert_eq!(offset_of!(ScalarContext, heap_slots), 80);
-    assert_eq!(offset_of!(ScalarContext, heap_capacity), 88);
-    assert_eq!(offset_of!(ScalarContext, effect_call), 96);
-    assert_eq!(size_of::<ScalarContext>(), 104);
+    assert_eq!(offset_of!(ScalarContext, heap_free_bits), 88);
+    assert_eq!(offset_of!(ScalarContext, heap_capacity), 96);
+    assert_eq!(offset_of!(ScalarContext, heap_free_hint), 100);
+    assert_eq!(offset_of!(ScalarContext, heap_inline_allocs), 104);
+    assert_eq!(offset_of!(ScalarContext, _heap_pad), 108);
+    assert_eq!(offset_of!(ScalarContext, effect_call), 112);
+    assert_eq!(size_of::<ScalarContext>(), 120);
     assert_eq!(align_of::<ScalarContext>(), 8);
     assert_eq!(size_of::<AtomicU32>(), 4);
 }
@@ -259,7 +263,7 @@ fn process_effect_request_is_a_fixed_native_c_layout() {
 
 #[test]
 fn scalar_status_codes_and_version_remain_wire_compatible() {
-    assert_eq!(SCALAR_ABI_VERSION, 25);
+    assert_eq!(SCALAR_ABI_VERSION, 26);
     assert_eq!(wings_abi::HEAP_SLOT_BYTES, 32);
     assert_eq!(wings_abi::HEAP_SLOT_SHIFT, 5);
     assert_eq!(wings_abi::MAX_RECORD_REPLY_NODES, 64);

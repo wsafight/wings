@@ -186,6 +186,7 @@ pub(crate) unsafe fn allocate_host_bytes(
     if context.heap_data.is_null() {
         return Err(STATUS_INVALID_CONTROL);
     }
+    unsafe { AotHeap::sync_from_context_ptr(context) };
     let pointer = context.heap_data.cast::<AotHeap>();
     let mut buffer = unsafe { acquire_managed_buffer(context, bytes.len()) }?;
     buffer.as_mut_vec().extend_from_slice(bytes);
@@ -198,7 +199,10 @@ pub(crate) unsafe fn allocate_host_bytes(
                 .heap
                 .allocate_bytes_chunk(&mut buffer, &mut cursor);
             match result {
-                Ok(Some(reference)) => return Ok(reference.encoded()),
+                Ok(Some(reference)) => {
+                    unsafe { AotHeap::sync_to_context_ptr(context) };
+                    return Ok(reference.encoded());
+                }
                 Ok(None) => {}
                 Err(_) => break,
             }
@@ -207,6 +211,7 @@ pub(crate) unsafe fn allocate_host_bytes(
             unsafe { collect_managed(context) }?;
         }
     }
+    unsafe { AotHeap::sync_to_context_ptr(context) };
     Err(STATUS_HEAP_EXHAUSTED)
 }
 
@@ -225,6 +230,18 @@ pub(crate) unsafe extern "C" fn heap_call(
     if context.heap_data.is_null() {
         return STATUS_INVALID_CONTROL;
     }
+    unsafe { AotHeap::sync_from_context_ptr(context) };
+    let status = unsafe { heap_call_inner(context, operation, argument, output) };
+    unsafe { AotHeap::sync_to_context_ptr(context) };
+    status
+}
+
+unsafe fn heap_call_inner(
+    context: &mut ScalarContext,
+    operation: u32,
+    argument: u64,
+    output: *mut u64,
+) -> u32 {
     let pointer = context.heap_data.cast::<AotHeap>();
     if operation == wings_abi::HEAP_EQUAL_STRINGS {
         let arguments = unsafe { *(argument as usize as *const [i64; 3]) };

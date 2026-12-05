@@ -313,8 +313,22 @@ impl RecordHeap {
     }
 
     #[inline]
-    pub(crate) fn slots_raw(&self) -> (*const u8, u32) {
-        (self.slots.as_ptr().cast::<u8>(), self.slots.len() as u32)
+    pub(crate) fn inline_state_raw(&mut self) -> (*mut u8, *mut u64, u32, u32) {
+        (
+            self.slots.as_mut_ptr().cast::<u8>(),
+            self.free_bits.as_mut_ptr(),
+            self.slots.len() as u32,
+            self.free_hint as u32,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn commit_inline_allocs(&mut self, free_hint: u32, inline_allocs: u32) {
+        self.free_hint = (free_hint as usize).min(self.slots.len());
+        self.allocated = self
+            .allocated
+            .saturating_add(inline_allocs as usize)
+            .min(self.slots.len());
     }
 
     pub fn stats(&self) -> HeapStats {

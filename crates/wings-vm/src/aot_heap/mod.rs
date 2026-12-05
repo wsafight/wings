@@ -203,8 +203,38 @@ impl AotHeap {
     }
 
     #[inline]
-    pub(crate) fn slots_raw(&self) -> (*const u8, u32) {
-        self.heap.slots_raw()
+    pub(crate) fn sync_to_context(&mut self, context: &mut ScalarContext) {
+        let (slots, free_bits, capacity, free_hint) = self.heap.inline_state_raw();
+        context.heap_slots = slots;
+        context.heap_free_bits = free_bits;
+        context.heap_capacity = capacity;
+        context.heap_free_hint = free_hint;
+        context.heap_inline_allocs = 0;
+    }
+
+    #[inline]
+    pub(crate) fn sync_from_context(&mut self, context: &mut ScalarContext) {
+        if context.heap_inline_allocs != 0 {
+            self.heap
+                .commit_inline_allocs(context.heap_free_hint, context.heap_inline_allocs);
+            context.heap_inline_allocs = 0;
+        }
+    }
+
+    #[inline]
+    pub(crate) unsafe fn sync_from_context_ptr(context: &mut ScalarContext) {
+        if context.heap_inline_allocs != 0 {
+            if let Some(heap) = unsafe { context.heap_data.cast::<Self>().as_mut() } {
+                heap.sync_from_context(context);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) unsafe fn sync_to_context_ptr(context: &mut ScalarContext) {
+        if let Some(heap) = unsafe { context.heap_data.cast::<Self>().as_mut() } {
+            heap.sync_to_context(context);
+        }
     }
 
     pub(crate) fn stats(&self) -> HeapStats {

@@ -213,8 +213,12 @@ fn byte_state_diagnostics_reject_other_types_and_zero_pad_short_buffers() {
         roots: std::ptr::null(),
         heap_call: Some(crate::aot_heap::heap_call),
         heap_data: std::ptr::from_mut(heap.as_mut()).cast(),
-        heap_slots: std::ptr::null(),
+        heap_slots: std::ptr::null_mut(),
+        heap_free_bits: std::ptr::null_mut(),
         heap_capacity: 0,
+        heap_free_hint: 0,
+        heap_inline_allocs: 0,
+        _heap_pad: 0,
         effect_call: None,
     };
     for length in [0i64, 3] {

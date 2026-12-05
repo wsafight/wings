@@ -27,6 +27,7 @@ mod constfold;
 mod direct;
 mod emit;
 mod emit_heap;
+mod emit_heap_alloc;
 mod inline;
 mod sra;
 

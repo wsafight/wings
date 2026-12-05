@@ -5,8 +5,9 @@ mod literals;
 
 use super::*;
 use crate::emit::{
-    ScalarParams, emit_heap_op, emit_pure_scalar, init_budget, is_deferrable_op, is_pure_scalar,
-    needs_inline_roots, poll_control, publish_roots_incremental,
+    ScalarParams, emit_heap_op, emit_pure_scalar, init_budget, is_deferrable_op,
+    is_inline_alloc_op, is_pure_scalar, needs_inline_roots, poll_control,
+    publish_roots_incremental,
 };
 
 #[derive(Clone, Copy)]
@@ -352,7 +353,8 @@ pub(super) fn compile_body(
             index += 1;
             continue;
         }
-        if needs_inline_roots(&instruction.operation) {
+        let inline_alloc = is_inline_alloc_op(function, &instruction.operation);
+        if needs_inline_roots(&instruction.operation) && !inline_alloc {
             let live = plan.at[index].as_slice();
             publish_roots_incremental(
                 &mut builder,
@@ -363,6 +365,8 @@ pub(super) fn compile_body(
                 &registers,
             );
             published_roots = Some(live);
+        } else if inline_alloc && published_roots != Some(plan.at[index].as_slice()) {
+            published_roots = None;
         }
         let value = match instruction.operation {
             Operation::Call {
@@ -547,6 +551,8 @@ pub(super) fn compile_body(
                 heap_output.ok_or("missing heap operation scratch")?,
                 function,
                 &instruction.operation,
+                roots,
+                &plan.at[index],
                 &registers,
                 exit,
             ),

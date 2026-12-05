@@ -141,6 +141,7 @@ const _: () = {
     );
     assert!(std::mem::offset_of!(Slot, layout) == wings_abi::HEAP_SLOT_LAYOUT_OFFSET as usize);
     assert!(std::mem::offset_of!(Slot, occupied) == wings_abi::HEAP_SLOT_OCCUPIED_OFFSET as usize);
+    assert!(std::mem::offset_of!(Slot, marked) == wings_abi::HEAP_SLOT_MARKED_OFFSET as usize);
 };
 
 impl Slot {

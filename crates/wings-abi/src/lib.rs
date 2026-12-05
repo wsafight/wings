@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicU32;
 
 use serde::{Deserialize, Serialize};
 
-pub const SCALAR_ABI_VERSION: u32 = 25;
+pub const SCALAR_ABI_VERSION: u32 = 26;
 pub const HEAP_SLOT_BYTES: u32 = 32;
 pub const HEAP_SLOT_SHIFT: u32 = 5;
 pub const HEAP_SLOT_INLINE_OFFSET: i32 = 0;
@@ -11,6 +11,7 @@ pub const HEAP_SLOT_INLINE_FIELDS: usize = 2;
 pub const HEAP_SLOT_GENERATION_OFFSET: i32 = 24;
 pub const HEAP_SLOT_LAYOUT_OFFSET: i32 = 28;
 pub const HEAP_SLOT_OCCUPIED_OFFSET: i32 = 30;
+pub const HEAP_SLOT_MARKED_OFFSET: i32 = 31;
 pub const HEAP_LAYOUT_EMPTY_LIST: u16 = 0;
 pub const HEAP_LAYOUT_CONS_LIST: u16 = 1;
 pub const HEAP_LAYOUT_NAMED_BASE: u16 = 2;
@@ -271,8 +272,12 @@ pub struct ScalarContext {
     pub roots: *const ShadowFrame,
     pub heap_call: Option<HeapCall>,
     pub heap_data: *mut c_void,
-    pub heap_slots: *const u8,
+    pub heap_slots: *mut u8,
+    pub heap_free_bits: *mut u64,
     pub heap_capacity: u32,
+    pub heap_free_hint: u32,
+    pub heap_inline_allocs: u32,
+    pub _heap_pad: u32,
     pub effect_call: Option<EffectCall>,
 }
 

@@ -35,8 +35,12 @@ fn effect_reference_masks_reject_overlap_missing_heap_and_invalid_bits_before_yi
         roots: std::ptr::null(),
         heap_call: None,
         heap_data: std::ptr::null_mut(),
-        heap_slots: std::ptr::null(),
+        heap_slots: std::ptr::null_mut(),
+        heap_free_bits: std::ptr::null_mut(),
         heap_capacity: 0,
+        heap_free_hint: 0,
+        heap_inline_allocs: 0,
+        _heap_pad: 0,
         effect_call: None,
     };
     let arguments = [1];
@@ -147,8 +151,12 @@ fn runtime_chunks_recheck_cancellation_budget_and_atomic_yield_before_work() {
         roots: std::ptr::null(),
         heap_call: None,
         heap_data: std::ptr::null_mut(),
-        heap_slots: std::ptr::null(),
+        heap_slots: std::ptr::null_mut(),
+        heap_free_bits: std::ptr::null_mut(),
         heap_capacity: 0,
+        heap_free_hint: 0,
+        heap_inline_allocs: 0,
+        _heap_pad: 0,
         effect_call: None,
     };
     assert_eq!(runtime_checkpoint(&mut context, false), Ok(()));

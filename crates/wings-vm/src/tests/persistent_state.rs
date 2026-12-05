@@ -183,8 +183,12 @@ fn invalid_reply_stale_state_and_managed_failures_never_replace_committed_root()
         let heap = process.heap.as_mut().unwrap();
         let flag = std::sync::atomic::AtomicU32::new(0);
         let mut context = ScalarContext {
-            heap_slots: std::ptr::null(),
+            heap_slots: std::ptr::null_mut(),
+            heap_free_bits: std::ptr::null_mut(),
             heap_capacity: 0,
+            heap_free_hint: 0,
+            heap_inline_allocs: 0,
+            _heap_pad: 0,
             effect_call: None,
             cancellation: &flag,
             remaining_steps: 128,
@@ -317,8 +321,12 @@ fn named_state_rejects_nominal_mismatch_and_failed_candidates_without_losing_old
         let heap = process.heap.as_mut().unwrap();
         let flag = std::sync::atomic::AtomicU32::new(0);
         let mut context = ScalarContext {
-            heap_slots: std::ptr::null(),
+            heap_slots: std::ptr::null_mut(),
+            heap_free_bits: std::ptr::null_mut(),
             heap_capacity: 0,
+            heap_free_hint: 0,
+            heap_inline_allocs: 0,
+            _heap_pad: 0,
             effect_call: None,
             cancellation: &flag,
             remaining_steps: 128,
