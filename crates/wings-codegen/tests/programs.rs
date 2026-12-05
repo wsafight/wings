@@ -1361,7 +1361,7 @@ fn rejects_record_schema_mismatch_and_out_of_range_field() {
 }
 
 #[test]
-fn build_app_writes_bundle_with_per_actor_artifacts() {
+fn build_app_writes_single_dylib_bundle_with_embedded_actor_manifests() {
     let directory = Directory::new();
     let bundle = directory.0.join("bundle");
     let mut main_program = program();
@@ -1371,13 +1371,11 @@ fn build_app_writes_bundle_with_per_actor_artifacts() {
     build_app(&[main_program, helper], &bundle).unwrap();
     let manifest = BundleManifest::read(&bundle).unwrap();
     assert_eq!(manifest.entry, "Main");
-    assert_eq!(
-        manifest.actors,
-        vec!["Main".to_string(), "Helper".to_string()]
-    );
-    assert!(bundle.join("actors/Main").join(library_name()).is_file());
-    assert!(bundle.join("actors/Helper").join(library_name()).is_file());
+    let actor_names: Vec<&str> = manifest.actors.iter().map(|a| a.process.as_str()).collect();
+    assert_eq!(actor_names, vec!["Main", "Helper"]);
+    assert!(bundle.join(library_name()).is_file());
     assert!(bundle.join("bundle.json").is_file());
+    assert!(!bundle.join("actors").exists());
 }
 
 #[test]
