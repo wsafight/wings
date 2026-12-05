@@ -1,5 +1,5 @@
 use super::*;
-use crate::emit::fail_if_to;
+use crate::emit::{BudgetVars, fail_if_to, flush_budget, reload_budget};
 
 pub(super) fn is_effect_op(operation: &Operation) -> bool {
     matches!(
@@ -26,6 +26,7 @@ pub(super) fn emit_effect_op(
     builder: &mut FunctionBuilder<'_>,
     pointer_type: types::Type,
     context_ptr: Value,
+    budget: BudgetVars,
     effect_signature: SigRef,
     effect_arguments: Option<Value>,
     function: &Function,
@@ -224,6 +225,7 @@ pub(super) fn emit_effect_op(
         request,
         std::mem::offset_of!(wings_abi::EffectRequest, count) as i32,
     );
+    flush_budget(builder, context_ptr, budget);
     let call =
         builder
             .ins()
@@ -233,5 +235,6 @@ pub(super) fn emit_effect_op(
     let continued = builder.create_block();
     builder.ins().brif(failed, exit, &[status], continued, &[]);
     builder.switch_to_block(continued);
+    reload_budget(builder, context_ptr, budget);
     Ok(builder.ins().load(types::I64, MemFlags::new(), output, 0))
 }

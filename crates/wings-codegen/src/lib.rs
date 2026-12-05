@@ -138,8 +138,9 @@ pub fn build_with_frame_limit(
             .map_err(|error| error.to_string())?;
         procedures.push(func_id);
     }
-    let mut procedure_frames = Vec::with_capacity(program.functions.len());
-    for (index, procedure) in program.functions.iter().enumerate() {
+    let optimized_procedures = inline::optimize_procedures(&program.functions);
+    let mut procedure_frames = Vec::with_capacity(optimized_procedures.len());
+    for (index, procedure) in optimized_procedures.iter().enumerate() {
         let (_, entry_frame) = compile_procedure(
             &mut module,
             &format!("wings_managed_function_{index}"),
@@ -151,11 +152,11 @@ pub fn build_with_frame_limit(
         )?;
         procedure_frames.push(entry_frame);
     }
-    let mut procedure_summaries = vec![DirectSummary::default(); program.functions.len()];
-    for _ in 0..program.functions.len() {
-        let mut next = Vec::with_capacity(program.functions.len());
+    let mut procedure_summaries = vec![DirectSummary::default(); optimized_procedures.len()];
+    for _ in 0..optimized_procedures.len() {
+        let mut next = Vec::with_capacity(optimized_procedures.len());
         let mut changed = false;
-        for (index, procedure) in program.functions.iter().enumerate() {
+        for (index, procedure) in optimized_procedures.iter().enumerate() {
             let summary = summarize_direct_function(
                 &procedure.function,
                 procedure_frames[index],
@@ -175,7 +176,7 @@ pub fn build_with_frame_limit(
         }
     }
     let mut inlined_initializer =
-        inline::inline_small_leaf_calls(&program.initializer, &program.functions);
+        inline::inline_small_leaf_calls(&program.initializer, &optimized_procedures);
     constfold::fold_constants(&mut inlined_initializer);
     compile_function(
         &mut module,
@@ -189,7 +190,7 @@ pub fn build_with_frame_limit(
     let mut direct_meta_bytes = Vec::with_capacity(program.handlers.len() * 16);
     for (index, handler) in program.handlers.iter().enumerate() {
         let mut inlined_handler =
-            inline::inline_small_leaf_calls(&handler.function, &program.functions);
+            inline::inline_small_leaf_calls(&handler.function, &optimized_procedures);
         constfold::fold_constants(&mut inlined_handler);
         let (_, entry_frame) = compile_function(
             &mut module,

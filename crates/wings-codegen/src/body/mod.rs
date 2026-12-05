@@ -5,7 +5,7 @@ mod literals;
 
 use super::*;
 use crate::emit::{
-    ScalarParams, emit_heap_op, emit_pure_scalar, is_deferrable_op, is_pure_scalar,
+    ScalarParams, emit_heap_op, emit_pure_scalar, init_budget, is_deferrable_op, is_pure_scalar,
     needs_inline_roots, poll_control, publish_roots,
 };
 
@@ -85,6 +85,7 @@ pub(super) fn compile_body(
         std::mem::offset_of!(ScalarContext, yield_request) as i32,
     );
     let control_flags = (cancellation_ptr, yield_request_ptr);
+    let budget = init_budget(&mut builder, context_ptr);
     let exit = builder.create_block();
     builder.append_block_param(exit, types::I32);
     let roots = frame::setup_shadow_roots(&mut builder, pointer_type, context_ptr, plan.capacity);
@@ -143,6 +144,7 @@ pub(super) fn compile_body(
                     pointer_type,
                     context_ptr,
                     control_flags,
+                    budget,
                     slow_signature,
                     exit,
                     roots,
@@ -169,22 +171,10 @@ pub(super) fn compile_body(
                     .load(types::I32, MemFlags::new(), yield_request_ptr, 0);
                 let any_flag = builder.ins().bor(cancelled, yielded);
                 let clean_flags = builder.ins().icmp_imm(IntCC::Equal, any_flag, 0);
-                let remaining = builder.ins().load(
-                    types::I64,
-                    MemFlags::new(),
-                    context_ptr,
-                    std::mem::offset_of!(ScalarContext, remaining_steps) as i32,
-                );
-                let slice = builder.ins().load(
-                    types::I64,
-                    MemFlags::new(),
-                    context_ptr,
-                    std::mem::offset_of!(ScalarContext, slice_remaining) as i32,
-                );
-                let min_budget = builder.ins().umin(remaining, slice);
+                let effective = builder.use_var(budget.current);
                 let enough_budget = builder.ins().icmp_imm(
                     IntCC::UnsignedGreaterThanOrEqual,
-                    min_budget,
+                    effective,
                     total_steps as i64,
                 );
                 let can_fast = builder.ins().band(clean_flags, enough_budget);
@@ -220,25 +210,13 @@ pub(super) fn compile_body(
                             },
                             &registers,
                             exit,
-                            Some((context_ptr, remaining, slice, (offset + 1) as i64)),
+                            Some((budget, effective, (offset + 1) as i64)),
                         )
                     };
                     registers.push(value);
                 }
-                let next_remaining = builder.ins().iadd_imm(remaining, -(total_steps as i64));
-                builder.ins().store(
-                    MemFlags::new(),
-                    next_remaining,
-                    context_ptr,
-                    std::mem::offset_of!(ScalarContext, remaining_steps) as i32,
-                );
-                let next_slice = builder.ins().iadd_imm(slice, -(total_steps as i64));
-                builder.ins().store(
-                    MemFlags::new(),
-                    next_slice,
-                    context_ptr,
-                    std::mem::offset_of!(ScalarContext, slice_remaining) as i32,
-                );
+                let next_effective = builder.ins().iadd_imm(effective, -(total_steps as i64));
+                builder.def_var(budget.current, next_effective);
                 builder.ins().jump(join_block, &registers[index..end]);
 
                 builder.switch_to_block(slow_block);
@@ -249,6 +227,7 @@ pub(super) fn compile_body(
                         pointer_type,
                         context_ptr,
                         control_flags,
+                        budget,
                         slow_signature,
                         exit,
                         roots,
@@ -284,6 +263,7 @@ pub(super) fn compile_body(
                         pointer_type,
                         context_ptr,
                         control_flags,
+                        budget,
                         slow_signature,
                         exit,
                         roots,
@@ -342,6 +322,7 @@ pub(super) fn compile_body(
                 pointer_type,
                 context_ptr,
                 control_flags,
+                budget,
                 slow_signature,
                 exit,
                 roots,
@@ -376,6 +357,8 @@ pub(super) fn compile_body(
                 ref arguments,
             } => calls::emit_managed_call(
                 &mut builder,
+                context_ptr,
+                budget,
                 callees[function],
                 arguments,
                 &registers,
@@ -398,6 +381,7 @@ pub(super) fn compile_body(
                 &mut builder,
                 pointer_type,
                 context_ptr,
+                budget,
                 effect_signature,
                 effect_arguments,
                 function,
@@ -477,6 +461,7 @@ pub(super) fn compile_body(
                 &mut builder,
                 pointer_type,
                 context_ptr,
+                budget,
                 heap_signature,
                 heap_output,
                 literals[index],
@@ -488,6 +473,7 @@ pub(super) fn compile_body(
                 &mut builder,
                 pointer_type,
                 context_ptr,
+                budget,
                 heap_signature,
                 heap_output,
                 literals[index],
@@ -499,6 +485,7 @@ pub(super) fn compile_body(
                 &mut builder,
                 pointer_type,
                 context_ptr,
+                budget,
                 heap_signature,
                 heap_output,
                 wings_abi::HEAP_INT_TO_STRING,
@@ -509,6 +496,7 @@ pub(super) fn compile_body(
                 &mut builder,
                 pointer_type,
                 context_ptr,
+                budget,
                 heap_signature,
                 heap_output,
                 wings_abi::HEAP_BOOL_TO_STRING,
@@ -539,6 +527,7 @@ pub(super) fn compile_body(
                 &mut builder,
                 pointer_type,
                 context_ptr,
+                budget,
                 heap_signature,
                 heap_output.ok_or("missing heap operation scratch")?,
                 function,
@@ -560,6 +549,7 @@ pub(super) fn compile_body(
             pointer_type,
             context_ptr,
             control_flags,
+            budget,
             slow_signature,
             exit,
             roots,
@@ -577,6 +567,7 @@ pub(super) fn compile_body(
         exit,
         roots,
         context_ptr,
+        budget,
     );
     frame::finalize_function(module, identifier, &mut context, name, max_frame_bytes)
 }

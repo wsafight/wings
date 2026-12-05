@@ -1,4 +1,85 @@
 use super::*;
+use cranelift_frontend::Variable;
+
+/// Register-resident effective step budget (`min(remaining_steps, slice_remaining)`).
+///
+/// Both `ScalarContext::remaining_steps` and `ScalarContext::slice_remaining`
+/// decrement by the exact same step count between runtime callbacks, so keeping
+/// their minimum in a Cranelift SSA `Variable` (mapped to a physical register)
+/// eliminates per-safepoint and per-loop-iteration memory loads/stores to
+/// `ScalarContext`. The delta `synced - current` is flushed back only at
+/// runtime callbacks, managed calls, slow-path checks, and function exits.
+#[derive(Clone, Copy)]
+pub(super) struct BudgetVars {
+    pub(super) current: Variable,
+    pub(super) synced: Variable,
+}
+
+pub(super) fn init_budget(builder: &mut FunctionBuilder<'_>, context: Value) -> BudgetVars {
+    let current = Variable::from_u32(0);
+    let synced = Variable::from_u32(1);
+    builder.declare_var(current, types::I64);
+    builder.declare_var(synced, types::I64);
+    let budget = BudgetVars { current, synced };
+    reload_budget(builder, context, budget);
+    budget
+}
+
+pub(super) fn reload_budget(builder: &mut FunctionBuilder<'_>, context: Value, budget: BudgetVars) {
+    let remaining = builder.ins().load(
+        types::I64,
+        MemFlags::new(),
+        context,
+        std::mem::offset_of!(ScalarContext, remaining_steps) as i32,
+    );
+    let slice = builder.ins().load(
+        types::I64,
+        MemFlags::new(),
+        context,
+        std::mem::offset_of!(ScalarContext, slice_remaining) as i32,
+    );
+    let effective = builder.ins().umin(remaining, slice);
+    builder.def_var(budget.current, effective);
+    builder.def_var(budget.synced, effective);
+}
+
+pub(super) fn flush_budget(
+    builder: &mut FunctionBuilder<'_>,
+    context: Value,
+    budget: BudgetVars,
+) -> Value {
+    let cur = builder.use_var(budget.current);
+    let synced = builder.use_var(budget.synced);
+    let consumed = builder.ins().isub(synced, cur);
+    let remaining = builder.ins().load(
+        types::I64,
+        MemFlags::new(),
+        context,
+        std::mem::offset_of!(ScalarContext, remaining_steps) as i32,
+    );
+    let next_remaining = builder.ins().isub(remaining, consumed);
+    builder.ins().store(
+        MemFlags::new(),
+        next_remaining,
+        context,
+        std::mem::offset_of!(ScalarContext, remaining_steps) as i32,
+    );
+    let slice = builder.ins().load(
+        types::I64,
+        MemFlags::new(),
+        context,
+        std::mem::offset_of!(ScalarContext, slice_remaining) as i32,
+    );
+    let next_slice = builder.ins().isub(slice, consumed);
+    builder.ins().store(
+        MemFlags::new(),
+        next_slice,
+        context,
+        std::mem::offset_of!(ScalarContext, slice_remaining) as i32,
+    );
+    builder.def_var(budget.synced, cur);
+    next_remaining
+}
 
 pub(super) fn is_pure_scalar(operation: &Operation) -> bool {
     matches!(
@@ -58,7 +139,7 @@ pub(super) fn emit_pure_scalar(
     parameters: ScalarParams<'_>,
     registers: &[Value],
     exit: Block,
-    fast_step: Option<(Value, Value, Value, i64)>,
+    fast_step: Option<(BudgetVars, Value, i64)>,
 ) -> Value {
     match *operation {
         Operation::Constant(value) => builder.ins().iconst(types::I64, value),
@@ -133,29 +214,18 @@ pub(super) fn fail_scalar_if(
     condition: Value,
     status: u32,
     exit: Block,
-    fast_step: Option<(Value, Value, Value, i64)>,
+    fast_step: Option<(BudgetVars, Value, i64)>,
 ) {
-    if let Some((context, remaining, slice, consumed)) = fast_step {
+    if let Some((budget, effective, consumed)) = fast_step {
         let failure = builder.create_block();
+        builder.set_cold_block(failure);
         let continuation = builder.create_block();
         builder
             .ins()
             .brif(condition, failure, &[], continuation, &[]);
         builder.switch_to_block(failure);
-        let next_remaining = builder.ins().iadd_imm(remaining, -consumed);
-        builder.ins().store(
-            MemFlags::new(),
-            next_remaining,
-            context,
-            std::mem::offset_of!(ScalarContext, remaining_steps) as i32,
-        );
-        let next_slice = builder.ins().iadd_imm(slice, -consumed);
-        builder.ins().store(
-            MemFlags::new(),
-            next_slice,
-            context,
-            std::mem::offset_of!(ScalarContext, slice_remaining) as i32,
-        );
+        let next_effective = builder.ins().iadd_imm(effective, -consumed);
+        builder.def_var(budget.current, next_effective);
         let status = builder.ins().iconst(types::I32, i64::from(status));
         builder.ins().jump(exit, &[status]);
         builder.switch_to_block(continuation);
@@ -176,6 +246,7 @@ pub(super) fn poll_control(
     pointer_type: types::Type,
     context: Value,
     flags: (Value, Value),
+    budget: BudgetVars,
     slow_signature: SigRef,
     exit: Block,
     roots: Option<(Value, Value, Value)>,
@@ -191,6 +262,8 @@ pub(super) fn poll_control(
     let continuation = builder.create_block();
     let slow_check = builder.create_block();
     builder.set_cold_block(slow_check);
+    let reload_block = builder.create_block();
+    builder.set_cold_block(reload_block);
     let initial_owed = builder.ins().iconst(types::I64, steps);
     builder.ins().jump(poll, &[initial_owed]);
 
@@ -206,24 +279,12 @@ pub(super) fn poll_control(
     let yield_flag = builder
         .ins()
         .load(types::I32, MemFlags::new(), yield_request, 0);
-    let remaining = builder.ins().load(
-        types::I64,
-        MemFlags::new(),
-        context,
-        std::mem::offset_of!(ScalarContext, remaining_steps) as i32,
-    );
-    let slice = builder.ins().load(
-        types::I64,
-        MemFlags::new(),
-        context,
-        std::mem::offset_of!(ScalarContext, slice_remaining) as i32,
-    );
+    let effective = builder.use_var(budget.current);
     let any_flag = builder.ins().bor(cancel_flag, yield_flag);
     let clean_flags = builder.ins().icmp_imm(IntCC::Equal, any_flag, 0);
-    let min_budget = builder.ins().umin(remaining, slice);
     let has_budget = builder
         .ins()
-        .icmp(IntCC::UnsignedGreaterThanOrEqual, min_budget, owed);
+        .icmp(IntCC::UnsignedGreaterThanOrEqual, effective, owed);
     let can_continue = builder.ins().band(clean_flags, has_budget);
     builder
         .ins()
@@ -234,22 +295,11 @@ pub(super) fn poll_control(
     fail_if_to(builder, cancelled, STATUS_CANCELLED, exit);
     // Sequential polls would grant every step the remaining budget can pay
     // for before reporting exhaustion or invoking the slow path, so grant
-    // `min(owed, budget)` here and carry the unpaid rest into the repoll.
-    let grant = builder.ins().umin(min_budget, owed);
-    let granted_remaining = builder.ins().isub(remaining, grant);
-    builder.ins().store(
-        MemFlags::new(),
-        granted_remaining,
-        context,
-        std::mem::offset_of!(ScalarContext, remaining_steps) as i32,
-    );
-    let granted_slice = builder.ins().isub(slice, grant);
-    builder.ins().store(
-        MemFlags::new(),
-        granted_slice,
-        context,
-        std::mem::offset_of!(ScalarContext, slice_remaining) as i32,
-    );
+    // `min(owed, effective)` here and carry the unpaid rest into the repoll.
+    let grant = builder.ins().umin(effective, owed);
+    let granted_effective = builder.ins().isub(effective, grant);
+    builder.def_var(budget.current, granted_effective);
+    let granted_remaining = flush_budget(builder, context, budget);
     let next_owed = builder.ins().isub(owed, grant);
     let exhausted = builder.ins().icmp_imm(IntCC::Equal, granted_remaining, 0);
     fail_if_to(builder, exhausted, STATUS_BUDGET_EXHAUSTED, exit);
@@ -269,23 +319,15 @@ pub(super) fn poll_control(
     let success = builder.ins().icmp_imm(IntCC::Equal, status, 0);
     builder
         .ins()
-        .brif(success, poll, &[next_owed], exit, &[status]);
+        .brif(success, reload_block, &[], exit, &[status]);
+
+    builder.switch_to_block(reload_block);
+    reload_budget(builder, context, budget);
+    builder.ins().jump(poll, &[next_owed]);
 
     builder.switch_to_block(continuation);
-    let remaining = builder.ins().isub(remaining, owed);
-    builder.ins().store(
-        MemFlags::new(),
-        remaining,
-        context,
-        std::mem::offset_of!(ScalarContext, remaining_steps) as i32,
-    );
-    let slice = builder.ins().isub(slice, owed);
-    builder.ins().store(
-        MemFlags::new(),
-        slice,
-        context,
-        std::mem::offset_of!(ScalarContext, slice_remaining) as i32,
-    );
+    let next_effective = builder.ins().isub(effective, owed);
+    builder.def_var(budget.current, next_effective);
 }
 
 pub(super) fn publish_roots(
@@ -319,6 +361,7 @@ pub(super) fn call_heap(
     builder: &mut FunctionBuilder<'_>,
     pointer_type: types::Type,
     context: Value,
+    budget: BudgetVars,
     signature: SigRef,
     operation: u32,
     argument: Value,
@@ -333,6 +376,7 @@ pub(super) fn call_heap(
     );
     let missing = builder.ins().icmp_imm(IntCC::Equal, callback, 0);
     fail_if_to(builder, missing, STATUS_INVALID_CONTROL, exit);
+    flush_budget(builder, context, budget);
     let operation = builder.ins().iconst(types::I32, i64::from(operation));
     let call =
         builder
@@ -345,6 +389,7 @@ pub(super) fn call_heap(
         .ins()
         .brif(success, continuation, &[], exit, &[status]);
     builder.switch_to_block(continuation);
+    reload_budget(builder, context, budget);
     builder.ins().load(types::I64, MemFlags::new(), output, 0)
 }
 

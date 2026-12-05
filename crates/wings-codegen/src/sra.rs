@@ -19,6 +19,8 @@ pub(crate) struct RecordAnalysis {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HeapReadKey {
     RecordField(usize, usize),
+    HeadInt(usize),
+    TailInts(usize),
     BytesLen(usize),
     StringLen(usize),
     IsEmptyInts(usize),
@@ -59,6 +61,34 @@ impl RecordAnalysis {
                         }
                     }
                     let key = HeapReadKey::RecordField(src, field);
+                    if let Some(&(_, prev)) = seen_reads.iter().find(|&&(k, _)| k == key) {
+                        forwarded[index] = Some(prev);
+                    } else {
+                        seen_reads.push((key, index));
+                    }
+                }
+                Operation::HeadInt(value) => {
+                    let src = resolve(&forwarded, value);
+                    if let Operation::PrependInt(head, _) = function.instructions[src].operation {
+                        forwarded[index] = Some(resolve(&forwarded, head));
+                        forwarded_use[src] = true;
+                        continue;
+                    }
+                    let key = HeapReadKey::HeadInt(src);
+                    if let Some(&(_, prev)) = seen_reads.iter().find(|&&(k, _)| k == key) {
+                        forwarded[index] = Some(prev);
+                    } else {
+                        seen_reads.push((key, index));
+                    }
+                }
+                Operation::TailInts(value) => {
+                    let src = resolve(&forwarded, value);
+                    if let Operation::PrependInt(_, tail) = function.instructions[src].operation {
+                        forwarded[index] = Some(resolve(&forwarded, tail));
+                        forwarded_use[src] = true;
+                        continue;
+                    }
+                    let key = HeapReadKey::TailInts(src);
                     if let Some(&(_, prev)) = seen_reads.iter().find(|&&(k, _)| k == key) {
                         forwarded[index] = Some(prev);
                     } else {
@@ -111,7 +141,7 @@ impl RecordAnalysis {
             }
             if matches!(
                 function.instructions[index].operation,
-                Operation::RecordNew { .. }
+                Operation::RecordNew { .. } | Operation::PrependInt(_, _)
             ) && !escapes[index]
                 && forwarded_use[index]
             {
@@ -157,14 +187,18 @@ impl RecordAnalysis {
     fn expand_root(&self, function: &Function, reg: usize, out: &mut Vec<usize>) {
         let resolved = resolve(&self.forwarded, reg);
         if self.elided[resolved] {
-            if let Operation::RecordNew { ref arguments, .. } =
-                function.instructions[resolved].operation
-            {
-                for &arg in arguments {
-                    if function.instructions[arg].ty.is_reference() {
-                        self.expand_root(function, arg, out);
+            match function.instructions[resolved].operation {
+                Operation::RecordNew { ref arguments, .. } => {
+                    for &arg in arguments {
+                        if function.instructions[arg].ty.is_reference() {
+                            self.expand_root(function, arg, out);
+                        }
                     }
                 }
+                Operation::PrependInt(_, tail) if function.instructions[tail].ty.is_reference() => {
+                    self.expand_root(function, tail, out);
+                }
+                _ => {}
             }
         } else if function.instructions[resolved].ty.is_reference() {
             out.push(resolved);
