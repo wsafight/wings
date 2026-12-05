@@ -62,6 +62,22 @@ unsafe extern "C" fn direct_unexpected_slow(context: *mut ScalarContext) -> u32 
     wings_abi::STATUS_INVALID_CONTROL
 }
 
+unsafe extern "C" fn direct_inline_effect(
+    context: *mut ScalarContext,
+    request: *const wings_abi::EffectRequest,
+    output: *mut i64,
+) -> u32 {
+    let context = unsafe { &mut *context };
+    let target_ptr = context.data.cast::<crate::scheduler::EffectSendTarget>();
+    if target_ptr.is_null() || request.is_null() || output.is_null() {
+        return wings_abi::STATUS_INVALID_CONTROL;
+    }
+    let target = unsafe { &*target_ptr };
+    let request = unsafe { &*request };
+    unsafe { target.try_effect(context, request, output, context.remaining_steps) }
+        .unwrap_or(wings_abi::STATUS_INVALID_CONTROL)
+}
+
 impl PreparedDirect {
     pub(crate) fn release(mut self, fibers: &mut WorkerFibers) {
         if let Some(lease) = self.stack_lease.take() {
@@ -126,6 +142,7 @@ impl PreparedDirect {
         max_steps: u64,
         slice_steps: u64,
         cancellation: &CancellationToken,
+        inline: Option<&crate::scheduler::EffectSendTarget>,
     ) -> (
         ScalarProcess,
         ExecutionSnapshot,
@@ -181,7 +198,9 @@ impl PreparedDirect {
             yield_request: &DIRECT_NEVER_YIELD,
             slice_remaining: slice_steps,
             slow_path: Some(direct_unexpected_slow),
-            data: std::ptr::null_mut(),
+            data: inline.map_or(std::ptr::null_mut(), |target| {
+                std::ptr::from_ref(target).cast_mut().cast()
+            }),
             stack_limit: self.native_stack_limit,
             roots: std::ptr::null(),
             heap_call: heap
@@ -197,7 +216,7 @@ impl PreparedDirect {
             heap_inline_allocs: 0,
             _heap_pad: 0,
             heap_empty_list: 0,
-            effect_call: None,
+            effect_call: inline.map(|_| direct_inline_effect as wings_abi::EffectCall),
         };
         unsafe { AotHeap::sync_to_context_ptr(&mut context) };
         let entry = process.module.inner.entries[handler];
