@@ -178,6 +178,10 @@ pub(super) fn rollback_failed_start(shared: &Shared, index: usize, claim: Claim)
     }
     if let Some(mut retired) = retired {
         retired.actor.mailbox.retire_clear();
+        shared.timers.drain_for_target(pid, &mut retired.timers);
+        shared
+            .run_queues
+            .publish_next_timer(shared.timers.next_deadline());
         clear_timers(&mut retired.timers);
         clear_monitors(&mut retired.monitors);
         drop(retired.actor);
@@ -488,6 +492,10 @@ pub(super) fn finish_process(
     }
     if let Some(mut retired) = retired {
         retired.actor.mailbox.retire_clear();
+        shared.timers.drain_for_target(pid, &mut retired.timers);
+        shared
+            .run_queues
+            .publish_next_timer(shared.timers.next_deadline());
         clear_timers(&mut retired.timers);
         clear_monitors(&mut retired.monitors);
         drop(retired.actor);

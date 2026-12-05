@@ -917,7 +917,7 @@ fn scheduler_configuration_and_startup_admission_roll_back() {
             ..SchedulerConfig::default()
         },
         SchedulerConfig {
-            requests: 257,
+            requests: wings_abi::MAX_CAPABILITY_SLOTS as usize + 1,
             ..SchedulerConfig::default()
         },
         SchedulerConfig {

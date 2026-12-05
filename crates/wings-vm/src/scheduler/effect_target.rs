@@ -79,7 +79,75 @@ impl Shared {
             }
         }
         self.run_queues
-            .publish_next_timer(state.timers.next_deadline());
+            .publish_next_timer(self.timers.next_deadline());
+    }
+
+    pub(super) fn next_park_timeout(&self, default: Duration) -> Duration {
+        match self.timers.next_deadline() {
+            Some(deadline) => deadline
+                .saturating_duration_since(Instant::now())
+                .min(default),
+            None => default,
+        }
+    }
+
+    /// Harvests due timers from sharded wheels and delivers them through
+    /// lock-free `FastSlot` mailboxes without acquiring global `Mutex<State>`.
+    pub(super) fn drain_due_timers(&self, now: Instant) {
+        if self.timers.is_empty() {
+            return;
+        }
+        let mut due = Vec::new();
+        self.timers.pop_due_into(now, &mut due);
+        if due.is_empty() {
+            self.run_queues
+                .publish_next_timer(self.timers.next_deadline());
+            return;
+        }
+        let mut deferred = Vec::new();
+        for mut entry in due {
+            let target = entry.0.target;
+            if self.identity != target.scheduler || self.run_queues.closed.load(Ordering::Acquire) {
+                drop(entry);
+                continue;
+            }
+            let delivered = self.fast_slots.get(target.slot as usize).and_then(|slot| {
+                let mut envelope = Some(entry.0.envelope);
+                let outcome =
+                    slot.with_mailbox(target.generation, self.fast_slot_contention(), |mailbox| {
+                        let msg = envelope.take().expect("timer envelope");
+                        match mailbox.try_push_fast_returning(&self.run_queues.closed, msg) {
+                            Ok(true) => Ok(None),
+                            Ok(false) => Ok(Some(mailbox.clone())),
+                            Err((FastPushError::MailboxFull, returned)) => Err(Some(returned)),
+                            Err((FastPushError::ClosedOrStopped, _)) => Err(None),
+                        }
+                    });
+                match outcome {
+                    Some(Ok(to_enqueue)) => Some(Ok(to_enqueue)),
+                    Some(Err(Some(returned))) => {
+                        entry.0.envelope = returned;
+                        Some(Err(entry))
+                    }
+                    Some(Err(None)) => None,
+                    None => None,
+                }
+            });
+            match delivered {
+                Some(Ok(Some(mailbox))) => {
+                    self.run_queues.enqueue_fast_pushed(mailbox);
+                }
+                Some(Ok(None)) | None => {}
+                Some(Err(deferred_entry)) => {
+                    deferred.push(deferred_entry);
+                }
+            }
+        }
+        if !deferred.is_empty() {
+            self.timers.requeue_deferred(deferred);
+        }
+        self.run_queues
+            .publish_next_timer(self.timers.next_deadline());
     }
 
     pub(super) fn close(&self) {

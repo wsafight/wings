@@ -212,33 +212,35 @@ pub(super) fn worker(
                 // and the park path checks timers and shutdown under the lock.
                 (None, WakeSignal::NONE, false)
             } else {
+                if timer_due {
+                    shared.drain_due_timers(Instant::now());
+                }
                 let closed = shared.run_queues.closed.load(Ordering::Acquire);
-                let (acquired, wake, should_exit) =
-                    if !closed && (mask & WAKE_GLOBAL_BIT) == 0 && !timer_due {
-                        // BEAM-style per-worker run-queue claim with work stealing:
-                        // pop from this worker's queue or steal from a congested peer
-                        // without touching the global mutex.
-                        (
-                            shared.run_queues.claim_or_steal(index),
-                            WakeSignal::NONE,
-                            false,
-                        )
-                    } else {
-                        let (wake, closed_now, should_exit) = {
-                            let mut state = shared.worker_lock(index, LockPhase::Claim);
-                            let wake = state.maintain(shared.identity);
-                            let closed_now = state.closed;
-                            let should_exit = closed_now && local.is_empty();
-                            shared.publish_signal(&mut state);
-                            (wake, closed_now, should_exit)
-                        };
-                        let acquired = if closed_now {
-                            None
-                        } else {
-                            shared.run_queues.claim_or_steal(index)
-                        };
-                        (acquired, wake, should_exit)
+                let (acquired, wake, should_exit) = if !closed && (mask & WAKE_GLOBAL_BIT) == 0 {
+                    // BEAM-style per-worker run-queue claim with work stealing:
+                    // pop from this worker's queue or steal from a congested peer
+                    // without touching the global mutex.
+                    (
+                        shared.run_queues.claim_or_steal(index),
+                        WakeSignal::NONE,
+                        false,
+                    )
+                } else {
+                    let (wake, closed_now, should_exit) = {
+                        let mut state = shared.worker_lock(index, LockPhase::Claim);
+                        let wake = state.maintain(shared.identity);
+                        let closed_now = state.closed;
+                        let should_exit = closed_now && local.is_empty();
+                        shared.publish_signal(&mut state);
+                        (wake, closed_now, should_exit)
                     };
+                    let acquired = if closed_now {
+                        None
+                    } else {
+                        shared.run_queues.claim_or_steal(index)
+                    };
+                    (acquired, wake, should_exit)
+                };
                 // Pop from the lock-free mailbox, check direct eligibility, and
                 // reserve the direct lease *after* claiming ownership: once
                 // `exec.owner = Some(index)` is published, this worker is the
@@ -420,7 +422,7 @@ pub(super) fn worker(
             } else {
                 let sleep = state
                     .should_park(index, false, attempted)
-                    .then(|| state.next_park_timeout(IDLE_PARK_TIMEOUT));
+                    .then(|| shared.next_park_timeout(IDLE_PARK_TIMEOUT));
                 shared.publish_signal(&mut state);
                 (false, sleep)
             }

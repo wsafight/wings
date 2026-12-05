@@ -11,8 +11,7 @@ use wings_abi::ValueType;
 
 use crate::{RequestOutcome, Reservation, ResourceAccount, Resources};
 
-const MAX_BITMAP_WORDS: usize = 4;
-const MAX_BITMAP_SLOTS: usize = MAX_BITMAP_WORDS * 64;
+const MAX_BITMAP_SLOTS: usize = wings_abi::MAX_CAPABILITY_SLOTS as usize;
 
 const PHASE_PENDING: u8 = 0;
 const PHASE_SCALAR_READY: u8 = 1;
@@ -50,7 +49,7 @@ impl Deref for AlignedWord {
 
 pub(crate) struct ReplyTable {
     slots: Box<[ReplySlot]>,
-    free: [AlignedWord; MAX_BITMAP_WORDS],
+    free: Box<[AlignedWord]>,
     account: ResourceAccount,
     _charge: Reservation,
 }
@@ -153,11 +152,15 @@ fn thread_reply_shard() -> usize {
 impl ReplyTable {
     pub(crate) fn new(account: &ResourceAccount, capacity: usize) -> Result<Arc<Self>, String> {
         if capacity > MAX_BITMAP_SLOTS {
-            return Err("ingress result capacity exceeds 256 slots".into());
+            return Err(format!(
+                "ingress result capacity exceeds {MAX_BITMAP_SLOTS} slots"
+            ));
         }
+        let words = capacity.div_ceil(64).max(1);
         let charge = account.reserve(Resources {
             bytes: (std::mem::size_of::<Self>()
                 + capacity * std::mem::size_of::<ReplySlot>()
+                + words * std::mem::size_of::<AlignedWord>()
                 + 128usize.max(crate::native_sync::shared_bytes(1, 1))) as u64,
             ..Resources::default()
         })?;
@@ -178,20 +181,31 @@ impl ReplyTable {
                 waiter: None,
             }),
         });
-        let mut mask = [0u64; MAX_BITMAP_WORDS];
-        for index in 0..capacity {
-            mask[index / 64] |= 1u64 << (index % 64);
+        let mut free = Vec::new();
+        free.try_reserve_exact(words)
+            .map_err(|_| "ingress result free bitmap allocation failed")?;
+        for word_index in 0..words {
+            let start = word_index * 64;
+            let count = capacity.saturating_sub(start).min(64);
+            let bits = if count == 64 {
+                u64::MAX
+            } else if count == 0 {
+                0
+            } else {
+                (1u64 << count) - 1
+            };
+            free.push(AlignedWord(AtomicU64::new(bits)));
         }
         Ok(Arc::new(Self {
             slots: slots.into_boxed_slice(),
-            free: mask.map(|word| AlignedWord(AtomicU64::new(word))),
+            free: free.into_boxed_slice(),
             account: account.clone(),
             _charge: charge,
         }))
     }
 
     fn claim_free_slot(&self) -> Option<usize> {
-        let words = self.slots.len().div_ceil(64).min(MAX_BITMAP_WORDS);
+        let words = self.free.len();
         let start = if words > 1 {
             thread_reply_shard() % words
         } else {

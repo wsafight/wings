@@ -108,14 +108,15 @@ impl State {
         slot.generation = slot.generation.checked_add(1).unwrap_or(0);
         self.release_slot(pid.slot as usize);
         if !self.requests.is_empty_fast() {
-            for word_index in 0..4 {
+            let word_count = self.requests.maybe_active.len();
+            for word_index in 0..word_count {
                 let mut bits = self.requests.maybe_active[word_index];
                 while bits != 0 {
                     let bit = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
                     let index = word_index * 64 + bit;
                     if index >= self.requests.slots.len() {
-                        self.requests.maybe_active[word_index] &= !(1u64 << bit);
+                        self.requests.clear_maybe_active_bit(index);
                         continue;
                     }
                     if let Some(pending) = &mut self.requests.slots[index].pending {
@@ -137,10 +138,7 @@ impl State {
                 }
             }
         }
-        let mut retired_timers = Vec::new();
-        if actor.pending_timers > 0 {
-            self.timers.drain_for_target(pid, &mut retired_timers);
-        }
+        let retired_timers = Vec::new();
         let mut retired_monitors: Option<Box<MonitorEntry>> = None;
         let mut remaining_owned = actor.owned_monitors;
         // O(watchers_of_pid): only visit monitors attached to this exiting slot.
@@ -260,48 +258,11 @@ impl State {
     }
 
     pub(super) fn maintain(&mut self, identity: u64) -> WakeSignal {
-        if self.requests.is_empty_fast()
-            && self.timers.is_empty()
-            && self.pending_monitors.is_none()
-        {
+        if self.requests.is_empty_fast() && self.pending_monitors.is_none() {
             return WakeSignal::NONE;
         }
         let mut wake = WakeSignal::NONE;
         let now = Instant::now();
-        if self.timers.next_deadline().is_some_and(|head| head <= now) {
-            let mut deferred = Vec::new();
-            while let Some(mut entry) = self.timers.pop_due(now) {
-                let target = entry.0.target;
-                let can_deliver = match self.actor(identity, target) {
-                    Ok(actor) => {
-                        !actor.stopping && actor.mailbox.count() < actor.mailbox.capacity()
-                    }
-                    Err(_) => {
-                        drop(entry);
-                        continue;
-                    }
-                };
-                if !can_deliver {
-                    deferred.push(entry);
-                    continue;
-                }
-                let envelope = entry.0.envelope;
-                let target_actor = self.actor_mut(identity, target).expect("timer target");
-                match target_actor.mailbox.push_admitted(envelope) {
-                    None => {
-                        target_actor.pending_timers = target_actor.pending_timers.saturating_sub(1);
-                        wake = wake.combine(self.enqueue(target));
-                    }
-                    Some(envelope) => {
-                        entry.0.envelope = envelope;
-                        deferred.push(entry);
-                    }
-                }
-            }
-            for entry in deferred {
-                self.timers.push(entry);
-            }
-        }
         {
             let mut pending = self.pending_monitors.take();
             let mut kept_head: Option<Box<MonitorEntry>> = None;
@@ -362,34 +323,33 @@ impl State {
             // outcomes no delivery path reads; skip it.
             return wake;
         }
-        let mut ready_completions = [0usize; MAX_REQUESTS];
-        let mut ready_completion_count = 0;
-        for word_index in 0..4 {
+        let mut ready_completions = Vec::new();
+        let word_count = self.requests.maybe_active.len();
+        for word_index in 0..word_count {
             let mut bits = self.requests.maybe_active[word_index];
             while bits != 0 {
                 let bit = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let index = word_index * 64 + bit;
                 if index >= self.requests.slots.len() {
-                    self.requests.maybe_active[word_index] &= !(1u64 << bit);
+                    self.requests.clear_maybe_active_bit(index);
                     continue;
                 }
                 let Some(pending) = self.requests.slots[index].pending.as_mut() else {
-                    self.requests.maybe_active[word_index] &= !(1u64 << bit);
+                    self.requests.clear_maybe_active_bit(index);
                     continue;
                 };
                 if pending.outcome.is_none() && now >= pending.deadline {
                     pending.outcome = Some(RequestOutcome::TimedOut);
                 }
                 if pending.outcome.is_some() && pending.completion.is_some() {
-                    ready_completions[ready_completion_count] = index;
-                    ready_completion_count += 1;
+                    ready_completions.push(index);
                 }
             }
         }
-        for &index in &ready_completions[..ready_completion_count] {
+        for index in ready_completions {
             let Some(pending) = self.requests.slots[index].pending.as_ref() else {
-                self.requests.maybe_active[index / 64] &= !(1u64 << (index % 64));
+                self.requests.clear_maybe_active_bit(index);
                 continue;
             };
             let Ok(actor) = self.actor(identity, pending.owner) else {

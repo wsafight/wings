@@ -2247,3 +2247,102 @@ fn send_values_and_request_values_bypass_global_scheduler_lock() {
     drop((outcome, req, handle, scheduler, module, tenant));
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn scheduler_supports_more_than_256_concurrent_requests() {
+    let limits = Resources {
+        bytes: 64 << 20,
+        processes: 4,
+        messages: 512,
+        requests: 512,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 2,
+            capacity: 4,
+            requests: 512,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let module = module();
+    let read = module.handler("Read").unwrap();
+    let pid_a = handle.spawn(&module, limits, 256).unwrap();
+    let pid_b = handle.spawn(&module, limits, 256).unwrap();
+
+    let mut pending = Vec::with_capacity(320);
+    for i in 0..320 {
+        let target = if i % 2 == 0 { pid_a } else { pid_b };
+        pending.push(
+            handle
+                .request(target, &read, &[], 64, Duration::from_secs(5))
+                .unwrap(),
+        );
+    }
+    for mut req in pending {
+        let outcome = req.wait(Duration::from_secs(5)).unwrap();
+        assert!(matches!(outcome, Some(RequestOutcome::Reply(0))));
+    }
+    drop((handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn sharded_timer_hub_delivers_send_after_without_global_lock() {
+    let limits = Resources {
+        bytes: 32 << 20,
+        processes: 4,
+        messages: 32,
+        requests: 8,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 2,
+            capacity: 4,
+            requests: 8,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let module = crate::tests::module();
+    let add = module.handler("Add").unwrap();
+    let get = module.handler("Get").unwrap();
+    let pid = handle.spawn(&module, limits, 8).unwrap();
+    let pool = StackPool::new(1, 1).unwrap();
+
+    // Hold global Mutex<State> while scheduling and harvesting a 0ms timer.
+    let state_guard = handle.shared.lock();
+    let (status, _) = handle.shared.effect(
+        pid,
+        crate::execution::ProcessEffect {
+            operation: wings_abi::EFFECT_SEND_AFTER_SELF,
+            target: 0,
+            handler: add.index,
+            callback: 0,
+            timeout_ms: 0,
+            arguments: MessageArguments::from_inline(&[42]),
+            lists: ListPayload::default(),
+            bytes: BytePayload::default(),
+        },
+        64,
+        &pool,
+    );
+    assert_eq!(status, wings_abi::STATUS_OK);
+    drop(state_guard);
+
+    let mut req = handle
+        .request(pid, &get, &[], 64, Duration::from_secs(5))
+        .unwrap();
+    let outcome = req.wait(Duration::from_secs(5)).unwrap();
+    assert_eq!(outcome, Some(RequestOutcome::Reply(42)));
+    drop((outcome, req, pool, handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
