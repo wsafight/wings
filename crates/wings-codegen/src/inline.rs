@@ -11,7 +11,7 @@ const MAX_INLINE_ROUNDS: usize = 3;
 pub(crate) fn optimize_procedures(procedures: &[Procedure]) -> Vec<Procedure> {
     let mut current: Vec<Procedure> = procedures.to_vec();
     for proc in &mut current {
-        crate::constfold::fold_constants(&mut proc.function);
+        crate::constfold::optimize_function(&mut proc.function);
     }
     if current.len() <= 1 {
         return current;
@@ -32,7 +32,7 @@ pub(crate) fn optimize_procedures(procedures: &[Procedure]) -> Vec<Procedure> {
                     })
             {
                 let mut folded = inlined;
-                crate::constfold::fold_constants(&mut folded);
+                crate::constfold::optimize_function(&mut folded);
                 proc.function = folded;
                 changed = true;
             }
@@ -141,7 +141,7 @@ fn remap_vec(values: &[Register], map: &[usize]) -> Vec<Register> {
     values.iter().map(|&reg| map[reg]).collect()
 }
 
-fn remap_operation(operation: &Operation, map: &[usize]) -> Operation {
+pub(crate) fn remap_operation(operation: &Operation, map: &[usize]) -> Operation {
     match *operation {
         Operation::Constant(value) => Operation::Constant(value),
         Operation::NullPid => Operation::NullPid,

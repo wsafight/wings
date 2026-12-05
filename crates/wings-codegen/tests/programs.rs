@@ -1616,3 +1616,115 @@ fn builds_handler_mixing_heap_ops_with_scalar_superblocks() {
     program.validate().unwrap();
     build_and_read(&program, &directory);
 }
+
+#[test]
+fn dead_heap_branch_pruning_unlocks_direct_scalar_entry_and_tail_self_recursion_compiles() {
+    let directory = Directory::new();
+    let mut program = program();
+    program.functions = vec![
+        Procedure {
+            name: "sum_acc".into(),
+            parameters: vec![("n".into(), ValueType::Int), ("acc".into(), ValueType::Int)],
+            result: ValueType::Int,
+            function: Function {
+                instructions: vec![
+                    instruction(ValueType::Unit, Operation::Constant(0)),
+                    int(Operation::Argument(0)),
+                    int(Operation::Argument(1)),
+                    int(Operation::Constant(0)),
+                    instruction(
+                        ValueType::Bool,
+                        Operation::Compare(Comparison::LessEqual, 1, 3),
+                    ),
+                    instruction(ValueType::Unit, Operation::If(4)),
+                    instruction(ValueType::Unit, Operation::Else(vec![2, 1])),
+                    int(Operation::Constant(1)),
+                    int(Operation::Binary(Operator::Subtract, 1, 7)),
+                    int(Operation::Binary(Operator::Add, 2, 1)),
+                    int(Operation::Call {
+                        function: 0,
+                        arguments: vec![8, 9],
+                    }),
+                    int(Operation::EndIf(vec![10, 8])),
+                    int(Operation::PhiValue(1)),
+                ],
+                state: 0,
+                reply: 11,
+            },
+        },
+        Procedure {
+            name: "spin_both_arms".into(),
+            parameters: vec![("n".into(), ValueType::Int)],
+            result: ValueType::Int,
+            function: Function {
+                instructions: vec![
+                    instruction(ValueType::Unit, Operation::Constant(0)),
+                    int(Operation::Argument(0)),
+                    int(Operation::Constant(0)),
+                    instruction(ValueType::Bool, Operation::Compare(Comparison::Equal, 1, 2)),
+                    instruction(ValueType::Unit, Operation::If(3)),
+                    int(Operation::Call {
+                        function: 1,
+                        arguments: vec![1],
+                    }),
+                    instruction(ValueType::Unit, Operation::Else(vec![5])),
+                    int(Operation::Call {
+                        function: 1,
+                        arguments: vec![2],
+                    }),
+                    int(Operation::EndIf(vec![7])),
+                ],
+                state: 0,
+                reply: 8,
+            },
+        },
+    ];
+    program.handlers.push(handler(
+        "PrunedDirect",
+        vec![("delta", ValueType::Int)],
+        Some(ValueType::Int),
+        Function {
+            instructions: vec![
+                instruction(ValueType::Int, Operation::State),
+                int(Operation::Argument(0)),
+                int(Operation::Constant(0)),
+                instruction(
+                    ValueType::Bool,
+                    Operation::Compare(Comparison::NotEqual, 2, 2),
+                ),
+                instruction(ValueType::Unit, Operation::If(3)),
+                instruction(ValueType::ListRef, Operation::EmptyInts),
+                instruction(ValueType::Unit, Operation::Collect),
+                int(Operation::Constant(0)),
+                instruction(ValueType::Unit, Operation::Else(vec![7])),
+                int(Operation::Binary(Operator::Add, 0, 1)),
+                int(Operation::EndIf(vec![9])),
+            ],
+            state: 10,
+            reply: 10,
+        },
+    ));
+    program.handlers.push(handler(
+        "TailSum",
+        vec![("n", ValueType::Int)],
+        Some(ValueType::Int),
+        Function {
+            instructions: vec![
+                instruction(ValueType::Int, Operation::State),
+                int(Operation::Argument(0)),
+                int(Operation::Call {
+                    function: 0,
+                    arguments: vec![1, 0],
+                }),
+            ],
+            state: 2,
+            reply: 2,
+        },
+    ));
+    program.validate().unwrap();
+    build_and_read(&program, &directory);
+    assert!(
+        library_contains(&directory, &direct_handler_symbol(0)),
+        "pruning dead heap branch must unlock DirectScalarEntry"
+    );
+}

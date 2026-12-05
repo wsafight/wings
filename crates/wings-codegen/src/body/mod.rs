@@ -18,7 +18,10 @@ pub(super) enum BodyKind {
         linkage: Linkage,
         declared_id: Option<FuncId>,
     },
-    Procedure(usize),
+    Procedure {
+        index: usize,
+        arity: usize,
+    },
 }
 
 pub(super) fn compile_body(
@@ -53,7 +56,7 @@ pub(super) fn compile_body(
             ];
             context.func.signature.returns = vec![AbiParam::new(types::I32)];
         }
-        BodyKind::Procedure(arity) => {
+        BodyKind::Procedure { arity, .. } => {
             context.func.signature.call_conv = cranelift_codegen::isa::CallConv::Tail;
             context.func.signature.params = vec![AbiParam::new(types::I64); arity];
             context.func.signature.returns =
@@ -101,10 +104,12 @@ pub(super) fn compile_body(
     let entry = builder.create_block();
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
-    let parameters = builder.block_params(entry).to_vec();
+    let mut parameters = builder.block_params(entry).to_vec();
     let context_ptr = match kind {
         BodyKind::LeafHandler | BodyKind::InlineLeafHandler { .. } => parameters[5],
-        BodyKind::Handler | BodyKind::Procedure(_) => builder.ins().get_pinned_reg(pointer_type),
+        BodyKind::Handler | BodyKind::Procedure { .. } => {
+            builder.ins().get_pinned_reg(pointer_type)
+        }
     };
     if matches!(kind, BodyKind::InlineLeafHandler { .. }) {
         let limit = builder.ins().load(
@@ -192,6 +197,16 @@ pub(super) fn compile_body(
     let mut published_roots: Option<&[usize]> = Some(&[]);
     let mut index = 0;
     let mut tail_polled = false;
+    let self_loop_header = calls::setup_procedure_entry(
+        &mut builder,
+        function,
+        kind,
+        &mut parameters,
+        &mut registers,
+        &mut published_roots,
+        &mut deferred_steps,
+        &mut index,
+    );
     while index < function.instructions.len() {
         if !block_terminated {
             if let Some(sb) = superblock::try_emit_superblock(
@@ -250,6 +265,11 @@ pub(super) fn compile_body(
                 block_terminated = !merge_reachable;
                 published_roots = None;
                 registers.extend_from_slice(builder.block_params(merge_block));
+                if !merge_reachable {
+                    builder
+                        .ins()
+                        .trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+                }
                 values.len()
             }
             _ => 0usize,
@@ -259,7 +279,8 @@ pub(super) fn compile_body(
             && calls::is_tail_call(function, kind, index);
         if block_terminated {
             deferred_steps = 0;
-        } else if (is_deferrable_op(&instruction.operation) || no_op_heap)
+        } else if !tail_call
+            && (is_deferrable_op(&instruction.operation) || no_op_heap)
             && deferred_steps < DEFER_POLL_MAX
         {
             deferred_steps += 1;
@@ -312,31 +333,20 @@ pub(super) fn compile_body(
             Operation::Call {
                 function,
                 ref arguments,
-            } => {
-                if tail_call {
-                    calls::emit_tail_call(
-                        &mut builder,
-                        context_ptr,
-                        budget,
-                        roots,
-                        callees[function],
-                        arguments,
-                        &registers,
-                    );
-                    block_terminated = true;
-                    context_ptr
-                } else {
-                    calls::emit_managed_call(
-                        &mut builder,
-                        context_ptr,
-                        budget,
-                        callees[function],
-                        arguments,
-                        &registers,
-                        exit,
-                    )
-                }
-            }
+            } => calls::emit_call_op(
+                &mut builder,
+                context_ptr,
+                budget,
+                roots,
+                &callees,
+                function,
+                arguments,
+                &registers,
+                exit,
+                tail_call,
+                self_loop_header,
+                &mut block_terminated,
+            ),
             Operation::SendSelf { .. }
             | Operation::SendAfterSelf { .. }
             | Operation::Send { .. }
@@ -441,7 +451,7 @@ pub(super) fn compile_body(
                         inline_args: [parameters[1], parameters[2], parameters[3]],
                         args_ptr: parameters[4],
                     },
-                    BodyKind::Procedure(_) => ScalarParams::Procedure(&parameters),
+                    BodyKind::Procedure { .. } => ScalarParams::Procedure(&parameters),
                 },
                 &registers,
                 exit,

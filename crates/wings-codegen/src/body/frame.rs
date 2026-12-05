@@ -159,7 +159,7 @@ pub(super) fn emit_epilogue(
             }
             builder.ins().return_(&[status]);
         }
-        BodyKind::Procedure(_) => {
+        BodyKind::Procedure { .. } => {
             if !block_terminated {
                 flush_budget(&mut builder, context_ptr, budget);
                 if let Some((_, _, previous)) = roots {
