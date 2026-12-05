@@ -507,6 +507,15 @@ impl ScalarModule {
         })
     }
 
+    fn shared_aot_layouts(&self) -> Result<Arc<crate::aot_heap::SharedAotLayouts>, String> {
+        if let Some(existing) = self.inner.aot_layouts.get() {
+            return Ok(Arc::clone(existing));
+        }
+        let built = crate::aot_heap::SharedAotLayouts::build(&self.inner.manifest.records)?;
+        let _ = self.inner.aot_layouts.set(Arc::clone(&built));
+        Ok(Arc::clone(self.inner.aot_layouts.get().unwrap_or(&built)))
+    }
+
     pub fn instantiate_with_heap(
         &self,
         pool: &crate::StackPool,
@@ -517,16 +526,41 @@ impl ScalarModule {
         if !pool.is_for_process(account) {
             return Err("AOT heap requires a stack pool bound to the same process account".into());
         }
-        let shared_layouts = if let Some(existing) = self.inner.aot_layouts.get() {
-            Arc::clone(existing)
-        } else {
-            let built = crate::aot_heap::SharedAotLayouts::build(&self.inner.manifest.records)?;
-            let _ = self.inner.aot_layouts.set(Arc::clone(&built));
-            Arc::clone(self.inner.aot_layouts.get().unwrap_or(&built))
-        };
+        let shared_layouts = self.shared_aot_layouts()?;
         let heap =
             crate::aot_heap::AotHeap::new_with_shared_layouts(account, capacity, &shared_layouts)?;
         self.instantiate_owned(pool, Some(heap))
+    }
+
+    pub(crate) fn instantiate_detached(
+        &self,
+        account: &crate::ResourceAccount,
+        heap_records: Option<usize>,
+    ) -> Result<crate::DetachedProcess, String> {
+        self.validate_vm(account)?;
+        let heap = heap_records
+            .map(|capacity| {
+                let shared_layouts = self.shared_aot_layouts()?;
+                crate::aot_heap::AotHeap::new_with_shared_layouts(
+                    account,
+                    capacity,
+                    &shared_layouts,
+                )
+            })
+            .transpose()?;
+        if self.inner.manifest.state.is_reference() && heap.is_none() {
+            return Err("record state requires an explicitly configured accounted heap".into());
+        }
+        let (status, output, mut heap) =
+            crate::execution::initialize_direct(self.inner.initializer, heap)?;
+        check_status(status)?;
+        crate::commit_state(self.inner.manifest.state, &mut heap, output.state)?;
+        Ok(crate::DetachedProcess::from_initialized(
+            self.clone(),
+            Some(account.clone()),
+            output.state,
+            heap,
+        ))
     }
     #[inline]
     pub(crate) fn direct_max_steps(

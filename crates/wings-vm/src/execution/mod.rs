@@ -215,6 +215,47 @@ pub(crate) fn initialize(
     }
 }
 
+pub(crate) fn initialize_direct(
+    entry: ScalarEntry,
+    mut heap: Option<Box<AotHeap>>,
+) -> Result<(u32, ScalarOutput, Option<Box<AotHeap>>), String> {
+    let stack_limit = crate::native_stack::current_managed_limit()?;
+    let mut context = ScalarContext {
+        cancellation: &prepared::DIRECT_NEVER_YIELD,
+        remaining_steps: wings_abi::DEFAULT_MAX_STEPS,
+        yield_request: &prepared::DIRECT_NEVER_YIELD,
+        slice_remaining: u64::MAX,
+        slow_path: Some(prepared::direct_unexpected_slow),
+        data: std::ptr::null_mut(),
+        stack_limit,
+        roots: std::ptr::null(),
+        heap_call: heap
+            .as_ref()
+            .map(|_| crate::aot_heap::heap_call as wings_abi::HeapCall),
+        heap_data: heap.as_mut().map_or(std::ptr::null_mut(), |heap| {
+            std::ptr::from_mut(&mut **heap).cast()
+        }),
+        heap_slots: std::ptr::null_mut(),
+        heap_free_bits: std::ptr::null_mut(),
+        heap_capacity: 0,
+        heap_free_hint: 0,
+        heap_inline_allocs: 0,
+        _heap_pad: 0,
+        heap_empty_list: 0,
+        effect_call: None,
+        output: ScalarOutput::default(),
+    };
+    unsafe { AotHeap::sync_to_context_ptr(&mut context) };
+    let status = unsafe { wings_abi::call_scalar_entry(entry, 0, &[], &mut context) };
+    unsafe { AotHeap::sync_from_context_ptr(&mut context) };
+    let status = if context.roots.is_null() {
+        status
+    } else {
+        wings_abi::STATUS_INVALID_ROOT
+    };
+    Ok((status, context.output, heap))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ExecutionStatus {
     Suspended,
