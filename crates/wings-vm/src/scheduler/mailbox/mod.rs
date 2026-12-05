@@ -119,6 +119,9 @@ pub(super) struct SharedMailboxInner {
     pub(super) stopping: AtomicBool,
     pub(super) retired: AtomicBool,
     pub(super) last_worker_hint: AtomicUsize,
+    // Intrusive next pointer owned by the `WorkerRunQueue` overflow list while
+    // this mailbox is queued; guarded by that queue's spin lock.
+    pub(in crate::scheduler) next_ready: AtomicPtr<SharedMailboxInner>,
 
     // --- Cache line 4+: execution state lock & owner state ---
     pub(super) exec_locked: CachePadded<AtomicBool>,
@@ -297,6 +300,7 @@ impl SharedMailbox {
                 stopping: AtomicBool::new(false),
                 retired: AtomicBool::new(false),
                 last_worker_hint: AtomicUsize::new(usize::MAX),
+                next_ready: AtomicPtr::new(std::ptr::null_mut()),
                 live_execution_locked: AtomicBool::new(false),
                 live_execution: UnsafeCell::new(None),
                 exec_locked: CachePadded(AtomicBool::new(false)),

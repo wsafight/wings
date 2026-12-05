@@ -5,7 +5,6 @@ pub(super) use queues::RunQueues;
 pub(super) use wake::{WakeSignal, WorkerWakeHub};
 
 use super::*;
-use std::collections::VecDeque;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicPtr;
 use std::thread::Thread;
@@ -14,9 +13,121 @@ pub(super) const WAKE_GLOBAL_BIT: u32 = 1 << 31;
 const MAX_STEAL_BATCH: usize = 16;
 const MAX_LIFO_STREAK: u8 = 3;
 
+/// Zero-allocation intrusive singly-linked FIFO queue of ready actors,
+/// linked through `SharedMailboxInner::next_ready`.
+struct IntrusiveReadyQueue {
+    head: *mut SharedMailboxInner,
+    tail: *mut SharedMailboxInner,
+    len: usize,
+}
+
+impl IntrusiveReadyQueue {
+    const fn new() -> Self {
+        Self {
+            head: std::ptr::null_mut(),
+            tail: std::ptr::null_mut(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn push_back(&mut self, mailbox: SharedMailbox) {
+        let raw = Arc::into_raw(mailbox.inner) as *mut SharedMailboxInner;
+        unsafe {
+            debug_assert!((*raw).next_ready.load(Ordering::Relaxed).is_null());
+            (*raw)
+                .next_ready
+                .store(std::ptr::null_mut(), Ordering::Relaxed);
+            if self.tail.is_null() {
+                self.head = raw;
+            } else {
+                (*self.tail).next_ready.store(raw, Ordering::Relaxed);
+            }
+        }
+        self.tail = raw;
+        self.len += 1;
+    }
+
+    #[inline]
+    fn push_front(&mut self, mailbox: SharedMailbox) {
+        let raw = Arc::into_raw(mailbox.inner) as *mut SharedMailboxInner;
+        unsafe {
+            debug_assert!((*raw).next_ready.load(Ordering::Relaxed).is_null());
+            (*raw).next_ready.store(self.head, Ordering::Relaxed);
+        }
+        self.head = raw;
+        if self.tail.is_null() {
+            self.tail = raw;
+        }
+        self.len += 1;
+    }
+
+    #[inline]
+    fn pop_front(&mut self) -> Option<SharedMailbox> {
+        let raw = self.head;
+        if raw.is_null() {
+            return None;
+        }
+        let next = unsafe {
+            (*raw)
+                .next_ready
+                .swap(std::ptr::null_mut(), Ordering::Relaxed)
+        };
+        self.head = next;
+        if next.is_null() {
+            self.tail = std::ptr::null_mut();
+        }
+        self.len -= 1;
+        Some(SharedMailbox {
+            inner: unsafe { Arc::from_raw(raw) },
+        })
+    }
+
+    fn remove_slot(&mut self, slot: usize) -> Option<SharedMailbox> {
+        let mut prev: *mut SharedMailboxInner = std::ptr::null_mut();
+        let mut cur = self.head;
+        while !cur.is_null() {
+            let next = unsafe { (*cur).next_ready.load(Ordering::Relaxed) };
+            if unsafe { (*cur).pid.slot as usize == slot } {
+                if prev.is_null() {
+                    self.head = next;
+                } else {
+                    unsafe { (*prev).next_ready.store(next, Ordering::Relaxed) };
+                }
+                if cur == self.tail {
+                    self.tail = prev;
+                }
+                unsafe {
+                    (*cur)
+                        .next_ready
+                        .store(std::ptr::null_mut(), Ordering::Relaxed);
+                }
+                self.len -= 1;
+                return Some(SharedMailbox {
+                    inner: unsafe { Arc::from_raw(cur) },
+                });
+            }
+            prev = cur;
+            cur = next;
+        }
+        None
+    }
+}
+
+impl Drop for IntrusiveReadyQueue {
+    fn drop(&mut self) {
+        while self.pop_front().is_some() {}
+    }
+}
+
 /// Cache-line isolated per-worker run queue (BEAM `ErtsRunQueue` + lock-free
-/// single-slot fast handoff + Go/Tokio-style bounded LIFO slot). 0 <-> 1
-/// transitions bypass `lock` and the heap-backed `VecDeque` completely.
+/// single-slot fast handoff + Go/Tokio-style bounded LIFO slot + zero-allocation
+/// intrusive overflow list). 0 <-> 1 transitions bypass `lock` completely.
 #[repr(C, align(64))]
 pub(super) struct WorkerRunQueue {
     fast_slot: AtomicPtr<SharedMailboxInner>,
@@ -25,7 +136,7 @@ pub(super) struct WorkerRunQueue {
     pub(super) active: AtomicU32,
     lock: AtomicBool,
     lifo_streak: UnsafeCell<u8>,
-    queue: UnsafeCell<VecDeque<SharedMailbox>>,
+    queue: UnsafeCell<IntrusiveReadyQueue>,
     // Separate cache line for per-worker telemetry counters so hot completions
     // never bounce across cores or false-share with `fast_slot`/`lock`.
     completed_messages: CachePadded<AtomicU64>,
@@ -58,22 +169,18 @@ impl Drop for WorkerRunQueue {
 }
 
 impl WorkerRunQueue {
-    fn new(capacity: usize) -> Result<Self, String> {
-        let mut queue = VecDeque::new();
-        queue
-            .try_reserve_exact(capacity)
-            .map_err(|_| "scheduler worker run queue allocation failed")?;
-        Ok(Self {
+    fn new() -> Self {
+        Self {
             lifo_slot: AtomicPtr::new(std::ptr::null_mut()),
             fast_slot: AtomicPtr::new(std::ptr::null_mut()),
             queue_len: AtomicUsize::new(0),
             active: AtomicU32::new(0),
             lock: AtomicBool::new(false),
             lifo_streak: UnsafeCell::new(0),
-            queue: UnsafeCell::new(queue),
+            queue: UnsafeCell::new(IntrusiveReadyQueue::new()),
             completed_messages: CachePadded(AtomicU64::new(0)),
             failed_messages: AtomicU64::new(0),
-        })
+        }
     }
 
     #[inline]
@@ -448,10 +555,7 @@ impl WorkerRunQueue {
         }
         locks::spin_lock(&self.lock, None);
         let queue = unsafe { &mut *self.queue.get() };
-        let removed = queue
-            .iter()
-            .position(|mailbox| mailbox.inner.pid.slot as usize == slot)
-            .and_then(|pos| queue.remove(pos));
+        let removed = queue.remove_slot(slot);
         let qlen = queue.len();
         self.queue_len.store(qlen, Ordering::Release);
         self.lock.store(false, Ordering::Release);
