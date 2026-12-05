@@ -107,13 +107,14 @@ impl Shared {
                         bytes: std::mem::size_of::<MonitorEntry>() as u64,
                         ..Resources::default()
                     })?;
-                    let reason = if state.target(self.identity, effect.target).is_ok() {
+                    let live_target = state.target(self.identity, effect.target).ok();
+                    let reason = if live_target.is_some() {
                         None
                     } else {
                         Some(state.lookup_recent_exit(effect.target).unwrap_or(-1))
                     };
                     let fast_eligible = handler.fast_meta().fast_scalar();
-                    let entry = Box::new(MonitorEntry {
+                    let mut entry = Box::new(MonitorEntry {
                         owner: pid,
                         target_capability: effect.target,
                         handler_index: handler.index,
@@ -124,14 +125,15 @@ impl Shared {
                         _node_charge: node_charge,
                         next: None,
                     });
-                    if reason.is_some() {
-                        let head = &mut state.pending_monitors;
-                        let mut entry = entry;
-                        entry.next = head.take();
-                        *head = Some(entry);
+                    if let Some(target_pid) = live_target {
+                        let target_slot = &mut state.slots[target_pid.slot as usize];
+                        entry.next = target_slot.monitors.take();
+                        target_slot.monitors = Some(entry);
+                        if let Some(owner_actor) = state.slots[pid.slot as usize].actor.as_mut() {
+                            owner_actor.owned_monitors += 1;
+                        }
                     } else {
-                        let head = &mut state.monitors;
-                        let mut entry = entry;
+                        let head = &mut state.pending_monitors;
                         entry.next = head.take();
                         *head = Some(entry);
                     }
