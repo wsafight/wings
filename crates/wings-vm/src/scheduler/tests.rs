@@ -2194,3 +2194,56 @@ fn lifo_slot_prioritizes_woken_peer_and_bounds_fifo_starvation() {
     drop((queues, mailboxes, handle, scheduler, module, tenant));
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn send_values_and_request_values_bypass_global_scheduler_lock() {
+    let limits = Resources {
+        bytes: 32 << 20,
+        processes: 4,
+        messages: 32,
+        requests: 8,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 2,
+            capacity: 4,
+            requests: 8,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let mut module = module();
+    Arc::get_mut(&mut module.inner).unwrap().manifest.handlers[1].parameters =
+        vec![("value".into(), ValueType::BytesRef)];
+    Arc::get_mut(&mut module.inner).unwrap().manifest.handlers[3].parameters =
+        vec![("value".into(), ValueType::BytesRef)];
+    let store = module.handler("Store").unwrap();
+    let read = module.handler("Read").unwrap();
+    let pid = handle.spawn_with_heap(&module, limits, 8, 8).unwrap();
+
+    // Hold the global scheduler Mutex<State> while issuing both send_values and
+    // request_values. If either touched the global lock, this would deadlock.
+    let state_guard = handle.shared.lock();
+    handle
+        .send_values(pid, &store, &[MessageValue::Bytes(b"hello")], 64)
+        .unwrap();
+    let mut req = handle
+        .request_values(
+            pid,
+            &read,
+            &[MessageValue::Bytes(b"world")],
+            64,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    drop(state_guard);
+
+    let outcome = req.wait(Duration::from_secs(5)).unwrap();
+    assert!(matches!(outcome, Some(RequestOutcome::Reply(_))));
+    drop((outcome, req, handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
