@@ -3,6 +3,46 @@ use wings_ir::{Function, Instruction, Operation, Procedure, Register};
 
 const MAX_INLINE_INSTRUCTIONS: usize = 32;
 const MAX_INLINED_FUNCTION_LEN: usize = 1024;
+const MAX_INLINE_ROUNDS: usize = 3;
+
+/// Runs bounded bottom-up leaf inlining + constant folding over managed
+/// procedures so multi-level helper chains (`handler -> a -> b`) collapse
+/// cleanly and non-inlined procedures also benefit from leaf helper inlining.
+pub(crate) fn optimize_procedures(procedures: &[Procedure]) -> Vec<Procedure> {
+    let mut current: Vec<Procedure> = procedures.to_vec();
+    for proc in &mut current {
+        crate::constfold::fold_constants(&mut proc.function);
+    }
+    if current.len() <= 1 {
+        return current;
+    }
+    for _ in 0..MAX_INLINE_ROUNDS {
+        let snapshot = current.clone();
+        let mut changed = false;
+        for proc in &mut current {
+            let before_len = proc.function.instructions.len();
+            let inlined = inline_small_leaf_calls(&proc.function, &snapshot);
+            if inlined.instructions.len() != before_len
+                || inlined
+                    .instructions
+                    .iter()
+                    .zip(&proc.function.instructions)
+                    .any(|(a, b)| {
+                        std::mem::discriminant(&a.operation) != std::mem::discriminant(&b.operation)
+                    })
+            {
+                let mut folded = inlined;
+                crate::constfold::fold_constants(&mut folded);
+                proc.function = folded;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    current
+}
 
 /// Inlines small, straight-line leaf procedures into `caller` so downstream
 /// `RecordAnalysis` (SRA) and `DirectSummary` can eliminate temporary structs
