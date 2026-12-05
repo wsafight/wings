@@ -5,153 +5,16 @@ use wings_syntax::ast::{
     AssignTarget, BinaryOperator, Block, Expr, ExprKind, InterpolatedPart, MatchArm, MatchPattern,
     Name, Statement, TypeExpr, TypeKind,
 };
-use wings_syntax::{Parse, parse};
+use wings_syntax::parse;
 
 mod expr;
+mod expr_effects;
 mod stmt;
 mod types;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Type {
-    Int,
-    Bool,
-    Unit,
-    IntList,
-    Bytes,
-    String,
-    Struct(String),
-    Pid,
-    ActorPid(String),
-    NullPid,
-    RequestId,
-    Function {
-        parameters: Vec<(String, Type)>,
-        result: Box<Type>,
-    },
-    Message {
-        parameters: Vec<(String, Type)>,
-        reply: Option<Box<Type>>,
-        is_reply: bool,
-    },
-    Unknown,
-}
+mod model;
 
-impl Type {
-    pub fn is_capability(&self) -> bool {
-        matches!(
-            self,
-            Self::Pid | Self::ActorPid(_) | Self::NullPid | Self::RequestId
-        )
-    }
-}
-
-impl std::fmt::Display for Type {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Int => formatter.write_str("int"),
-            Self::Bool => formatter.write_str("bool"),
-            Self::Unit => formatter.write_str("()"),
-            Self::IntList => formatter.write_str("[int]"),
-            Self::Bytes => formatter.write_str("bytes"),
-            Self::String => formatter.write_str("str"),
-            Self::Struct(name) => formatter.write_str(name),
-            Self::Pid => formatter.write_str("pid"),
-            Self::ActorPid(name) => write!(formatter, "pid<{name}>"),
-            Self::NullPid => formatter.write_str("null"),
-            Self::RequestId => formatter.write_str("req"),
-            Self::Function { parameters, result } => {
-                formatter.write_str("(")?;
-                for (index, (name, ty)) in parameters.iter().enumerate() {
-                    if index != 0 {
-                        formatter.write_str(", ")?;
-                    }
-                    write!(formatter, "{name}: {ty}")?;
-                }
-                write!(formatter, ") -> {result}")
-            }
-            Self::Message {
-                parameters,
-                reply,
-                is_reply,
-            } => {
-                formatter.write_str("(")?;
-                for (index, (name, ty)) in parameters.iter().enumerate() {
-                    if index > 0 {
-                        formatter.write_str(", ")?;
-                    }
-                    write!(formatter, "{name}: {ty}")?;
-                }
-                formatter.write_str(")")?;
-                if *is_reply {
-                    formatter.write_str(" (reply)")
-                } else if let Some(ty) = reply {
-                    write!(formatter, " -> {ty}")
-                } else {
-                    formatter.write_str(" (one-way)")
-                }
-            }
-            Self::Unknown => formatter.write_str("unknown"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SymbolKind {
-    Actor,
-    Struct,
-    Handler,
-    Function,
-    Parameter,
-    State,
-    Local,
-}
-
-#[derive(Clone, Debug)]
-pub struct Symbol {
-    pub name: String,
-    pub kind: SymbolKind,
-    pub ty: Type,
-    pub span: Span,
-    pub scope: Span,
-}
-
-#[derive(Clone, Debug)]
-pub struct Reference {
-    pub span: Span,
-    pub symbol: usize,
-}
-
-#[derive(Clone, Debug)]
-pub struct Analysis {
-    pub parsed: Parse,
-    pub diagnostics: Vec<Diagnostic>,
-    pub symbols: Vec<Symbol>,
-    pub references: Vec<Reference>,
-    pub actor_states: Vec<Vec<(String, Type)>>,
-    pub target_actors: HashMap<(usize, usize), String>,
-}
-
-impl Analysis {
-    pub fn symbol_at(&self, offset: usize) -> Option<&Symbol> {
-        if let Some(reference) = self
-            .references
-            .iter()
-            .find(|reference| reference.span.contains(offset))
-        {
-            return self.symbols.get(reference.symbol);
-        }
-        self.symbols
-            .iter()
-            .find(|symbol| symbol.span.contains(offset))
-    }
-
-    pub fn visible_symbols(&self, offset: usize) -> impl Iterator<Item = &Symbol> {
-        self.symbols
-            .iter()
-            .filter(move |symbol| symbol.kind == SymbolKind::Actor || symbol.scope.contains(offset))
-    }
-}
-
+pub use model::{Analysis, Reference, Symbol, SymbolKind, Type};
 fn is_pascal_case(text: &str) -> bool {
     text.as_bytes().first().is_some_and(u8::is_ascii_uppercase) && !text.contains('_')
 }

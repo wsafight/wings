@@ -49,7 +49,9 @@ class IncrementalPlanning(unittest.TestCase):
 
     def test_docs_python_and_no_changes_do_not_trigger_release_or_performance(self):
         self.assertEqual(self.tasks(["docs/evaluation.md"]), {"python", "site"})
+        self.assertEqual(self.tasks(["site/src/components/HomePage.astro"]), {"python", "file-sizes", "site"})
         self.assertEqual(self.tasks(["scripts/verify_workspace.py"]), {"python"})
+        self.assertEqual(self.tasks(["scripts/verify_file_sizes.py"]), {"python", "file-sizes"})
         self.assertEqual(self.tasks(["scripts/tests/verify_incremental_tests.py"]), {"python"})
         self.assertEqual(self.tasks([]), set())
         plan = self.plan([], all_tasks=True)

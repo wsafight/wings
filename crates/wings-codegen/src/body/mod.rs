@@ -1,5 +1,6 @@
 mod calls;
 mod effects;
+mod frame;
 mod literals;
 
 use super::*;
@@ -12,37 +13,6 @@ use crate::emit::{
 pub(super) enum BodyKind {
     Handler,
     Procedure(usize),
-}
-
-fn is_heap_op(operation: &Operation) -> bool {
-    matches!(
-        operation,
-        Operation::RecordNew { .. }
-            | Operation::RecordField { .. }
-            | Operation::Collect
-            | Operation::EmptyInts
-            | Operation::PrependInt(_, _)
-            | Operation::HeadInt(_)
-            | Operation::TailInts(_)
-            | Operation::IsEmptyInts(_)
-            | Operation::FillBytes(_, _)
-            | Operation::BytesLen(_)
-            | Operation::ByteAt(_, _)
-            | Operation::ReplaceByte(_)
-            | Operation::ReadI64Be(_, _)
-            | Operation::ReplaceI64Be(_)
-            | Operation::StringFromBytes(_)
-            | Operation::StringBytes(_)
-            | Operation::StringLen(_)
-            | Operation::StringAt(_, _)
-            | Operation::StringSlice(_)
-            | Operation::ConcatStrings(_, _)
-            | Operation::EqualStrings(_, _)
-            | Operation::StringLiteral(_)
-            | Operation::BytesLiteral(_)
-            | Operation::IntToString(_)
-            | Operation::BoolToString(_)
-    )
 }
 
 pub(super) fn compile_body(
@@ -83,24 +53,6 @@ pub(super) fn compile_body(
         .collect();
     let literals = literals::declare_literals(module, &mut context.func, function)?;
     let mut builder_context = FunctionBuilderContext::new();
-    let mut slow_signature = module.make_signature();
-    slow_signature.params.push(AbiParam::new(pointer_type));
-    slow_signature.returns.push(AbiParam::new(types::I32));
-    let mut heap_signature = module.make_signature();
-    heap_signature.params = vec![
-        AbiParam::new(pointer_type),
-        AbiParam::new(types::I32),
-        AbiParam::new(types::I64),
-        AbiParam::new(pointer_type),
-    ];
-    heap_signature.returns.push(AbiParam::new(types::I32));
-    let mut effect_signature = module.make_signature();
-    effect_signature.params = vec![
-        AbiParam::new(pointer_type),
-        AbiParam::new(pointer_type),
-        AbiParam::new(pointer_type),
-    ];
-    effect_signature.returns.push(AbiParam::new(types::I32));
     let analysis = crate::sra::RecordAnalysis::analyze(function);
     let mut plan = function.root_plan();
     analysis.rewrite_root_plan(function, &mut plan);
@@ -109,12 +61,11 @@ pub(super) fn compile_body(
         .iter()
         .enumerate()
         .any(|(index, instruction)| {
-            !analysis.is_no_op_heap(index) && is_heap_op(&instruction.operation)
+            !analysis.is_no_op_heap(index) && frame::is_heap_op(&instruction.operation)
         });
     let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
-    let slow_signature = builder.import_signature(slow_signature);
-    let heap_signature = builder.import_signature(heap_signature);
-    let effect_signature = builder.import_signature(effect_signature);
+    let (slow_signature, heap_signature, effect_signature) =
+        frame::import_runtime_signatures(module, &mut builder, pointer_type);
     let entry = builder.create_block();
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
@@ -136,53 +87,7 @@ pub(super) fn compile_body(
     let control_flags = (cancellation_ptr, yield_request_ptr);
     let exit = builder.create_block();
     builder.append_block_param(exit, types::I32);
-    let roots = if plan.capacity != 0 {
-        let slot = builder.create_sized_stack_slot(StackSlotData::new(
-            StackSlotKind::ExplicitSlot,
-            (std::mem::size_of::<ShadowFrame>() + plan.capacity * 8) as u32,
-            3,
-        ));
-        let frame = builder.ins().stack_addr(pointer_type, slot, 0);
-        let slots = builder.ins().stack_addr(
-            pointer_type,
-            slot,
-            std::mem::size_of::<ShadowFrame>() as i32,
-        );
-        let previous = builder.ins().load(
-            pointer_type,
-            MemFlags::new(),
-            context_ptr,
-            std::mem::offset_of!(ScalarContext, roots) as i32,
-        );
-        builder.ins().store(
-            MemFlags::new(),
-            previous,
-            frame,
-            std::mem::offset_of!(ShadowFrame, previous) as i32,
-        );
-        builder.ins().store(
-            MemFlags::new(),
-            slots,
-            frame,
-            std::mem::offset_of!(ShadowFrame, slots) as i32,
-        );
-        let zero = builder.ins().iconst(pointer_type, 0);
-        builder.ins().store(
-            MemFlags::new(),
-            zero,
-            frame,
-            std::mem::offset_of!(ShadowFrame, count) as i32,
-        );
-        builder.ins().store(
-            MemFlags::new(),
-            frame,
-            context_ptr,
-            std::mem::offset_of!(ScalarContext, roots) as i32,
-        );
-        Some((frame, slots, previous))
-    } else {
-        None
-    };
+    let roots = frame::setup_shadow_roots(&mut builder, pointer_type, context_ptr, plan.capacity);
     let heap_output = uses_heap.then(|| {
         let slot = builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
@@ -663,67 +568,15 @@ pub(super) fn compile_body(
             (deferred_steps + 1) as i64,
         );
     }
-    match kind {
-        BodyKind::Handler => {
-            builder
-                .ins()
-                .store(MemFlags::new(), registers[function.state], parameters[2], 0);
-            builder
-                .ins()
-                .store(MemFlags::new(), registers[function.reply], parameters[2], 8);
-            let status = builder.ins().iconst(types::I32, 0);
-            builder.ins().jump(exit, &[status]);
-            builder.switch_to_block(exit);
-            let status = builder.block_params(exit)[0];
-            if let Some((_, _, previous)) = roots {
-                builder.ins().store(
-                    MemFlags::new(),
-                    previous,
-                    context_ptr,
-                    std::mem::offset_of!(ScalarContext, roots) as i32,
-                );
-            }
-            builder.ins().return_(&[status]);
-        }
-        BodyKind::Procedure(_) => {
-            if let Some((_, _, previous)) = roots {
-                builder.ins().store(
-                    MemFlags::new(),
-                    previous,
-                    context_ptr,
-                    std::mem::offset_of!(ScalarContext, roots) as i32,
-                );
-            }
-            let ok = builder.ins().iconst(types::I32, 0);
-            builder.ins().return_(&[ok, registers[function.reply]]);
-            builder.switch_to_block(exit);
-            let status = builder.block_params(exit)[0];
-            if let Some((_, _, previous)) = roots {
-                builder.ins().store(
-                    MemFlags::new(),
-                    previous,
-                    context_ptr,
-                    std::mem::offset_of!(ScalarContext, roots) as i32,
-                );
-            }
-            let zero = builder.ins().iconst(types::I64, 0);
-            builder.ins().return_(&[status, zero]);
-        }
-    }
-    builder.seal_all_blocks();
-    builder.finalize();
-    module
-        .define_function(identifier, &mut context)
-        .map_err(|error| error.to_string())?;
-    let frame_bytes = context
-        .compiled_code()
-        .ok_or("backend did not produce scalar machine code")?
-        .frame_size;
-    if frame_bytes > max_frame_bytes {
-        return Err(format!(
-            "scalar stack frame for {name} requires {frame_bytes} bytes, limit is {max_frame_bytes}"
-        ));
-    }
-    module.clear_context(&mut context);
-    Ok((identifier, frame_bytes))
+    frame::emit_epilogue(
+        builder,
+        kind,
+        function,
+        &parameters,
+        &registers,
+        exit,
+        roots,
+        context_ptr,
+    );
+    frame::finalize_function(module, identifier, &mut context, name, max_frame_bytes)
 }

@@ -69,6 +69,7 @@ def closure(seeds, graph, reverse=False):
 def make_plan(changes, graph, directories, all_tasks=False):
     seeds = set(graph) if all_tasks else set()
     python = site = all_tasks
+    file_sizes = all_tasks
     smoke = all_tasks
     reasons = []
     documentation = False
@@ -81,14 +82,18 @@ def make_plan(changes, graph, directories, all_tasks=False):
         elif filename.startswith("examples/"):
             seeds.update({"wings-compile", "wings-vm"} & graph.keys())
             smoke = True
-        elif filename.startswith(("scripts/", ".github/workflows/")) or filename == "AGENTS.md":
+        elif filename.startswith(("scripts/", ".github/workflows/", ".githooks/")) or filename == "AGENTS.md":
             python = True
+            if filename == "scripts/verify_file_sizes.py":
+                file_sizes = True
             if filename in {"scripts/verify_smoke.py", "scripts/verify_scalar_aot.py"}:
                 seeds.update({"wings-compile", "wings-vm"} & graph.keys())
                 smoke = True
         elif filename.startswith(("docs/", "site/")) or filename in {"README.md", "README.zh-CN.md"}:
             site = True
             documentation = True
+            if filename.startswith("site/src/"):
+                file_sizes = True
         elif filename not in {"LICENSE", ".gitignore"}:
             seeds.update(graph)
             python = site = smoke = True
@@ -104,6 +109,9 @@ def make_plan(changes, graph, directories, all_tasks=False):
 
     if python or packages or documentation:
         add("python", "command", ["examples/"], [[sys.executable, "-m", "unittest", "discover", "-s", "scripts/tests", "-t", "scripts", "-p", "*_tests.py"]])
+    if file_sizes or packages:
+        add("file-sizes", "command", [*directories.values(), "site/src/", "scripts/verify_file_sizes.py"],
+            [[sys.executable, "scripts/verify_file_sizes.py"]])
     if packages:
         options = [option for package in packages for option in ("-p", package)]
         add("format", "command", list(directories.values()), [["cargo", "fmt", "--all", "--", "--check"]])
