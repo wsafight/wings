@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::{Reservation, ResourceAccount, ResourceLevel, Resources};
 #[cfg(test)]
 use storage::OVERFLOW_FIELD_BYTES;
-use storage::{BufferPool, OverflowPool, SlotExtraHandle};
+use storage::{BufferStorage, OverflowPool, SlotExtraHandle};
 
 const MAX_FIELDS: usize = 8;
 const INLINE_RECORD_FIELDS: usize = 2;
@@ -230,7 +230,7 @@ pub struct RecordHeap {
     schemas: SchemaTable,
     worklist: Option<Box<[u16]>>,
     overflow: Option<Box<OverflowPool>>,
-    buffers: Option<Box<BufferPool>>,
+    buffers: BufferStorage,
     spare_buffers: Vec<StoredBuffer>,
     buffer_bytes: u64,
     layout_count: usize,
@@ -241,13 +241,13 @@ pub struct RecordHeap {
     retired: usize,
     free_hint: usize,
     pub(crate) account: ResourceAccount,
-    charge: Reservation,
+    table_charged_bytes: u32,
     hibernate_needed: bool,
 }
 
 impl Drop for RecordHeap {
     fn drop(&mut self) {
-        let mut total = self.buffer_bytes;
+        let mut total = u64::from(self.table_charged_bytes) + self.buffer_bytes;
         for spare in &self.spare_buffers {
             total += u64::from(spare.charged_bytes);
         }
@@ -461,7 +461,7 @@ impl RecordHeap {
             schemas: SchemaTable::Owned(schemas),
             worklist: None,
             overflow: None,
-            buffers: None,
+            buffers: BufferStorage::Empty,
             spare_buffers: Vec::new(),
             buffer_bytes: 0,
             layout_count: 0,
@@ -472,7 +472,8 @@ impl RecordHeap {
             retired: 0,
             free_hint: 0,
             account: account.clone(),
-            charge,
+            table_charged_bytes: u32::try_from(charge.into_raw_bytes())
+                .expect("record heap table bytes fits in u32"),
             hibernate_needed: false,
         })
     }
@@ -516,7 +517,7 @@ impl RecordHeap {
             schemas: SchemaTable::Shared(schemas),
             worklist: None,
             overflow: None,
-            buffers: None,
+            buffers: BufferStorage::Empty,
             spare_buffers: Vec::new(),
             buffer_bytes: 0,
             layout_count,
@@ -527,7 +528,8 @@ impl RecordHeap {
             retired: 0,
             free_hint: 0,
             account: account.clone(),
-            charge,
+            table_charged_bytes: u32::try_from(charge.into_raw_bytes())
+                .expect("record heap table bytes fits in u32"),
             hibernate_needed: false,
         })
     }
