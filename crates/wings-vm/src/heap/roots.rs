@@ -8,20 +8,29 @@ impl ShadowRoots {
 
     #[inline]
     pub(crate) fn is_expanded(&self) -> bool {
-        self.slots.len() > 4
+        !self.slots.is_empty()
     }
 
     pub(crate) fn shrink_to_min(&mut self) -> bool {
-        if self.count == 0 && self.slots.len() > 4 {
-            if let Ok(compact) = allocate_array(4, 0u64) {
-                self.slots = compact;
-                return true;
-            }
+        if self.count == 0 && !self.slots.is_empty() {
+            self.slots = Box::new([]);
+            return true;
         }
         false
     }
 
     pub(crate) fn replace(&mut self, values: &[Option<HeapRef>]) {
+        if values.is_empty() {
+            if self.count != 0 {
+                self.slots[..self.count].fill(0);
+                self.count = 0;
+            }
+            return;
+        }
+        if values.len() > self.slots.len() {
+            let next_cap = values.len().next_power_of_two().min(self.max_capacity);
+            self.slots = allocate_array(next_cap, 0u64).expect("shadow root growth");
+        }
         for (dst, src) in self.slots.iter_mut().zip(values.iter()) {
             *dst = src.map_or(0, HeapRef::encoded);
         }
@@ -51,7 +60,7 @@ impl ShadowRoots {
     }
 
     pub(crate) fn with_state_root(heap: &RecordHeap) -> Result<Self, String> {
-        Self::allocate(heap, 4, MAX_ROOTS + 65)
+        Self::allocate(heap, 0, MAX_ROOTS + 65)
     }
 
     fn allocate(
@@ -64,9 +73,14 @@ impl ShadowRoots {
             bytes: bytes as u64,
             ..Resources::default()
         })?;
+        let slots = if initial_capacity == 0 {
+            Box::new([])
+        } else {
+            allocate_array(initial_capacity, 0u64)?
+        };
         Ok(Self {
             heap: heap.identity,
-            slots: allocate_array(initial_capacity, 0u64)?,
+            slots,
             max_capacity,
             count: 0,
             charge,

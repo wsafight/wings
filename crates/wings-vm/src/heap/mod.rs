@@ -160,15 +160,78 @@ pub struct ByteStateSnapshot {
     pub prefix: [u8; 32],
 }
 
+pub(super) enum FreeBits {
+    Inline(u64),
+    Heap(Box<[u64]>),
+}
+
+impl FreeBits {
+    pub(super) fn new_all_free(capacity: usize) -> Result<Self, String> {
+        if capacity <= 64 {
+            let word = if capacity == 64 {
+                u64::MAX
+            } else {
+                (1u64 << capacity) - 1
+            };
+            Ok(Self::Inline(word))
+        } else {
+            let bitmap_words = capacity.div_ceil(64);
+            let mut bits = allocate_array(bitmap_words, u64::MAX)?;
+            let tail_bits = capacity & 63;
+            if tail_bits != 0 {
+                bits[bitmap_words - 1] = (1u64 << tail_bits) - 1;
+            }
+            Ok(Self::Heap(bits))
+        }
+    }
+
+    pub(super) fn new_zeroed(capacity: usize) -> Result<Self, String> {
+        if capacity <= 64 {
+            Ok(Self::Inline(0))
+        } else {
+            Ok(Self::Heap(allocate_array(capacity.div_ceil(64), 0)?))
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline(word) => std::slice::from_ref(word),
+            Self::Heap(bits) => bits,
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_mut_slice(&mut self) -> &mut [u64] {
+        match self {
+            Self::Inline(word) => std::slice::from_mut(word),
+            Self::Heap(bits) => bits,
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_mut_ptr(&mut self) -> *mut u64 {
+        match self {
+            Self::Inline(word) => std::ptr::from_mut(word),
+            Self::Heap(bits) => bits.as_mut_ptr(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
 pub struct RecordHeap {
     identity: u64,
     slots: Box<[Slot]>,
-    free_bits: Box<[u64]>,
+    free_bits: FreeBits,
     schemas: SchemaTable,
     worklist: Option<Box<[u16]>>,
     overflow: Option<Box<OverflowPool>>,
     buffers: Option<Box<BufferPool>>,
-    spare_buffers: Vec<ByteBuffer>,
+    spare_buffers: Vec<StoredBuffer>,
     buffer_bytes: u64,
     layout_count: usize,
     min_capacity: usize,
@@ -177,14 +240,83 @@ pub struct RecordHeap {
     allocated: usize,
     retired: usize,
     free_hint: usize,
-    account: ResourceAccount,
+    pub(crate) account: ResourceAccount,
     charge: Reservation,
     hibernate_needed: bool,
+}
+
+impl Drop for RecordHeap {
+    fn drop(&mut self) {
+        let mut total = self.buffer_bytes;
+        for spare in &self.spare_buffers {
+            total += u64::from(spare.charged_bytes);
+        }
+        self.account.refund_bytes(total);
+    }
 }
 
 pub(crate) enum ByteStorage {
     Owned(Vec<u8>),
     Shared(Arc<[u8]>),
+}
+
+/// Compact heap-resident byte buffer stored inside `BufferPool` and
+/// `spare_buffers`. Drops the 40-byte `Reservation` and 8-byte `heap` ID
+/// because ownership and accounting belong to `RecordHeap`.
+pub(super) struct StoredBuffer {
+    pub(super) storage: ByteStorage,
+    pub(super) charged_bytes: u32,
+}
+
+impl StoredBuffer {
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[u8] {
+        match &self.storage {
+            ByteStorage::Owned(vec) => vec.as_slice(),
+            ByteStorage::Shared(arc) => arc.as_ref(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub(super) fn is_owned_with_capacity(&self, capacity: usize) -> bool {
+        matches!(&self.storage, ByteStorage::Owned(vec) if vec.capacity() == capacity)
+    }
+
+    #[inline]
+    pub(super) fn clear_if_owned(&mut self) -> bool {
+        match &mut self.storage {
+            ByteStorage::Owned(vec) => {
+                vec.clear();
+                true
+            }
+            ByteStorage::Shared(_) => false,
+        }
+    }
+
+    pub(super) fn promote_shared(&mut self) -> Arc<[u8]> {
+        match &mut self.storage {
+            ByteStorage::Shared(arc) => Arc::clone(arc),
+            ByteStorage::Owned(vec) => {
+                let owned = std::mem::take(vec);
+                let shared: Arc<[u8]> = Arc::from(owned);
+                self.storage = ByteStorage::Shared(Arc::clone(&shared));
+                shared
+            }
+        }
+    }
+
+    pub(super) fn into_byte_buffer(self, heap: u64, account: &ResourceAccount) -> ByteBuffer {
+        ByteBuffer {
+            storage: self.storage,
+            heap,
+            _charge: Reservation::from_raw_bytes(account, u64::from(self.charged_bytes)),
+        }
+    }
 }
 
 pub(crate) struct ByteBuffer {
@@ -212,29 +344,11 @@ impl ByteBuffer {
         self.as_slice().len()
     }
 
-    fn is_owned_with_capacity(&self, capacity: usize) -> bool {
-        matches!(&self.storage, ByteStorage::Owned(vec) if vec.capacity() == capacity)
-    }
-
-    fn clear_if_owned(&mut self) -> bool {
-        match &mut self.storage {
-            ByteStorage::Owned(vec) => {
-                vec.clear();
-                true
-            }
-            ByteStorage::Shared(_) => false,
-        }
-    }
-
-    fn promote_shared(&mut self) -> Arc<[u8]> {
-        match &mut self.storage {
-            ByteStorage::Shared(arc) => Arc::clone(arc),
-            ByteStorage::Owned(vec) => {
-                let owned = std::mem::take(vec);
-                let shared: Arc<[u8]> = Arc::from(owned);
-                self.storage = ByteStorage::Shared(Arc::clone(&shared));
-                shared
-            }
+    pub(super) fn into_stored(self) -> StoredBuffer {
+        let charged = self._charge.into_raw_bytes();
+        StoredBuffer {
+            storage: self.storage,
+            charged_bytes: u32::try_from(charged).expect("byte buffer charge fits in u32"),
         }
     }
 }
@@ -318,7 +432,6 @@ impl RecordHeap {
             return Err("record heap requires 1..=1024 records and 1..=128 layouts".into());
         }
         let capacity = initial_capacity;
-        let bitmap_words = capacity.div_ceil(64);
         let bytes = Self::table_bytes(capacity, layout_capacity);
         let charge = account.reserve(Resources {
             bytes: bytes as u64,
@@ -333,11 +446,7 @@ impl RecordHeap {
             return Err("allocator changed record slot capacity".into());
         }
         slots.resize_with(capacity, Slot::empty);
-        let mut free_bits = allocate_array(bitmap_words, u64::MAX)?;
-        let tail_bits = capacity & 63;
-        if tail_bits != 0 {
-            free_bits[bitmap_words - 1] = (1u64 << tail_bits) - 1;
-        }
+        let free_bits = FreeBits::new_all_free(capacity)?;
         let schemas = allocate_array(
             layout_capacity,
             Schema {
@@ -384,7 +493,6 @@ impl RecordHeap {
             return Err("record heap requires 1..=1024 records and 1..=128 layouts".into());
         }
         let capacity = initial_capacity;
-        let bitmap_words = capacity.div_ceil(64);
         let bytes = Self::table_bytes(capacity, 0);
         let charge = account.reserve(Resources {
             bytes: bytes as u64,
@@ -399,11 +507,7 @@ impl RecordHeap {
             return Err("allocator changed record slot capacity".into());
         }
         slots.resize_with(capacity, Slot::empty);
-        let mut free_bits = allocate_array(bitmap_words, u64::MAX)?;
-        let tail_bits = capacity & 63;
-        if tail_bits != 0 {
-            free_bits[bitmap_words - 1] = (1u64 << tail_bits) - 1;
-        }
+        let free_bits = FreeBits::new_all_free(capacity)?;
         let layout_count = schemas.len();
         Ok(Self {
             identity,

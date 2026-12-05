@@ -50,15 +50,18 @@ impl RecordHeap {
                     if recycled.is_none() && recycle_len != 0 {
                         if let Some(pos) = self.spare_buffers.iter().position(|spare| {
                             spare.is_owned_with_capacity(recycle_len)
-                                && spare._charge.amount().bytes == recycle_len as u64
+                                && u64::from(spare.charged_bytes) == recycle_len as u64
                         }) {
                             let mut spare = self.spare_buffers.swap_remove(pos);
                             spare.clear_if_owned();
-                            spare.heap = self.identity;
-                            *recycled = Some(spare);
+                            *recycled = Some(spare.into_byte_buffer(self.identity, &self.account));
                         }
                     }
-                    self.spare_buffers.clear();
+                    let mut spare_bytes = 0u64;
+                    for spare in self.spare_buffers.drain(..) {
+                        spare_bytes += u64::from(spare.charged_bytes);
+                    }
+                    self.account.refund_bytes(spare_bytes);
                 }
                 let end = (collection.cursor + WORK_CHUNK).min(roots.count);
                 for &encoded in &roots.slots[collection.cursor..end] {
@@ -113,7 +116,7 @@ impl RecordHeap {
             CollectionPhase::Sweep => {
                 let word_index = collection.cursor;
                 let total_words = self.free_bits.len();
-                let mut reclaimed_charge: Option<Reservation> = None;
+                let mut reclaimed_bytes = 0u64;
                 if word_index < total_words {
                     let base = word_index * 64;
                     let count = self.slots.len().saturating_sub(base).min(64);
@@ -122,7 +125,7 @@ impl RecordHeap {
                     } else {
                         (1u64 << count) - 1
                     };
-                    let occupied_approx = (!self.free_bits[word_index]) & valid_mask;
+                    let occupied_approx = (!self.free_bits.as_slice()[word_index]) & valid_mask;
                     let marked = collection.mark_bits[word_index];
                     collection.retained += (occupied_approx & marked).count_ones() as usize;
                     let mut dead = occupied_approx & !marked;
@@ -143,27 +146,19 @@ impl RecordHeap {
                             if let Some(mut buffer) =
                                 self.buffers.as_mut().and_then(|pool| pool.remove(buf_idx))
                             {
+                                let buf_bytes = u64::from(buffer.charged_bytes);
+                                self.buffer_bytes -= buf_bytes;
                                 if recycled.is_none()
                                     && recycle_len != 0
                                     && buffer.is_owned_with_capacity(recycle_len)
-                                    && buffer._charge.amount().bytes == recycle_len as u64
+                                    && buf_bytes == recycle_len as u64
                                 {
-                                    self.buffer_bytes -= buffer._charge.amount().bytes;
                                     buffer.clear_if_owned();
-                                    buffer.heap = self.identity;
-                                    *recycled = Some(buffer);
+                                    *recycled =
+                                        Some(buffer.into_byte_buffer(self.identity, &self.account));
                                 } else {
-                                    let ByteBuffer {
-                                        storage,
-                                        heap: _,
-                                        _charge: charge,
-                                    } = buffer;
-                                    self.buffer_bytes -= charge.amount().bytes;
-                                    drop(storage);
-                                    match &mut reclaimed_charge {
-                                        Some(combined) => combined.merge(charge),
-                                        None => reclaimed_charge = Some(charge),
-                                    }
+                                    drop(buffer.storage);
+                                    reclaimed_bytes += buf_bytes;
                                 }
                             }
                         }
@@ -173,13 +168,13 @@ impl RecordHeap {
                         if slot.generation == 0 {
                             self.retired += 1;
                         } else {
-                            self.free_bits[word_index] |= 1u64 << bit;
+                            self.free_bits.as_mut_slice()[word_index] |= 1u64 << bit;
                             self.free_hint = self.free_hint.min(slot_index);
                         }
                     }
                     collection.cursor = word_index + 1;
                 }
-                drop(reclaimed_charge);
+                self.account.refund_bytes(reclaimed_bytes);
                 if collection.cursor >= total_words {
                     if let Some(pool) = self.overflow.as_mut() {
                         let max_spare = usize::from(pool.live_count() > 0);
@@ -237,8 +232,12 @@ impl RecordHeap {
     }
 
     pub(crate) fn drop_spare_buffer(&mut self) {
-        self.spare_buffers.clear();
+        let mut spare_bytes = 0u64;
+        for spare in self.spare_buffers.drain(..) {
+            spare_bytes += u64::from(spare.charged_bytes);
+        }
         self.spare_buffers.shrink_to_fit();
+        self.account.refund_bytes(spare_bytes);
         if let Some(pool) = self.overflow.as_mut() {
             if pool.compact(&mut self.slots, 0) {
                 self.overflow = None;
@@ -251,14 +250,15 @@ impl RecordHeap {
         }
     }
 
-    pub(super) fn push_spare_buffer(&mut self, mut buffer: ByteBuffer) {
-        if buffer._charge.amount().bytes == 0 || !buffer.clear_if_owned() {
+    pub(super) fn push_spare_buffer(&mut self, mut buffer: StoredBuffer) {
+        if buffer.charged_bytes == 0 || !buffer.clear_if_owned() {
+            self.account.refund_bytes(u64::from(buffer.charged_bytes));
             return;
         }
-        buffer.heap = self.identity;
         if self.spare_buffers.len() == SPARE_BUFFER_SLOTS {
             // Pool is full: evict oldest slot (FIFO) and append the newly recycled buffer.
-            self.spare_buffers.remove(0);
+            let evicted = self.spare_buffers.remove(0);
+            self.account.refund_bytes(u64::from(evicted.charged_bytes));
         }
         self.spare_buffers.push(buffer);
     }
@@ -278,12 +278,11 @@ impl RecordHeap {
         }
         let wanted_bytes = length as u64;
         let pos = self.spare_buffers.iter().position(|buf| {
-            buf.is_owned_with_capacity(length) && buf._charge.amount().bytes == wanted_bytes
+            buf.is_owned_with_capacity(length) && u64::from(buf.charged_bytes) == wanted_bytes
         })?;
         let mut buf = self.spare_buffers.remove(pos);
         buf.clear_if_owned();
-        buf.heap = self.identity;
-        Some(buf)
+        Some(buf.into_byte_buffer(self.identity, &self.account))
     }
 
     pub(crate) fn prepare_bytes(&self, length: usize) -> Result<ByteBuffer, String> {
@@ -477,7 +476,7 @@ impl RecordHeap {
                 self.buffers.as_mut().expect("buffer pool initialized")
             }
         };
-        let buf_index = pool.insert(buf)?;
+        let buf_index = pool.insert(buf.into_stored())?;
         let generation = {
             let slot = &mut self.slots[index];
             slot.inline_fields = [data_ptr, data_len];

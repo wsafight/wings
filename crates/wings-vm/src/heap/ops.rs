@@ -19,25 +19,22 @@ impl RecordHeap {
         new_slots
             .try_reserve_exact(new_cap)
             .map_err(|error| error.to_string())?;
-        let new_bitmap_words = new_cap.div_ceil(64);
-        let mut new_free_bits = allocate_array(new_bitmap_words, u64::MAX)?;
-        let tail_bits = new_cap & 63;
-        if tail_bits != 0 {
-            new_free_bits[new_bitmap_words - 1] = (1u64 << tail_bits) - 1;
-        }
-        for (idx, &word) in self.free_bits.iter().enumerate() {
-            new_free_bits[idx] = word;
-        }
-        // Set newly added bits in the partial old tail word (if any).
-        let old_tail = old_cap & 63;
-        if old_tail != 0 {
-            let tail_word = old_cap >> 6;
-            let new_bits_in_word = if (new_cap >> 6) == tail_word {
-                ((1u64 << (new_cap & 63)) - 1) & !((1u64 << old_tail) - 1)
-            } else {
-                !((1u64 << old_tail) - 1)
-            };
-            new_free_bits[tail_word] |= new_bits_in_word;
+        let mut new_free_bits = FreeBits::new_all_free(new_cap)?;
+        {
+            let dst = new_free_bits.as_mut_slice();
+            let src = self.free_bits.as_slice();
+            dst[..src.len()].copy_from_slice(src);
+            // Set newly added bits in the partial old tail word (if any).
+            let old_tail = old_cap & 63;
+            if old_tail != 0 {
+                let tail_word = old_cap >> 6;
+                let new_bits_in_word = if (new_cap >> 6) == tail_word {
+                    ((1u64 << (new_cap & 63)) - 1) & !((1u64 << old_tail) - 1)
+                } else {
+                    !((1u64 << old_tail) - 1)
+                };
+                dst[tail_word] |= new_bits_in_word;
+            }
         }
 
         let old_slots = std::mem::take(&mut self.slots);
@@ -75,11 +72,14 @@ impl RecordHeap {
             .try_reserve_exact(target_cap)
             .map_err(|error| error.to_string())?;
         let new_bitmap_words = target_cap.div_ceil(64);
-        let mut new_free_bits = allocate_array(new_bitmap_words, 0)?;
-        new_free_bits.copy_from_slice(&self.free_bits[..new_bitmap_words]);
-        let tail_bits = target_cap & 63;
-        if tail_bits != 0 {
-            new_free_bits[new_bitmap_words - 1] &= (1u64 << tail_bits) - 1;
+        let mut new_free_bits = FreeBits::new_zeroed(target_cap)?;
+        {
+            let dst = new_free_bits.as_mut_slice();
+            dst.copy_from_slice(&self.free_bits.as_slice()[..new_bitmap_words]);
+            let tail_bits = target_cap & 63;
+            if tail_bits != 0 {
+                dst[new_bitmap_words - 1] &= (1u64 << tail_bits) - 1;
+            }
         }
 
         let old_slots = std::mem::take(&mut self.slots);
@@ -150,23 +150,24 @@ impl RecordHeap {
 
     #[inline]
     pub(super) fn mark_slot_occupied(&mut self, index: usize) {
-        self.free_bits[index >> 6] &= !(1u64 << (index & 63));
+        self.free_bits.as_mut_slice()[index >> 6] &= !(1u64 << (index & 63));
     }
 
     #[inline]
     pub(super) fn mark_slot_free(&mut self, index: usize) {
-        self.free_bits[index >> 6] |= 1u64 << (index & 63);
+        self.free_bits.as_mut_slice()[index >> 6] |= 1u64 << (index & 63);
     }
 
     #[inline]
     pub(super) fn find_free_slot(&self, start: usize, end: usize) -> Option<usize> {
+        let bits = self.free_bits.as_slice();
         if start == 0 {
             if self.free_hint < self.slots.len()
-                && (self.free_bits[self.free_hint >> 6] & (1u64 << (self.free_hint & 63))) != 0
+                && (bits[self.free_hint >> 6] & (1u64 << (self.free_hint & 63))) != 0
             {
                 return Some(self.free_hint);
             }
-            for (word_idx, &word) in self.free_bits.iter().enumerate() {
+            for (word_idx, &word) in bits.iter().enumerate() {
                 if word != 0 {
                     return Some((word_idx << 6) + word.trailing_zeros() as usize);
                 }
@@ -183,7 +184,7 @@ impl RecordHeap {
             } else {
                 ((1u64 << width) - 1) << bit
             };
-            let masked = self.free_bits[word_idx] & mask;
+            let masked = bits[word_idx] & mask;
             if masked != 0 {
                 return Some((word_idx << 6) + masked.trailing_zeros() as usize);
             }
@@ -318,7 +319,7 @@ impl RecordHeap {
         let spare_bytes: u64 = self
             .spare_buffers
             .iter()
-            .map(|buffer| buffer._charge.amount().bytes)
+            .map(|buffer| u64::from(buffer.charged_bytes))
             .sum();
         let overflow_bytes = self
             .overflow
@@ -479,7 +480,7 @@ impl RecordHeap {
             }
         } else if let Some(buf_idx) = extra.buffer_index() {
             if let Some(buffer) = self.buffers.as_mut().and_then(|pool| pool.remove(buf_idx)) {
-                self.buffer_bytes -= buffer._charge.amount().bytes;
+                self.buffer_bytes -= u64::from(buffer.charged_bytes);
                 self.push_spare_buffer(buffer);
             }
         }
