@@ -107,37 +107,7 @@ impl State {
         }
         slot.generation = slot.generation.checked_add(1).unwrap_or(0);
         self.release_slot(pid.slot as usize);
-        if !self.requests.is_empty_fast() {
-            let word_count = self.requests.maybe_active.len();
-            for word_index in 0..word_count {
-                let mut bits = self.requests.maybe_active[word_index];
-                while bits != 0 {
-                    let bit = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let index = word_index * 64 + bit;
-                    if index >= self.requests.slots.len() {
-                        self.requests.clear_maybe_active_bit(index);
-                        continue;
-                    }
-                    if let Some(pending) = &mut self.requests.slots[index].pending {
-                        if pending.owner == pid && pending.completion.take().is_some() {
-                            self.completions_pending -= 1;
-                        }
-                        if pending.target == pid {
-                            pending.publisher = false;
-                            if pending.outcome.is_none() {
-                                pending.outcome = Some(if Instant::now() >= pending.deadline {
-                                    RequestOutcome::TimedOut
-                                } else {
-                                    RequestOutcome::Failed
-                                });
-                            }
-                        }
-                    }
-                    self.requests.retire_index(index);
-                }
-            }
-        }
+        self.requests.retire_actor(pid, Instant::now());
         let retired_timers = Vec::new();
         let mut retired_monitors: Option<Box<MonitorEntry>> = None;
         let mut remaining_owned = actor.owned_monitors;
@@ -209,24 +179,7 @@ impl State {
     }
 
     pub(super) fn finish(&mut self, key: RequestKey, outcome: RequestOutcome) {
-        let Some(slot) = self
-            .requests
-            .get_active_mut(key.slot as usize)
-            .filter(|slot| slot.generation == key.generation)
-        else {
-            return;
-        };
-        if let Some(pending) = &mut slot.pending {
-            if pending.outcome.is_none() {
-                pending.outcome = Some(if Instant::now() >= pending.deadline {
-                    RequestOutcome::TimedOut
-                } else {
-                    outcome
-                });
-            }
-            pending.publisher = false;
-        }
-        self.requests.retire_index(key.slot as usize);
+        self.requests.finish_in_state(key, outcome);
     }
 
     pub(super) fn cancel(
@@ -234,35 +187,15 @@ impl State {
         owner: SchedulerPid,
         capability: i64,
     ) -> Result<(), crate::VmError> {
-        let (index, _) = wings_abi::decode_request_capability(owner.scheduler, capability)
-            .ok_or(crate::VmError::InvalidCapability)?;
-        let pending = self
-            .requests
-            .get_active_mut(index)
-            .filter(|slot| slot.generation != 0)
-            .and_then(|slot| slot.pending.as_mut())
-            .filter(|pending| {
-                pending.owner == owner
-                    && pending.capability == capability
-                    && pending.completion.is_some()
-            })
-            .ok_or(crate::VmError::InvalidCapability)?;
-        if pending.outcome.is_none() {
-            pending.outcome = Some(if Instant::now() >= pending.deadline {
-                RequestOutcome::TimedOut
-            } else {
-                RequestOutcome::Cancelled
-            });
-        }
-        Ok(())
+        self.requests.cancel_in_state(owner, capability)
     }
 
     pub(super) fn maintain(&mut self, identity: u64) -> WakeSignal {
-        if self.requests.is_empty_fast() && self.pending_monitors.is_none() {
+        let now = Instant::now();
+        if !self.requests.has_maintain_work(now) && self.pending_monitors.is_none() {
             return WakeSignal::NONE;
         }
         let mut wake = WakeSignal::NONE;
-        let now = Instant::now();
         {
             let mut pending = self.pending_monitors.take();
             let mut kept_head: Option<Box<MonitorEntry>> = None;
@@ -318,186 +251,7 @@ impl State {
             }
             self.pending_monitors = kept_head;
         }
-        if self.completions_pending == 0 {
-            // No completion route is armed, so the scan would only rewrite
-            // outcomes no delivery path reads; skip it.
-            return wake;
-        }
-        let mut ready_completions = Vec::new();
-        let word_count = self.requests.maybe_active.len();
-        for word_index in 0..word_count {
-            let mut bits = self.requests.maybe_active[word_index];
-            while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let index = word_index * 64 + bit;
-                if index >= self.requests.slots.len() {
-                    self.requests.clear_maybe_active_bit(index);
-                    continue;
-                }
-                let Some(pending) = self.requests.slots[index].pending.as_mut() else {
-                    self.requests.clear_maybe_active_bit(index);
-                    continue;
-                };
-                if pending.outcome.is_none() && now >= pending.deadline {
-                    pending.outcome = Some(RequestOutcome::TimedOut);
-                }
-                if pending.outcome.is_some() && pending.completion.is_some() {
-                    ready_completions.push(index);
-                }
-            }
-        }
-        for index in ready_completions {
-            let Some(pending) = self.requests.slots[index].pending.as_ref() else {
-                self.requests.clear_maybe_active_bit(index);
-                continue;
-            };
-            let Ok(actor) = self.actor(identity, pending.owner) else {
-                if self.requests.slots[index]
-                    .pending
-                    .as_mut()
-                    .expect("pending completion")
-                    .completion
-                    .take()
-                    .is_some()
-                {
-                    self.completions_pending -= 1;
-                }
-                self.requests.retire_index(index);
-                continue;
-            };
-            if pending.outcome.is_none()
-                || actor.stopping
-                || actor.mailbox.count() >= actor.mailbox.capacity()
-            {
-                continue;
-            }
-            let pending = self.requests.slots[index]
-                .pending
-                .as_mut()
-                .expect("ready completion");
-            let completion = pending.completion.take().expect("completion route");
-            let outcome = pending.outcome.clone().expect("terminal completion");
-            let mut lists = ListPayload::default();
-            let mut bytes = BytePayload::default();
-            let mut arguments = [0; 64];
-            let mut count = 3;
-            if let Some(wings_abi::ValueType::RecordRef(schema)) =
-                completion.handler.schema().completion_reply()
-            {
-                let (reply, status) = match &outcome {
-                    RequestOutcome::ReplyRecord(reply) => (Some(reply), 0),
-                    RequestOutcome::TimedOut => (None, 1),
-                    RequestOutcome::Cancelled => (None, 2),
-                    _ => (None, 3),
-                };
-                let records = &completion.handler.module.manifest().records;
-                let response = crate::RecordReply::completion(
-                    reply,
-                    schema,
-                    records,
-                    pending.capability,
-                    status,
-                )
-                .or_else(|_| {
-                    crate::RecordReply::completion(None, schema, records, pending.capability, 3)
-                })
-                .expect("validated named record completion");
-                arguments = response.arguments;
-                count = response.count;
-                lists = response.lists;
-                bytes = response.bytes;
-            } else {
-                let (status, value) = match outcome {
-                    RequestOutcome::Reply(value) => (0, value),
-                    RequestOutcome::ReplyList(value) => {
-                        let length = value.as_slice().len();
-                        if lists.values.try_extend(value.as_slice()).is_err() {
-                            pending.completion = Some(completion);
-                            continue;
-                        }
-                        (0, ListPayload::encode(0, length))
-                    }
-                    RequestOutcome::ReplyBytes(value) => {
-                        let length = value.as_slice().len();
-                        bytes = BytePayload::completion(Some(value));
-                        (0, ListPayload::encode(0, length))
-                    }
-                    RequestOutcome::ReplyString(value) => {
-                        let length = value.as_str().len();
-                        bytes = BytePayload::string_completion(Some(value));
-                        (0, ListPayload::encode(0, length))
-                    }
-                    RequestOutcome::ReplyRecord(_) => (3, 0),
-                    RequestOutcome::TimedOut => (1, 0),
-                    RequestOutcome::Cancelled => (2, 0),
-                    RequestOutcome::Failed => (3, 0),
-                };
-                arguments[..3].copy_from_slice(&[pending.capability, status, value]);
-            }
-            let owner = pending.owner;
-            let message_arguments = match MessageArguments::try_from_slice(&arguments[..count]) {
-                Ok(arguments) => arguments,
-                Err(_) => {
-                    pending.completion = Some(completion);
-                    continue;
-                }
-            };
-            if completion.handler.schema().completion_reply() == Some(wings_abi::ValueType::ListRef)
-            {
-                lists.mask = 4;
-            }
-            if completion.handler.schema().completion_reply()
-                == Some(wings_abi::ValueType::BytesRef)
-                && bytes.mask == 0
-            {
-                bytes = BytePayload::completion(None);
-            }
-            if completion.handler.schema().completion_reply()
-                == Some(wings_abi::ValueType::StringRef)
-                && bytes.mask == 0
-            {
-                bytes = BytePayload::string_completion(None);
-            }
-            let fast_eligible = envelope_fast_eligible(&completion.handler, &lists, &bytes);
-            let (charge_bytes, charge_msg, charge_gated) =
-                crate::resources::EnvelopeCharge::from_reservation(completion.charge).into_raw();
-            let message = Envelope::from_parts(
-                completion.handler.index as u16,
-                fast_eligible,
-                message_arguments.as_slice(),
-                completion.max_steps,
-                box_envelope_payload(lists, bytes),
-                Reply::NONE,
-                charge_bytes,
-                charge_msg,
-                charge_gated,
-            )
-            .expect("completion envelope");
-            let owner_actor = self.actor_mut(identity, owner).expect("completion owner");
-            match owner_actor.mailbox.push_admitted(message) {
-                None => {
-                    self.completions_pending -= 1;
-                    self.requests.retire_index(index);
-                    wake = wake.combine(self.enqueue(owner));
-                }
-                Some(mut returned) => {
-                    let restored_charge = returned
-                        .take_charge_handle(owner_actor.account())
-                        .into_reservation();
-                    self.requests.slots[index]
-                        .pending
-                        .as_mut()
-                        .expect("ready completion")
-                        .completion = Some(Completion {
-                        handler: completion.handler,
-                        max_steps: completion.max_steps,
-                        charge: restored_charge,
-                    });
-                }
-            }
-        }
-        wake
+        wake.combine(self.maintain_requests(identity, now))
     }
 
     pub(super) fn target(

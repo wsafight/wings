@@ -246,6 +246,11 @@ impl Reply {
     }
 
     #[inline]
+    pub(super) fn is_some(self) -> bool {
+        self.0 != 0
+    }
+
+    #[inline]
     pub(super) fn is_language(self) -> bool {
         self.0 != 0 && (self.0 & REPLY_EXTERNAL_BIT) == 0
     }
@@ -264,16 +269,23 @@ impl Reply {
     }
 
     #[inline]
-    pub(super) fn complete_external(&mut self, table: &ReplyTable, outcome: RequestOutcome) {
+    pub(super) fn abandon_external(&mut self, table: &ReplyTable) {
         if let Some((slot, generation)) = self.take_external_parts() {
-            table.complete(slot, generation, outcome);
+            table.abandon(slot, generation);
         }
     }
 
     #[inline]
-    pub(super) fn abandon_external(&mut self, table: &ReplyTable) {
+    pub(super) fn complete_fast(
+        &mut self,
+        shared: &Shared,
+        worker_index: Option<usize>,
+        outcome: RequestOutcome,
+    ) {
         if let Some((slot, generation)) = self.take_external_parts() {
-            table.abandon(slot, generation);
+            shared.replies.complete(slot, generation, outcome);
+        } else if let Some(key) = self.take_language() {
+            shared.complete_language_reply(worker_index, key, outcome);
         }
     }
 
@@ -310,11 +322,14 @@ pub(super) struct Pending {
     pub(super) deadline: Instant,
     pub(super) outcome: Option<crate::RequestOutcome>,
     pub(super) publisher: bool,
+    pub(super) delivering: bool,
+    pub(super) owner_retired: bool,
     pub(super) completion: Option<Completion>,
     pub(super) _charge: Reservation,
 }
 
 pub(super) struct Completion {
+    pub(super) owner_account: ResourceAccount,
     pub(super) handler: HandlerId,
     pub(super) max_steps: u64,
     pub(super) charge: Reservation,

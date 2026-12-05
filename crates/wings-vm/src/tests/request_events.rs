@@ -564,3 +564,135 @@ fn full_target_rolls_back_prepaid_completion_and_public_apis_cannot_inject_syste
     drop(worker);
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn sharded_request_hub_completes_concurrent_asks_and_cancels_off_global_state_lock() {
+    let module = fixture();
+    let quota = Resources {
+        bytes: 64 << 20,
+        processes: 32,
+        messages: 512,
+        requests: 128,
+    };
+    let vm = ResourceAccount::vm(quota);
+    let tenant = vm.tenant_accounted(quota).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 4,
+            capacity: 16,
+            requests: 64,
+            slice_steps: 64,
+            quantum: Duration::from_millis(50),
+            lock_statistics: true,
+            lock_statistics_sample_stride: 1,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let add = module.handler("Add").unwrap();
+    let ack = module.handler("Ack").unwrap();
+    let fail = module.handler("Fail").unwrap();
+
+    let mut targets = Vec::new();
+    let mut target_caps = Vec::new();
+    for i in 0..4 {
+        let pid = handle.spawn(&module, limits(8 << 20), 64).unwrap();
+        let mut cap_req = handle
+            .request(pid, &fail, &[], 64, Duration::from_secs(5))
+            .unwrap();
+        let Some(RequestOutcome::Reply(cap)) = cap_req.wait(Duration::from_secs(5)).unwrap() else {
+            panic!("missing target capability");
+        };
+        handle.send(pid, &add, &[40 + i], 64).unwrap();
+        targets.push(pid);
+        target_caps.push(cap);
+    }
+    let mut owners = Vec::new();
+    for _ in 0..8 {
+        owners.push(handle.spawn(&module, limits(8 << 20), 64).unwrap());
+    }
+    // Wait for initial setup `Add` messages on targets to settle.
+    let setup_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    for (idx, &t) in targets.iter().enumerate() {
+        loop {
+            let snap = handle.snapshot(t).unwrap();
+            if snap.committed_state == Some(40 + idx as i64)
+                && snap.queued == 0
+                && snap.owner.is_none()
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < setup_deadline);
+            std::thread::yield_now();
+        }
+    }
+
+    let lock_total = |handle: &SchedulerHandle| -> u64 {
+        (0..4)
+            .map(|w| {
+                let s = handle.lock_statistics(w).unwrap().unwrap();
+                s.claim.acquisitions
+                    + s.start.acquisitions
+                    + s.snapshot.acquisitions
+                    + s.finish.acquisitions
+            })
+            .sum()
+    };
+    let before_locks = lock_total(&handle);
+
+    for round in 0..4 {
+        let cancel_mode = i64::from(round % 2 == 1);
+        let mut tickets = Vec::new();
+        for (i, &owner) in owners.iter().enumerate() {
+            let target_cap = target_caps[i % target_caps.len()];
+            tickets.push((
+                i,
+                handle
+                    .request(
+                        owner,
+                        &ack,
+                        &[target_cap, 5000, cancel_mode],
+                        64,
+                        Duration::from_secs(5),
+                    )
+                    .unwrap(),
+            ));
+        }
+        for (_, mut ticket) in tickets {
+            assert!(matches!(
+                ticket.wait(Duration::from_secs(5)).unwrap(),
+                Some(RequestOutcome::Reply(_))
+            ));
+        }
+        let round_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        for (i, &owner) in owners.iter().enumerate() {
+            let expected = if cancel_mode == 1 {
+                200
+            } else {
+                40 + (i % target_caps.len()) as i64
+            };
+            loop {
+                let snap = handle.snapshot(owner).unwrap();
+                if snap.committed_state == Some(expected)
+                    && snap.queued == 0
+                    && snap.owner.is_none()
+                {
+                    break;
+                }
+                assert!(std::time::Instant::now() < round_deadline);
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    let after_locks = lock_total(&handle);
+    assert_eq!(
+        after_locks, before_locks,
+        "steady-state sharded ask/reply/cancel acquired global Mutex<State>"
+    );
+
+    drop((handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}

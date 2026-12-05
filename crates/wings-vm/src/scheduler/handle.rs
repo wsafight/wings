@@ -28,11 +28,17 @@ impl SchedulerHandle {
             return Err("allocator changed scheduler module registry capacity".into());
         }
         owned.extend_from_slice(modules);
+        let shared_mods: Arc<[ScalarModule]> = Arc::from(owned.into_boxed_slice());
         let mut state = self.shared.lock();
         if state.closed {
             return Err(crate::VmError::SchedulerClosed.into());
         }
-        state.modules = Some((owned.into_boxed_slice(), charge));
+        *self
+            .shared
+            .registered_modules
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&shared_mods));
+        state.modules = Some((shared_mods, charge));
         Ok(())
     }
 

@@ -205,43 +205,42 @@ fn reference_completion_keeps_full_mailbox_route_until_delivery_or_owner_retirem
                         crate::BytesReply::from_payload(&target_account, payload).unwrap(),
                     )
                 };
-                state.requests[0].pending = Some(Pending {
-                    owner,
-                    target,
-                    capability: 17,
-                    deadline: Instant::now() + Duration::from_secs(60),
-                    outcome: Some(retained.clone()),
-                    publisher: false,
-                    completion: Some(Completion {
-                        handler: module.handler("Done").unwrap(),
-                        max_steps: 128,
-                        charge: account
+                state.requests.test_with_slot_mut(0, |slot| {
+                    slot.pending = Some(Pending {
+                        owner,
+                        target,
+                        capability: 17,
+                        deadline: Instant::now() + Duration::from_secs(60),
+                        outcome: Some(retained.clone()),
+                        publisher: false,
+                        delivering: false,
+                        owner_retired: false,
+                        completion: Some(Completion {
+                            owner_account: account.clone(),
+                            handler: module.handler("Done").unwrap(),
+                            max_steps: 128,
+                            charge: account
+                                .reserve(Resources {
+                                    messages: 1,
+                                    bytes: std::mem::size_of::<Envelope>() as u64,
+                                    ..Resources::default()
+                                })
+                                .unwrap(),
+                        }),
+                        _charge: account
                             .reserve(Resources {
-                                messages: 1,
-                                bytes: std::mem::size_of::<Envelope>() as u64,
+                                requests: 1,
                                 ..Resources::default()
                             })
                             .unwrap(),
-                    }),
-                    _charge: account
-                        .reserve(Resources {
-                            requests: 1,
-                            ..Resources::default()
-                        })
-                        .unwrap(),
+                    });
                 });
-                state.completions_pending += 1;
                 let baseline = vm.used();
                 state.maintain(handle.shared.identity);
                 assert_eq!(vm.used(), baseline);
-                assert!(
-                    state.requests[0]
-                        .pending
-                        .as_ref()
-                        .unwrap()
-                        .completion
-                        .is_some()
-                );
+                assert!(state.requests.test_with_slot(0, |slot| {
+                    slot.pending.as_ref().unwrap().completion.is_some()
+                }));
                 if owner_exits {
                     drop(state.retire(handle.shared.identity, owner));
                 } else {
@@ -289,7 +288,11 @@ fn reference_completion_keeps_full_mailbox_route_until_delivery_or_owner_retirem
                     }
                     state.remove_ready(owner.slot as usize);
                 }
-                assert!(state.requests[0].pending.is_none());
+                assert!(
+                    state
+                        .requests
+                        .test_with_slot(0, |slot| slot.pending.is_none())
+                );
                 assert!(target_account.used().bytes > target_baseline.bytes);
                 drop(retained);
                 assert_eq!(target_account.used(), target_baseline);
@@ -506,7 +509,7 @@ fn copy_request_protocol_checks_callback_before_publication_and_preserves_failed
                             let state = handle.shared.lock();
                             let actor = state.actor(handle.shared.identity, owner).unwrap();
                             let exec = actor.mailbox.exec_lock();
-                            if state.requests.iter().all(|slot| slot.pending.is_none())
+                            if state.requests.test_all_empty()
                                 && exec.owner.is_none()
                                 && actor.mailbox.count() == 0
                             {
@@ -976,17 +979,18 @@ fn running_workers_keep_delivered_timeout_ticket_while_target_cannot_start() {
                     handle.shared.lock().cancel(owner, capability).unwrap();
                     handle.shared.run_queues.changed.notify_all();
                 }
+                let (req_slot, _) =
+                    wings_abi::decode_request_capability(handle.shared.identity, capability)
+                        .unwrap();
                 let deadline = Instant::now() + Duration::from_secs(3);
                 loop {
                     let mut state = handle.shared.lock();
-                    if state.requests[0]
-                        .pending
-                        .as_ref()
-                        .unwrap()
-                        .completion
-                        .is_none()
-                    {
-                        assert!(state.requests[0].pending.as_ref().unwrap().publisher);
+                    if state.requests.test_with_slot(req_slot, |slot| {
+                        slot.pending.as_ref().unwrap().completion.is_none()
+                    }) {
+                        assert!(state.requests.test_with_slot(req_slot, |slot| {
+                            slot.pending.as_ref().unwrap().publisher
+                        }));
                         assert!(state.cancel(owner, capability).is_err());
                         break;
                     }
@@ -1077,32 +1081,31 @@ fn requester_exit_and_completion_delivery_retain_target_ticket_until_publication
                     slot: 0,
                     generation: 1,
                 };
-                state.requests[0].pending = Some(Pending {
-                    owner,
-                    target,
-                    capability: 19,
-                    deadline: Instant::now(),
-                    outcome: None,
-                    publisher: true,
-                    completion: Some(Completion {
-                        handler: module.handler("Done").unwrap(),
-                        max_steps: 32,
-                        charge: completion_charge,
-                    }),
-                    _charge: request_charge,
+                state.requests.test_with_slot_mut(0, |slot| {
+                    slot.pending = Some(Pending {
+                        owner,
+                        target,
+                        capability: 19,
+                        deadline: Instant::now(),
+                        outcome: None,
+                        publisher: true,
+                        delivering: false,
+                        owner_retired: false,
+                        completion: Some(Completion {
+                            owner_account: account.clone(),
+                            handler: module.handler("Done").unwrap(),
+                            max_steps: 32,
+                            charge: completion_charge,
+                        }),
+                        _charge: request_charge,
+                    });
                 });
-                state.completions_pending += 1;
                 if deliver {
                     state.maintain(handle.shared.identity);
                     assert_eq!(account.used().requests, 1);
-                    assert!(
-                        state.requests[0]
-                            .pending
-                            .as_ref()
-                            .unwrap()
-                            .completion
-                            .is_none()
-                    );
+                    assert!(state.requests.test_with_slot(0, |slot| {
+                        slot.pending.as_ref().unwrap().completion.is_none()
+                    }));
                     assert!(state.cancel(owner, 19).is_err());
                     let actor = state.actor_mut(handle.shared.identity, owner).unwrap();
                     let message = actor.mailbox.pop();
@@ -1115,20 +1118,19 @@ fn requester_exit_and_completion_delivery_retain_target_ticket_until_publication
                 assert!(state.actor(handle.shared.identity, owner).is_err());
                 assert_eq!(account.used().requests, u64::from(!self_request));
                 if !self_request {
-                    assert!(
-                        state.requests[0]
-                            .pending
-                            .as_ref()
-                            .unwrap()
-                            .completion
-                            .is_none()
-                    );
-                    assert_eq!(state.requests[0].generation, 1);
+                    assert!(state.requests.test_with_slot(0, |slot| {
+                        slot.pending.as_ref().unwrap().completion.is_none()
+                    }));
+                    assert_eq!(state.requests.test_with_slot(0, |slot| slot.generation), 1);
                     let retired = state.retire(handle.shared.identity, target).unwrap();
                     drop(retired);
                 }
-                assert!(state.requests[0].pending.is_none());
-                assert_eq!(state.requests[0].generation, 2);
+                assert!(
+                    state
+                        .requests
+                        .test_with_slot(0, |slot| slot.pending.is_none())
+                );
+                assert_eq!(state.requests.test_with_slot(0, |slot| slot.generation), 2);
                 state.finish(key, RequestOutcome::Reply(99));
                 assert_eq!(account.used().requests, 0);
                 drop((state, account));
@@ -1196,46 +1198,58 @@ fn completion_waits_for_mailbox_space_and_late_reply_cannot_reuse_exhausted_gene
         .mailbox
         .push(message)
         .unwrap();
-    state.requests[0].generation = u64::MAX;
+    let owner_account = state
+        .actor(handle.shared.identity, pid)
+        .unwrap()
+        .account()
+        .clone();
     let key = RequestKey {
         slot: 0,
         generation: u64::MAX,
     };
-    state.requests[0].pending = Some(Pending {
-        owner: pid,
-        target: pid,
-        capability: 17,
-        deadline: Instant::now() + Duration::from_secs(10),
-        outcome: None,
-        publisher: true,
-        completion: Some(Completion {
-            handler: module.handler("Done").unwrap(),
-            max_steps: 32,
-            charge: completion,
-        }),
-        _charge: charge,
+    state.requests.test_with_slot_mut(0, |slot| {
+        slot.generation = u64::MAX;
+        slot.pending = Some(Pending {
+            owner: pid,
+            target: pid,
+            capability: 17,
+            deadline: Instant::now() + Duration::from_secs(10),
+            outcome: Some(RequestOutcome::Cancelled),
+            publisher: true,
+            delivering: false,
+            owner_retired: false,
+            completion: Some(Completion {
+                owner_account,
+                handler: module.handler("Done").unwrap(),
+                max_steps: 32,
+                charge: completion,
+            }),
+            _charge: charge,
+        });
     });
-    state.completions_pending += 1;
-    state.requests[0].pending.as_mut().unwrap().outcome = Some(RequestOutcome::Cancelled);
     state.maintain(handle.shared.identity);
     assert_eq!(
-        state.requests[0].pending.as_ref().unwrap().outcome,
+        state
+            .requests
+            .test_with_slot(0, |slot| slot.pending.as_ref().unwrap().outcome.clone()),
         Some(RequestOutcome::Cancelled)
     );
     let actor = state.actor_mut(handle.shared.identity, pid).unwrap();
     drop(actor.mailbox.pop());
     state.maintain(handle.shared.identity);
-    assert!(state.requests[0].pending.is_some());
-    state.maintain(handle.shared.identity);
     assert!(
-        state.requests[0]
-            .pending
-            .as_ref()
-            .unwrap()
-            .completion
-            .is_none()
+        state
+            .requests
+            .test_with_slot(0, |slot| slot.pending.is_some())
     );
-    assert_eq!(state.requests[0].generation, u64::MAX);
+    state.maintain(handle.shared.identity);
+    assert!(state.requests.test_with_slot(0, |slot| {
+        slot.pending.as_ref().unwrap().completion.is_none()
+    }));
+    assert_eq!(
+        state.requests.test_with_slot(0, |slot| slot.generation),
+        u64::MAX
+    );
     assert_eq!(
         state
             .actor(handle.shared.identity, pid)
@@ -1252,8 +1266,12 @@ fn completion_waits_for_mailbox_space_and_late_reply_cannot_reuse_exhausted_gene
     drop(completion);
     assert_eq!(actor.account().used().messages, 0);
     state.finish(key, RequestOutcome::Reply(99));
-    assert!(state.requests[0].pending.is_none());
-    assert_eq!(state.requests[0].generation, 0);
+    assert!(
+        state
+            .requests
+            .test_with_slot(0, |slot| slot.pending.is_none())
+    );
+    assert_eq!(state.requests.test_with_slot(0, |slot| slot.generation), 0);
     state.finish(key, RequestOutcome::Reply(100));
     assert_eq!(
         state

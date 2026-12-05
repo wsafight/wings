@@ -394,7 +394,7 @@ pub(super) fn worker(
         shared.run_queues.changed.mark_parked(bit);
         let (should_break, sleep_duration) = if !attempted
             && (!shared.run_queues.is_empty_seqcst(index)
-                || shared.run_queues.ready_mask.load(Ordering::SeqCst) & bit != 0
+                || (shared.run_queues.ready_mask.load(Ordering::SeqCst) & watch) != 0
                 || shared.run_queues.has_stealable(index))
         {
             (false, None)

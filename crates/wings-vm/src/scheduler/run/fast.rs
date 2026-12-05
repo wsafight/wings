@@ -230,9 +230,8 @@ pub(super) fn run_fast_claim(
                     // worker; the global bit merely signals pending request
                     // completions and must not suppress batching.
                     let sibling_ready = !shared.run_queues.is_empty(index);
-                    let can_batch_fast = !reply.is_language()
-                        && scheduler_open
-                        && (!sibling_ready || batch_step < SIBLING_BATCH_THRESHOLD);
+                    let can_batch_fast =
+                        scheduler_open && (!sibling_ready || batch_step < SIBLING_BATCH_THRESHOLD);
                     let fast_threshold = if sibling_ready {
                         SIBLING_BATCH_THRESHOLD
                     } else {
@@ -254,14 +253,24 @@ pub(super) fn run_fast_claim(
                         })
                         .flatten()
                     {
-                        let outcome = match mapped {
-                            Ok(Some(value)) => value,
-                            _ => RequestOutcome::Failed,
-                        };
-                        reply.complete_external(&shared.replies, outcome);
-                        batch_bytes += u64::from(raw_charge.0);
-                        batch_msgs += raw_charge.1;
-                        batch_gated |= raw_charge.2;
+                        if reply.is_some() {
+                            if raw_charge.0 != 0 || raw_charge.1 != 0 {
+                                mailbox.inner.account.release_envelope_raw(
+                                    u64::from(raw_charge.0),
+                                    raw_charge.1,
+                                    raw_charge.2,
+                                );
+                            }
+                            let outcome = match mapped {
+                                Ok(Some(value)) => value,
+                                _ => RequestOutcome::Failed,
+                            };
+                            reply.complete_fast(shared, Some(index), outcome);
+                        } else {
+                            batch_bytes += u64::from(raw_charge.0);
+                            batch_msgs += raw_charge.1;
+                            batch_gated |= raw_charge.2;
+                        }
                         batch_completed += 1;
                         prechecked_direct = direct;
                         current_message = Some(next_msg);
@@ -271,74 +280,50 @@ pub(super) fn run_fast_claim(
                     // Fused finish + claim for a non-empty mailbox: when
                     // replying to an in-VM `ask` (Language reply) or when no
                     // sibling is ready, keep ownership and pop the next message
-                    // in place.
+                    // in place without touching `Mutex<State>`.
                     let can_fuse = scheduler_open
                         && (!sibling_ready || reply.is_language())
                         && !mailbox.is_stopping()
                         && mailbox.count() > 0
                         && mailbox.front_is_fast();
-                    if can_fuse {
+                    if can_fuse
+                        && !shared.run_queues.closed.load(Ordering::Acquire)
+                        && (!sibling_ready || reply.is_language())
+                        && !mailbox.is_stopping()
+                        && mailbox.count() > 0
+                    {
                         let committed_state = (!process.module().manifest().state.is_reference())
                             .then_some(process.state);
-                        if reply.is_language() {
-                            let mut state = shared.worker_lock(index, LockPhase::Finish);
-                            let can_continue = !state.closed
-                                && shared.run_queues.is_empty(index)
-                                && !mailbox.is_stopping()
-                                && mailbox.count() > 0;
-                            if can_continue {
-                                let outcome = match mapped {
-                                    Ok(Some(value)) => value,
-                                    _ => RequestOutcome::Failed,
-                                };
-                                let next_msg = mailbox.pop_for_claim();
-                                if snapshot.heap.is_none() {
-                                    snapshot.heap = process.heap_stats();
-                                }
-                                {
-                                    let mut exec = mailbox.exec_lock();
-                                    exec.set_execution(Some(snapshot));
-                                    exec.committed_state = committed_state;
-                                }
-                                if let Some(key) = reply.take_language() {
-                                    state.finish(key, outcome);
-                                }
-                                let wake = state.maintain(shared.identity);
-                                shared.publish_signal(&mut state);
-                                batch_bytes += u64::from(raw_charge.0);
-                                batch_msgs += raw_charge.1;
-                                batch_gated |= raw_charge.2;
-                                drop(state);
-                                wake.fire(&shared.run_queues.changed);
-                                current_message = Some(next_msg);
-                                continue;
-                            }
-                            drop(state);
-                        } else if !shared.run_queues.closed.load(Ordering::Acquire)
-                            && shared.run_queues.is_empty(index)
-                            && !mailbox.is_stopping()
-                            && mailbox.count() > 0
+                        let next_msg = mailbox.pop_for_claim();
+                        if snapshot.heap.is_none() {
+                            snapshot.heap = process.heap_stats();
+                        }
                         {
+                            let mut exec = mailbox.exec_lock();
+                            exec.set_execution(Some(snapshot));
+                            exec.committed_state = committed_state;
+                        }
+                        if reply.is_some() {
+                            if raw_charge.0 != 0 || raw_charge.1 != 0 {
+                                mailbox.inner.account.release_envelope_raw(
+                                    u64::from(raw_charge.0),
+                                    raw_charge.1,
+                                    raw_charge.2,
+                                );
+                            }
                             let outcome = match mapped {
                                 Ok(Some(value)) => value,
                                 _ => RequestOutcome::Failed,
                             };
-                            let next_msg = mailbox.pop_for_claim();
-                            if snapshot.heap.is_none() {
-                                snapshot.heap = process.heap_stats();
-                            }
-                            {
-                                let mut exec = mailbox.exec_lock();
-                                exec.set_execution(Some(snapshot));
-                                exec.committed_state = committed_state;
-                            }
-                            reply.complete_external(&shared.replies, outcome);
+                            reply.complete_fast(shared, Some(index), outcome);
+                        } else {
                             batch_bytes += u64::from(raw_charge.0);
                             batch_msgs += raw_charge.1;
                             batch_gated |= raw_charge.2;
-                            current_message = Some(next_msg);
-                            continue;
                         }
+                        batch_completed += 1;
+                        current_message = Some(next_msg);
+                        continue;
                     }
                 }
                 if batch_completed > 0 {

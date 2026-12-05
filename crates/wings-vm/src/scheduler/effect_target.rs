@@ -69,28 +69,44 @@ impl Shared {
             .map(|observation| &observation.fast_slot)
     }
 
+    pub(super) fn registered_module(&self, actor_idx: usize) -> Option<ScalarModule> {
+        self.registered_modules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|mods| mods.get(actor_idx).cloned())
+    }
+
     pub(super) fn publish_signal(&self, state: &mut State) {
         let global = state.global_signal_needed();
-        let prev = (state.published_signals & ready::WAKE_GLOBAL_BIT) != 0;
-        if global != prev {
-            if global {
-                state.published_signals |= ready::WAKE_GLOBAL_BIT;
+        let mask_has_global =
+            (self.run_queues.ready_mask.load(Ordering::Acquire) & ready::WAKE_GLOBAL_BIT) != 0;
+        if global {
+            state.published_signals |= ready::WAKE_GLOBAL_BIT;
+            if !mask_has_global {
                 self.run_queues
                     .ready_mask
                     .fetch_or(ready::WAKE_GLOBAL_BIT, Ordering::SeqCst);
-            } else {
-                state.published_signals &= !ready::WAKE_GLOBAL_BIT;
+            }
+        } else {
+            state.published_signals &= !ready::WAKE_GLOBAL_BIT;
+            if mask_has_global {
                 self.run_queues
                     .ready_mask
-                    .fetch_and(!ready::WAKE_GLOBAL_BIT, Ordering::Release);
+                    .fetch_and(!ready::WAKE_GLOBAL_BIT, Ordering::SeqCst);
+                if state.global_signal_needed() {
+                    state.published_signals |= ready::WAKE_GLOBAL_BIT;
+                    self.run_queues
+                        .ready_mask
+                        .fetch_or(ready::WAKE_GLOBAL_BIT, Ordering::SeqCst);
+                }
             }
         }
-        self.run_queues
-            .publish_next_timer(self.timers.next_deadline());
+        self.publish_next_deadline();
     }
 
     pub(super) fn next_park_timeout(&self, default: Duration) -> Duration {
-        match self.timers.next_deadline() {
+        match self.earliest_deadline() {
             Some(deadline) => deadline
                 .saturating_duration_since(Instant::now())
                 .min(default),
@@ -98,17 +114,18 @@ impl Shared {
         }
     }
 
-    /// Harvests due timers from sharded wheels and delivers them through
-    /// lock-free `FastSlot` mailboxes without acquiring global `Mutex<State>`.
+    /// Harvests due timers and timed-out requests from sharded hubs and delivers
+    /// them through lock-free `FastSlot` mailboxes without global `Mutex<State>`.
     pub(super) fn drain_due_timers(&self, now: Instant) {
+        self.drain_due_requests(now);
         if self.timers.is_empty() {
+            self.publish_next_deadline();
             return;
         }
         let mut due = Vec::new();
         self.timers.pop_due_into(now, &mut due);
         if due.is_empty() {
-            self.run_queues
-                .publish_next_timer(self.timers.next_deadline());
+            self.publish_next_deadline();
             return;
         }
         let mut deferred = Vec::new();
@@ -159,8 +176,7 @@ impl Shared {
         if !deferred.is_empty() {
             self.timers.requeue_deferred(deferred);
         }
-        self.run_queues
-            .publish_next_timer(self.timers.next_deadline());
+        self.publish_next_deadline();
     }
 
     pub(super) fn close(&self) {
@@ -193,10 +209,10 @@ impl Shared {
 /// and suspend as before.
 #[derive(Clone)]
 pub(crate) struct EffectSendTarget {
-    shared: Arc<Shared>,
-    mailbox: SharedMailbox,
-    capability: i64,
-    worker_index: usize,
+    pub(in crate::scheduler) shared: Arc<Shared>,
+    pub(in crate::scheduler) mailbox: SharedMailbox,
+    pub(in crate::scheduler) capability: i64,
+    pub(in crate::scheduler) worker_index: usize,
 }
 
 impl EffectSendTarget {
@@ -261,11 +277,13 @@ impl EffectSendTarget {
                 }
                 let mut deliver = |target: &SharedMailbox| -> (u32, Option<SharedMailbox>) {
                     unsafe { crate::aot_heap::AotHeap::sync_from_context_ptr(context) };
-                    let (arguments, lists, mut bytes) =
-                        match unsafe { crate::execution::copy_effect_payload(context, request) } {
-                            Ok(payload) => payload,
-                            Err(status) => return (status, None),
-                        };
+                    let payload_res =
+                        unsafe { crate::execution::copy_effect_payload(context, request) };
+                    unsafe { crate::aot_heap::AotHeap::sync_to_context_ptr(context) };
+                    let (arguments, lists, mut bytes) = match payload_res {
+                        Ok(payload) => payload,
+                        Err(status) => return (status, None),
+                    };
                     let handler = match target
                         .inner
                         .module
@@ -367,7 +385,7 @@ impl EffectSendTarget {
                 }
                 Some(status)
             }
-            _ => None,
+            _ => unsafe { self.try_actor_or_request_effect(context, request, output, budget) },
         }
     }
 }

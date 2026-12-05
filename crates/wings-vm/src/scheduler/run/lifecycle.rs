@@ -182,9 +182,7 @@ pub(super) fn rollback_failed_start(shared: &Shared, index: usize, claim: Claim)
     if let Some(mut retired) = retired {
         retired.actor.mailbox.retire_clear();
         shared.timers.drain_for_target(pid, &mut retired.timers);
-        shared
-            .run_queues
-            .publish_next_timer(shared.timers.next_deadline());
+        shared.publish_next_deadline();
         clear_timers(&mut retired.timers);
         clear_monitors(&mut retired.monitors);
         drop(retired.actor);
@@ -258,12 +256,9 @@ pub(super) fn finish_process(
         }
     }
 
-    // Fast path: healthy completion without a Language reply and without
-    // actor stop / scheduler close. Never touches global `Mutex<State>`.
-    if result.is_ok()
-        && !reply.is_language()
-        && !shared.run_queues.closed.load(Ordering::Acquire)
-        && !mailbox.is_stopping()
+    // Fast path: healthy completion without actor stop / scheduler close.
+    // Both external and language replies complete off global `Mutex<State>`.
+    if result.is_ok() && !shared.run_queues.closed.load(Ordering::Acquire) && !mailbox.is_stopping()
     {
         let mut exec = mailbox.exec_lock();
         if !exec.retired
@@ -286,12 +281,12 @@ pub(super) fn finish_process(
                         raw_charge.1,
                         raw_charge.2,
                     );
-                    if let Some((slot, generation)) = reply.take_external_parts() {
+                    if reply.is_some() {
                         let outcome = match result {
                             Ok(Some(value)) => value,
                             _ => RequestOutcome::Failed,
                         };
-                        shared.replies.complete(slot, generation, outcome);
+                        reply.complete_fast(shared, Some(index), outcome);
                     }
                     return Some(Claim {
                         image: claim_image,
@@ -319,15 +314,15 @@ pub(super) fn finish_process(
                 raw_charge.1,
                 raw_charge.2,
             );
-            // Reply-before-cleanup: publish the external reply as soon as state,
-            // metrics, and envelope charge refund are committed, before
-            // active-count decrement and mailbox re-enqueue/drop.
-            if let Some((slot, generation)) = reply.take_external_parts() {
+            // Reply-before-cleanup: publish the external or language reply as
+            // soon as state, metrics, and envelope charge refund are committed,
+            // before active-count decrement and mailbox re-enqueue/drop.
+            if reply.is_some() {
                 let outcome = match result {
                     Ok(Some(value)) => value,
                     _ => RequestOutcome::Failed,
                 };
-                shared.replies.complete(slot, generation, outcome);
+                reply.complete_fast(shared, Some(index), outcome);
             }
             shared.run_queues.dec_active(index);
             if let Some(worker) = reenqueued_worker {
@@ -515,9 +510,7 @@ pub(super) fn finish_process(
     if let Some(mut retired) = retired {
         retired.actor.mailbox.retire_clear();
         shared.timers.drain_for_target(pid, &mut retired.timers);
-        shared
-            .run_queues
-            .publish_next_timer(shared.timers.next_deadline());
+        shared.publish_next_deadline();
         clear_timers(&mut retired.timers);
         clear_monitors(&mut retired.monitors);
         drop(retired.actor);
