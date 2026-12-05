@@ -3,7 +3,9 @@ mod handle;
 use std::cell::{Cell, UnsafeCell};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering,
+};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
@@ -50,6 +52,10 @@ impl Deref for AlignedWord {
 pub(crate) struct ReplyTable {
     slots: Box<[ReplySlot]>,
     free: Box<[AlignedWord]>,
+    #[cfg(unix)]
+    reactor_wake_fd: AtomicI32,
+    #[cfg(unix)]
+    reactor_wake_pending: AtomicBool,
     account: ResourceAccount,
     _charge: Reservation,
 }
@@ -199,6 +205,10 @@ impl ReplyTable {
         Ok(Arc::new(Self {
             slots: slots.into_boxed_slice(),
             free: free.into_boxed_slice(),
+            #[cfg(unix)]
+            reactor_wake_fd: AtomicI32::new(-1),
+            #[cfg(unix)]
+            reactor_wake_pending: AtomicBool::new(false),
             account: account.clone(),
             _charge: charge,
         }))
@@ -249,6 +259,30 @@ impl ReplyTable {
         }
     }
 
+    #[cfg(unix)]
+    pub(crate) fn set_reactor_wake_fd(&self, fd: i32) {
+        self.reactor_wake_fd.store(fd, Ordering::Release);
+        self.reactor_wake_pending.store(false, Ordering::Release);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn ack_reactor_wake(&self) {
+        self.reactor_wake_pending.store(false, Ordering::SeqCst);
+    }
+
+    #[inline]
+    fn notify_reactor_wake(&self) {
+        #[cfg(unix)]
+        {
+            let fd = self.reactor_wake_fd.load(Ordering::Acquire);
+            if fd >= 0 && !self.reactor_wake_pending.swap(true, Ordering::AcqRel) {
+                let byte: u8 = 1;
+                // SAFETY: `fd` is a registered non-blocking pipe write end; ignoring EAGAIN/EBADF.
+                let _ = unsafe { libc::write(fd, std::ptr::from_ref(&byte).cast(), 1) };
+            }
+        }
+    }
+
     #[inline]
     fn notify_slot_after_seqcst(&self, index: usize) {
         // Paired with the waiter's `has_waiter.store(true, SeqCst)` followed by
@@ -257,6 +291,7 @@ impl ReplyTable {
         if self.slots[index].has_waiter.load(Ordering::SeqCst) {
             self.wake_slot_waiter(index);
         }
+        self.notify_reactor_wake();
     }
 
     #[inline]
@@ -265,6 +300,7 @@ impl ReplyTable {
         if self.slots[index].has_waiter.load(Ordering::Relaxed) {
             self.wake_slot_waiter(index);
         }
+        self.notify_reactor_wake();
     }
 
     pub(crate) fn start(

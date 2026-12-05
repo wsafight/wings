@@ -2346,3 +2346,61 @@ fn sharded_timer_hub_delivers_send_after_without_global_lock() {
     drop((outcome, req, pool, handle, scheduler, module, tenant));
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[cfg(unix)]
+#[test]
+fn reply_wake_fd_notifies_immediately_on_request_completion() {
+    let limits = Resources {
+        bytes: 32 << 20,
+        processes: 4,
+        messages: 32,
+        requests: 8,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 2,
+            capacity: 4,
+            requests: 8,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let module = crate::tests::module();
+    let get = module.handler("Get").unwrap();
+    let pid = handle.spawn(&module, limits, 8).unwrap();
+
+    let mut fds = [-1; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    handle.set_reply_wake_fd(fds[1]);
+    let mut req = handle
+        .request(pid, &get, &[], 64, Duration::from_secs(5))
+        .unwrap();
+    let mut pfd = libc::pollfd {
+        fd: fds[0],
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut pfd, 1, 2000) };
+    assert!(ready > 0 && (pfd.revents & libc::POLLIN) != 0);
+    let mut byte = 0u8;
+    assert_eq!(
+        unsafe { libc::read(fds[0], std::ptr::from_mut(&mut byte).cast(), 1) },
+        1
+    );
+    handle.ack_reply_wake();
+    assert_eq!(
+        req.wait(Duration::ZERO).unwrap(),
+        Some(RequestOutcome::Reply(0))
+    );
+    handle.set_reply_wake_fd(-1);
+    unsafe {
+        libc::close(fds[0]);
+        libc::close(fds[1]);
+    }
+    drop((req, handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}

@@ -6,7 +6,60 @@ use super::*;
 pub(super) const MAX_REACTOR_CONNECTIONS: usize = 1024;
 const REACTOR_READ_CHUNK: usize = 4096;
 const REACTOR_BUFFER_SHRINK_THRESHOLD: usize = 8192;
-const REACTOR_ACTIVE_POLL_MS: libc::c_int = 1;
+
+struct ReplyWakePipe<'a> {
+    read_fd: libc::c_int,
+    write_fd: libc::c_int,
+    handle: &'a SchedulerHandle,
+}
+
+impl<'a> ReplyWakePipe<'a> {
+    fn install(handle: &'a SchedulerHandle) -> Option<Self> {
+        let mut fds = [-1; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        for &fd in &fds {
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+                let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+                if fd_flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                }
+            }
+        }
+        handle.set_reply_wake_fd(fds[1]);
+        Some(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+            handle,
+        })
+    }
+
+    fn drain_and_ack(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            let n = unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+        self.handle.ack_reply_wake();
+    }
+}
+
+impl Drop for ReplyWakePipe<'_> {
+    fn drop(&mut self) {
+        self.handle.set_reply_wake_fd(-1);
+        unsafe {
+            libc::close(self.read_fd);
+            libc::close(self.write_fd);
+        }
+    }
+}
 
 pub(super) struct PendingResponse {
     pub(super) request: wings_vm::IngressRequest,
@@ -149,6 +202,7 @@ pub(super) fn serve_reactor_on_listener(
         ..Resources::default()
     })?;
     let adapter = cli::Adapter::new(&adapter_account)?;
+    let reply_wake = ReplyWakePipe::install(handle);
     let mut conns: Vec<ReactorConn> = Vec::new();
     let mut scratch_out = Vec::new();
     let mut pfds: Vec<libc::pollfd> = Vec::new();
@@ -157,6 +211,11 @@ pub(super) fn serve_reactor_on_listener(
     loop {
         if stop_flag.load(Ordering::Acquire) || handle.is_draining() {
             break;
+        }
+        // Dekker order: drain pipe + clear pending flag BEFORE scanning replies
+        // so any completion published concurrently writes a fresh wake byte.
+        if let Some(ref pipe) = reply_wake {
+            pipe.drain_and_ack();
         }
         let has_pending = poll_pending_requests(protocol, &adapter, &mut conns, &mut scratch_out);
         let has_writes = conns.iter().any(ReactorConn::has_write_pending);
@@ -167,16 +226,21 @@ pub(super) fn serve_reactor_on_listener(
             events: libc::POLLIN,
             revents: 0,
         });
-        let conn_base = if let Some(fd) = wake_fd.filter(|&fd| fd >= 0) {
+        if let Some(ref pipe) = reply_wake {
+            pfds.push(libc::pollfd {
+                fd: pipe.read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        if let Some(fd) = wake_fd.filter(|&fd| fd >= 0) {
             pfds.push(libc::pollfd {
                 fd,
                 events: libc::POLLIN,
                 revents: 0,
             });
-            2
-        } else {
-            1
-        };
+        }
+        let conn_base = pfds.len();
         for conn in &conns {
             let mut events: libc::c_short = 0;
             if conn.has_write_pending() {
@@ -191,8 +255,8 @@ pub(super) fn serve_reactor_on_listener(
                 revents: 0,
             });
         }
-        let timeout_ms = if has_pending || has_writes {
-            REACTOR_ACTIVE_POLL_MS
+        let timeout_ms = if has_writes || (has_pending && reply_wake.is_none()) {
+            1
         } else {
             ACCEPT_POLL_TIMEOUT_MS
         };
