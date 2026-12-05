@@ -212,6 +212,7 @@ impl SchedulerHandle {
                 capability,
                 module.clone(),
                 account.clone(),
+                self.shared.replies.clone(),
                 cancellation,
                 image,
                 committed_state,
@@ -297,26 +298,33 @@ impl SchedulerHandle {
                             if mailbox.occupancy_hint() >= mailbox.capacity() {
                                 return None;
                             }
-                            let charge = match mailbox.inner.account.reserve_envelope(
+                            let charge_bytes = match mailbox.inner.account.reserve_envelope_raw(
                                 std::mem::size_of::<Envelope>() as u64
                                     + MessageArguments::overflow_bytes(arguments.len()),
                             ) {
-                                Ok(charge) => charge,
+                                Ok(bytes) => bytes,
                                 Err(error) => return Some(Err(String::from(error))),
                             };
-                            let message_arguments =
-                                match MessageArguments::try_from_slice(arguments) {
-                                    Ok(arguments) => arguments,
-                                    Err(error) => return Some(Err(String::from(error))),
-                                };
-                            let message = Envelope {
-                                handler: handler.index as u16,
-                                fast_eligible: meta.fast_scalar(),
-                                arguments: message_arguments,
+                            let message = match Envelope::from_parts(
+                                handler.index as u16,
+                                meta.fast_scalar(),
+                                arguments,
                                 max_steps,
-                                payload: None,
-                                reply: Reply::None,
-                                _charge: charge,
+                                None,
+                                Reply::NONE,
+                                charge_bytes,
+                                true,
+                                false,
+                            ) {
+                                Ok(message) => message,
+                                Err(error) => {
+                                    mailbox.inner.account.release_envelope_raw(
+                                        u64::from(charge_bytes),
+                                        1,
+                                        false,
+                                    );
+                                    return Some(Err(String::from(error)));
+                                }
                             };
                             match mailbox.try_push_fast(&self.shared.run_queues.closed, message) {
                                 Ok(true) => Some(Ok(None)),
@@ -345,7 +353,7 @@ impl SchedulerHandle {
         if handler.fast_meta().reply.is_some() {
             return Err(crate::VmError::OneWayHandlerRequired.into());
         }
-        let message = envelope_precopied(actor, handler, arguments, max_steps, Reply::None)?;
+        let message = envelope_precopied(actor, handler, arguments, max_steps, Reply::NONE)?;
         actor.mailbox.push(message)?;
         let wake = state.enqueue(pid);
         self.shared.publish_signal(&mut state);
@@ -399,15 +407,10 @@ impl SchedulerHandle {
                             if mailbox.occupancy_hint() >= mailbox.capacity() {
                                 return None;
                             }
-                            let message_arguments =
-                                match MessageArguments::try_from_slice(arguments) {
-                                    Ok(arguments) => arguments,
-                                    Err(error) => return Some(Err(String::from(error))),
-                                };
-                            let (charge, request_charge) = match mailbox
+                            let (charge_bytes, request_charge) = match mailbox
                                 .inner
                                 .account
-                                .reserve_request_envelope(
+                                .reserve_request_envelope_raw(
                                     std::mem::size_of::<Envelope>() as u64
                                         + MessageArguments::overflow_bytes(arguments.len()),
                                 ) {
@@ -421,16 +424,38 @@ impl SchedulerHandle {
                                 request_charge,
                             ) {
                                 Ok(pair) => pair,
-                                Err(error) => return Some(Err(error)),
+                                Err(error) => {
+                                    mailbox.inner.account.release_envelope_raw(
+                                        u64::from(charge_bytes),
+                                        1,
+                                        false,
+                                    );
+                                    return Some(Err(error));
+                                }
                             };
-                            let message = Envelope {
-                                handler: handler.index as u16,
-                                fast_eligible: meta.fast_scalar(),
-                                arguments: message_arguments,
+                            let reply_handle = Reply::external(publisher);
+                            let message = match Envelope::from_parts(
+                                handler.index as u16,
+                                meta.fast_scalar(),
+                                arguments,
                                 max_steps,
-                                payload: None,
-                                reply: Reply::external(publisher),
-                                _charge: charge,
+                                None,
+                                reply_handle,
+                                charge_bytes,
+                                true,
+                                false,
+                            ) {
+                                Ok(message) => message,
+                                Err(error) => {
+                                    let mut reply_handle = reply_handle;
+                                    reply_handle.abandon_external(&self.shared.replies);
+                                    mailbox.inner.account.release_envelope_raw(
+                                        u64::from(charge_bytes),
+                                        1,
+                                        false,
+                                    );
+                                    return Some(Err(String::from(error)));
+                                }
                             };
                             match mailbox.try_push_fast(&self.shared.run_queues.closed, message) {
                                 Ok(true) => Some(Ok((request, None))),
@@ -462,8 +487,15 @@ impl SchedulerHandle {
                 "request requires a scalar, Pid, IntList, Bytes, String or Record reply".into(),
             );
         };
-        let mut message = envelope_precopied(actor, handler, arguments, max_steps, Reply::None)?;
-        let (request, publisher) = self.shared.replies.start(deadline, &actor.account, reply)?;
+        let mut message = envelope_precopied(actor, handler, arguments, max_steps, Reply::NONE)?;
+        let (request, publisher) = match self.shared.replies.start(deadline, &actor.account, reply)
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                message.discard(&actor.account, &self.shared.replies);
+                return Err(error);
+            }
+        };
         message.reply = Reply::external(publisher);
         actor.mailbox.push(message)?;
         let wake = state.enqueue(pid);

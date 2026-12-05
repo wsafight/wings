@@ -463,7 +463,7 @@ mod tests {
                         ListPayload::default(),
                         bytes,
                         false,
-                        Reply::None,
+                        Reply::NONE,
                     )
                     .unwrap();
                     actor.mailbox.push(payload).unwrap();

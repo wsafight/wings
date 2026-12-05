@@ -66,17 +66,6 @@ fn map_outcome(result: Result<ExecutionStatus, String>) -> Result<Option<Request
     }
 }
 
-fn complete_external(publisher: ReplyPublisher, outcome: RequestOutcome) {
-    match outcome {
-        RequestOutcome::Reply(value) => publisher.complete(value),
-        RequestOutcome::ReplyList(value) => publisher.complete_list(value),
-        RequestOutcome::ReplyBytes(value) => publisher.complete_bytes(value),
-        RequestOutcome::ReplyString(value) => publisher.complete_string(value),
-        RequestOutcome::ReplyRecord(value) => publisher.complete_record(value),
-        _ => drop(publisher),
-    }
-}
-
 pub(super) fn worker(
     shared: Arc<Shared>,
     index: usize,
@@ -283,7 +272,7 @@ pub(super) fn worker(
         }
         let attempted = claim.is_some();
         if let Some(fast_claim) =
-            claim.take_if(|claim| claim.fused_direct.is_some() || claim.message.fast_eligible)
+            claim.take_if(|claim| claim.fused_direct.is_some() || claim.message.fast_eligible())
         {
             let max_batch = if had_local { 1 } else { MAX_BACKLOG_BATCH };
             let (progressed, continued) = run_fast_claim(

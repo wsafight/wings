@@ -39,10 +39,11 @@ pub(super) fn run_fast_claim(
     let mut batch_ctx = crate::execution::DirectBatchContext::new();
     let mut current_message = Some(claim.message);
     let mut prechecked_direct = claim.prechecked_direct;
-    // Envelope charges of messages that complete inside this batch are merged
-    // into one reservation instead of refunding per message; the merged charge
-    // releases once the batch ends (or is handed to a suspended task).
-    let mut batch_charge: Option<Reservation> = None;
+    // Envelope charges of messages that complete inside this batch are accumulated
+    // in stack registers and released in one call when the batch ends.
+    let mut batch_bytes: u64 = 0;
+    let mut batch_msgs: u64 = 0;
+    let mut batch_gated = false;
     let _batch_timer = BatchTimerGuard(timer);
     let mut batch_completed: u64 = 0;
     // `closed` only transitions once; hoisting the load out of the batch loop
@@ -50,7 +51,7 @@ pub(super) fn run_fast_claim(
     // `max_batch`) before the worker unwinds through `finish_process`.
     let scheduler_open = !shared.run_queues.closed.load(Ordering::Acquire);
     for batch_step in 0..max_batch {
-        let Some(message) = current_message.take() else {
+        let Some(mut message) = current_message.take() else {
             break;
         };
         // The direct gate is re-checked for every message — including the
@@ -102,15 +103,10 @@ pub(super) fn run_fast_claim(
                 mailbox.mark_started();
             }
             prechecked_direct = false;
-            let Envelope {
-                handler,
-                arguments,
-                max_steps,
-                reply,
-                _charge,
-                ..
-            } = message;
-            let handler = usize::from(handler);
+            let handler = message.handler_index();
+            let max_steps = message.max_steps;
+            let reply = message.reply;
+            let raw_charge = message.take_charge();
             let direct_inline = process.module.direct_uses_inline_effects(handler).then(|| {
                 &*inline.get_or_insert_with(|| {
                     EffectSendTarget::new(shared, &mailbox, capability, index)
@@ -120,7 +116,7 @@ pub(super) fn run_fast_claim(
             let (next_process, snapshot, result) = direct.run(
                 process,
                 handler,
-                arguments.as_slice(),
+                message.arguments(),
                 max_steps,
                 shared.config.slice_steps,
                 &mailbox.inner.cancellation,
@@ -133,7 +129,7 @@ pub(super) fn run_fast_claim(
                 handler,
                 max_steps,
                 reply,
-                _charge,
+                raw_charge,
                 started_at,
                 returned_at,
             )
@@ -158,15 +154,10 @@ pub(super) fn run_fast_claim(
             };
             let inline_target = inline
                 .get_or_insert_with(|| EffectSendTarget::new(shared, &mailbox, capability, index));
-            let Envelope {
-                handler,
-                arguments,
-                max_steps,
-                reply,
-                _charge,
-                ..
-            } = message;
-            let handler = usize::from(handler);
+            let handler = message.handler_index();
+            let max_steps = message.max_steps;
+            let reply = message.reply;
+            let raw_charge = message.take_charge();
             mailbox.mark_started();
             let arm_result = if yield_observed {
                 timer.arm_after(shared.config.quantum)
@@ -183,7 +174,7 @@ pub(super) fn run_fast_claim(
                     None,
                     handler,
                     reply,
-                    _charge,
+                    raw_charge,
                     Err(crate::VmError::TimerFailure.into()),
                     false,
                 );
@@ -194,7 +185,7 @@ pub(super) fn run_fast_claim(
                 fibers,
                 process,
                 handler,
-                arguments.as_slice(),
+                message.arguments(),
                 max_steps,
                 shared.config.slice_steps,
                 &mailbox.inner.cancellation,
@@ -209,13 +200,14 @@ pub(super) fn run_fast_claim(
                 handler,
                 max_steps,
                 reply,
-                _charge,
+                raw_charge,
                 started_at,
                 returned_at,
             )
         };
 
-        let (step_result, handler, max_steps, mut reply, _charge, started_at, returned_at) = step;
+        let (step_result, handler, max_steps, mut reply, raw_charge, started_at, returned_at) =
+            step;
 
         match step_result {
             Ok((next_process, mut snapshot, result)) => {
@@ -266,13 +258,10 @@ pub(super) fn run_fast_claim(
                             Ok(Some(value)) => value,
                             _ => RequestOutcome::Failed,
                         };
-                        if let Some(publisher) = reply.take_external() {
-                            complete_external(publisher, outcome);
-                        }
-                        match &mut batch_charge {
-                            Some(merged) => merged.merge_envelope(_charge),
-                            slot => *slot = Some(_charge.into_reservation()),
-                        }
+                        reply.complete_external(&shared.replies, outcome);
+                        batch_bytes += u64::from(raw_charge.0);
+                        batch_msgs += raw_charge.1;
+                        batch_gated |= raw_charge.2;
                         batch_completed += 1;
                         prechecked_direct = direct;
                         current_message = Some(next_msg);
@@ -316,10 +305,9 @@ pub(super) fn run_fast_claim(
                                 }
                                 let wake = state.maintain(shared.identity);
                                 shared.publish_signal(&mut state);
-                                match &mut batch_charge {
-                                    Some(merged) => merged.merge_envelope(_charge),
-                                    slot => *slot = Some(_charge.into_reservation()),
-                                }
+                                batch_bytes += u64::from(raw_charge.0);
+                                batch_msgs += raw_charge.1;
+                                batch_gated |= raw_charge.2;
                                 drop(state);
                                 wake.fire(&shared.run_queues.changed);
                                 current_message = Some(next_msg);
@@ -344,13 +332,10 @@ pub(super) fn run_fast_claim(
                                 exec.execution = Some(snapshot);
                                 exec.committed_state = committed_state;
                             }
-                            if let Some(publisher) = reply.take_external() {
-                                complete_external(publisher, outcome);
-                            }
-                            match &mut batch_charge {
-                                Some(merged) => merged.merge_envelope(_charge),
-                                slot => *slot = Some(_charge.into_reservation()),
-                            }
+                            reply.complete_external(&shared.replies, outcome);
+                            batch_bytes += u64::from(raw_charge.0);
+                            batch_msgs += raw_charge.1;
+                            batch_gated |= raw_charge.2;
                             current_message = Some(next_msg);
                             continue;
                         }
@@ -363,10 +348,13 @@ pub(super) fn run_fast_claim(
                     prepared.release(fibers);
                 }
                 drop(inline);
-                // Refund merged envelope charges from earlier messages in this
+                // Refund accumulated envelope charges from earlier messages in this
                 // batch before `finish_process` publishes the final reply so a
                 // woken caller observes zero residual message charge.
-                drop(batch_charge);
+                mailbox
+                    .inner
+                    .account
+                    .release_envelope_raw(batch_bytes, batch_msgs, batch_gated);
                 // Suspended work in `local` must interleave with the hot
                 // actor, so only fuse when no older task is queued behind it.
                 if snapshot.heap.is_none() {
@@ -380,13 +368,20 @@ pub(super) fn run_fast_claim(
                     Some(snapshot),
                     handler,
                     reply,
-                    _charge,
+                    raw_charge,
                     mapped,
                     local.is_empty(),
                 );
                 return (true, continued);
             }
             Err(boxed_task) => {
+                if batch_completed > 0 {
+                    shared.run_queues.add_completed(index, batch_completed);
+                }
+                mailbox
+                    .inner
+                    .account
+                    .release_envelope_raw(batch_bytes, batch_msgs, batch_gated);
                 let mut task = *boxed_task;
                 if let (Some(started_at), Some(returned_at)) = (started_at, returned_at) {
                     let suspended_status = Ok(ExecutionStatus::Suspended);
@@ -417,6 +412,12 @@ pub(super) fn run_fast_claim(
                 let snapshot = task.snapshot();
                 mailbox.set_live_execution(snapshot);
                 mailbox.exec_lock().execution = snapshot;
+                let charge = crate::resources::EnvelopeCharge::from_raw(
+                    &mailbox.inner.account,
+                    raw_charge.0,
+                    raw_charge.1 != 0,
+                    raw_charge.2,
+                );
                 local.push_back(Running {
                     pid,
                     task,
@@ -425,7 +426,7 @@ pub(super) fn run_fast_claim(
                     max_steps,
                     reply,
                     snapshot_published: true,
-                    _charge,
+                    _charge: charge,
                 });
                 return (true, None);
             }

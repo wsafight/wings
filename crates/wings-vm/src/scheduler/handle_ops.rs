@@ -138,28 +138,36 @@ impl SchedulerHandle {
                         Err(err) => return Some(Err(err)),
                     };
                     let arguments = &message.arguments[..message.count];
-                    let charge = match mailbox.inner.account.reserve_envelope(
+                    let charge_bytes = match mailbox.inner.account.reserve_envelope_raw(
                         std::mem::size_of::<Envelope>() as u64
                             + MessageArguments::overflow_bytes(arguments.len())
                             + message.lists.overflow_bytes(),
                     ) {
-                        Ok(charge) => charge,
-                        Err(err) => return Some(Err(String::from(err))),
-                    };
-                    let message_arguments = match MessageArguments::try_from_slice(arguments) {
-                        Ok(arguments) => arguments,
+                        Ok(bytes) => bytes,
                         Err(err) => return Some(Err(String::from(err))),
                     };
                     let fast_eligible =
                         envelope_fast_eligible(handler, &message.lists, &message.bytes);
-                    let envelope = Envelope {
-                        handler: handler.index as u16,
+                    let envelope = match Envelope::from_parts(
+                        handler.index as u16,
                         fast_eligible,
-                        arguments: message_arguments,
+                        arguments,
                         max_steps,
-                        payload: box_envelope_payload(message.lists, message.bytes),
-                        reply: Reply::None,
-                        _charge: charge,
+                        box_envelope_payload(message.lists, message.bytes),
+                        Reply::NONE,
+                        charge_bytes,
+                        true,
+                        false,
+                    ) {
+                        Ok(envelope) => envelope,
+                        Err(err) => {
+                            mailbox.inner.account.release_envelope_raw(
+                                u64::from(charge_bytes),
+                                1,
+                                false,
+                            );
+                            return Some(Err(String::from(err)));
+                        }
                     };
                     match mailbox.try_push_fast(&self.shared.run_queues.closed, envelope) {
                         Ok(true) => Some(Ok(None)),
@@ -218,12 +226,8 @@ impl SchedulerHandle {
                         Err(err) => return Some(Err(err)),
                     };
                     let arguments = &message.arguments[..message.count];
-                    let message_arguments = match MessageArguments::try_from_slice(arguments) {
-                        Ok(arguments) => arguments,
-                        Err(err) => return Some(Err(String::from(err))),
-                    };
-                    let (charge, request_charge) =
-                        match mailbox.inner.account.reserve_request_envelope(
+                    let (charge_bytes, request_charge) =
+                        match mailbox.inner.account.reserve_request_envelope_raw(
                             std::mem::size_of::<Envelope>() as u64
                                 + MessageArguments::overflow_bytes(arguments.len())
                                 + message.lists.overflow_bytes(),
@@ -238,18 +242,40 @@ impl SchedulerHandle {
                         request_charge,
                     ) {
                         Ok(pair) => pair,
-                        Err(err) => return Some(Err(err)),
+                        Err(err) => {
+                            mailbox.inner.account.release_envelope_raw(
+                                u64::from(charge_bytes),
+                                1,
+                                false,
+                            );
+                            return Some(Err(err));
+                        }
                     };
                     let fast_eligible =
                         envelope_fast_eligible(handler, &message.lists, &message.bytes);
-                    let envelope = Envelope {
-                        handler: handler.index as u16,
+                    let reply = Reply::external(publisher);
+                    let envelope = match Envelope::from_parts(
+                        handler.index as u16,
                         fast_eligible,
-                        arguments: message_arguments,
+                        arguments,
                         max_steps,
-                        payload: box_envelope_payload(message.lists, message.bytes),
-                        reply: Reply::external(publisher),
-                        _charge: charge,
+                        box_envelope_payload(message.lists, message.bytes),
+                        reply,
+                        charge_bytes,
+                        true,
+                        false,
+                    ) {
+                        Ok(envelope) => envelope,
+                        Err(err) => {
+                            let mut reply = reply;
+                            reply.abandon_external(&self.shared.replies);
+                            mailbox.inner.account.release_envelope_raw(
+                                u64::from(charge_bytes),
+                                1,
+                                false,
+                            );
+                            return Some(Err(String::from(err)));
+                        }
                     };
                     match mailbox.try_push_fast(&self.shared.run_queues.closed, envelope) {
                         Ok(true) => Some(Ok((request, None))),
@@ -319,17 +345,25 @@ impl SchedulerHandle {
             message.lists,
             message.bytes,
             false,
-            Reply::None,
+            Reply::NONE,
         )?;
         let request = if let Some(deadline) = deadline {
-            let reply_type = handler
-                .schema()
-                .reply
-                .ok_or("request requires a reply handler")?;
+            let Some(reply_type) = handler.schema().reply else {
+                envelope.discard(&actor.account, &self.shared.replies);
+                return Err("request requires a reply handler".into());
+            };
             let (request, publisher) =
-                self.shared
+                match self
+                    .shared
                     .replies
-                    .start(deadline, &actor.account, reply_type)?;
+                    .start(deadline, &actor.account, reply_type)
+                {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        envelope.discard(&actor.account, &self.shared.replies);
+                        return Err(err);
+                    }
+                };
             envelope.reply = Reply::external(publisher);
             Some(request)
         } else {

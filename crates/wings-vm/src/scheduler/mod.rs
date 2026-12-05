@@ -188,8 +188,18 @@ struct ScheduledTimer {
     target: SchedulerPid,
     deadline: Instant,
     seq: u64,
-    envelope: Envelope,
+    envelope: Option<Envelope>,
+    account: ResourceAccount,
+    replies: Arc<ReplyTable>,
     _node_charge: Reservation,
+}
+
+impl Drop for ScheduledTimer {
+    fn drop(&mut self) {
+        if let Some(envelope) = self.envelope.take() {
+            envelope.discard(&self.account, &self.replies);
+        }
+    }
 }
 
 /// Min-heap wrapper for `ScheduledTimer` ordered by `(deadline, seq)` so

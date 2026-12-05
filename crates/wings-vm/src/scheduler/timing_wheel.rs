@@ -1,10 +1,11 @@
 use std::collections::BinaryHeap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{Envelope, ScheduledTimer, SchedulerPid, TimerEntry};
-use crate::Reservation;
+use crate::ingress_requests::ReplyTable;
+use crate::{Reservation, ResourceAccount};
 
 const WHEEL_SLOTS: usize = 64;
 const WHEEL_MASK: u64 = (WHEEL_SLOTS - 1) as u64;
@@ -344,6 +345,8 @@ impl TimerHub {
         target: SchedulerPid,
         deadline: Instant,
         envelope: Envelope,
+        account: ResourceAccount,
+        replies: Arc<ReplyTable>,
         node_charge: Reservation,
     ) -> (bool, Option<Instant>) {
         let prev_global = self.earliest_ns();
@@ -357,7 +360,9 @@ impl TimerHub {
             target,
             deadline,
             seq,
-            envelope,
+            envelope: Some(envelope),
+            account,
+            replies,
             _node_charge: node_charge,
         })));
         shard.len.store(wheel.len(), Ordering::Release);

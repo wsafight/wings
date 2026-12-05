@@ -112,7 +112,7 @@ impl Shared {
                 continue;
             }
             let delivered = self.fast_slots.get(target.slot as usize).and_then(|slot| {
-                let mut envelope = Some(entry.0.envelope);
+                let mut envelope = entry.0.envelope.take();
                 let outcome =
                     slot.with_mailbox(target.generation, self.fast_slot_contention(), |mailbox| {
                         let msg = envelope.take().expect("timer envelope");
@@ -120,17 +120,23 @@ impl Shared {
                             Ok(true) => Ok(None),
                             Ok(false) => Ok(Some(mailbox.clone())),
                             Err((FastPushError::MailboxFull, returned)) => Err(Some(returned)),
-                            Err((FastPushError::ClosedOrStopped, _)) => Err(None),
+                            Err((FastPushError::ClosedOrStopped, returned)) => {
+                                returned.discard(&mailbox.inner.account, &mailbox.inner.replies);
+                                Err(None)
+                            }
                         }
                     });
                 match outcome {
                     Some(Ok(to_enqueue)) => Some(Ok(to_enqueue)),
                     Some(Err(Some(returned))) => {
-                        entry.0.envelope = returned;
+                        entry.0.envelope = Some(returned);
                         Some(Err(entry))
                     }
                     Some(Err(None)) => None,
-                    None => None,
+                    None => {
+                        entry.0.envelope = envelope;
+                        None
+                    }
                 }
             });
             match delivered {
@@ -286,23 +292,35 @@ impl EffectSendTarget {
                     if bytes.transfer_checked(&target.inner.account).is_err() {
                         return (reject(), None);
                     }
-                    let charge = match target.inner.account.reserve_envelope(
+                    let charge_bytes = match target.inner.account.reserve_envelope_raw(
                         std::mem::size_of::<Envelope>() as u64
                             + MessageArguments::overflow_bytes(arguments.as_slice().len())
                             + lists.overflow_bytes(),
                     ) {
-                        Ok(charge) => charge,
+                        Ok(bytes) => bytes,
                         Err(_) => return (reject(), None),
                     };
                     let fast_eligible = envelope_fast_eligible(&handler, &lists, &bytes);
-                    let message = Envelope {
-                        handler: handler.index as u16,
+                    let message = match Envelope::from_parts(
+                        handler.index as u16,
                         fast_eligible,
-                        arguments,
-                        max_steps: budget,
-                        payload: box_envelope_payload(lists, bytes),
-                        reply: Reply::None,
-                        _charge: charge,
+                        arguments.as_slice(),
+                        budget,
+                        box_envelope_payload(lists, bytes),
+                        Reply::NONE,
+                        charge_bytes,
+                        true,
+                        false,
+                    ) {
+                        Ok(message) => message,
+                        Err(_) => {
+                            target.inner.account.release_envelope_raw(
+                                u64::from(charge_bytes),
+                                1,
+                                false,
+                            );
+                            return (reject(), None);
+                        }
                     };
                     match target.try_push_fast(&self.shared.run_queues.closed, message) {
                         Ok(already_active) => {

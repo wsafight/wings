@@ -179,7 +179,7 @@ fn reference_completion_keeps_full_mailbox_route_until_delivery_or_owner_retirem
                     ListPayload::default(),
                     BytePayload::default(),
                     false,
-                    Reply::None,
+                    Reply::NONE,
                 )
                 .unwrap();
                 actor.mailbox.push(message).unwrap();
@@ -259,7 +259,7 @@ fn reference_completion_keeps_full_mailbox_route_until_delivery_or_owner_retirem
                         .mailbox
                         .pop();
                     assert_eq!(
-                        message.arguments[..3],
+                        message.arguments()[..3],
                         [
                             17,
                             0,
@@ -276,14 +276,14 @@ fn reference_completion_keeps_full_mailbox_route_until_delivery_or_owner_retirem
                     let lists = message.lists();
                     let bytes = message.bytes();
                     if reply_type == ValueType::ListRef {
-                        assert!(lists.valid(&message.arguments[..3], 4));
+                        assert!(lists.valid(&message.arguments()[..3], 4));
                         assert_eq!(lists.values[..2], [i64::MIN, i64::MAX]);
                     } else if reply_type == ValueType::StringRef {
-                        assert!(bytes.valid(&message.arguments[..3], 4));
+                        assert!(bytes.valid(&message.arguments()[..3], 4));
                         assert_eq!(bytes.string_mask, 4);
                         assert_eq!(bytes.as_slice(), "中😀".as_bytes());
                     } else {
-                        assert!(bytes.valid(&message.arguments[..3], 4));
+                        assert!(bytes.valid(&message.arguments()[..3], 4));
                         assert_eq!(bytes.as_slice(), [0, 255]);
                         assert!(bytes.data.is_empty());
                     }
@@ -668,7 +668,7 @@ fn typed_host_preparation_cannot_publish_to_stopped_reused_or_closed_targets() {
                 ListPayload::default(),
                 BytePayload::default(),
                 false,
-                Reply::None,
+                Reply::NONE,
             )
             .unwrap();
             actor.mailbox.push(blocker).unwrap();
@@ -772,7 +772,7 @@ fn ready_publication_after_an_empty_claim_prevents_parking_without_removing_retr
         ListPayload::default(),
         BytePayload::default(),
         false,
-        Reply::None,
+        Reply::NONE,
     )
     .unwrap();
     actor.mailbox.push(message).unwrap();
@@ -829,7 +829,7 @@ fn large_mailboxes_preserve_fifo_wraparound_and_reserved_starting_position() {
                 ListPayload::default(),
                 BytePayload::default(),
                 false,
-                Reply::None,
+                Reply::NONE,
             )
             .unwrap();
             actor.mailbox.push(message).unwrap();
@@ -847,7 +847,7 @@ fn large_mailboxes_preserve_fifo_wraparound_and_reserved_starting_position() {
                 ListPayload::default(),
                 BytePayload::default(),
                 false,
-                Reply::None
+                Reply::NONE
             )
             .is_err()
         );
@@ -864,7 +864,7 @@ fn large_mailboxes_preserve_fifo_wraparound_and_reserved_starting_position() {
             ListPayload::default(),
             BytePayload::default(),
             false,
-            Reply::None,
+            Reply::NONE,
         )
         .unwrap();
         actor.mailbox.push(extra).unwrap();
@@ -881,7 +881,7 @@ fn large_mailboxes_preserve_fifo_wraparound_and_reserved_starting_position() {
                 ListPayload::default(),
                 BytePayload::default(),
                 false,
-                Reply::None,
+                Reply::NONE,
             )
             .unwrap();
             actor.mailbox.push(message).unwrap();
@@ -895,7 +895,7 @@ fn large_mailboxes_preserve_fifo_wraparound_and_reserved_starting_position() {
                 ListPayload::default(),
                 BytePayload::default(),
                 false,
-                Reply::None
+                Reply::NONE
             )
             .is_err()
         );
@@ -1106,7 +1106,7 @@ fn requester_exit_and_completion_delivery_retain_target_ticket_until_publication
                     assert!(state.cancel(owner, 19).is_err());
                     let actor = state.actor_mut(handle.shared.identity, owner).unwrap();
                     let message = actor.mailbox.pop();
-                    assert_eq!(&message.arguments[..3], &[19, 1, 0]);
+                    assert_eq!(&message.arguments()[..3], &[19, 1, 0]);
                     drop(message);
                 }
                 let retired = state.retire(handle.shared.identity, owner).unwrap();
@@ -1187,7 +1187,7 @@ fn completion_waits_for_mailbox_space_and_late_reply_cannot_reuse_exhausted_gene
         ListPayload::default(),
         BytePayload::default(),
         false,
-        Reply::None,
+        Reply::NONE,
     )
     .unwrap();
     state
@@ -1248,7 +1248,7 @@ fn completion_waits_for_mailbox_space_and_late_reply_cannot_reuse_exhausted_gene
     assert!(state.cancel(pid, 17).is_err());
     let actor = state.actor_mut(handle.shared.identity, pid).unwrap();
     let completion = actor.mailbox.pop();
-    assert_eq!(completion.arguments.as_slice(), &[17, 2, 0]);
+    assert_eq!(completion.arguments(), &[17, 2, 0]);
     drop(completion);
     assert_eq!(actor.account.used().messages, 0);
     state.finish(key, RequestOutcome::Reply(99));
@@ -1309,7 +1309,7 @@ fn ready_queues_preserve_fifo_uniqueness_removal_and_generation_reuse() {
             ListPayload::default(),
             BytePayload::default(),
             false,
-            Reply::None,
+            Reply::NONE,
         )
         .unwrap();
         state
@@ -1657,7 +1657,7 @@ fn scheduler_byte_envelopes_validate_mixed_masks_transfer_and_rollback_before_pu
             lists.clone(),
             bytes,
             false,
-            Reply::None
+            Reply::NONE
         )
         .is_err()
     );
@@ -1676,7 +1676,7 @@ fn scheduler_byte_envelopes_validate_mixed_masks_transfer_and_rollback_before_pu
         lists.clone(),
         bytes,
         false,
-        Reply::None,
+        Reply::NONE,
     )
     .unwrap();
     actor.mailbox.push(message).unwrap();
@@ -1700,7 +1700,7 @@ fn scheduler_byte_envelopes_validate_mixed_masks_transfer_and_rollback_before_pu
             lists,
             bytes,
             false,
-            Reply::None
+            Reply::NONE
         )
         .is_err()
     );
@@ -1819,7 +1819,7 @@ fn work_stealing_claims_congested_peer_without_stealing_uncontested_single_actor
             ListPayload::default(),
             BytePayload::default(),
             false,
-            Reply::None,
+            Reply::NONE,
         )
         .unwrap();
         state

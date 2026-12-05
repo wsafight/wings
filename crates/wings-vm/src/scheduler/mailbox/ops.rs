@@ -61,7 +61,10 @@ impl SharedMailbox {
         message: Envelope,
     ) -> Result<bool, FastPushError> {
         self.try_push_fast_returning(closed, message)
-            .map_err(|(err, _)| err)
+            .map_err(|(err, message)| {
+                message.discard(&self.inner.account, &self.inner.replies);
+                err
+            })
     }
 
     pub(in crate::scheduler) fn try_push_fast_returning(
@@ -95,16 +98,26 @@ impl SharedMailbox {
     }
 
     pub(in crate::scheduler) fn push(&self, message: Envelope) -> Result<(), String> {
-        self.push_admitted(message)
-            .map_or_else(|| Ok(()), |_| Err(crate::VmError::MailboxFull.into()))
+        match self.push_admitted(message) {
+            None => Ok(()),
+            Some(rejected) => {
+                rejected.discard(&self.inner.account, &self.inner.replies);
+                Err(crate::VmError::MailboxFull.into())
+            }
+        }
     }
 
     pub(in crate::scheduler) fn push_checked(
         &self,
         message: Envelope,
     ) -> Result<(), crate::VmError> {
-        self.push_admitted(message)
-            .map_or_else(|| Ok(()), |_| Err(crate::VmError::MailboxFull))
+        match self.push_admitted(message) {
+            None => Ok(()),
+            Some(rejected) => {
+                rejected.discard(&self.inner.account, &self.inner.replies);
+                Err(crate::VmError::MailboxFull)
+            }
+        }
     }
 
     /// Atomically admits and enqueues one envelope; returns it back when the
@@ -239,11 +252,14 @@ impl SharedMailbox {
     }
 
     #[cfg(test)]
-    /// Test-only pop that also drops the admission claim, mirroring the
-    /// accounting the claim path performs when its handler starts.
+    /// Test-only pop that also drops the admission claim and refunds the
+    /// envelope charge, mirroring the accounting the claim + completion path
+    /// performs.
     pub(in crate::scheduler) fn pop(&self) -> Envelope {
-        let message = self.pop_for_claim();
+        let mut message = self.pop_for_claim();
         self.mark_started();
+        message.refund(&self.inner.account);
+        message.reply.abandon_external(&self.inner.replies);
         message
     }
 
@@ -272,8 +288,7 @@ impl SharedMailbox {
     }
 
     pub(in crate::scheduler) fn front_is_fast(&self) -> bool {
-        self.front_message()
-            .is_some_and(|message| message.fast_eligible)
+        self.front_message().is_some_and(Envelope::fast_eligible)
     }
 
     /// Owner-only batch pop: same rules as `pop_for_claim` plus the fast-path
@@ -294,7 +309,7 @@ impl SharedMailbox {
         if stash_len >= threshold {
             let stash = unsafe { &mut *self.inner.stash.get() };
             let front = stash.front()?;
-            if !front.fast_eligible {
+            if !front.fast_eligible() {
                 return None;
             }
             let direct = is_direct(front);
@@ -314,7 +329,7 @@ impl SharedMailbox {
                 return None;
             }
             let front = unsafe { (*slot.data.get()).assume_init_ref() };
-            if !front.fast_eligible {
+            if !front.fast_eligible() {
                 return None;
             }
             let direct = is_direct(front);
@@ -330,7 +345,7 @@ impl SharedMailbox {
             return None;
         }
         let front = self.front_message()?;
-        if !front.fast_eligible {
+        if !front.fast_eligible() {
             return None;
         }
         let direct = is_direct(front);

@@ -13,7 +13,7 @@ pub(super) fn start(
     }
     let pid = claim.mailbox.inner.pid;
     let capability = claim.mailbox.inner.capability;
-    if claim.message.fast_eligible {
+    if claim.message.fast_eligible() {
         let prepared = match claim.image.attach_trusted_scheduled() {
             Ok(process) => match fibers.prepare(&process, &claim.mailbox.inner.account) {
                 Ok(prepared) => {
@@ -21,7 +21,7 @@ pub(super) fn start(
                         fibers,
                         process,
                         claim.message.handler_index(),
-                        claim.message.arguments.as_slice(),
+                        claim.message.arguments(),
                         claim.message.max_steps,
                         &claim.mailbox.inner.cancellation,
                         Some(EffectSendTarget::new(
@@ -48,18 +48,17 @@ pub(super) fn start(
         return match prepared {
             Ok(task) => {
                 claim.mailbox.mark_started();
-                let Envelope {
-                    handler,
-                    max_steps,
-                    reply,
-                    _charge,
-                    ..
-                } = claim.message;
+                let handler = claim.message.handler_index();
+                let max_steps = claim.message.max_steps;
+                let reply = claim.message.reply;
+                let _charge = claim
+                    .message
+                    .take_charge_handle(&claim.mailbox.inner.account);
                 Some(Running {
                     pid,
                     task,
                     mailbox: claim.mailbox,
-                    handler: usize::from(handler),
+                    handler,
                     max_steps,
                     reply,
                     snapshot_published: false,
@@ -78,8 +77,10 @@ pub(super) fn start(
         let mut task = ScalarTask::new(process);
         task.enable_effects();
         let handler_index = claim.message.handler_index();
+        let max_steps = claim.message.max_steps;
         let mut empty_bytes = BytePayload::default();
-        let (lists_ref, bytes_mut) = match claim.message.payload.as_deref_mut() {
+        let (args_ref, payload_mut) = claim.message.arguments_and_payload_mut();
+        let (lists_ref, bytes_mut) = match payload_mut {
             Some(payload) => (
                 payload.lists.as_ref().unwrap_or(ListPayload::empty_ref()),
                 payload.bytes.as_mut().unwrap_or(&mut empty_bytes),
@@ -88,8 +89,8 @@ pub(super) fn start(
         };
         match task.start_scheduled(
             handler_index,
-            claim.message.arguments.as_slice(),
-            claim.message.max_steps,
+            args_ref,
+            max_steps,
             || (claim.mailbox.inner.cancellation.clone(), preemption.clone()),
             &bound,
             lists_ref,
@@ -105,18 +106,17 @@ pub(super) fn start(
     match result {
         Ok(task) => {
             claim.mailbox.mark_started();
-            let Envelope {
-                handler,
-                max_steps,
-                reply,
-                _charge,
-                ..
-            } = claim.message;
+            let handler = claim.message.handler_index();
+            let max_steps = claim.message.max_steps;
+            let reply = claim.message.reply;
+            let _charge = claim
+                .message
+                .take_charge_handle(&claim.mailbox.inner.account);
             Some(Running {
                 pid,
                 task,
                 mailbox: claim.mailbox,
-                handler: usize::from(handler),
+                handler,
                 max_steps,
                 reply,
                 snapshot_published: false,
@@ -136,6 +136,9 @@ pub(super) fn rollback_failed_start(shared: &Shared, index: usize, claim: Claim)
     shared.run_queues.dec_active(index);
     let closed = state.closed;
     let Ok(actor) = state.actor_mut(shared.identity, pid) else {
+        claim
+            .message
+            .discard(&claim.mailbox.inner.account, &shared.replies);
         drop(claim.mailbox);
         let wake = state.maintain(shared.identity);
         shared.publish_signal(&mut state);
@@ -213,6 +216,7 @@ pub(super) fn finish(
     mailbox.set_live_execution(None);
     let snapshot = task.snapshot();
     let process = task.into_process();
+    let (bytes, has_msg, gated) = _charge.into_raw();
     finish_process(
         shared,
         index,
@@ -221,7 +225,7 @@ pub(super) fn finish(
         snapshot,
         handler,
         reply,
-        _charge,
+        (bytes, u64::from(has_msg), gated),
         result,
         allow_continue,
     )
@@ -240,7 +244,7 @@ pub(super) fn finish_process(
     snapshot: Option<ExecutionSnapshot>,
     handler: usize,
     mut reply: Reply,
-    _charge: crate::resources::EnvelopeCharge,
+    raw_charge: (u32, u64, bool),
     result: Result<Option<RequestOutcome>, String>,
     allow_continue: bool,
 ) -> Option<Claim> {
@@ -277,13 +281,17 @@ pub(super) fn finish_process(
                 if let Some(claim_image) = image.take() {
                     let next_msg = mailbox.pop_for_claim();
                     drop(exec);
-                    drop(_charge);
-                    if let Some(publisher) = reply.take_external() {
+                    mailbox.inner.account.release_envelope_raw(
+                        u64::from(raw_charge.0),
+                        raw_charge.1,
+                        raw_charge.2,
+                    );
+                    if let Some((slot, generation)) = reply.take_external_parts() {
                         let outcome = match result {
                             Ok(Some(value)) => value,
                             _ => RequestOutcome::Failed,
                         };
-                        complete_external(publisher, outcome);
+                        shared.replies.complete(slot, generation, outcome);
                     }
                     return Some(Claim {
                         image: claim_image,
@@ -306,16 +314,20 @@ pub(super) fn finish_process(
             };
             drop(exec);
             shared.run_queues.add_completed(index, 1);
-            drop(_charge);
+            mailbox.inner.account.release_envelope_raw(
+                u64::from(raw_charge.0),
+                raw_charge.1,
+                raw_charge.2,
+            );
             // Reply-before-cleanup: publish the external reply as soon as state,
             // metrics, and envelope charge refund are committed, before
             // active-count decrement and mailbox re-enqueue/drop.
-            if let Some(publisher) = reply.take_external() {
+            if let Some((slot, generation)) = reply.take_external_parts() {
                 let outcome = match result {
                     Ok(Some(value)) => value,
                     _ => RequestOutcome::Failed,
                 };
-                complete_external(publisher, outcome);
+                shared.replies.complete(slot, generation, outcome);
             }
             shared.run_queues.dec_active(index);
             if let Some(worker) = reenqueued_worker {
@@ -455,9 +467,14 @@ pub(super) fn finish_process(
     if release {
         shared.run_queues.dec_active(index);
     }
-    let mut deferred_charge = Some(_charge);
+    let mut deferred_charge = Some(raw_charge);
     if failed {
-        drop(deferred_charge.take());
+        if let Some((bytes, msgs, gated)) = deferred_charge.take() {
+            mailbox
+                .inner
+                .account
+                .release_envelope_raw(u64::from(bytes), msgs, gated);
+        }
     }
     if let Some(diagnostic) = diagnostic {
         state.last_exit = Some(diagnostic);
@@ -467,8 +484,8 @@ pub(super) fn finish_process(
         _ => RequestOutcome::Failed,
     };
     let mut external_reply = None;
-    if let Some(publisher) = reply.take_external() {
-        external_reply = Some((publisher, outcome));
+    if let Some((slot, generation)) = reply.take_external_parts() {
+        external_reply = Some((slot, generation, outcome));
     } else if let Some(key) = reply.take_language() {
         state.finish(key, outcome);
     }
@@ -486,7 +503,12 @@ pub(super) fn finish_process(
     };
     shared.publish_signal(&mut state);
     drop(state);
-    drop(deferred_charge);
+    if let Some((bytes, msgs, gated)) = deferred_charge.take() {
+        mailbox
+            .inner
+            .account
+            .release_envelope_raw(u64::from(bytes), msgs, gated);
+    }
     if let Some(detached) = detached {
         detached.reclaim(shared.fast_slot_contention());
     }
@@ -510,8 +532,8 @@ pub(super) fn finish_process(
         })
     });
     drop(mailbox);
-    if let Some((publisher, outcome)) = external_reply {
-        complete_external(publisher, outcome);
+    if let Some((slot, generation, outcome)) = external_reply {
+        shared.replies.complete(slot, generation, outcome);
     }
     if let Some((mut publisher, reason)) = termination {
         publisher.set(reason);

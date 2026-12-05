@@ -235,7 +235,7 @@ impl Shared {
                             budget,
                             effect.lists,
                             effect.bytes,
-                            Reply::None,
+                            Reply::NONE,
                         ) {
                             Ok(message) => message,
                             Err(err) => {
@@ -243,9 +243,14 @@ impl Shared {
                                 return Err(err);
                             }
                         };
-                        let (inserted_at_head, next_deadline) =
-                            self.timers
-                                .push_admitted(target, deadline, message, node_charge);
+                        let (inserted_at_head, next_deadline) = self.timers.push_admitted(
+                            target,
+                            deadline,
+                            message,
+                            target_actor.account.clone(),
+                            self.replies.clone(),
+                            node_charge,
+                        );
                         self.run_queues.publish_next_timer(next_deadline);
                         if effect.timeout_ms == 0 {
                             drain_timers_after = true;
@@ -266,7 +271,7 @@ impl Shared {
                             effect.lists,
                             effect.bytes,
                             false,
-                            Reply::None,
+                            Reply::NONE,
                         )?;
                         state
                             .actor_mut_checked(self.identity, target)?
@@ -496,34 +501,44 @@ impl Shared {
                     self.timers.release_slot();
                     return Err(());
                 }
-                let charge = match mailbox.inner.account.reserve_envelope(
+                let charge_bytes = match mailbox.inner.account.reserve_envelope_raw(
                     std::mem::size_of::<Envelope>() as u64
                         + MessageArguments::overflow_bytes(arguments.len())
                         + local_lists.overflow_bytes(),
                 ) {
-                    Ok(charge) => charge,
+                    Ok(bytes) => bytes,
                     Err(_) => {
                         self.timers.release_slot();
                         return Err(());
                     }
                 };
-                let Ok(message_arguments) = MessageArguments::try_from_slice(arguments) else {
+                let fast_eligible = envelope_fast_eligible(&handler, &local_lists, &local_bytes);
+                let Ok(envelope) = Envelope::from_parts(
+                    handler.index as u16,
+                    fast_eligible,
+                    arguments,
+                    budget,
+                    box_envelope_payload(local_lists, local_bytes),
+                    Reply::NONE,
+                    charge_bytes,
+                    true,
+                    false,
+                ) else {
+                    mailbox
+                        .inner
+                        .account
+                        .release_envelope_raw(u64::from(charge_bytes), 1, false);
                     self.timers.release_slot();
                     return Err(());
                 };
-                let fast_eligible = envelope_fast_eligible(&handler, &local_lists, &local_bytes);
-                let envelope = Envelope {
-                    handler: handler.index as u16,
-                    fast_eligible,
-                    arguments: message_arguments,
-                    max_steps: budget,
-                    payload: box_envelope_payload(local_lists, local_bytes),
-                    reply: Reply::None,
-                    _charge: charge,
-                };
-                Ok(self
-                    .timers
-                    .push_admitted(target, deadline, envelope, node_charge))
+                Ok(self.timers.push_admitted(
+                    target,
+                    deadline,
+                    envelope,
+                    mailbox.inner.account.clone(),
+                    self.replies.clone(),
+                    node_charge,
+                ))
             });
         let Some(Ok((inserted_at_head, next_deadline))) = pushed else {
             return (wings_abi::STATUS_SEND_REJECTED, 0);

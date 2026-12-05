@@ -382,6 +382,19 @@ impl ReplyTable {
         Err("ingress_requests_full".into())
     }
 
+    #[inline]
+    pub(crate) fn complete(&self, slot: u16, generation: u32, outcome: RequestOutcome) {
+        match outcome {
+            RequestOutcome::Reply(value) => self.finish_scalar(slot as usize, generation, value),
+            other => self.finish(slot as usize, generation, other),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn abandon(&self, slot: u16, generation: u32) {
+        self.finish(slot as usize, generation, RequestOutcome::Failed);
+    }
+
     fn finish_scalar(&self, index: usize, generation: u32, value: i64) {
         let slot_ref = &self.slots[index];
         // `deadline` is initialized in `start()` before the publisher is
