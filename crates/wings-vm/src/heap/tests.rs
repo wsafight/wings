@@ -457,3 +457,91 @@ fn multi_slot_spare_buffer_pool_reuses_alternating_sizes_and_reclaims_cleanly() 
     drop(heap);
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn flat_overflow_pool_traces_overflow_refs_compacts_indices_and_refunds_on_gc() {
+    let limit = Resources {
+        bytes: 1 << 20,
+        processes: 4,
+        messages: 4,
+        requests: 4,
+    };
+    let vm = ResourceAccount::vm(limit);
+    let tenant = vm.tenant(limit).unwrap();
+    let process = tenant.process(limit).unwrap();
+    let mut heap = RecordHeap::new(&process, 32, 4).unwrap();
+    let mut roots = ShadowRoots::new(&heap, 16).unwrap();
+    let base_bytes = heap.stats().charged_bytes;
+    let leaf = heap.register_layout(&[FieldType::Int]).unwrap();
+    let wide = heap
+        .register_layout(&[
+            FieldType::Int,
+            FieldType::Int,
+            FieldType::Int,
+            FieldType::Ref,
+            FieldType::Int,
+            FieldType::Int,
+        ])
+        .unwrap();
+
+    let mut handles = Vec::new();
+    for i in 0..10i64 {
+        let child = heap.allocate(leaf, &[RecordValue::Int(1000 + i)]).unwrap();
+        let rec = heap
+            .allocate(
+                wide,
+                &[
+                    RecordValue::Int(i),
+                    RecordValue::Int(i * 10),
+                    RecordValue::Int(i * 100),
+                    RecordValue::Ref(child),
+                    RecordValue::Int(i * 1000),
+                    RecordValue::Int(i * 10000),
+                ],
+            )
+            .unwrap();
+        handles.push(rec);
+    }
+    assert!(heap.stats().charged_bytes >= base_bytes + 10 * OVERFLOW_FIELD_BYTES);
+
+    // Retain only two non-contiguous wide records (indices 3 and 8) and collect.
+    roots.replace(&[Some(handles[3]), Some(handles[8])]);
+    let stats = heap.collect(&roots).unwrap();
+    assert_eq!(stats.retained, 4); // 2 wide records + 2 overflow-referenced leaf records
+    // GC compacts OverflowPool down to live (2) + 1 warm spare = 3 entries.
+    assert_eq!(
+        heap.stats().charged_bytes,
+        base_bytes + 3 * OVERFLOW_FIELD_BYTES
+    );
+    for (rec, expected) in [(handles[3], 3i64), (handles[8], 8i64)] {
+        assert_eq!(heap.get(rec, 0).unwrap(), RecordValue::Int(expected));
+        assert_eq!(heap.get(rec, 2).unwrap(), RecordValue::Int(expected * 100));
+        let RecordValue::Ref(child) = heap.get(rec, 3).unwrap() else {
+            panic!("expected overflow ref field");
+        };
+        assert_eq!(
+            heap.get(child, 0).unwrap(),
+            RecordValue::Int(1000 + expected)
+        );
+        assert_eq!(
+            heap.get(rec, 5).unwrap(),
+            RecordValue::Int(expected * 10000)
+        );
+    }
+
+    // Dropping spares compacts OverflowPool down to exact live count (2).
+    heap.drop_spare_buffer();
+    assert_eq!(
+        heap.stats().charged_bytes,
+        base_bytes + 2 * OVERFLOW_FIELD_BYTES
+    );
+
+    // Clearing all roots drops OverflowPool completely on GC sweep.
+    roots.replace(&[]);
+    heap.collect(&roots).unwrap();
+    assert_eq!(heap.stats().charged_bytes, base_bytes);
+    assert!(!heap.has_spare_overflow());
+
+    drop((heap, roots));
+    assert_eq!(vm.used(), Resources::default());
+}

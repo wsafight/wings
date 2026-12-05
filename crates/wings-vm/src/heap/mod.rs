@@ -1,6 +1,7 @@
 mod gc;
 mod ops;
 mod roots;
+mod storage;
 #[cfg(test)]
 mod tests;
 
@@ -9,6 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{Reservation, ResourceAccount, ResourceLevel, Resources};
+#[cfg(test)]
+use storage::OVERFLOW_FIELD_BYTES;
+use storage::{BufferPool, OverflowPool, SlotExtraHandle};
 
 const MAX_FIELDS: usize = 8;
 const INLINE_RECORD_FIELDS: usize = 2;
@@ -96,34 +100,11 @@ impl std::ops::Index<usize> for SchemaTable {
     }
 }
 
-struct OverflowFields {
-    data: [u64; MAX_FIELDS - INLINE_RECORD_FIELDS],
-    _charge: Reservation,
-}
-
-const OVERFLOW_FIELD_BYTES: u64 = std::mem::size_of::<OverflowFields>() as u64;
-
-enum SlotExtra {
-    Overflow(OverflowFields),
-    Buffer(ByteBuffer),
-    Empty,
-}
-
-fn try_box<T>(value: T) -> Result<Box<T>, &'static str> {
-    let pointer = unsafe { alloc(Layout::new::<T>()) }.cast::<T>();
-    if pointer.is_null() {
-        return Err("slot extra allocation failed");
-    }
-    unsafe {
-        pointer.write(value);
-        Ok(Box::from_raw(pointer))
-    }
-}
-
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Slot {
     inline_fields: [u64; INLINE_RECORD_FIELDS],
-    extra: Option<Box<SlotExtra>>,
+    extra: SlotExtraHandle,
     generation: u32,
     layout: u16,
     occupied: bool,
@@ -148,51 +129,12 @@ impl Slot {
     fn empty() -> Self {
         Self {
             inline_fields: [0; INLINE_RECORD_FIELDS],
-            extra: None,
+            extra: SlotExtraHandle::NONE,
             generation: 1,
             layout: 0,
             occupied: false,
             marked: false,
         }
-    }
-
-    fn field(&self, index: usize) -> u64 {
-        if index < INLINE_RECORD_FIELDS {
-            self.inline_fields[index]
-        } else {
-            match self.extra.as_deref() {
-                Some(SlotExtra::Overflow(overflow)) => overflow.data[index - INLINE_RECORD_FIELDS],
-                _ => unreachable!("wide record fields"),
-            }
-        }
-    }
-
-    fn set_fields(&mut self, fields: &[u64; MAX_FIELDS]) {
-        self.inline_fields
-            .copy_from_slice(&fields[..INLINE_RECORD_FIELDS]);
-        if let Some(SlotExtra::Overflow(overflow)) = self.extra.as_deref_mut() {
-            overflow
-                .data
-                .copy_from_slice(&fields[INLINE_RECORD_FIELDS..]);
-        }
-    }
-
-    fn buffer_ref(&self) -> Option<&ByteBuffer> {
-        match self.extra.as_deref() {
-            Some(SlotExtra::Buffer(buf)) => Some(buf),
-            _ => None,
-        }
-    }
-
-    fn buffer_mut(&mut self) -> Option<&mut ByteBuffer> {
-        match self.extra.as_deref_mut() {
-            Some(SlotExtra::Buffer(buf)) => Some(buf),
-            _ => None,
-        }
-    }
-
-    fn has_overflow(&self) -> bool {
-        matches!(self.extra.as_deref(), Some(SlotExtra::Overflow(_)))
     }
 }
 
@@ -225,9 +167,9 @@ pub struct RecordHeap {
     free_bits: Box<[u64]>,
     schemas: SchemaTable,
     worklist: Box<[u16]>,
-    spare_buffers: [Option<Box<SlotExtra>>; SPARE_BUFFER_SLOTS],
-    spare_box: Option<Box<SlotExtra>>,
-    spare_overflow: Option<Box<SlotExtra>>,
+    overflow: Option<Box<OverflowPool>>,
+    buffers: Option<Box<BufferPool>>,
+    spare_buffers: Vec<ByteBuffer>,
     buffer_bytes: u64,
     layout_count: usize,
     min_capacity: usize,
@@ -238,7 +180,6 @@ pub struct RecordHeap {
     free_hint: usize,
     account: ResourceAccount,
     charge: Reservation,
-    overflow_bytes: u64,
     hibernate_needed: bool,
 }
 
@@ -400,9 +341,9 @@ impl RecordHeap {
             free_bits,
             schemas: SchemaTable::Owned(schemas),
             worklist,
-            spare_buffers: [const { None }; SPARE_BUFFER_SLOTS],
-            spare_box: None,
-            spare_overflow: None,
+            overflow: None,
+            buffers: None,
+            spare_buffers: Vec::new(),
             buffer_bytes: 0,
             layout_count: 0,
             min_capacity: initial_capacity,
@@ -413,7 +354,6 @@ impl RecordHeap {
             free_hint: 0,
             account: account.clone(),
             charge,
-            overflow_bytes: 0,
             hibernate_needed: false,
         })
     }
@@ -462,9 +402,9 @@ impl RecordHeap {
             free_bits,
             schemas: SchemaTable::Shared(schemas),
             worklist,
-            spare_buffers: [const { None }; SPARE_BUFFER_SLOTS],
-            spare_box: None,
-            spare_overflow: None,
+            overflow: None,
+            buffers: None,
+            spare_buffers: Vec::new(),
             buffer_bytes: 0,
             layout_count,
             min_capacity: initial_capacity,
@@ -475,7 +415,6 @@ impl RecordHeap {
             free_hint: 0,
             account: account.clone(),
             charge,
-            overflow_bytes: 0,
             hibernate_needed: false,
         })
     }

@@ -295,6 +295,17 @@ impl Reservation {
         other.amount = Resources::default();
     }
 
+    pub(crate) fn shrink_bytes(&mut self, target_bytes: u64) {
+        debug_assert!(
+            self.amount.processes == 0 && self.amount.messages == 0 && self.amount.requests == 0
+        );
+        if target_bytes < self.amount.bytes {
+            let refund = self.amount.bytes - target_bytes;
+            self.amount.bytes = target_bytes;
+            self.account.refund_dim_all(0, refund);
+        }
+    }
+
     #[inline]
     pub(crate) fn merge_envelope(&mut self, mut charge: EnvelopeCharge) {
         debug_assert!(self.account.same(&charge.account));
