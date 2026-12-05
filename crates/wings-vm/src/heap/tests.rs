@@ -151,7 +151,7 @@ fn interrupted_collection_restarts_from_each_phase_with_live_graph_and_exact_cou
         for _ in 0..chunks {
             let phase = collection.phase;
             let cursor = collection.cursor;
-            let before = heap.slots.iter().filter(|slot| slot.marked).count();
+            let before = collection.marked_count();
             if heap.collect_chunk(&roots, &mut collection).is_some() {
                 break;
             }
@@ -159,9 +159,7 @@ fn interrupted_collection_restarts_from_each_phase_with_live_graph_and_exact_cou
                 assert!(collection.cursor - cursor <= WORK_CHUNK);
             }
             if phase == CollectionPhase::Trace {
-                assert!(
-                    heap.slots.iter().filter(|slot| slot.marked).count() - before <= WORK_CHUNK
-                );
+                assert!(collection.marked_count() - before <= WORK_CHUNK);
             }
             assert_eq!(
                 heap.stats().allocated,

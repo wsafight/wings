@@ -253,17 +253,29 @@ pub struct RootFrame<'roots> {
     base: usize,
 }
 
+const MARK_BITMAP_WORDS: usize = MAX_RECORDS.div_ceil(64);
+
 pub(crate) struct Collection {
     phase: CollectionPhase,
     cursor: usize,
     pending: usize,
     before: usize,
     retained: usize,
+    mark_bits: [u64; MARK_BITMAP_WORDS],
+}
+
+#[cfg(test)]
+impl Collection {
+    pub(super) fn marked_count(&self) -> usize {
+        self.mark_bits
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CollectionPhase {
-    Clear,
     Roots,
     Trace,
     Sweep,
