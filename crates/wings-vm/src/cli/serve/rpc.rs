@@ -68,6 +68,30 @@ impl From<RpcError> for String {
     }
 }
 
+pub(super) enum RpcSubmission {
+    Immediate,
+    Pending {
+        request: wings_vm::IngressRequest,
+        reply_type: Option<ValueType>,
+    },
+}
+
+pub(super) fn finish_rpc_outcome(
+    adapter: &cli::Adapter,
+    reply_type: Option<ValueType>,
+    outcome: RequestOutcome,
+    out: &mut Vec<u8>,
+) -> Result<(), RpcError> {
+    match outcome.into_reply_value(reply_type) {
+        Ok(reply) => adapter
+            .write_reply_value(out, Some(&reply))
+            .map_err(RpcError::BadRequest),
+        Err(RequestOutcome::TimedOut) => Err(RpcError::TimedOut),
+        Err(RequestOutcome::Cancelled) => Err(RpcError::Cancelled),
+        Err(_) => Err(RpcError::HandlerFailed),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_rpc(
     account: &ResourceAccount,
@@ -80,6 +104,43 @@ pub(super) fn execute_rpc(
     raw_args: &[Value],
     out: &mut Vec<u8>,
 ) -> Result<(), RpcError> {
+    match submit_rpc(
+        account,
+        adapter,
+        entry_module,
+        entry_pid,
+        handle,
+        max_steps,
+        message_name,
+        raw_args,
+        out,
+    )? {
+        RpcSubmission::Immediate => Ok(()),
+        RpcSubmission::Pending {
+            mut request,
+            reply_type,
+        } => match request
+            .wait(Duration::from_secs(30))
+            .map_err(RpcError::from_dispatch_error)?
+        {
+            Some(outcome) => finish_rpc_outcome(adapter, reply_type, outcome, out),
+            None => Err(RpcError::TimedOut),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn submit_rpc(
+    account: &ResourceAccount,
+    adapter: &cli::Adapter,
+    entry_module: &ScalarModule,
+    entry_pid: SchedulerPid,
+    handle: &SchedulerHandle,
+    max_steps: u64,
+    message_name: &str,
+    raw_args: &[Value],
+    out: &mut Vec<u8>,
+) -> Result<RpcSubmission, RpcError> {
     if !wings_artifact::valid_name(message_name) {
         return Err(RpcError::BadRequest("invalid handler name".into()));
     }
@@ -253,9 +314,9 @@ pub(super) fn execute_rpc(
         adapter
             .write_reply_value(out, None)
             .map_err(RpcError::BadRequest)?;
-        return Ok(());
+        return Ok(RpcSubmission::Immediate);
     }
-    let mut pending = handle
+    let request = handle
         .request_values(
             entry_pid,
             &handler,
@@ -264,18 +325,8 @@ pub(super) fn execute_rpc(
             Duration::from_secs(30),
         )
         .map_err(RpcError::from_dispatch_error)?;
-    match pending
-        .wait(Duration::from_secs(30))
-        .map_err(RpcError::from_dispatch_error)?
-    {
-        Some(outcome) => match outcome.into_reply_value(reply_type) {
-            Ok(reply) => adapter
-                .write_reply_value(out, Some(&reply))
-                .map_err(RpcError::BadRequest),
-            Err(RequestOutcome::TimedOut) => Err(RpcError::TimedOut),
-            Err(RequestOutcome::Cancelled) => Err(RpcError::Cancelled),
-            Err(_) => Err(RpcError::HandlerFailed),
-        },
-        None => Err(RpcError::TimedOut),
-    }
+    Ok(RpcSubmission::Pending {
+        request,
+        reply_type,
+    })
 }

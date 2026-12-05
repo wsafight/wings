@@ -131,3 +131,90 @@ fn serve_worker_pool_reuses_threads_and_drains_cleanly() {
     // Submitting after shutdown is rejected cleanly.
     assert!(pool.submit(Box::new(|| {})).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn reactor_handles_64_concurrent_keepalive_http_connections_without_blocking() {
+    use wings_vm::{Scheduler, SchedulerConfig};
+
+    let limits = Resources {
+        bytes: 128 << 20,
+        processes: 128,
+        messages: 256,
+        requests: 256,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 2,
+            capacity: 8,
+            requests: 128,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_reactor = Arc::clone(&stop);
+    let tenant_reactor = tenant.clone();
+    let handle_reactor = handle.clone();
+    let server = thread::spawn(move || {
+        reactor::serve_reactor_on_listener(
+            ServeProtocol::Http,
+            listener,
+            &stop_reactor,
+            None,
+            &tenant_reactor,
+            None,
+            &handle_reactor,
+            1024,
+        )
+        .unwrap();
+    });
+
+    // Open 64 concurrent Keep-Alive connections (2x the legacy 32-thread cap).
+    let mut clients = Vec::with_capacity(64);
+    for _ in 0..64 {
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        clients.push(stream);
+    }
+
+    // Issue two Keep-Alive rounds across all 64 open connections.
+    let mut buf = [0u8; 4096];
+    for round in 0..2 {
+        for client in &mut clients {
+            let req = if round == 0 {
+                b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+                    .as_slice()
+            } else {
+                b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+                    .as_slice()
+            };
+            client.write_all(req).unwrap();
+            let n = client.read(&mut buf).unwrap();
+            let resp = std::str::from_utf8(&buf[..n]).unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 200 OK"),
+                "unexpected response on round {round}: {resp}"
+            );
+        }
+    }
+
+    drop(clients);
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
+    drop((handle, scheduler, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
