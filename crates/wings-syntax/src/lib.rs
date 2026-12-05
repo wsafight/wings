@@ -35,3 +35,48 @@ pub fn parse(text: &str) -> Parse {
         diagnostics,
     }
 }
+
+#[cfg(test)]
+mod duration_tests {
+    use super::ast::*;
+    use super::*;
+
+    #[test]
+    fn parses_duration_literals_to_milliseconds_and_rejects_overflow() {
+        let src = r#"
+actor Clock {
+  state x = 0
+  on tick -> int {
+    let a = 10ms
+    let b = 2s
+    let c = 1m
+    let d = 1h
+    let e = 1_500ms
+    a + b + c + d + e
+  }
+}
+"#;
+        let parsed = parse(src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let values: Vec<i64> = parsed.program.actors[0].handlers[0]
+            .body
+            .statements
+            .iter()
+            .map(|stmt| match stmt {
+                Statement::Let {
+                    value:
+                        Expr {
+                            kind: ExprKind::Integer(v),
+                            ..
+                        },
+                    ..
+                } => *v,
+                other => panic!("unexpected stmt: {other:?}"),
+            })
+            .collect();
+        assert_eq!(values, vec![10, 2_000, 60_000, 3_600_000, 1_500]);
+
+        let overflow = parse("actor A { state x = 0\n on go -> int => 9999999999999h }");
+        assert!(overflow.diagnostics.iter().any(|d| d.code == "S004"));
+    }
+}

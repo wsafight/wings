@@ -212,6 +212,24 @@ pub fn lex(text: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                     break;
                 }
             }
+            // Duration literal suffixes: `ms`, `s`, `m`, `h` (when not followed by an ident char).
+            let suffix_len = if bytes.get(offset..offset + 2) == Some(b"ms") {
+                2
+            } else if matches!(bytes.get(offset), Some(b's' | b'm' | b'h')) {
+                1
+            } else {
+                0
+            };
+            if suffix_len > 0 {
+                let after = offset + suffix_len;
+                let continues_ident = text[after..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch == '_' || ch.is_alphanumeric());
+                if !continues_ident {
+                    offset = after;
+                }
+            }
             TokenKind::Integer
         } else if character == '_' || character.is_alphabetic() {
             while let Some(next) = text[offset..].chars().next() {

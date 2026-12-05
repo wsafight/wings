@@ -255,6 +255,7 @@ impl Server {
                         }
                         for (name, detail) in [
                             ("gc", "() -> ()"),
+                            ("fail", "([str]) -> ()"),
                             ("spawn", "([Actor]) -> pid<Actor>"),
                             ("send_after", "(int, msg) -> ()"),
                             ("monitor", "(pid, handler) -> ()"),

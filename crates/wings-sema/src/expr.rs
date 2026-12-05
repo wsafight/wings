@@ -361,6 +361,21 @@ impl Checker {
                         }
                         Type::Unit
                     }
+                    "fail" => {
+                        if arguments.len() > 1 {
+                            self.error(
+                                "T013",
+                                format!(
+                                    "fail expects 0 or 1 argument(s), found {}",
+                                    arguments.len()
+                                ),
+                                expression.span,
+                            );
+                        } else if let Some(arg) = arguments.first() {
+                            self.require(&arg_types[0], &Type::String, arg.span);
+                        }
+                        Type::Unit
+                    }
                     "hostcall" => {
                         if !self.effects_allowed {
                             self.error(
@@ -414,7 +429,9 @@ impl Checker {
                         then_type
                     }
                 } else {
-                    self.require(&then_type, &Type::Unit, then_branch.span);
+                    if then_type != Type::RequestId {
+                        self.require(&then_type, &Type::Unit, then_branch.span);
+                    }
                     Type::Unit
                 }
             }
