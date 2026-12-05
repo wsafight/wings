@@ -2271,13 +2271,15 @@ fn scheduler_supports_more_than_256_concurrent_requests() {
     let handle = scheduler.handle();
     let module = module();
     let read = module.handler("Read").unwrap();
-    let pid = handle.spawn(&module, limits, 256).unwrap();
+    let pid_a = handle.spawn(&module, limits, 256).unwrap();
+    let pid_b = handle.spawn(&module, limits, 256).unwrap();
 
-    let mut pending = Vec::with_capacity(300);
-    for _ in 0..300 {
+    let mut pending = Vec::with_capacity(320);
+    for i in 0..320 {
+        let target = if i % 2 == 0 { pid_a } else { pid_b };
         pending.push(
             handle
-                .request(pid, &read, &[], 64, Duration::from_secs(5))
+                .request(target, &read, &[], 64, Duration::from_secs(5))
                 .unwrap(),
         );
     }
