@@ -96,27 +96,34 @@ impl WorkerRunQueue {
         self.is_empty()
     }
 
-    /// Dekker-safe bit clear: `fetch_and(SeqCst)` orders clearing `bit` before
-    /// the subsequent `Acquire` emptiness check, so a racing producer that
-    /// pushed after the clear either observes `bit == 0` and re-sets it or is
-    /// observed by `is_empty()` here and re-published via `fetch_or(Release)`.
+    /// Dekker-safe bit clear: `fetch_and(SeqCst)` + `is_empty_seqcst()`
+    /// pairs with `publish_ready`'s `fence(SeqCst)` so a racing producer on
+    /// weakly ordered architectures (ARM64) cannot observe a stale `1` bit
+    /// while this consumer observes an empty queue.
     #[inline]
     fn clear_ready_if_empty(&self, ready_mask: &AtomicU32, bit: u32) -> bool {
         ready_mask.fetch_and(!bit, Ordering::SeqCst);
-        if !self.is_empty() {
+        if !self.is_empty_seqcst() {
             ready_mask.fetch_or(bit, Ordering::Release);
             return false;
         }
         true
     }
 
+    /// Dekker-safe bit publish paired with `clear_ready_if_empty`.
+    #[inline]
+    fn publish_ready(ready_mask: &AtomicU32, bit: u32) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if (ready_mask.load(Ordering::Relaxed) & bit) == 0 {
+            ready_mask.fetch_or(bit, Ordering::Release);
+        }
+    }
+
     fn push_lifo(&self, mailbox: SharedMailbox, ready_mask: &AtomicU32, bit: u32) -> (bool, bool) {
         let raw = Arc::into_raw(mailbox.inner) as *mut SharedMailboxInner;
         let prev = self.lifo_slot.swap(raw, Ordering::AcqRel);
         if prev.is_null() {
-            if (ready_mask.load(Ordering::Relaxed) & bit) == 0 {
-                ready_mask.fetch_or(bit, Ordering::Release);
-            }
+            Self::publish_ready(ready_mask, bit);
             let fifo_empty = self.fast_slot.load(Ordering::Relaxed).is_null()
                 && self.queue_len.load(Ordering::Relaxed) == 0;
             let congested = !fifo_empty || self.active.load(Ordering::Relaxed) > 0;
@@ -144,9 +151,7 @@ impl WorkerRunQueue {
                 )
                 .is_ok()
             {
-                if (ready_mask.load(Ordering::Relaxed) & bit) == 0 {
-                    ready_mask.fetch_or(bit, Ordering::Release);
-                }
+                Self::publish_ready(ready_mask, bit);
                 let congested = self.active.load(Ordering::Relaxed) > 0
                     || self.queue_len.load(Ordering::Relaxed) > 0;
                 return (true, congested);
@@ -171,9 +176,7 @@ impl WorkerRunQueue {
         queue.push_back(mailbox);
         let qlen = queue.len();
         self.queue_len.store(qlen, Ordering::Release);
-        if (ready_mask.load(Ordering::Relaxed) & bit) == 0 {
-            ready_mask.fetch_or(bit, Ordering::Release);
-        }
+        Self::publish_ready(ready_mask, bit);
         let total = qlen + usize::from(!self.fast_slot.load(Ordering::Relaxed).is_null());
         let congested = total > 1 || self.active.load(Ordering::Relaxed) > 0;
         self.lock.store(false, Ordering::Release);
@@ -256,9 +259,7 @@ impl WorkerRunQueue {
                     .is_ok()
                 {
                     if iter.peek().is_none() {
-                        if (ready_mask.load(Ordering::Relaxed) & bit) == 0 {
-                            ready_mask.fetch_or(bit, Ordering::Release);
-                        }
+                        Self::publish_ready(ready_mask, bit);
                         return;
                     }
                 } else {
@@ -272,9 +273,7 @@ impl WorkerRunQueue {
                         queue.push_back(mailbox);
                     }
                     self.queue_len.store(queue.len(), Ordering::Release);
-                    if (ready_mask.load(Ordering::Relaxed) & bit) == 0 {
-                        ready_mask.fetch_or(bit, Ordering::Release);
-                    }
+                    Self::publish_ready(ready_mask, bit);
                     self.lock.store(false, Ordering::Release);
                     return;
                 }
@@ -286,9 +285,7 @@ impl WorkerRunQueue {
             queue.push_back(mailbox);
         }
         self.queue_len.store(queue.len(), Ordering::Release);
-        if (ready_mask.load(Ordering::Relaxed) & bit) == 0 {
-            ready_mask.fetch_or(bit, Ordering::Release);
-        }
+        Self::publish_ready(ready_mask, bit);
         self.lock.store(false, Ordering::Release);
     }
 
