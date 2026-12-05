@@ -108,7 +108,7 @@ struct Slot {
     generation: u32,
     layout: u16,
     occupied: bool,
-    marked: bool,
+    _pad: u8,
 }
 
 const _: () = {
@@ -122,7 +122,6 @@ const _: () = {
     );
     assert!(std::mem::offset_of!(Slot, layout) == wings_abi::HEAP_SLOT_LAYOUT_OFFSET as usize);
     assert!(std::mem::offset_of!(Slot, occupied) == wings_abi::HEAP_SLOT_OCCUPIED_OFFSET as usize);
-    assert!(std::mem::offset_of!(Slot, marked) == wings_abi::HEAP_SLOT_MARKED_OFFSET as usize);
 };
 
 impl Slot {
@@ -133,7 +132,7 @@ impl Slot {
             generation: 1,
             layout: 0,
             occupied: false,
-            marked: false,
+            _pad: 0,
         }
     }
 }
@@ -242,7 +241,7 @@ impl ByteBuffer {
 
 pub struct ShadowRoots {
     heap: u64,
-    slots: Box<[Option<HeapRef>]>,
+    slots: Box<[u64]>,
     max_capacity: usize,
     count: usize,
     charge: Reservation,

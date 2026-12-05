@@ -14,8 +14,10 @@ impl RecordHeap {
         if roots.heap != self.identity {
             return Err("shadow roots belong to a different heap".into());
         }
-        for reference in roots.slots[..roots.count].iter().flatten() {
-            self.validate(*reference)?;
+        for &encoded in &roots.slots[..roots.count] {
+            if encoded != 0 {
+                self.import_reference(encoded)?;
+            }
         }
         Ok(Collection {
             phase: CollectionPhase::Roots,
@@ -59,12 +61,14 @@ impl RecordHeap {
                     self.spare_buffers.clear();
                 }
                 let end = (collection.cursor + WORK_CHUNK).min(roots.count);
-                for reference in roots.slots[collection.cursor..end].iter().flatten() {
-                    self.mark(
-                        reference.slot as usize,
-                        &mut collection.mark_bits,
-                        &mut collection.pending,
-                    );
+                for &encoded in &roots.slots[collection.cursor..end] {
+                    if encoded != 0 {
+                        self.mark(
+                            encoded as u32 as usize,
+                            &mut collection.mark_bits,
+                            &mut collection.pending,
+                        );
+                    }
                 }
                 collection.cursor = end;
                 if end == roots.count {
@@ -311,7 +315,6 @@ impl RecordHeap {
         let retired = {
             let slot = &mut self.slots[old_idx];
             slot.occupied = false;
-            slot.marked = false;
             slot.generation = slot.generation.checked_add(1).unwrap_or(0);
             slot.generation == 0
         };

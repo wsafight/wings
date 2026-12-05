@@ -13,7 +13,7 @@ impl ShadowRoots {
 
     pub(crate) fn shrink_to_min(&mut self) -> bool {
         if self.count == 0 && self.slots.len() > 4 {
-            if let Ok(compact) = allocate_array(4, None) {
+            if let Ok(compact) = allocate_array(4, 0u64) {
                 self.slots = compact;
                 return true;
             }
@@ -22,20 +22,24 @@ impl ShadowRoots {
     }
 
     pub(crate) fn replace(&mut self, values: &[Option<HeapRef>]) {
-        self.slots[..values.len()].copy_from_slice(values);
-        self.slots[values.len()..self.count.max(values.len())].fill(None);
+        for (dst, src) in self.slots.iter_mut().zip(values.iter()) {
+            *dst = src.map_or(0, HeapRef::encoded);
+        }
+        self.slots[values.len()..self.count.max(values.len())].fill(0);
         self.count = values.len();
     }
 
-    pub(crate) fn try_replace(&mut self, values: &[Option<HeapRef>]) -> Result<(), ()> {
+    pub(crate) fn try_replace_encoded(&mut self, values: &[u64]) -> Result<(), ()> {
         if values.len() > self.max_capacity {
             return Err(());
         }
         if values.len() > self.slots.len() {
             let next_cap = values.len().next_power_of_two().min(self.max_capacity);
-            self.slots = allocate_array(next_cap, None).map_err(|_| ())?;
+            self.slots = allocate_array(next_cap, 0u64).map_err(|_| ())?;
         }
-        self.replace(values);
+        self.slots[..values.len()].copy_from_slice(values);
+        self.slots[values.len()..self.count.max(values.len())].fill(0);
+        self.count = values.len();
         Ok(())
     }
 
@@ -55,15 +59,14 @@ impl ShadowRoots {
         initial_capacity: usize,
         max_capacity: usize,
     ) -> Result<Self, String> {
-        let bytes =
-            std::mem::size_of::<Self>() + max_capacity * std::mem::size_of::<Option<HeapRef>>();
+        let bytes = std::mem::size_of::<Self>() + max_capacity * std::mem::size_of::<u64>();
         let charge = heap.account.reserve(Resources {
             bytes: bytes as u64,
             ..Resources::default()
         })?;
         Ok(Self {
             heap: heap.identity,
-            slots: allocate_array(initial_capacity, None)?,
+            slots: allocate_array(initial_capacity, 0u64)?,
             max_capacity,
             count: 0,
             charge,
@@ -87,7 +90,7 @@ impl RootFrame<'_> {
             return Err("shadow root capacity exhausted".into());
         }
         let index = self.roots.count;
-        self.roots.slots[index] = Some(reference);
+        self.roots.slots[index] = reference.encoded();
         self.roots.count += 1;
         Ok(index - self.base)
     }
@@ -102,7 +105,7 @@ impl RootFrame<'_> {
             return Err("shadow root index out of bounds".into());
         }
         self.check_reference(heap, reference)?;
-        self.roots.slots[self.base + index] = Some(reference);
+        self.roots.slots[self.base + index] = reference.encoded();
         Ok(())
     }
 
@@ -124,7 +127,7 @@ impl RootFrame<'_> {
 
 impl Drop for RootFrame<'_> {
     fn drop(&mut self) {
-        self.roots.slots[self.base..self.roots.count].fill(None);
+        self.roots.slots[self.base..self.roots.count].fill(0);
         self.roots.count = self.base;
     }
 }

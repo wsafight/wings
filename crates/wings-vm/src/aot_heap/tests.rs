@@ -1799,7 +1799,11 @@ fn incoming_parameters_survive_gc_before_entry_and_later_parameter_allocation() 
     let first = heap.heap.import_reference(arguments[0] as u64).unwrap();
     let second = heap.heap.import_reference(arguments[1] as u64).unwrap();
     heap.incoming = Some(Box::new(std::array::from_fn(|index| {
-        Some(if index % 2 == 0 { first } else { second })
+        if index % 2 == 0 {
+            first.encoded()
+        } else {
+            second.encoded()
+        }
     })));
     let frame_slots = [arguments[1] as u64; MAX_SHADOW_ROOTS];
     let frame = ShadowFrame {
@@ -2104,15 +2108,15 @@ fn idle_compaction_releases_caches_and_lazy_worklist_without_gc() {
     assert!(heap.byte_undos.is_none());
 
     // Populate transient incoming, byte_undos, and expanded shadow roots without growing slots.
-    heap.incoming = Some(Box::new([None; 64]));
+    heap.incoming = Some(Box::new([0; 64]));
     let live_ref = heap
         .heap
         .allocate(heap.empty_list, &[RecordValue::Unit])
         .unwrap();
     heap.record_byte_undo(live_ref, 0, 1, [1, 0, 0, 0, 0, 0, 0, 0]);
     heap.commit_byte_undos();
-    let expanded_roots = [Some(live_ref); 12];
-    heap.roots.try_replace(&expanded_roots).unwrap();
+    let expanded_roots = [live_ref.encoded(); 12];
+    heap.roots.try_replace_encoded(&expanded_roots).unwrap();
     heap.roots.replace(&[]);
     assert!(heap.roots.is_expanded());
     assert!(heap.byte_undos.is_some());

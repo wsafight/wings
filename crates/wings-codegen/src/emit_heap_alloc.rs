@@ -423,18 +423,11 @@ pub(super) fn emit_inline_slot_alloc(
         wings_abi::HEAP_SLOT_LAYOUT_OFFSET,
     );
     let one_byte = builder.ins().iconst(types::I8, 1);
-    let zero_byte = builder.ins().iconst(types::I8, 0);
     builder.ins().store(
         MemFlags::new(),
         one_byte,
         slot_ptr,
         wings_abi::HEAP_SLOT_OCCUPIED_OFFSET,
-    );
-    builder.ins().store(
-        MemFlags::new(),
-        zero_byte,
-        slot_ptr,
-        wings_abi::HEAP_SLOT_MARKED_OFFSET,
     );
     let next_hint = builder.ins().iadd_imm(hint, 1);
     builder.ins().store(
