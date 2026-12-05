@@ -290,27 +290,27 @@ impl State {
                     kept_tail = &mut slot.next;
                     continue;
                 }
-                let message = Envelope {
-                    handler: entry.handler_index as u16,
-                    fast_eligible: entry.fast_eligible,
-                    arguments: MessageArguments::from_inline(&[entry.target_capability, reason]),
-                    max_steps: entry.max_steps,
-                    payload: None,
-                    reply: Reply::None,
-                    _charge: entry.envelope_charge,
-                };
-                match self
-                    .actor_mut(identity, owner)
-                    .expect("monitor owner")
-                    .mailbox
-                    .push_admitted(message)
-                {
+                let (charge_bytes, charge_msg, charge_gated) = entry.envelope_charge.into_raw();
+                let message = Envelope::from_parts(
+                    entry.handler_index as u16,
+                    entry.fast_eligible,
+                    &[entry.target_capability, reason],
+                    entry.max_steps,
+                    None,
+                    Reply::NONE,
+                    charge_bytes,
+                    charge_msg,
+                    charge_gated,
+                )
+                .expect("monitor inline envelope");
+                let owner_actor = self.actor_mut(identity, owner).expect("monitor owner");
+                match owner_actor.mailbox.push_admitted(message) {
                     None => {
                         self.monitor_count -= 1;
                         wake = wake.combine(self.enqueue(owner));
                     }
-                    Some(message) => {
-                        entry.envelope_charge = message._charge;
+                    Some(mut message) => {
+                        entry.envelope_charge = message.take_charge_handle(&owner_actor.account);
                         let slot = kept_tail.insert(entry);
                         kept_tail = &mut slot.next;
                     }
@@ -460,27 +460,31 @@ impl State {
                 bytes = BytePayload::string_completion(None);
             }
             let fast_eligible = envelope_fast_eligible(&completion.handler, &lists, &bytes);
-            let message = Envelope {
-                handler: completion.handler.index as u16,
+            let (charge_bytes, charge_msg, charge_gated) =
+                crate::resources::EnvelopeCharge::from_reservation(completion.charge).into_raw();
+            let message = Envelope::from_parts(
+                completion.handler.index as u16,
                 fast_eligible,
-                arguments: message_arguments,
-                max_steps: completion.max_steps,
-                payload: box_envelope_payload(lists, bytes),
-                reply: Reply::None,
-                _charge: crate::resources::EnvelopeCharge::from_reservation(completion.charge),
-            };
-            match self
-                .actor_mut(identity, owner)
-                .expect("completion owner")
-                .mailbox
-                .push_admitted(message)
-            {
+                message_arguments.as_slice(),
+                completion.max_steps,
+                box_envelope_payload(lists, bytes),
+                Reply::NONE,
+                charge_bytes,
+                charge_msg,
+                charge_gated,
+            )
+            .expect("completion envelope");
+            let owner_actor = self.actor_mut(identity, owner).expect("completion owner");
+            match owner_actor.mailbox.push_admitted(message) {
                 None => {
                     self.completions_pending -= 1;
                     self.requests.retire_index(index);
                     wake = wake.combine(self.enqueue(owner));
                 }
-                Some(returned) => {
+                Some(mut returned) => {
+                    let restored_charge = returned
+                        .take_charge_handle(&owner_actor.account)
+                        .into_reservation();
                     self.requests.slots[index]
                         .pending
                         .as_mut()
@@ -488,7 +492,7 @@ impl State {
                         .completion = Some(Completion {
                         handler: completion.handler,
                         max_steps: completion.max_steps,
-                        charge: returned._charge.into_reservation(),
+                        charge: restored_charge,
                     });
                 }
             }

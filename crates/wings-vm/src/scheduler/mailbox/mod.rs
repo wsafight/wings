@@ -116,6 +116,7 @@ pub(super) struct SharedMailboxInner {
 
     // --- Cold tail: metadata & diagnostic/inspection state ---
     pub(super) module: ScalarModule,
+    pub(super) replies: Arc<ReplyTable>,
     pub(super) cancellation: CancellationToken,
     pub(super) live_execution_locked: AtomicBool,
     pub(super) live_execution: UnsafeCell<Option<ExecutionSnapshot>>,
@@ -154,18 +155,16 @@ impl Drop for SharedMailboxInner {
     /// concurrent access remains, so drain what is left here.
     fn drop(&mut self) {
         let mut stash = std::mem::take(self.stash.get_mut());
-        stash.clear();
+        while let Some(message) = stash.pop_front() {
+            message.discard(&self.account, &self.replies);
+        }
         let head = *self.head.get_mut();
         let tail = *self.tail.get_mut();
-        let mut pending = None;
         for pos in head..tail {
             let slot = &self.slots[self.slot_index(pos)];
             if slot.seq.load(Ordering::Relaxed) == pos + 1 {
                 let message = unsafe { (*slot.data.get()).assume_init_read() };
-                pending = Some(message);
-            }
-            if let Some(message) = pending.take() {
-                drop(message);
+                message.discard(&self.account, &self.replies);
             }
         }
     }
@@ -183,6 +182,7 @@ impl SharedMailbox {
         capability: i64,
         module: ScalarModule,
         account: ResourceAccount,
+        replies: Arc<ReplyTable>,
         cancellation: CancellationToken,
         image: DetachedProcess,
         committed_state: Option<i64>,
@@ -203,6 +203,7 @@ impl SharedMailbox {
                 capability,
                 module,
                 account,
+                replies,
                 cancellation,
                 capacity,
                 slots,
@@ -334,7 +335,9 @@ impl SharedMailbox {
         self.inner.stash_count.store(0, Ordering::Relaxed);
         unsafe {
             let stash = &mut *self.inner.stash.get();
-            stash.clear();
+            while let Some(message) = stash.pop_front() {
+                message.discard(&self.inner.account, &self.inner.replies);
+            }
             stash.shrink_to_fit();
         }
         let n = self.inner.slots.len();
@@ -358,7 +361,9 @@ impl SharedMailbox {
             *self.inner.head.get() = tail;
         }
         self.inner.head_atomic.store(tail, Ordering::Release);
-        drop(drained);
+        for message in drained {
+            message.discard(&self.inner.account, &self.inner.replies);
+        }
     }
 
     pub(super) fn set_active_or_queued(&self, active: bool) {

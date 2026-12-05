@@ -76,10 +76,7 @@ impl ResourceAccount {
     }
 
     pub(crate) fn reserve_envelope(&self, bytes: u64) -> Result<EnvelopeCharge, crate::VmError> {
-        let compact_bytes =
-            u32::try_from(bytes).map_err(|_| crate::VmError::ResourceExhausted(self.level()))?;
-        self.reserve_packed_status(bytes, 1, 0)
-            .map_err(crate::VmError::ResourceExhausted)?;
+        let compact_bytes = self.reserve_envelope_raw(bytes)?;
         Ok(EnvelopeCharge {
             account: self.clone(),
             bytes: compact_bytes,
@@ -88,24 +85,29 @@ impl ResourceAccount {
         })
     }
 
+    #[inline]
+    pub(crate) fn reserve_envelope_raw(&self, bytes: u64) -> Result<u32, crate::VmError> {
+        let compact_bytes =
+            u32::try_from(bytes).map_err(|_| crate::VmError::ResourceExhausted(self.level()))?;
+        self.reserve_packed_status(bytes, 1, 0)
+            .map_err(crate::VmError::ResourceExhausted)?;
+        Ok(compact_bytes)
+    }
+
     /// Reserves both an envelope (`bytes + messages: 1`) and an ingress
     /// request (`requests: 1`) in a single 3-level packed CAS, then splits the
-    /// ownership into independent drop handles.
-    pub(crate) fn reserve_request_envelope(
+    /// ownership into independent handles without cloning `account` for the envelope.
+    #[inline]
+    pub(crate) fn reserve_request_envelope_raw(
         &self,
         bytes: u64,
-    ) -> Result<(EnvelopeCharge, Reservation), crate::VmError> {
+    ) -> Result<(u32, Reservation), crate::VmError> {
         let compact_bytes =
             u32::try_from(bytes).map_err(|_| crate::VmError::ResourceExhausted(self.level()))?;
         self.reserve_packed_status(bytes, 1, 1)
             .map_err(crate::VmError::ResourceExhausted)?;
         Ok((
-            EnvelopeCharge {
-                account: self.clone(),
-                bytes: compact_bytes,
-                messages: 1,
-                gated: false,
-            },
+            compact_bytes,
             Reservation {
                 account: self.clone(),
                 amount: Resources {
@@ -114,6 +116,20 @@ impl ResourceAccount {
                 },
             },
         ))
+    }
+
+    #[inline]
+    pub(crate) fn release_envelope_raw(&self, bytes: u64, messages: u64, gated: bool) {
+        if bytes == 0 && messages == 0 {
+            return;
+        }
+        let _guard = gated.then(|| {
+            self.node
+                .gate
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+        });
+        self.refund_packed_all(bytes, messages, 0);
     }
 
     #[inline]
@@ -306,18 +322,6 @@ impl Reservation {
         }
     }
 
-    #[inline]
-    pub(crate) fn merge_envelope(&mut self, mut charge: EnvelopeCharge) {
-        debug_assert!(self.account.same(&charge.account));
-        self.amount = self.amount.add_unchecked(Resources {
-            bytes: u64::from(charge.bytes),
-            messages: u64::from(charge.messages),
-            ..Resources::default()
-        });
-        charge.bytes = 0;
-        charge.messages = 0;
-    }
-
     pub fn transfer(&mut self, target: &ResourceAccount) -> Result<(), String> {
         self.transfer_checked(target).map_err(String::from)
     }
@@ -415,6 +419,31 @@ impl Reservation {
 }
 
 impl EnvelopeCharge {
+    pub(crate) fn into_raw(self) -> (u32, bool, bool) {
+        let me = std::mem::ManuallyDrop::new(self);
+        let bytes = me.bytes;
+        let has_msg = me.messages != 0;
+        let gated = me.gated;
+        // Safety: `ManuallyDrop` skips `EnvelopeCharge::drop` (which would
+        // refund the charge); we still drop the owned `ResourceAccount` `Arc`.
+        unsafe { std::ptr::drop_in_place(std::ptr::from_ref(&me.account) as *mut ResourceAccount) };
+        (bytes, has_msg, gated)
+    }
+
+    pub(crate) fn from_raw(
+        account: &ResourceAccount,
+        bytes: u32,
+        has_msg: bool,
+        gated: bool,
+    ) -> Self {
+        Self {
+            account: account.clone(),
+            bytes,
+            messages: u8::from(has_msg),
+            gated,
+        }
+    }
+
     pub(crate) fn from_reservation(reservation: Reservation) -> Self {
         let reservation = std::mem::ManuallyDrop::new(reservation);
         let amount = reservation.amount;
