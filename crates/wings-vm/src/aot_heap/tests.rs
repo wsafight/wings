@@ -2139,3 +2139,136 @@ fn idle_compaction_releases_caches_and_lazy_worklist_without_gc() {
     drop(heap);
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn aot_heap_wraps_exhausted_slot_generations_without_retiring_slots_or_blocking_shrink() {
+    let (vm, mut heap) = fixture(64);
+    let base_cap = heap.stats().capacity;
+    let layout = heap.named_layout(0).unwrap();
+
+    // 1. GC sweep wraps u32::MAX -> 1 without retiring the slot.
+    heap.heap.set_slot_generation(0, u32::MAX);
+    let max_gen_ref = heap.heap.allocate(layout, &[RecordValue::Int(11)]).unwrap();
+    assert_eq!(max_gen_ref.encoded(), (u64::from(u32::MAX) << 32));
+    unsafe { heap.collect(std::ptr::null()) }.unwrap();
+    assert_eq!(heap.stats().retired, 0);
+    assert_eq!(heap.stats().allocated, 0);
+    assert!(heap.heap.import_reference(max_gen_ref.encoded()).is_err());
+
+    let wrapped_ref = heap.heap.allocate(layout, &[RecordValue::Int(22)]).unwrap();
+    assert_eq!(wrapped_ref.encoded(), 1u64 << 32);
+    assert_eq!(heap.heap.get(wrapped_ref, 0).unwrap(), RecordValue::Int(22));
+
+    // 2. Sole-leaf commit recycling wraps u32::MAX -> 1 without retiring the slot.
+    heap.heap.set_slot_generation(0, u32::MAX);
+    let old_state = heap
+        .heap
+        .import_reference(u64::from(u32::MAX) << 32)
+        .unwrap();
+    heap.commit_typed(
+        wings_abi::ValueType::RecordRef(0),
+        old_state.encoded() as i64,
+    )
+    .unwrap();
+    let new_state = heap.heap.allocate(layout, &[RecordValue::Int(33)]).unwrap();
+    heap.commit_typed(
+        wings_abi::ValueType::RecordRef(0),
+        new_state.encoded() as i64,
+    )
+    .unwrap();
+    assert_eq!(heap.stats().retired, 0);
+    assert_eq!(heap.stats().allocated, 1);
+    assert!(heap.heap.import_reference(old_state.encoded()).is_err());
+
+    let reused = heap.heap.allocate(layout, &[RecordValue::Int(44)]).unwrap();
+    assert_eq!(reused.encoded(), 1u64 << 32);
+
+    // 3. Expanded upper slots at u32::MAX wrap cleanly during hibernation and still shrink.
+    for value in 0..20i64 {
+        let temp = heap
+            .heap
+            .allocate(layout, &[RecordValue::Int(value)])
+            .unwrap();
+        let slot_idx = (temp.encoded() & 0xffff_ffff) as usize;
+        if slot_idx >= base_cap {
+            heap.heap.set_slot_generation(slot_idx, u32::MAX);
+        }
+    }
+    assert!(heap.stats().capacity > base_cap);
+    heap.hibernate_if_expanded();
+    assert_eq!(heap.stats().retired, 0);
+    assert_eq!(heap.stats().capacity, base_cap);
+    assert_eq!(heap.stats().allocated, 1);
+
+    drop(heap);
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn aot_heap_purges_cached_empty_list_and_dead_byte_undos_across_generation_wrap() {
+    let (vm, mut heap) = fixture(8);
+    let flag = std::sync::atomic::AtomicU32::new(0);
+    let mut ctx = context(&mut heap, &flag);
+
+    // Populate cached_empty_list in slot 0 at generation 1.
+    let mut empty_out = 0u64;
+    assert_eq!(
+        unsafe { heap_call(&mut ctx, HEAP_EMPTY_INTS, 0, &mut empty_out) },
+        STATUS_OK
+    );
+    assert_eq!(empty_out, 1u64 << 32);
+    assert!(heap.cached_empty_list.is_some());
+
+    // Simulate slot 0 wrapping back from u32::MAX -> 1 on GC sweep, then occupy slot 0
+    // with a named record at generation 1.
+    heap.heap.set_slot_generation(0, u32::MAX);
+    unsafe { heap.collect(std::ptr::null()) }.unwrap();
+    assert!(heap.cached_empty_list.is_none());
+
+    let layout = heap.named_layout(0).unwrap();
+    let record_in_slot0 = heap.heap.allocate(layout, &[RecordValue::Int(99)]).unwrap();
+    assert_eq!(record_in_slot0.encoded(), 1u64 << 32);
+    heap.commit_typed(
+        wings_abi::ValueType::RecordRef(0),
+        record_in_slot0.encoded() as i64,
+    )
+    .unwrap();
+
+    // Syncing context and requesting HEAP_EMPTY_INTS must not alias slot 0's record.
+    let mut ctx = context(&mut heap, &flag);
+    heap.sync_to_context(&mut ctx);
+    assert_eq!(ctx.heap_empty_list, 0);
+    let mut fresh_empty = 0u64;
+    assert_eq!(
+        unsafe { heap_call(&mut ctx, HEAP_EMPTY_INTS, 0, &mut fresh_empty) },
+        STATUS_OK
+    );
+    assert_ne!(fresh_empty, record_in_slot0.encoded());
+
+    // Dead byte_undo at slot 1 generation 1 is purged on GC and cannot corrupt a new buffer
+    // allocated in the same slot after wrapping u32::MAX -> 1.
+    unsafe { heap.collect(std::ptr::null()) }.unwrap();
+    let dead_buf = raw_bytes(&mut heap, b"old!");
+    let dead_slot = (dead_buf & 0xffff_ffff) as usize;
+    assert_eq!(dead_slot, 1);
+    let dead_ref = heap.heap.import_reference(dead_buf).unwrap();
+    assert_eq!(
+        heap.heap
+            .try_replace_bytes_in_place(dead_ref, 0, 1, b'X' as u64),
+        Some([b'o', 0, 0, 0, 0, 0, 0, 0])
+    );
+    heap.record_byte_undo(dead_ref, 0, 1, [b'o', 0, 0, 0, 0, 0, 0, 0]);
+    heap.heap.set_slot_generation(dead_slot, u32::MAX);
+    unsafe { heap.collect(std::ptr::null()) }.unwrap();
+    assert_eq!(heap.byte_undo_len, 0);
+
+    let fresh_buf = raw_bytes(&mut heap, b"new!");
+    assert_eq!((fresh_buf & 0xffff_ffff) as usize, dead_slot);
+    assert_eq!(fresh_buf >> 32, 1);
+    heap.rollback_byte_undos();
+    let fresh_ref = heap.heap.import_reference(fresh_buf).unwrap();
+    assert_eq!(heap.heap.bytes(fresh_ref).unwrap(), b"new!");
+
+    drop(heap);
+    assert_eq!(vm.used(), Resources::default());
+}

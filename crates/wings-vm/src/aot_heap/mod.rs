@@ -244,10 +244,7 @@ impl AotHeap {
         context.heap_capacity = capacity;
         context.heap_free_hint = free_hint;
         context.heap_inline_allocs = 0;
-        context.heap_empty_list = self
-            .cached_empty_list
-            .filter(|reference| self.heap.import_reference(reference.encoded()).is_ok())
-            .map_or(0, HeapRef::encoded);
+        context.heap_empty_list = self.valid_cached_empty_list().map_or(0, HeapRef::encoded);
     }
 
     #[inline]
@@ -303,6 +300,7 @@ impl AotHeap {
             if let Some(old_ref) = previous {
                 if old_ref != reference && self.incoming_mask == 0 && self.roots.is_empty() {
                     self.heap.try_recycle_sole_leaf(old_ref, reference);
+                    self.refresh_cached_handles();
                 }
             }
             Ok(())
@@ -313,6 +311,7 @@ impl AotHeap {
             if let Some(old_ref) = previous {
                 if old_ref != reference && self.incoming_mask == 0 && self.roots.is_empty() {
                     self.heap.try_recycle_sole_leaf(old_ref, reference);
+                    self.refresh_cached_handles();
                 }
             }
             Ok(())
@@ -323,6 +322,7 @@ impl AotHeap {
             if let Some(old_ref) = previous {
                 if old_ref != reference && self.incoming_mask == 0 && self.roots.is_empty() {
                     self.heap.try_recycle_sole_leaf(old_ref, reference);
+                    self.refresh_cached_handles();
                 }
             }
             Ok(())
@@ -457,6 +457,7 @@ impl AotHeap {
     unsafe fn collect(&mut self, frame: *const ShadowFrame) -> Result<(), String> {
         unsafe { self.prepare_roots(frame) }?;
         self.heap.collect(&self.roots)?;
+        self.refresh_cached_handles();
         Ok(())
     }
 
@@ -533,7 +534,9 @@ pub(super) unsafe fn collect_managed_recycling(
                 .is_some()
         };
         if finished {
-            let _ = unsafe { &mut *pointer }.heap.try_shrink();
+            let heap = unsafe { &mut *pointer };
+            heap.refresh_cached_handles();
+            let _ = heap.heap.try_shrink();
             return Ok(recycled);
         }
     }

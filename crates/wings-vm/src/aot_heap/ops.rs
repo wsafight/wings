@@ -434,15 +434,7 @@ unsafe fn heap_call_inner(
         return STATUS_OK;
     }
     if operation == HEAP_EMPTY_INTS {
-        let cached = unsafe { heap_ref(pointer) }
-            .cached_empty_list
-            .filter(|reference| {
-                unsafe { heap_ref(pointer) }
-                    .heap
-                    .import_reference(reference.encoded())
-                    .is_ok()
-            });
-        if let Some(reference) = cached {
+        if let Some(reference) = unsafe { heap_ref(pointer) }.valid_cached_empty_list() {
             unsafe {
                 *output = reference.encoded();
             }
