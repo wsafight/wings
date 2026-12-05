@@ -3,6 +3,7 @@ pub(super) use super::emit_heap_alloc::is_inline_alloc_op;
 use super::emit_heap_alloc::{
     emit_inline_bytes_read, emit_inline_empty_ints, emit_inline_record_new, emit_inline_slot_alloc,
 };
+use super::emit_string::emit_inline_string_op;
 use super::*;
 
 /// Shared inline slot-table lookup and generation/occupied validation for
@@ -231,16 +232,28 @@ pub(super) fn emit_heap_op(
                 },
             )
         }
+        Operation::StringLen(_) | Operation::StringAt(_, _) | Operation::EqualStrings(_, _) => {
+            emit_inline_string_op(
+                builder,
+                pointer_type,
+                context,
+                budget,
+                heap_signature,
+                output,
+                operation,
+                roots,
+                live,
+                registers,
+                exit,
+            )
+        }
         Operation::FillBytes(_, _)
         | Operation::ReplaceByte(_)
         | Operation::ReplaceI64Be(_)
         | Operation::StringFromBytes(_)
         | Operation::StringBytes(_)
-        | Operation::StringLen(_)
-        | Operation::StringAt(_, _)
         | Operation::StringSlice(_)
-        | Operation::ConcatStrings(_, _)
-        | Operation::EqualStrings(_, _) => {
+        | Operation::ConcatStrings(_, _) => {
             let (operation, arguments) = match *operation {
                 Operation::StringFromBytes(value) => {
                     (wings_abi::HEAP_STRING_FROM_BYTES, [Some(value), None, None])
@@ -248,22 +261,12 @@ pub(super) fn emit_heap_op(
                 Operation::StringBytes(value) => {
                     (wings_abi::HEAP_STRING_BYTES, [Some(value), None, None])
                 }
-                Operation::StringLen(value) => {
-                    (wings_abi::HEAP_STRING_LEN, [Some(value), None, None])
-                }
-                Operation::StringAt(value, index) => {
-                    (wings_abi::HEAP_STRING_AT, [Some(value), Some(index), None])
-                }
                 Operation::StringSlice([value, start, length]) => (
                     wings_abi::HEAP_STRING_SLICE,
                     [Some(value), Some(start), Some(length)],
                 ),
                 Operation::ConcatStrings(left, right) => (
                     wings_abi::HEAP_CONCAT_STRINGS,
-                    [Some(left), Some(right), None],
-                ),
-                Operation::EqualStrings(left, right) => (
-                    wings_abi::HEAP_EQUAL_STRINGS,
                     [Some(left), Some(right), None],
                 ),
                 Operation::FillBytes(length, value) => (

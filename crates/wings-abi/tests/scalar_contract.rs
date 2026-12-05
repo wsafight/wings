@@ -269,9 +269,11 @@ fn process_effect_request_is_a_fixed_native_c_layout() {
 
 #[test]
 fn scalar_status_codes_and_version_remain_wire_compatible() {
-    assert_eq!(SCALAR_ABI_VERSION, 28);
+    assert_eq!(SCALAR_ABI_VERSION, 29);
     assert_eq!(wings_abi::HEAP_SLOT_BYTES, 32);
     assert_eq!(wings_abi::HEAP_SLOT_SHIFT, 5);
+    assert_eq!(wings_abi::HEAP_SLOT_STRING_BYTE_LEN_OFFSET, 8);
+    assert_eq!(wings_abi::HEAP_SLOT_STRING_CHAR_LEN_OFFSET, 12);
     assert_eq!(wings_abi::MAX_RECORD_REPLY_NODES, 64);
     assert_eq!(wings_abi::HEAP_STRING_LITERAL, 18);
     assert_eq!(wings_abi::HEAP_EQUAL_STRINGS, 21);

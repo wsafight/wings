@@ -258,6 +258,11 @@ unsafe fn import_shared_bytes(
     shared: std::sync::Arc<[u8]>,
     is_string: bool,
 ) -> Result<u64, u32> {
+    let char_len = if is_string {
+        super::strings::count_utf8_slice(&shared).ok_or(wings_abi::STATUS_INVALID_STRING)?
+    } else {
+        0
+    };
     let pointer = context.heap_data.cast::<AotHeap>();
     let buffer = match unsafe { &*pointer }
         .heap
@@ -279,7 +284,8 @@ unsafe fn import_shared_bytes(
             crate::execution::runtime_checkpoint(context, true)?;
             let heap = unsafe { &mut *pointer };
             let result = if is_string {
-                heap.heap.allocate_string_chunk(&mut buffer, &mut cursor)
+                heap.heap
+                    .allocate_string_chunk(&mut buffer, char_len, &mut cursor)
             } else {
                 heap.heap.allocate_bytes_chunk(&mut buffer, &mut cursor)
             };

@@ -10,7 +10,10 @@ pub(super) fn is_inline_alloc_op(function: &Function, operation: &Operation) -> 
                     .iter()
                     .all(|&reg| function.instructions[reg].ty != wings_abi::ValueType::RequestId)
         }
-        Operation::PrependInt(_, _) | Operation::EmptyInts => true,
+        Operation::PrependInt(_, _)
+        | Operation::EmptyInts
+        | Operation::StringAt(_, _)
+        | Operation::EqualStrings(_, _) => true,
         _ => false,
     }
 }

@@ -123,6 +123,7 @@ pub(super) fn needs_inline_roots(operation: &Operation) -> bool {
                 | Operation::TailInts(_)
                 | Operation::IsEmptyInts(_)
                 | Operation::BytesLen(_)
+                | Operation::StringLen(_)
                 | Operation::ByteAt(_, _)
                 | Operation::ReadI64Be(_, _)
         )
