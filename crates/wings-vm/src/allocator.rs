@@ -18,19 +18,11 @@ pub struct NativeAllocatorStats {
 /// (`usable_bytes - requested_bytes = fragmentation_bytes`) using deterministic
 /// layout-only size-class rounding so `alloc`, `realloc`, and `dealloc` stay symmetric
 /// without touching freed pointers.
-pub struct WingsAllocator {
-    requested: AtomicU64,
-    usable: AtomicU64,
-    peak_usable: AtomicU64,
-    limit: AtomicU64,
-    rejected: AtomicU64,
-}
-
-impl Default for WingsAllocator {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+///
+/// Hot-path `alloc`/`dealloc` calls accumulate deltas in thread-local storage and
+/// flush in 64 KiB batches so normal allocations execute zero global atomic RMWs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WingsAllocator;
 
 #[inline]
 pub const fn allocator_usable_size(layout: Layout) -> usize {
@@ -60,17 +52,31 @@ pub const fn allocator_usable_size(layout: Layout) -> usize {
     }
 }
 
-static ACTIVE_REQUESTED: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_USABLE: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_PEAK_USABLE: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_LIMIT: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_REJECTED: AtomicU64 = AtomicU64::new(0);
+// Keep the read-mostly hard limit isolated on its own cache line so hot-path
+// `alloc` loads stay in MESI Shared state even while other threads flush deltas.
+#[repr(align(64))]
+struct LimitLine(AtomicU64);
 
-// Global-side deltas are accumulated per thread and flushed in batches so a
-// `alloc`/`dealloc` on the hot path does not pay a global RMW every time.
-// Instance-level counters stay exact; the global ledger lags by at most
-// `FLUSH_AT` bytes per live thread. The global hard-limit check flushes
-// first, so enforcement never overshoots beyond a single flush window.
+#[repr(align(64))]
+struct GlobalCounters {
+    requested: AtomicU64,
+    usable: AtomicU64,
+    peak_usable: AtomicU64,
+    rejected: AtomicU64,
+}
+
+static ACTIVE_LIMIT: LimitLine = LimitLine(AtomicU64::new(0));
+static ACTIVE_COUNTERS: GlobalCounters = GlobalCounters {
+    requested: AtomicU64::new(0),
+    usable: AtomicU64::new(0),
+    peak_usable: AtomicU64::new(0),
+    rejected: AtomicU64::new(0),
+};
+
+// Deltas are accumulated per thread and flushed in batches so `alloc`/`dealloc`
+// on the hot path pays zero global RMWs. The global ledger lags by at most
+// `FLUSH_AT` bytes per live thread; `global_allocator_stats()` and hard-limit
+// enforcement flush the calling thread first.
 const FLUSH_AT: i64 = 1 << 16;
 
 #[derive(Clone, Copy)]
@@ -105,20 +111,28 @@ fn flush_active(pending: ActivePending) {
         return;
     }
     if pending.requested > 0 {
-        ACTIVE_REQUESTED.fetch_add(pending.requested as u64, Ordering::Relaxed);
+        ACTIVE_COUNTERS
+            .requested
+            .fetch_add(pending.requested as u64, Ordering::Relaxed);
     } else if pending.requested < 0 {
-        ACTIVE_REQUESTED.fetch_sub(pending.requested.unsigned_abs(), Ordering::Relaxed);
+        ACTIVE_COUNTERS
+            .requested
+            .fetch_sub(pending.requested.unsigned_abs(), Ordering::Relaxed);
     }
     if pending.usable > 0 {
-        // `wrapping_add` inside a TLS destructor: a panic while a
-        // `#[thread_local]` value is dropped aborts the process, so the peak
-        // update saturates instead of checking overflow.
-        let next = ACTIVE_USABLE
+        // Inside a TLS destructor a panic aborts the process, so saturate
+        // instead of checking overflow.
+        let next = ACTIVE_COUNTERS
+            .usable
             .fetch_add(pending.usable as u64, Ordering::Relaxed)
             .saturating_add(pending.usable as u64);
-        ACTIVE_PEAK_USABLE.fetch_max(next, Ordering::Relaxed);
+        ACTIVE_COUNTERS
+            .peak_usable
+            .fetch_max(next, Ordering::Relaxed);
     } else if pending.usable < 0 {
-        ACTIVE_USABLE.fetch_sub(pending.usable.unsigned_abs(), Ordering::Relaxed);
+        ACTIVE_COUNTERS
+            .usable
+            .fetch_sub(pending.usable.unsigned_abs(), Ordering::Relaxed);
     }
 }
 
@@ -164,85 +178,85 @@ fn active_sync() {
     });
 }
 
+#[cold]
+#[inline(never)]
+fn try_reserve_limited(req_delta: u64, usable_delta: u64, limit: u64) -> bool {
+    active_sync();
+    let mut current = ACTIVE_COUNTERS.usable.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = current.checked_add(usable_delta) else {
+            ACTIVE_COUNTERS.rejected.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        if next > limit {
+            ACTIVE_COUNTERS.rejected.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        match ACTIVE_COUNTERS.usable.compare_exchange_weak(
+            current,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => {
+                if req_delta != 0 {
+                    ACTIVE_COUNTERS
+                        .requested
+                        .fetch_add(req_delta, Ordering::Relaxed);
+                }
+                ACTIVE_COUNTERS
+                    .peak_usable
+                    .fetch_max(next, Ordering::Relaxed);
+                return true;
+            }
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 pub fn global_allocator_stats() -> NativeAllocatorStats {
     active_sync();
-    let requested = ACTIVE_REQUESTED.load(Ordering::Acquire);
-    let usable = ACTIVE_USABLE.load(Ordering::Acquire);
+    let requested = ACTIVE_COUNTERS.requested.load(Ordering::Acquire);
+    let usable = ACTIVE_COUNTERS.usable.load(Ordering::Acquire);
     NativeAllocatorStats {
         requested_bytes: requested,
         usable_bytes: usable,
         fragmentation_bytes: usable.saturating_sub(requested),
-        peak_usable_bytes: ACTIVE_PEAK_USABLE.load(Ordering::Acquire),
-        limit_bytes: ACTIVE_LIMIT.load(Ordering::Acquire),
-        rejected_allocations: ACTIVE_REJECTED.load(Ordering::Acquire),
+        peak_usable_bytes: ACTIVE_COUNTERS.peak_usable.load(Ordering::Acquire),
+        limit_bytes: ACTIVE_LIMIT.0.load(Ordering::Acquire),
+        rejected_allocations: ACTIVE_COUNTERS.rejected.load(Ordering::Acquire),
     }
 }
 
 pub fn set_global_allocator_limit(limit_bytes: u64) {
-    ACTIVE_LIMIT.store(limit_bytes, Ordering::Release);
+    ACTIVE_LIMIT.0.store(limit_bytes, Ordering::Release);
 }
 
 impl WingsAllocator {
     pub const fn new() -> Self {
-        Self {
-            requested: AtomicU64::new(0),
-            usable: AtomicU64::new(0),
-            peak_usable: AtomicU64::new(0),
-            limit: AtomicU64::new(0),
-            rejected: AtomicU64::new(0),
-        }
+        Self
     }
 
     pub fn set_limit_bytes(&self, limit_bytes: u64) {
-        self.limit.store(limit_bytes, Ordering::Release);
+        set_global_allocator_limit(limit_bytes);
     }
 
     pub fn stats(&self) -> NativeAllocatorStats {
-        let requested = self.requested.load(Ordering::Acquire);
-        let usable = self.usable.load(Ordering::Acquire);
-        NativeAllocatorStats {
-            requested_bytes: requested,
-            usable_bytes: usable,
-            fragmentation_bytes: usable.saturating_sub(requested),
-            peak_usable_bytes: self.peak_usable.load(Ordering::Acquire),
-            limit_bytes: self.limit.load(Ordering::Acquire),
-            rejected_allocations: self.rejected.load(Ordering::Acquire),
-        }
+        global_allocator_stats()
     }
 
     #[inline]
     fn try_reserve(&self, req_delta: u64, usable_delta: u64) -> bool {
-        let local_limit = self.limit.load(Ordering::Relaxed);
-        let global_limit = ACTIVE_LIMIT.load(Ordering::Relaxed);
-        let effective_limit = match (local_limit, global_limit) {
-            (0, 0) => 0,
-            (a, 0) => a,
-            (0, b) => b,
-            (a, b) => a.min(b),
-        };
-        if effective_limit != 0 {
-            let current = self.usable.load(Ordering::Relaxed);
-            if current
-                .checked_add(usable_delta)
-                .is_none_or(|next| next > effective_limit)
-            {
-                self.rejected.fetch_add(1, Ordering::Relaxed);
-                ACTIVE_REJECTED.fetch_add(1, Ordering::Relaxed);
-                return false;
-            }
+        let limit = ACTIVE_LIMIT.0.load(Ordering::Relaxed);
+        if limit != 0 {
+            return try_reserve_limited(req_delta, usable_delta, limit);
         }
-        self.requested.fetch_add(req_delta, Ordering::Relaxed);
-        let next_usable = self.usable.fetch_add(usable_delta, Ordering::Relaxed) + usable_delta;
-        self.peak_usable.fetch_max(next_usable, Ordering::Relaxed);
-
         active_add(req_delta as i64, usable_delta as i64);
         true
     }
 
     #[inline]
     fn release(&self, req_delta: u64, usable_delta: u64) {
-        self.requested.fetch_sub(req_delta, Ordering::Relaxed);
-        self.usable.fetch_sub(usable_delta, Ordering::Relaxed);
         active_add(-(req_delta as i64), -(usable_delta as i64));
     }
 }
@@ -296,25 +310,15 @@ unsafe impl GlobalAlloc for WingsAllocator {
                 self.release(add_req, add_usable);
             } else if new_req < old_req {
                 let sub_req = old_req - new_req;
-                self.requested.fetch_sub(sub_req, Ordering::Relaxed);
                 active_add(-(sub_req as i64), 0);
             }
             resized
         } else {
             let resized = unsafe { System.realloc(ptr, old_layout, new_size) };
             if !resized.is_null() {
-                if new_req >= old_req {
-                    let add_req = new_req - old_req;
-                    self.requested.fetch_add(add_req, Ordering::Relaxed);
-                    active_add(add_req as i64, 0);
-                } else {
-                    let sub_req = old_req - new_req;
-                    self.requested.fetch_sub(sub_req, Ordering::Relaxed);
-                    active_add(-(sub_req as i64), 0);
-                }
-                let sub_usable = old_usable - new_usable;
-                self.usable.fetch_sub(sub_usable, Ordering::Relaxed);
-                active_add(0, -(sub_usable as i64));
+                let req_delta = new_req as i64 - old_req as i64;
+                let usable_delta = -((old_usable - new_usable) as i64);
+                active_add(req_delta, usable_delta);
             }
             resized
         }
@@ -336,35 +340,42 @@ mod tests {
     #[test]
     fn allocator_tracks_requested_usable_slack_and_hard_limit() {
         let alloc = WingsAllocator::new();
+        let before = alloc.stats();
         let layout = Layout::from_size_align(24, 8).unwrap();
         assert_eq!(allocator_usable_size(layout), 32);
         let ptr = unsafe { alloc.alloc(layout) };
         assert!(!ptr.is_null());
         let stats = alloc.stats();
-        assert_eq!(stats.requested_bytes, 24);
-        assert_eq!(stats.usable_bytes, 32);
-        assert_eq!(stats.fragmentation_bytes, 8);
-        assert_eq!(stats.peak_usable_bytes, 32);
+        assert_eq!(stats.requested_bytes, before.requested_bytes + 24);
+        assert_eq!(stats.usable_bytes, before.usable_bytes + 32);
+        assert_eq!(stats.fragmentation_bytes, before.fragmentation_bytes + 8);
+        assert!(stats.peak_usable_bytes >= stats.usable_bytes);
 
-        alloc.set_limit_bytes(48);
+        alloc.set_limit_bytes(before.usable_bytes + 48);
         let denied = unsafe { alloc.alloc(Layout::from_size_align(32, 8).unwrap()) };
         assert!(denied.is_null());
-        assert_eq!(alloc.stats().rejected_allocations, 1);
-        assert_eq!(alloc.stats().usable_bytes, 32);
+        assert_eq!(
+            alloc.stats().rejected_allocations,
+            before.rejected_allocations + 1
+        );
+        assert_eq!(alloc.stats().usable_bytes, before.usable_bytes + 32);
 
         alloc.set_limit_bytes(0);
         let grown = unsafe { alloc.realloc(ptr, layout, 100) };
         assert!(!grown.is_null());
         let after_grow = alloc.stats();
-        assert_eq!(after_grow.requested_bytes, 100);
-        assert_eq!(after_grow.usable_bytes, 112);
-        assert_eq!(after_grow.fragmentation_bytes, 12);
+        assert_eq!(after_grow.requested_bytes, before.requested_bytes + 100);
+        assert_eq!(after_grow.usable_bytes, before.usable_bytes + 112);
+        assert_eq!(
+            after_grow.fragmentation_bytes,
+            before.fragmentation_bytes + 12
+        );
 
         let grown_layout = Layout::from_size_align(100, 8).unwrap();
         unsafe { alloc.dealloc(grown, grown_layout) };
         let final_stats = alloc.stats();
-        assert_eq!(final_stats.requested_bytes, 0);
-        assert_eq!(final_stats.usable_bytes, 0);
-        assert_eq!(final_stats.fragmentation_bytes, 0);
+        assert_eq!(final_stats.requested_bytes, before.requested_bytes);
+        assert_eq!(final_stats.usable_bytes, before.usable_bytes);
+        assert_eq!(final_stats.fragmentation_bytes, before.fragmentation_bytes);
     }
 }
