@@ -90,10 +90,7 @@ pub(crate) unsafe fn export_record_reply(
         let is_string = string_mask & (1u64 << index) != 0;
         let heap = unsafe { pointer.as_mut() }.ok_or(STATUS_INVALID_ROOT)?;
         let reference = heap.typed_reference(expansion.fields[index], references[index] as i64)?;
-        let shared = heap
-            .heap
-            .share_bytes(reference, is_string)
-            .map_err(|_| STATUS_INVALID_ROOT)?;
+        let shared = heap.share_bytes_for_transfer(reference, is_string)?;
         if let Some(shared) = shared {
             let shared_len = shared.len();
             let mut remaining_chunks = shared_len.div_ceil(256);
@@ -323,10 +320,7 @@ pub(crate) unsafe fn export_buffers(
             .heap
             .import_reference(arguments[index] as u64)
             .map_err(|_| STATUS_INVALID_ROOT)?;
-        let shared = heap
-            .heap
-            .share_bytes(reference, is_string)
-            .map_err(|_| STATUS_INVALID_ROOT)?;
+        let shared = heap.share_bytes_for_transfer(reference, is_string)?;
         if let Some(shared) = shared {
             let shared_len = shared.len();
             if shared_len > MAX_MESSAGE_BYTES {

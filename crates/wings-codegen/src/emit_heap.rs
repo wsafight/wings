@@ -181,6 +181,7 @@ pub(super) fn emit_heap_op(
     operation: &Operation,
     roots: Option<(Value, Value, Value)>,
     live: &[usize],
+    live_after: &[usize],
     registers: &[Value],
     exit: Block,
 ) -> Value {
@@ -269,14 +270,28 @@ pub(super) fn emit_heap_op(
                     wings_abi::HEAP_FILL_BYTES,
                     [Some(length), Some(value), None],
                 ),
-                Operation::ReplaceByte([value, index, byte]) => (
-                    wings_abi::HEAP_REPLACE_BYTE,
-                    [Some(value), Some(index), Some(byte)],
-                ),
-                Operation::ReplaceI64Be([value, index, number]) => (
-                    wings_abi::HEAP_REPLACE_I64_BE,
-                    [Some(value), Some(index), Some(number)],
-                ),
+                Operation::ReplaceByte([value, index, byte]) => {
+                    let inplace = !live_after.contains(&value)
+                        && function.state != value
+                        && function.reply != value;
+                    let op = if inplace {
+                        wings_abi::HEAP_REPLACE_BYTE | wings_abi::HEAP_OP_INPLACE_FLAG
+                    } else {
+                        wings_abi::HEAP_REPLACE_BYTE
+                    };
+                    (op, [Some(value), Some(index), Some(byte)])
+                }
+                Operation::ReplaceI64Be([value, index, number]) => {
+                    let inplace = !live_after.contains(&value)
+                        && function.state != value
+                        && function.reply != value;
+                    let op = if inplace {
+                        wings_abi::HEAP_REPLACE_I64_BE | wings_abi::HEAP_OP_INPLACE_FLAG
+                    } else {
+                        wings_abi::HEAP_REPLACE_I64_BE
+                    };
+                    (op, [Some(value), Some(index), Some(number)])
+                }
                 _ => unreachable!(),
             };
             for (index, argument) in arguments.into_iter().enumerate() {

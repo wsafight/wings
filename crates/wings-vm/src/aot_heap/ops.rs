@@ -1,5 +1,20 @@
 use super::*;
 
+impl AotHeap {
+    pub(super) fn share_bytes_for_transfer(
+        &mut self,
+        reference: HeapRef,
+        is_string: bool,
+    ) -> Result<Option<Arc<[u8]>>, u32> {
+        if self.has_byte_undos_for(reference) {
+            return Ok(None);
+        }
+        self.heap
+            .share_bytes(reference, is_string)
+            .map_err(|_| STATUS_INVALID_ROOT)
+    }
+}
+
 #[inline(always)]
 pub(super) unsafe fn heap_ref<'a>(pointer: *mut AotHeap) -> &'a AotHeap {
     unsafe { &*pointer }
@@ -53,6 +68,7 @@ pub(super) unsafe fn acquire_managed_buffer(
 unsafe fn byte_call(
     context: &mut ScalarContext,
     operation: u32,
+    inplace: bool,
     arguments: [i64; 3],
 ) -> Result<u64, u32> {
     use wings_abi::{
@@ -109,6 +125,24 @@ unsafe fn byte_call(
         };
         (bytes.len(), Some(reference), index, value)
     };
+    if inplace {
+        if let Some(reference) = source {
+            let heap = unsafe { heap_mut(pointer) };
+            if heap.committed == Some(reference)
+                && heap.incoming_mask == 0
+                && heap.heap.stats().allocated == 1
+                && heap.byte_undo_len < super::MAX_BYTE_UNDOS
+            {
+                if let Some(saved) = heap
+                    .heap
+                    .try_replace_bytes_in_place(reference, index, width, value)
+                {
+                    heap.record_byte_undo(reference, index, width as u8, saved);
+                    return Ok(reference.encoded());
+                }
+            }
+        }
+    }
     let mut buffer = unsafe { acquire_managed_buffer(context, length) }?;
     let total_chunks = length.div_ceil(256);
     if total_chunks > 0 {
@@ -378,9 +412,11 @@ unsafe fn heap_call_inner(
             Err(status) => status,
         };
     }
-    if (wings_abi::HEAP_FILL_BYTES..=wings_abi::HEAP_REPLACE_I64_BE).contains(&operation) {
+    let inplace = (operation & wings_abi::HEAP_OP_INPLACE_FLAG) != 0;
+    let base_op = operation & !wings_abi::HEAP_OP_INPLACE_FLAG;
+    if (wings_abi::HEAP_FILL_BYTES..=wings_abi::HEAP_REPLACE_I64_BE).contains(&base_op) {
         let arguments = unsafe { *(argument as usize as *const [i64; 3]) };
-        return match unsafe { byte_call(context, operation, arguments) } {
+        return match unsafe { byte_call(context, base_op, inplace, arguments) } {
             Ok(value) => {
                 unsafe { *output = value };
                 STATUS_OK

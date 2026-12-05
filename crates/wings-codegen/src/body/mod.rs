@@ -466,6 +466,7 @@ pub(super) fn compile_body(
                 &instruction.operation,
                 roots,
                 &plan.at[index],
+                &plan.at[index + 1],
                 &registers,
                 exit,
             ),
