@@ -235,7 +235,7 @@ pub(super) fn run_fast_claim(
                     // worker; the global bit merely signals pending request
                     // completions and must not suppress batching.
                     let sibling_ready = !shared.run_queues.is_empty(index);
-                    let can_batch_fast = !matches!(reply, Reply::Language(_))
+                    let can_batch_fast = !reply.is_language()
                         && scheduler_open
                         && (!sibling_ready || batch_step < SIBLING_BATCH_THRESHOLD);
                     let fast_threshold = if sibling_ready {
@@ -263,9 +263,7 @@ pub(super) fn run_fast_claim(
                             Ok(Some(value)) => value,
                             _ => RequestOutcome::Failed,
                         };
-                        if let Reply::External(publisher) =
-                            std::mem::replace(&mut reply, Reply::None)
-                        {
+                        if let Some(publisher) = reply.take_external() {
                             complete_external(publisher, outcome);
                         }
                         match &mut batch_charge {
@@ -283,14 +281,14 @@ pub(super) fn run_fast_claim(
                     // sibling is ready, keep ownership and pop the next message
                     // in place.
                     let can_fuse = scheduler_open
-                        && (!sibling_ready || matches!(reply, Reply::Language(_)))
+                        && (!sibling_ready || reply.is_language())
                         && !mailbox.is_stopping()
                         && mailbox.count() > 0
                         && mailbox.front_is_fast();
                     if can_fuse {
                         let committed_state = (!process.module().manifest().state.is_reference())
                             .then_some(process.state);
-                        if matches!(reply, Reply::Language(_)) {
+                        if reply.is_language() {
                             let mut state = shared.worker_lock(index, LockPhase::Finish);
                             let can_continue = !state.closed
                                 && shared.run_queues.is_empty(index)
@@ -307,9 +305,7 @@ pub(super) fn run_fast_claim(
                                     exec.execution = Some(snapshot);
                                     exec.committed_state = committed_state;
                                 }
-                                if let Reply::Language(key) =
-                                    std::mem::replace(&mut reply, Reply::None)
-                                {
+                                if let Some(key) = reply.take_language() {
                                     state.finish(key, outcome);
                                 }
                                 let wake = state.maintain(shared.identity);
@@ -339,9 +335,7 @@ pub(super) fn run_fast_claim(
                                 exec.execution = Some(snapshot);
                                 exec.committed_state = committed_state;
                             }
-                            if let Reply::External(publisher) =
-                                std::mem::replace(&mut reply, Reply::None)
-                            {
+                            if let Some(publisher) = reply.take_external() {
                                 complete_external(publisher, outcome);
                             }
                             match &mut batch_charge {

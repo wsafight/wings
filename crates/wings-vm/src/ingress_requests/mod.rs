@@ -23,16 +23,18 @@ pub struct IngressRequest {
     table: Arc<ReplyTable>,
     reply_type: ValueType,
     slot: usize,
-    generation: u64,
+    generation: u32,
     active: bool,
     deadline: Instant,
 }
 
 pub(crate) struct ReplyPublisher {
     table: Arc<ReplyTable>,
-    generation: u64,
-    slot: u32,
+    generation: u32,
+    slot: u16,
 }
+
+const _: () = assert!(std::mem::size_of::<ReplyPublisher>() == 16);
 
 #[repr(align(64))]
 struct AlignedWord(AtomicU64);
@@ -69,7 +71,7 @@ unsafe impl Send for ReplySlot {}
 unsafe impl Sync for ReplySlot {}
 
 struct SlotState {
-    generation: u64,
+    generation: u32,
     pending: Option<Pending>,
     waiter: Option<Thread>,
 }
@@ -323,14 +325,14 @@ impl ReplyTable {
                 ReplyPublisher {
                     table: self.clone(),
                     generation,
-                    slot: index as u32,
+                    slot: index as u16,
                 },
             ));
         }
         Err("ingress_requests_full".into())
     }
 
-    fn finish_scalar(&self, index: usize, generation: u64, value: i64) {
+    fn finish_scalar(&self, index: usize, generation: u32, value: i64) {
         let slot_ref = &self.slots[index];
         // `deadline` is initialized in `start()` before the publisher is
         // created and never mutated until the slot is retired.
@@ -354,7 +356,7 @@ impl ReplyTable {
         self.finish(index, generation, RequestOutcome::Reply(value));
     }
 
-    fn finish(&self, index: usize, generation: u64, outcome: RequestOutcome) {
+    fn finish(&self, index: usize, generation: u32, outcome: RequestOutcome) {
         let mut slot = self.slots[index].lock();
         if slot.generation != generation {
             return;

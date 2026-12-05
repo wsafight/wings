@@ -237,6 +237,22 @@ impl Drop for IngressRequest {
 
 impl ReplyPublisher {
     #[inline]
+    pub(crate) fn into_parts(self) -> (Arc<ReplyTable>, u32, u16) {
+        let me = std::mem::ManuallyDrop::new(self);
+        let table = unsafe { std::ptr::read(&me.table) };
+        (table, me.generation, me.slot)
+    }
+
+    #[inline]
+    pub(crate) fn from_parts(table: Arc<ReplyTable>, generation: u32, slot: u16) -> Self {
+        Self {
+            table,
+            generation,
+            slot,
+        }
+    }
+
+    #[inline]
     fn finish_once(self, outcome: RequestOutcome) {
         let me = std::mem::ManuallyDrop::new(self);
         let table = unsafe { std::ptr::read(&me.table) };

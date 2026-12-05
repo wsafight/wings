@@ -143,7 +143,7 @@ impl SchedulerHandle {
                 self.shared
                     .replies
                     .start(deadline, &actor.account, reply_type)?;
-            envelope.reply = Reply::External(publisher);
+            envelope.reply = Reply::external(publisher);
             Some(request)
         } else {
             None

@@ -321,7 +321,7 @@ impl Shared {
                     )
                     .ok_or(crate::VmError::InvalidCapability)?;
                     let key = RequestKey {
-                        slot: index,
+                        slot: index as u32,
                         generation,
                     };
                     let message = envelope_checked(
@@ -332,7 +332,7 @@ impl Shared {
                         effect.lists,
                         effect.bytes,
                         false,
-                        Reply::Language(key),
+                        Reply::language(key),
                     )?;
                     let pending = Pending {
                         owner: pid,
