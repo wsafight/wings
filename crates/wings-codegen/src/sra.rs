@@ -24,6 +24,8 @@ enum HeapReadKey {
     BytesLen(usize),
     StringLen(usize),
     IsEmptyInts(usize),
+    ByteAt(usize, usize),
+    ReadI64Be(usize, usize),
 }
 
 impl RecordAnalysis {
@@ -113,6 +115,28 @@ impl RecordAnalysis {
                 }
                 Operation::IsEmptyInts(value) => {
                     let key = HeapReadKey::IsEmptyInts(resolve(&forwarded, value));
+                    if let Some(&(_, prev)) = seen_reads.iter().find(|&&(k, _)| k == key) {
+                        forwarded[index] = Some(prev);
+                    } else {
+                        seen_reads.push((key, index));
+                    }
+                }
+                Operation::ByteAt(value, offset) => {
+                    let key = HeapReadKey::ByteAt(
+                        resolve(&forwarded, value),
+                        resolve(&forwarded, offset),
+                    );
+                    if let Some(&(_, prev)) = seen_reads.iter().find(|&&(k, _)| k == key) {
+                        forwarded[index] = Some(prev);
+                    } else {
+                        seen_reads.push((key, index));
+                    }
+                }
+                Operation::ReadI64Be(value, offset) => {
+                    let key = HeapReadKey::ReadI64Be(
+                        resolve(&forwarded, value),
+                        resolve(&forwarded, offset),
+                    );
                     if let Some(&(_, prev)) = seen_reads.iter().find(|&&(k, _)| k == key) {
                         forwarded[index] = Some(prev);
                     } else {
@@ -816,5 +840,26 @@ mod tests {
         let analysis = RecordAnalysis::analyze(&function);
         assert!(!analysis.elided[1]);
         assert_eq!(analysis.forwarded[2], Some(0));
+    }
+
+    #[test]
+    fn deduplicates_immutable_byte_at_and_read_i64_be_in_same_scope() {
+        let function = Function {
+            instructions: vec![
+                inst(ValueType::BytesRef, Operation::State),
+                inst(ValueType::Int, Operation::Constant(0)),
+                inst(ValueType::Int, Operation::ByteAt(0, 1)),
+                inst(ValueType::Int, Operation::ByteAt(0, 1)),
+                inst(ValueType::Int, Operation::ReadI64Be(0, 1)),
+                inst(ValueType::Int, Operation::ReadI64Be(0, 1)),
+            ],
+            state: 0,
+            reply: 5,
+        };
+        let analysis = RecordAnalysis::analyze(&function);
+        assert_eq!(analysis.forwarded[3], Some(2));
+        assert_eq!(analysis.forwarded[5], Some(4));
+        assert!(analysis.is_no_op_heap(3));
+        assert!(analysis.is_no_op_heap(5));
     }
 }
