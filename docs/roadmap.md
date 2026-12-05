@@ -24,7 +24,7 @@ Deferred beyond MVP: hot code swapping, transparent hibernation compaction, mult
 
 ## Key Risks & Mitigations
 
-1. **macOS Hot-Queue Tail Gap vs. BEAM**: Per-worker wake bitmasks, sticky affinity, and lock-free batching brought Linux `cgroup v2` `hot-queue` service p99 down to `~4.9 µs` (below BEAM's `~8.7 µs`), while macOS AArch64 `hot-queue` service p99 (`~22.0 µs`) remains slightly above BEAM (`~19.8 µs`). Further ARM64 narrowing stays guided by `--observe-locks` attribution.
+1. **Shared Cloud Runner Jitter & Bare-Metal Soak Coverage**: Lock-free epoch `FastSlot`, thread-sharded credit batching, batch quantum reuse, and ARM64 Dekker wake pairing brought `hot-queue` service p99 down to `~5.7 µs` on Linux `cgroup v2` (vs. BEAM `~11.4 µs`) and `~5.4 µs` on local Apple Silicon (vs. BEAM `~14.5 µs`), closing the previous macOS bare-metal hot-queue gap. Shared virtualized `macos-15` cloud runners (3 vCPUs) still exhibit hypervisor jitter, so extended 30s/60s 5-pair bare-metal soak runs remain the authoritative latency sign-off.
 2. **Dynamic Loader Metadata Outside Global Allocator**: Managed heaps, stack pools, mailboxes, Mach-O/ELF image spans, and global Rust heap allocations/fragmentation (`WingsAllocator`) are tracked explicitly, while OS dynamic-loader (`dyld`/`ld.so`) internal metadata is audited alongside OS process-tree RSS / physical footprint / PSS (`native_memory_ledger`).
 3. **Domain Language Adoption Cost**: `wings-lang` does not transparently embed arbitrary Rust crates. We mitigate adoption friction with expressive v2 syntax, zero-compiler-bloat `wings-lsp` tooling, and turnkey `--http` / `--tcp` JSON-RPC serving.
 
