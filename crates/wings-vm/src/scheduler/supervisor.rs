@@ -502,7 +502,7 @@ mod tests {
                         ListPayload::default(),
                         BytePayload::default(),
                         false,
-                        Reply::External(publisher),
+                        Reply::external(publisher),
                     )
                     .unwrap();
                     actor.mailbox.push(message).unwrap();

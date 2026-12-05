@@ -213,7 +213,7 @@ impl State {
     pub(super) fn finish(&mut self, key: RequestKey, outcome: RequestOutcome) {
         let Some(slot) = self
             .requests
-            .get_active_mut(key.slot)
+            .get_active_mut(key.slot as usize)
             .filter(|slot| slot.generation == key.generation)
         else {
             return;
@@ -228,7 +228,7 @@ impl State {
             }
             pending.publisher = false;
         }
-        self.requests.retire_index(key.slot);
+        self.requests.retire_index(key.slot as usize);
     }
 
     pub(super) fn cancel(

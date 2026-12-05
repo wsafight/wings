@@ -420,7 +420,7 @@ impl SchedulerHandle {
                                 arguments: message_arguments,
                                 max_steps,
                                 payload: None,
-                                reply: Reply::External(publisher),
+                                reply: Reply::external(publisher),
                                 _charge: charge,
                             };
                             match mailbox.try_push_fast(&self.shared.run_queues.closed, message) {
@@ -455,7 +455,7 @@ impl SchedulerHandle {
         };
         let mut message = envelope_precopied(actor, handler, arguments, max_steps, Reply::None)?;
         let (request, publisher) = self.shared.replies.start(deadline, &actor.account, reply)?;
-        message.reply = Reply::External(publisher);
+        message.reply = Reply::external(publisher);
         actor.mailbox.push(message)?;
         let wake = state.enqueue(pid);
         self.shared.publish_signal(&mut state);

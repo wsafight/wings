@@ -474,7 +474,7 @@ fn retired_generation_never_wraps_and_old_publisher_cannot_finish_reused_slot() 
     assert_eq!(second.try_take().unwrap(), None);
     publisher.complete(2);
     assert_eq!(second.try_take().unwrap(), Some(RequestOutcome::Reply(2)));
-    table.slots[0].lock().generation = u64::MAX;
+    table.slots[0].lock().generation = u32::MAX;
     let (mut last, publisher) = table.start(deadline, &account, ValueType::Int).unwrap();
     publisher.complete(3);
     assert_eq!(last.try_take().unwrap(), Some(RequestOutcome::Reply(3)));

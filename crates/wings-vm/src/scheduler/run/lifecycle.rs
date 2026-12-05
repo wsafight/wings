@@ -253,7 +253,7 @@ pub(super) fn finish_process(
     // Fast path: healthy completion without a Language reply and without
     // actor stop / scheduler close. Never touches global `Mutex<State>`.
     if result.is_ok()
-        && !matches!(reply, Reply::Language(_))
+        && !reply.is_language()
         && !shared.run_queues.closed.load(Ordering::Acquire)
         && !mailbox.is_stopping()
     {
@@ -274,7 +274,7 @@ pub(super) fn finish_process(
                     let next_msg = mailbox.pop_for_claim();
                     drop(exec);
                     drop(_charge);
-                    if let Reply::External(publisher) = std::mem::replace(&mut reply, Reply::None) {
+                    if let Some(publisher) = reply.take_external() {
                         let outcome = match result {
                             Ok(Some(value)) => value,
                             _ => RequestOutcome::Failed,
@@ -306,7 +306,7 @@ pub(super) fn finish_process(
             // Reply-before-cleanup: publish the external reply as soon as state,
             // metrics, and envelope charge refund are committed, before
             // active-count decrement and mailbox re-enqueue/drop.
-            if let Reply::External(publisher) = std::mem::replace(&mut reply, Reply::None) {
+            if let Some(publisher) = reply.take_external() {
                 let outcome = match result {
                     Ok(Some(value)) => value,
                     _ => RequestOutcome::Failed,
@@ -463,10 +463,10 @@ pub(super) fn finish_process(
         _ => RequestOutcome::Failed,
     };
     let mut external_reply = None;
-    match std::mem::replace(&mut reply, Reply::None) {
-        Reply::External(publisher) => external_reply = Some((publisher, outcome)),
-        Reply::Language(key) => state.finish(key, outcome),
-        Reply::None => {}
+    if let Some(publisher) = reply.take_external() {
+        external_reply = Some((publisher, outcome));
+    } else if let Some(key) = reply.take_language() {
+        state.finish(key, outcome);
     }
     let retired = if failed {
         state.retire_with_reason(shared.identity, pid, exit_reason)

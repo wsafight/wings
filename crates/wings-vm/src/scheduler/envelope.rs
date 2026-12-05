@@ -69,13 +69,84 @@ pub(super) fn envelope_fast_eligible(
 
 pub(super) enum Reply {
     None,
-    External(ReplyPublisher),
-    Language(RequestKey),
+    External {
+        table: Arc<ReplyTable>,
+        generation: u32,
+        slot: u16,
+    },
+    Language {
+        generation: u64,
+        slot: u32,
+    },
+}
+
+const _: () = assert!(std::mem::size_of::<Reply>() == 16);
+
+impl Reply {
+    #[inline]
+    pub(super) fn external(publisher: ReplyPublisher) -> Self {
+        let (table, generation, slot) = publisher.into_parts();
+        Self::External {
+            table,
+            generation,
+            slot,
+        }
+    }
+
+    #[inline]
+    pub(super) fn language(key: RequestKey) -> Self {
+        Self::Language {
+            generation: key.generation,
+            slot: key.slot,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_language(&self) -> bool {
+        matches!(self, Self::Language { .. })
+    }
+
+    #[inline]
+    pub(super) fn take_external(&mut self) -> Option<ReplyPublisher> {
+        if matches!(self, Self::External { .. }) {
+            let old = std::mem::ManuallyDrop::new(std::mem::replace(self, Self::None));
+            let Self::External {
+                table,
+                generation,
+                slot,
+            } = &*old
+            else {
+                unreachable!()
+            };
+            // Safety: `old` is wrapped in `ManuallyDrop`, so `table` is moved out once
+            // without running `Reply::drop`.
+            let table = unsafe { std::ptr::read(table) };
+            Some(ReplyPublisher::from_parts(table, *generation, *slot))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(super) fn take_language(&mut self) -> Option<RequestKey> {
+        if let Self::Language { generation, slot } = *self {
+            *self = Self::None;
+            Some(RequestKey { slot, generation })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        let _ = self.take_external();
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct RequestKey {
-    pub(super) slot: usize,
+    pub(super) slot: u32,
     pub(super) generation: u64,
 }
 

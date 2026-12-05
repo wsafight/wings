@@ -7,7 +7,7 @@ use crate::{Reservation, ResourceAccount, Resources};
 pub(crate) const MAX_ARGUMENTS: usize = 64;
 pub(crate) const MAX_LIST_ELEMENTS: usize = 64;
 pub(crate) const MAX_MESSAGE_BYTES: usize = 65536;
-pub(crate) const INLINE_MESSAGE_ARGUMENTS: usize = 2;
+pub(crate) const INLINE_MESSAGE_ARGUMENTS: usize = 4;
 
 pub(crate) enum MessageArguments {
     Inline {
