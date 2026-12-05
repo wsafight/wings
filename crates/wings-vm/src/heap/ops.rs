@@ -243,6 +243,11 @@ impl RecordHeap {
         } else {
             None
         };
+        for value in values {
+            if let RecordValue::Ref(child) = value {
+                self.slots[child.slot as usize].unique = 0;
+            }
+        }
         let generation = {
             let slot = &mut self.slots[index];
             slot.inline_fields
@@ -259,6 +264,9 @@ impl RecordHeap {
             }
             slot.layout = layout.index;
             slot.occupied = true;
+            slot.unique = u8::from(
+                overflow_index.is_none() && layout.index != wings_abi::HEAP_LAYOUT_EMPTY_LIST,
+            );
             slot.generation
         };
         self.mark_slot_occupied(index);
@@ -430,6 +438,18 @@ impl RecordHeap {
         }
     }
 
+    #[inline]
+    pub(crate) fn pin_shared(&mut self, reference: HeapRef) {
+        if reference.heap != self.identity {
+            return;
+        }
+        if let Some(slot) = self.slots.get_mut(reference.slot as usize) {
+            if slot.occupied && slot.generation == reference.generation {
+                slot.unique = 0;
+            }
+        }
+    }
+
     pub(crate) fn try_recycle_sole_leaf(&mut self, old_ref: HeapRef, new_ref: HeapRef) {
         if self.allocated != 2 || old_ref == new_ref {
             return;
@@ -492,6 +512,7 @@ impl RecordHeap {
         let retired = {
             let slot = &mut self.slots[idx];
             slot.occupied = false;
+            slot.unique = 0;
             slot.generation = advance_generation(slot.generation, wrap);
             slot.generation == 0
         };

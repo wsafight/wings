@@ -232,6 +232,103 @@ impl RecordAnalysis {
     pub(crate) fn is_no_op_heap(&self, index: usize) -> bool {
         self.elided[index] || self.forwarded[index].is_some()
     }
+
+    /// Computes Perceus slot-reuse donor registers for inline `RecordNew` and
+    /// `PrependInt` allocations. A dead inline-slot register `donor` consumed
+    /// earlier in the same basic block is paired with `alloc_idx` when no other
+    /// potentially-aliasing register of `donor`'s type remains live after `alloc_idx`.
+    pub(crate) fn compute_reuse_donors(
+        &self,
+        function: &Function,
+        plan: &RootPlan,
+    ) -> Vec<Option<usize>> {
+        let len = function.instructions.len();
+        let mut donors = vec![None; len];
+        let mut recent_dead: Option<usize> = None;
+
+        for (index, donor_slot) in donors.iter_mut().enumerate() {
+            if self.is_no_op_heap(index) {
+                continue;
+            }
+            let op = &function.instructions[index].operation;
+            if matches!(
+                op,
+                Operation::Loop(_)
+                    | Operation::While(_)
+                    | Operation::EndLoop(_)
+                    | Operation::If(_)
+                    | Operation::Else(_)
+                    | Operation::EndIf(_)
+                    | Operation::PhiValue(_)
+                    | Operation::Call { .. }
+            ) {
+                recent_dead = None;
+                continue;
+            }
+
+            let is_inline_target = match op {
+                Operation::RecordNew { arguments, .. } => {
+                    arguments.len() <= wings_abi::HEAP_SLOT_INLINE_FIELDS
+                        && arguments.iter().all(|&reg| {
+                            function.instructions[reg].ty != wings_abi::ValueType::RequestId
+                        })
+                }
+                Operation::PrependInt(_, _) => true,
+                _ => false,
+            };
+            if is_inline_target {
+                if let Some(donor) = recent_dead {
+                    let donor_ty = function.instructions[donor].ty;
+                    let dead_now = !plan.at[index].contains(&donor)
+                        && !plan.at[index + 1].contains(&donor)
+                        && function.state != donor
+                        && function.reply != donor
+                        && !operands(op).any(|arg| resolve(&self.forwarded, arg) == donor);
+                    let alias_risk = dead_now
+                        && plan.at[index + 1].iter().any(|&other| {
+                            other != index
+                                && other != donor
+                                && function.instructions[other].ty == donor_ty
+                                && !is_guaranteed_shared_origin(function, other)
+                                && !operands(op).any(|arg| resolve(&self.forwarded, arg) == other)
+                        });
+                    if dead_now && !alias_risk {
+                        *donor_slot = Some(donor);
+                        recent_dead = None;
+                    }
+                }
+            }
+
+            if let Operation::RecordField { value, .. }
+            | Operation::HeadInt(value)
+            | Operation::TailInts(value)
+            | Operation::IsEmptyInts(value) = *op
+            {
+                let cand = resolve(&self.forwarded, value);
+                if matches!(
+                    function.instructions[cand].ty,
+                    wings_abi::ValueType::RecordRef(_) | wings_abi::ValueType::ListRef
+                ) && !self.elided[cand]
+                    && !plan.at[index + 1].contains(&cand)
+                    && function.state != cand
+                    && function.reply != cand
+                {
+                    recent_dead = Some(cand);
+                }
+            }
+        }
+        donors
+    }
+}
+
+fn is_guaranteed_shared_origin(function: &Function, reg: usize) -> bool {
+    matches!(
+        function.instructions[reg].operation,
+        Operation::State
+            | Operation::EmptyInts
+            | Operation::RecordField { .. }
+            | Operation::TailInts(_)
+    )
 }
 
 fn resolve(forwarded: &[Option<usize>], mut reg: usize) -> usize {
@@ -861,5 +958,106 @@ mod tests {
         assert_eq!(analysis.forwarded[5], Some(4));
         assert!(analysis.is_no_op_heap(3));
         assert!(analysis.is_no_op_heap(5));
+    }
+
+    #[test]
+    fn perceus_reuse_selects_loop_carried_donor_and_rejects_aliased_branch_merge() {
+        // Loop-carried Pair update: p_phi (reg 4) dies at RecordField(4, 1) (reg 7),
+        // and RecordNew (reg 10) reuses reg 4 in place!
+        let loop_fn = Function {
+            instructions: vec![
+                inst(ValueType::Int, Operation::Constant(0)),  // 0
+                inst(ValueType::Int, Operation::Constant(10)), // 1
+                inst(
+                    ValueType::RecordRef(0),
+                    Operation::RecordNew {
+                        schema: 0,
+                        arguments: vec![0, 0],
+                    },
+                ), // 2: init_p
+                inst(ValueType::Int, Operation::Loop(vec![0, 2])), // 3: i_phi
+                inst(ValueType::RecordRef(0), Operation::PhiValue(1)), // 4: p_phi
+                inst(
+                    ValueType::Bool,
+                    Operation::Compare(wings_ir::Comparison::Less, 3, 1),
+                ), // 5
+                inst(ValueType::Unit, Operation::While(5)),    // 6
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 4, field: 0 },
+                ), // 7
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 4, field: 1 },
+                ), // 8 (p_phi dies here!)
+                inst(ValueType::Int, Operation::Constant(1)),  // 9
+                inst(ValueType::Int, Operation::Binary(Operator::Add, 7, 3)), // 10
+                inst(ValueType::Int, Operation::Binary(Operator::Add, 8, 9)), // 11
+                inst(
+                    ValueType::RecordRef(0),
+                    Operation::RecordNew {
+                        schema: 0,
+                        arguments: vec![10, 11],
+                    },
+                ), // 12: next_p -> reuses 4!
+                inst(ValueType::Int, Operation::Binary(Operator::Add, 3, 9)), // 13
+                inst(ValueType::Int, Operation::EndLoop(vec![13, 12])), // 14
+                inst(ValueType::RecordRef(0), Operation::PhiValue(1)), // 15
+            ],
+            state: 0,
+            reply: 15,
+        };
+        let analysis = RecordAnalysis::analyze(&loop_fn);
+        let mut plan = loop_fn.root_plan();
+        analysis.rewrite_root_plan(&loop_fn, &mut plan);
+        let donors = analysis.compute_reuse_donors(&loop_fn, &plan);
+        assert_eq!(donors[12], Some(4));
+
+        // Aliased branch merge: `a` (reg 1) may equal `b` (reg 4) while `a` stays live
+        // past `c = RecordNew` (reg 7) for `a.x` (reg 8) -> MUST NOT reuse `b`!
+        let aliased_fn = Function {
+            instructions: vec![
+                inst(ValueType::Bool, Operation::Argument(0)), // 0: cond
+                inst(
+                    ValueType::RecordRef(0),
+                    Operation::RecordNew {
+                        schema: 0,
+                        arguments: vec![],
+                    },
+                ), // 1: a
+                inst(ValueType::Unit, Operation::If(0)),       // 2
+                inst(ValueType::Unit, Operation::Else(vec![1])), // 3: then returns a
+                inst(
+                    ValueType::RecordRef(0),
+                    Operation::RecordNew {
+                        schema: 0,
+                        arguments: vec![],
+                    },
+                ), // 4: else alloc
+                inst(ValueType::RecordRef(0), Operation::EndIf(vec![4])), // 5: b (aliases a!)
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 5, field: 0 },
+                ), // 6 (b dies here)
+                inst(
+                    ValueType::RecordRef(0),
+                    Operation::RecordNew {
+                        schema: 0,
+                        arguments: vec![],
+                    },
+                ), // 7: c (a is still live!)
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 1, field: 0 },
+                ), // 8: reads a!
+            ],
+            state: 8,
+            reply: 7,
+        };
+        let alias_analysis = RecordAnalysis::analyze(&aliased_fn);
+        let mut alias_plan = aliased_fn.root_plan();
+        alias_analysis.rewrite_root_plan(&aliased_fn, &mut alias_plan);
+        let alias_donors = alias_analysis.compute_reuse_donors(&aliased_fn, &alias_plan);
+        assert_eq!(alias_donors[7], None);
     }
 }

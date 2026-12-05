@@ -190,9 +190,11 @@ pub(super) fn setup_procedure_entry(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_call_op(
     builder: &mut FunctionBuilder<'_>,
+    pointer_type: types::Type,
     context_ptr: Value,
     budget: BudgetVars,
     roots: Option<(Value, Value, Value)>,
+    function: &Function,
     callees: &[FuncRef],
     callee_idx: usize,
     arguments: &[usize],
@@ -223,6 +225,19 @@ pub(super) fn emit_call_op(
         *block_terminated = true;
         context_ptr
     } else {
+        for &arg_reg in arguments {
+            if matches!(
+                function.instructions[arg_reg].ty,
+                wings_abi::ValueType::RecordRef(_) | wings_abi::ValueType::ListRef
+            ) {
+                crate::emit_heap_reuse::emit_pin_shared_ref(
+                    builder,
+                    pointer_type,
+                    context_ptr,
+                    registers[arg_reg],
+                );
+            }
+        }
         emit_managed_call(
             builder,
             context_ptr,

@@ -2455,3 +2455,106 @@ fn string_metadata_preserves_char_len_across_shared_transfers_and_o1_fast_paths(
     drop((payload, sender, receiver, s_acc, r_acc, tenant));
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn slot_unique_flag_tracks_inline_records_cons_cells_commits_children_and_gc() {
+    let schemas = [wings_abi::RecordSchema {
+        name: "Pair".into(),
+        fields: vec![
+            ("a".into(), wings_abi::ValueType::Int),
+            ("b".into(), wings_abi::ValueType::ListRef),
+        ],
+    }];
+    let limits = Resources {
+        bytes: 1 << 20,
+        ..Resources::default()
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant(limits).unwrap();
+    let acc = tenant.process(limits).unwrap();
+    let mut heap = AotHeap::new_with_records(&acc, 8, &schemas).unwrap();
+    let flag = std::sync::atomic::AtomicU32::new(0);
+    let mut ctx = context(&mut heap, &flag);
+
+    // EmptyInts is shared/cached -> unique == 0.
+    let mut empty = 0u64;
+    assert_eq!(
+        unsafe { heap_call(&mut ctx, HEAP_EMPTY_INTS, 0, &mut empty) },
+        STATUS_OK
+    );
+    let read_unique = |ctx: &ScalarContext, handle: u64| -> u8 {
+        let idx = (handle & 0xffff_ffff) as usize;
+        unsafe {
+            *ctx.heap_slots.add(
+                idx * wings_abi::HEAP_SLOT_BYTES as usize
+                    + wings_abi::HEAP_SLOT_UNIQUE_OFFSET as usize,
+            )
+        }
+    };
+    assert_eq!(read_unique(&ctx, empty), 0);
+
+    // Fresh cons cell [42] -> unique == 1.
+    let mut c1 = empty;
+    assert_eq!(
+        unsafe { heap_call(&mut ctx, HEAP_PREPEND_INT, 42, &mut c1) },
+        STATUS_OK
+    );
+    assert_eq!(read_unique(&ctx, c1), 1);
+
+    // Prepending [99, 42] pins tail `c1` (unique -> 0) and marks head `c2` unique == 1.
+    let mut c2 = c1;
+    assert_eq!(
+        unsafe { heap_call(&mut ctx, HEAP_PREPEND_INT, 99, &mut c2) },
+        STATUS_OK
+    );
+    assert_eq!(read_unique(&ctx, c1), 0);
+    assert_eq!(read_unique(&ctx, c2), 1);
+
+    // Storing `c2` inside Pair(7, c2) pins `c2` (unique -> 0) and marks Pair unique == 1.
+    let args = [0u64, 7, c2];
+    let mut pair = 0u64;
+    assert_eq!(
+        unsafe {
+            heap_call(
+                &mut ctx,
+                wings_abi::HEAP_RECORD_NEW,
+                args.as_ptr() as u64,
+                &mut pair,
+            )
+        },
+        STATUS_OK
+    );
+    assert_eq!(read_unique(&ctx, c2), 0);
+    assert_eq!(read_unique(&ctx, pair), 1);
+
+    // Committing `pair` as actor state pins `pair` (unique -> 0) so rollback can never clobber it.
+    heap.commit_typed(wings_abi::ValueType::RecordRef(0), pair as i64)
+        .unwrap();
+    let mut ctx = context(&mut heap, &flag);
+    heap.sync_to_context(&mut ctx);
+    assert_eq!(read_unique(&ctx, pair), 0);
+
+    // Fresh cons cell surviving GC is conservatively pinned (unique -> 0).
+    let mut c3 = empty;
+    assert_eq!(
+        unsafe { heap_call(&mut ctx, HEAP_PREPEND_INT, 77, &mut c3) },
+        STATUS_OK
+    );
+    assert_eq!(read_unique(&ctx, c3), 1);
+    let root_slots = [c3];
+    let frame = ShadowFrame {
+        previous: std::ptr::null(),
+        slots: root_slots.as_ptr(),
+        count: 1,
+    };
+    ctx.roots = &frame;
+    let mut dummy = 0u64;
+    assert_eq!(
+        unsafe { heap_call(&mut ctx, HEAP_COLLECT, 0, &mut dummy) },
+        STATUS_OK
+    );
+    assert_eq!(read_unique(&ctx, c3), 0);
+
+    drop((heap, acc, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}

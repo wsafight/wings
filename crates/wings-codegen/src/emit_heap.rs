@@ -1,8 +1,9 @@
-use super::emit::{BudgetVars, call_heap, publish_roots};
+use super::emit::{BudgetVars, call_heap};
 pub(super) use super::emit_heap_alloc::is_inline_alloc_op;
 use super::emit_heap_alloc::{
-    emit_inline_bytes_read, emit_inline_empty_ints, emit_inline_record_new, emit_inline_slot_alloc,
+    emit_inline_bytes_read, emit_inline_empty_ints, emit_inline_record_new,
 };
+use super::emit_heap_reuse::emit_inline_prepend_int;
 use super::emit_string::emit_inline_string_op;
 use super::*;
 
@@ -180,6 +181,7 @@ pub(super) fn emit_heap_op(
     output: Value,
     function: &Function,
     operation: &Operation,
+    donor: Option<Value>,
     roots: Option<(Value, Value, Value)>,
     live: &[usize],
     live_after: &[usize],
@@ -362,6 +364,7 @@ pub(super) fn emit_heap_op(
                     function,
                     schema,
                     arguments,
+                    donor,
                     roots,
                     live,
                     registers,
@@ -414,75 +417,21 @@ pub(super) fn emit_heap_op(
                 slow(builder)
             }
         }
-        Operation::PrependInt(value, tail) => {
-            let slow_tail = builder.create_block();
-            builder.set_cold_block(slow_tail);
-            let done = builder.create_block();
-            builder.append_block_param(done, types::I64);
-            let _ = emit_inline_slot_checked(
-                builder,
-                pointer_type,
-                context,
-                registers[tail],
-                slow_tail,
-                |builder, slot_layout| {
-                    builder.ins().icmp_imm(
-                        IntCC::UnsignedLessThanOrEqual,
-                        slot_layout,
-                        i64::from(wings_abi::HEAP_LAYOUT_CONS_LIST),
-                    )
-                },
-            );
-            let allocated = emit_inline_slot_alloc(
-                builder,
-                pointer_type,
-                context,
-                wings_abi::HEAP_LAYOUT_CONS_LIST,
-                registers[value],
-                registers[tail],
-                roots,
-                live,
-                registers,
-                |builder| {
-                    builder
-                        .ins()
-                        .store(MemFlags::new(), registers[tail], output, 0);
-                    call_heap(
-                        builder,
-                        pointer_type,
-                        context,
-                        budget,
-                        heap_signature,
-                        HEAP_PREPEND_INT,
-                        registers[value],
-                        output,
-                        exit,
-                    )
-                },
-            );
-            builder.ins().jump(done, &[allocated]);
-
-            builder.switch_to_block(slow_tail);
-            publish_roots(builder, pointer_type, roots, live, registers);
-            builder
-                .ins()
-                .store(MemFlags::new(), registers[tail], output, 0);
-            let fallback = call_heap(
-                builder,
-                pointer_type,
-                context,
-                budget,
-                heap_signature,
-                HEAP_PREPEND_INT,
-                registers[value],
-                output,
-                exit,
-            );
-            builder.ins().jump(done, &[fallback]);
-
-            builder.switch_to_block(done);
-            builder.block_params(done)[0]
-        }
+        Operation::PrependInt(value, tail) => emit_inline_prepend_int(
+            builder,
+            pointer_type,
+            context,
+            budget,
+            heap_signature,
+            output,
+            value,
+            tail,
+            donor,
+            roots,
+            live,
+            registers,
+            exit,
+        ),
         Operation::HeadInt(value) => emit_inline_slot_read(
             builder,
             pointer_type,

@@ -108,7 +108,7 @@ struct Slot {
     generation: u32,
     layout: u16,
     occupied: bool,
-    _pad: u8,
+    unique: u8,
 }
 
 const _: () = {
@@ -122,6 +122,7 @@ const _: () = {
     );
     assert!(std::mem::offset_of!(Slot, layout) == wings_abi::HEAP_SLOT_LAYOUT_OFFSET as usize);
     assert!(std::mem::offset_of!(Slot, occupied) == wings_abi::HEAP_SLOT_OCCUPIED_OFFSET as usize);
+    assert!(std::mem::offset_of!(Slot, unique) == wings_abi::HEAP_SLOT_UNIQUE_OFFSET as usize);
 };
 
 impl Slot {
@@ -132,7 +133,7 @@ impl Slot {
             generation: 1,
             layout: 0,
             occupied: false,
-            _pad: 0,
+            unique: 0,
         }
     }
 }

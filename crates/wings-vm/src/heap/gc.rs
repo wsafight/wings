@@ -161,6 +161,7 @@ impl RecordHeap {
                             }
                         }
                         slot.occupied = false;
+                        slot.unique = 0;
                         slot.generation =
                             advance_generation(slot.generation, self.wrap_generations);
                         self.allocated -= 1;
@@ -206,6 +207,7 @@ impl RecordHeap {
         let bit = 1u64 << (index & 63);
         if (mark_bits[word] & bit) == 0 {
             mark_bits[word] |= bit;
+            self.slots[index].unique = 0;
             let cap = self.slots.len();
             let worklist = self
                 .worklist
@@ -468,6 +470,7 @@ impl RecordHeap {
             slot.extra = SlotExtraHandle::buffer(buf_index);
             slot.layout = BYTES_LAYOUT;
             slot.occupied = true;
+            slot.unique = 0;
             slot.generation
         };
         self.mark_slot_occupied(index);
