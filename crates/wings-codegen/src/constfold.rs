@@ -41,18 +41,33 @@ pub(crate) fn fold_constants(function: &mut Function) {
                 },
                 _ => None,
             },
-            Operation::Compare(comparison, left, right) => match (known[left], known[right]) {
-                (Some(lv), Some(rv)) => {
-                    let result = match comparison {
-                        Comparison::Equal => lv == rv,
-                        Comparison::NotEqual => lv != rv,
-                        Comparison::Less => lv < rv,
-                        Comparison::LessEqual => lv <= rv,
-                        Comparison::Greater => lv > rv,
-                        Comparison::GreaterEqual => lv >= rv,
-                    };
+            Operation::Compare(comparison, left, right) => {
+                if left == right {
+                    let result = matches!(
+                        comparison,
+                        Comparison::Equal | Comparison::LessEqual | Comparison::GreaterEqual
+                    );
                     Some(i64::from(result))
+                } else {
+                    match (known[left], known[right]) {
+                        (Some(lv), Some(rv)) => {
+                            let result = match comparison {
+                                Comparison::Equal => lv == rv,
+                                Comparison::NotEqual => lv != rv,
+                                Comparison::Less => lv < rv,
+                                Comparison::LessEqual => lv <= rv,
+                                Comparison::Greater => lv > rv,
+                                Comparison::GreaterEqual => lv >= rv,
+                            };
+                            Some(i64::from(result))
+                        }
+                        _ => None,
+                    }
                 }
+            }
+            Operation::IsEmptyInts(value) => match function.instructions[value].operation {
+                Operation::EmptyInts => Some(1),
+                Operation::PrependInt(_, _) => Some(0),
                 _ => None,
             },
             _ => None,
@@ -399,6 +414,56 @@ mod tests {
         assert!(matches!(
             function.instructions[4].operation,
             Operation::Binary(Operator::Divide, 2, 3)
+        ));
+    }
+
+    #[test]
+    fn folds_reflexive_comparisons_and_known_list_emptiness() {
+        let mut function = Function {
+            instructions: vec![
+                int(Operation::State),
+                inst(ValueType::Bool, Operation::Compare(Comparison::Equal, 0, 0)),
+                inst(
+                    ValueType::Bool,
+                    Operation::Compare(Comparison::NotEqual, 0, 0),
+                ),
+                inst(ValueType::Bool, Operation::Compare(Comparison::Less, 0, 0)),
+                inst(
+                    ValueType::Bool,
+                    Operation::Compare(Comparison::LessEqual, 0, 0),
+                ),
+                inst(ValueType::ListRef, Operation::EmptyInts),
+                inst(ValueType::Bool, Operation::IsEmptyInts(5)),
+                inst(ValueType::ListRef, Operation::PrependInt(0, 5)),
+                inst(ValueType::Bool, Operation::IsEmptyInts(7)),
+            ],
+            state: 0,
+            reply: 1,
+        };
+        fold_constants(&mut function);
+        assert!(matches!(
+            function.instructions[1].operation,
+            Operation::Constant(1)
+        ));
+        assert!(matches!(
+            function.instructions[2].operation,
+            Operation::Constant(0)
+        ));
+        assert!(matches!(
+            function.instructions[3].operation,
+            Operation::Constant(0)
+        ));
+        assert!(matches!(
+            function.instructions[4].operation,
+            Operation::Constant(1)
+        ));
+        assert!(matches!(
+            function.instructions[6].operation,
+            Operation::Constant(1)
+        ));
+        assert!(matches!(
+            function.instructions[8].operation,
+            Operation::Constant(0)
         ));
     }
 }

@@ -94,11 +94,13 @@ pub(super) fn summarize_direct_function(
                 };
                 base_steps = next;
                 uses_heap |= callee.uses_heap;
+                uses_inline_effects |= callee.uses_inline_effects;
                 state_byte_copies = state_byte_copies.saturating_add(callee.state_byte_copies);
                 record_allocs = record_allocs.saturating_add(callee.record_allocs);
                 max_callee_stack = max_callee_stack.max(callee.max_stack_bytes);
             }
             Operation::BytesLen(_)
+            | Operation::StringLen(_)
             | Operation::ByteAt(_, _)
             | Operation::ReadI64Be(_, _)
             | Operation::IsEmptyInts(_)
