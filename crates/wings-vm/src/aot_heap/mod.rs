@@ -106,12 +106,13 @@ pub(crate) struct AotHeap {
     committed: Option<HeapRef>,
     incoming_mask: u64,
     incoming: Option<Box<[Option<HeapRef>; 64]>>,
-    byte_undos: [Option<ByteUndo>; MAX_BYTE_UNDOS],
+    byte_undos: Option<Box<[Option<ByteUndo>; MAX_BYTE_UNDOS]>>,
     byte_undo_len: usize,
     named: Arc<[NamedLayout]>,
     _metadata: Reservation,
 }
 
+mod hibernate;
 mod ops;
 mod strings;
 #[cfg(test)]
@@ -200,57 +201,13 @@ impl AotHeap {
                 committed: None,
                 incoming_mask: 0,
                 incoming: None,
-                byte_undos: [None; MAX_BYTE_UNDOS],
+                byte_undos: None,
                 byte_undo_len: 0,
                 named: Arc::clone(&shared.named),
                 _metadata: metadata,
             })
         };
         Ok(unsafe { Box::from_raw(pointer) })
-    }
-
-    #[inline]
-    pub(crate) fn record_byte_undo(
-        &mut self,
-        reference: HeapRef,
-        offset: usize,
-        width: u8,
-        saved: [u8; 8],
-    ) {
-        self.byte_undos[self.byte_undo_len] = Some(ByteUndo {
-            reference,
-            offset,
-            width,
-            saved,
-        });
-        self.byte_undo_len += 1;
-    }
-
-    #[inline]
-    pub(crate) fn commit_byte_undos(&mut self) {
-        self.byte_undo_len = 0;
-    }
-
-    pub(crate) fn rollback_byte_undos(&mut self) {
-        while self.byte_undo_len > 0 {
-            self.byte_undo_len -= 1;
-            if let Some(undo) = self.byte_undos[self.byte_undo_len].take() {
-                self.heap.restore_bytes_in_place(
-                    undo.reference,
-                    undo.offset,
-                    usize::from(undo.width),
-                    &undo.saved,
-                );
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn has_byte_undos_for(&self, reference: HeapRef) -> bool {
-        self.byte_undos[..self.byte_undo_len]
-            .iter()
-            .flatten()
-            .any(|undo| undo.reference == reference)
     }
 
     #[inline]
@@ -306,42 +263,6 @@ impl AotHeap {
     pub(crate) fn committed_bytes_len(&self) -> Option<usize> {
         let reference = self.committed?;
         self.heap.bytes(reference).ok().map(<[u8]>::len)
-    }
-
-    pub(crate) fn hibernate(&mut self) -> Result<bool, String> {
-        if self.incoming_mask != 0 || !self.roots.is_empty() {
-            return Ok(false);
-        }
-        self.heap.clear_hibernate_needed();
-        let mut reclaimed = false;
-        if self.incoming.take().is_some() {
-            reclaimed = true;
-        }
-        if self.heap.has_spare_buffers() || self.heap.has_spare_overflow() {
-            self.heap.drop_spare_buffer();
-            reclaimed = true;
-        }
-        let live_floor = usize::from(self.committed.is_some());
-        if self.heap.stats().allocated > live_floor || self.heap.is_expanded() {
-            self.roots.replace(&[self.committed]);
-            let collect_result = self.heap.collect(&self.roots);
-            self.roots.replace(&[]);
-            let stats = collect_result?;
-            if stats.reclaimed > 0 {
-                reclaimed = true;
-            }
-            while self.heap.try_shrink()? {
-                reclaimed = true;
-            }
-        }
-        Ok(reclaimed)
-    }
-
-    #[inline]
-    pub(crate) fn hibernate_if_expanded(&mut self) {
-        if self.heap.needs_hibernation() && self.incoming_mask == 0 && self.roots.is_empty() {
-            let _ = self.hibernate();
-        }
     }
 
     pub(crate) fn commit_list(&mut self, encoded: i64) -> Result<(), String> {

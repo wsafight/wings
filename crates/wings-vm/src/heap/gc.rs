@@ -84,7 +84,10 @@ impl RecordHeap {
                         break;
                     }
                     collection.pending -= 1;
-                    let slot = &self.slots[usize::from(self.worklist[collection.pending])];
+                    let slot_index = usize::from(
+                        self.worklist.as_deref().expect("gc worklist")[collection.pending],
+                    );
+                    let slot = &self.slots[slot_index];
                     if matches!(slot.layout, BYTES_LAYOUT | STRING_LAYOUT) {
                         continue;
                     }
@@ -184,9 +187,23 @@ impl RecordHeap {
     pub(super) fn mark(&mut self, index: usize, pending: &mut usize) {
         if !self.slots[index].marked {
             self.slots[index].marked = true;
-            self.worklist[*pending] = index as u16;
+            let cap = self.slots.len();
+            let worklist = self
+                .worklist
+                .get_or_insert_with(|| vec![0u16; cap].into_boxed_slice());
+            worklist[*pending] = index as u16;
             *pending += 1;
         }
+    }
+
+    #[inline]
+    pub(crate) fn has_worklist(&self) -> bool {
+        self.worklist.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn drop_worklist(&mut self) {
+        self.worklist = None;
     }
 
     #[inline]
