@@ -6,7 +6,7 @@
 
 ## 微进程与能力寻址
 
-- **轻量空闲态**：Actor 仅在执行 handler 或在异步 Effect 检查点短暂让出时借用原生协程栈；handler 返回后立即归还执行栈，空闲等待消息期间不占用独立原生栈。
+- **轻量空闲态与零栈直建**：Actor 仅在执行 handler 或在异步 Effect 检查点短暂让出时借用原生协程栈；handler 返回后立即归还执行栈，空闲等待消息期间不占用独立原生栈。Actor 创建过程直接初始化状态，不触发临时 `StackPool` `mmap` 或协程栈构建；调度器槽位 `Slot` 通过复用 `SharedMailboxInner` 中的 `module`/`account`/`capability` 与紧凑 `u32` 配额记账压入单条 64 字节缓存行（`<= 64 B`）。
 - **O(1) `slot + generation` 寻址**：`WorkerPid` 与 `SchedulerPid` 均编码槽位下标与递增代次（`generation`）。进程终止释放槽位后代次递增，旧 `pid` 的投递、请求或监控校验自动以过期身份拒绝，避免 ABA 误投递与全表线性扫描。
 - **唯一执行权**：任一时刻至多一个调度线程持有某 Actor 的执行权；跨消息与跨请求的值传递均在目标堆中深拷贝重建独立副本，微进程之间不共享可变堆指针。
 
@@ -16,12 +16,12 @@
   - 每个槽位具备固定可用原生栈（256 KiB）与硬件保护页（guard page），按租户预留总容量并在借出执行时净转移至目标进程账户。
   - 正常返回、受管错误或取消均正常回收协程帧供同 worker 后续调用直接复用，避免每次消息触发 `mmap`/`mprotect` 系统调用；超出缓存上限的空闲栈重映射为 `PROT_NONE` 归还物理页。
 - **直接快路径、寄存器传参、真尾调用与活栈挂起**：受管 handler 入口将前 3 个短参数直接通过 CPU 寄存器传递，小栈帧叶子 handler 内联省去外层包装调用，受管过程使用 `CallConv::Tail` 实现真尾调用优化。纯标量无环 DAG handler 导出零上下文 `DirectScalarEntry`（单次取消加载 + 最坏路径一次性步数扣减），短堆操作与轻量副作用（`self_pid`、标量 `send`）通过批处理复用的 `DirectBatchContext` 在 worker 线程直跑；需要跨检查点抢占或 Effect 挂起的调用运行在池化协程栈上，两者共享相同的步数预算、栈界检查与原子状态提交语义。
-- **扁平堆池、FBIP 原地字节更新与弹性分块 GC（`RecordHeap` / `aot_heap`）**：非移动精确 mark-sweep 每处理 16 个根或堆节点轮询步数预算、取消令牌与调度片让出请求。`RecordHeap` 将记录、列表与字节元数据存放在 32 字节内联槽与扁平化的 `OverflowPool` / `BufferPool` 中（彻底消除每槽二次堆装箱），结合内联 ABI 分配/读取快路径与基于线性所有权的 FBIP `Bytes` 原地覆写（附带 8 字节故障回滚日志以保证异常时的原子回滚），并通过 4 槽空闲缓冲池复用字节缓冲、对不可变大字节载荷（`>= 256 B`）共享零拷贝 `Arc<[u8]>`。弹性堆在三级准入下按需翻倍扩容至声明上限；突发扩容后的 Actor 在邮箱排空转入空闲时自动触发冷休眠（亦支持显式调用 `SchedulerHandle::hibernate(pid)`），清扫突发死对象、释放临时/`incoming` 缓冲并收缩回 `min_capacity` 退还多余配额。
+- **位图标记清扫 GC、扁平堆池与单缓冲内联（`RecordHeap` / `aot_heap`）**：非移动精确位图 mark-sweep（`FreeBits` 内联 `u64` 位图快路径）每处理 16 个根或堆节点轮询步数预算、取消令牌与调度片让出请求。`RecordHeap` 将记录、列表与字节元数据存放在 32 字节内联槽与扁平化的 `OverflowPool` / `BufferStorage` 中（单缓冲 Actor 走 `BufferStorage::One` 内联快路径，彻底消除 `Box<BufferPool>` 与 `Vec` 两层堆包装），按需懒分配 GC 工作队列、`ShadowRoots` 与 `ByteUndo` 回滚日志，结合内联 ABI 分配/读取快路径与基于线性所有权的 FBIP `Bytes` 原地覆写、4 槽空闲缓冲池复用以及多缓冲不可变字节载荷（`>= 256 B`）的零拷贝 `Arc<[u8]>` 导出。弹性堆在三级准入下按需翻倍扩容至声明上限，空闲分离时顺手清扫已失效的叶子临时对象；突发扩容后的 Actor 在邮箱排空转入空闲时自动触发冷休眠（亦支持显式调用 `SchedulerHandle::hibernate(pid)`），收缩回 `min_capacity` 并退还多余配额。
 
 ## 无锁快速邮箱与 M:N 调度器
 
 - **单发送者 FIFO 与显式背压**：每个 Actor 拥有固定容量邮箱，满槽立即返回显式 `mailbox_full` 错误，不静默丢消息，也不无限扩张内存。
-- **无锁投递、有界 LIFO 槽、批量窃取与弹性预取**：`Scheduler` 维护 `#[repr(C, align(64))]` 热冷缓存行隔离的无锁快速邮箱、按 worker 缓存行隔离的完成/失败计数、TTAS 指数自旋退避（`Backoff`）、按需懒分配并在空闲/退役时弹性回收底层内存的消费者私有预取队列（`stash`）、按 worker 定向唤醒位图（`WorkerWakeHub`）、用于同核 Actor 唤醒的 Go/Tokio 式有界单槽 LIFO（`MAX_LIFO_STREAK = 3`）、优先复用上次 worker 且支持零堆分配最高负载批量窃取（单次窃取拥堵同侪队列一半、上限 16）的亲和路由、回复前置（Reply-Before-Cleanup）外部响应发布，以及无竞争时的有界积压批处理（单轮上限 32 条），并将短路径消息与已挂起长任务按 1:1 切片交错推进。
+- **分段无锁邮箱、64B 信封与侵入式就绪链表**：`Scheduler` 维护 `#[repr(C, align(64))]` 缓存行隔离的 `SharedMailboxInner`（通过 `Align64` 屏障与同行 `exec_locked` + `ActorExecState` 压缩至 `<= 448 B`），底层采用按需分配的 8 槽精确尺寸分段无锁环（`seg0` 内联存放，小邮箱免去段指针表分配）、64 字节 `Envelope`（8 字节 `Reply` + 无 `Arc` 扣费句柄）、零堆分配侵入式 `WorkerRunQueue` 就绪链表、按 worker 缓存行隔离的完成/失败计数、TTAS 指数自旋退避（`Backoff`）、按需懒分配并在空闲/退役时弹性回收底层内存的消费者私有预取队列（`stash`）、按 worker 定向唤醒位图（`WorkerWakeHub`）、用于同核 Actor 唤醒的 Go/Tokio 式有界单槽 LIFO（`MAX_LIFO_STREAK = 3`）、优先复用上次 worker 且支持零堆分配最高负载批量窃取（单次窃取拥堵同侪队列一半、上限 16）的亲和路由、回复前置（Reply-Before-Cleanup）外部响应发布，以及无竞争时的有界积压批处理（单轮上限 32 条），并将短路径消息与已挂起长任务按 1:1 切片交错推进。
 - **抢占式公平调度与共享计时器**：
   - 编译代码在分支/循环/调用点扣减 `slice_remaining` 步数片，同时全调度器共享的单线程抢占计时器（`SharedDeadlineTimer`，每 worker 独立 64B 缓存行槽位）按时间片原子置位 `yield_request`；`send_after` 定时器采用 64 槽位分层时间轮（Hashed Timing Wheel）与 O(1) 已退出 Actor 跳过机制。
   - 长计算或死循环 handler 到达安全点后自动挂起活栈并排回就绪队列尾部，同 worker 上的其他健康 Actor 继续获得推进机会。
@@ -36,10 +36,10 @@
 
 ## 三级资源准入与外部服务入口
 
-- **三级四维账本（`Resources`）与全局分配器对账（`WingsAllocator`）**：围绕 `bytes`、`processes`、`messages`、`requests` 四个维度建立 `VM -> Tenant -> Process` 树形账户。容量预留在分配前原子扣减，任一层级超限立即回滚，跨层级转移只更新非共享祖先路径，句柄释放（`Drop`）自动退账。同时通过 `WingsAllocator` 与 `native_memory_ledger` 统计全局 Rust 堆请求字节、尺寸分级可用字节、分配器碎片、峰值占用、可选全局硬上限及内核物理占用（macOS `ri_phys_footprint`、Linux `/proc/self/smaps_rollup` `Pss`）。
+- **三级四维账本（`Resources`）与热路径无全局 RMW 分配器（`WingsAllocator`）**：围绕 `bytes`、`processes`、`messages`、`requests` 四个维度建立由紧凑 128 字节 `AccountNode` 构成的 `VM -> Tenant -> Process` 树形账户。容量预留在分配前原子扣减，任一层级超限立即回滚，跨层级转移只更新非共享祖先路径，句柄释放（`Drop`）自动退账。`WingsAllocator` 在热路径消除全局原子 RMW 竞争，并通过 `native_memory_ledger` 统计全局 Rust 堆请求字节、尺寸分级可用字节、分配器碎片、峰值占用、可选全局硬上限及内核物理占用（macOS `ri_phys_footprint`、Linux `/proc/self/smaps_rollup` `Pss`）。
 - **运行入口**：
   - `wings-vm run --trusted <artifact-dir>`：单 Actor 原生标准输入/输出 JSON Lines 执行器。
-  - `wings-vm serve --trusted <dir> [--workers N] [--tcp ADDR | --http ADDR]`：支持单模块或多 Actor 应用包（`bundle.json`），基于事件驱动 `poll(2)` + `sigaction` 自唤醒管道与可复用 `ServeWorkerPool`（最高 32 并发连接），内置有界连接与请求体限制，支持结构化 JSON 参数自动展开为具名 `struct` / `str` / `bytes` / `[int]` 消息并流式序列化具名记录回复。
+  - `wings-vm serve --trusted <dir> [--workers N] [--tcp ADDR | --http ADDR]`：支持单模块或多 Actor 应用包（`bundle.json`），基于事件驱动非阻塞 `Reactor`（`poll(2)` + 回复唤醒管道 + `sigaction` 自唤醒管道），内置有界连接与请求体限制，支持结构化 JSON 参数自动展开为具名 `struct` / `str` / `bytes` / `[int]` 消息并流式序列化具名记录回复。
 
 ## 可观测性、优雅排水与能力型 Hostcall
 
