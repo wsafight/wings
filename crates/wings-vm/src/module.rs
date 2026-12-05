@@ -4,8 +4,9 @@ use std::sync::Arc;
 use libloading::Library;
 use wings_abi::{DirectScalarEntry, ScalarEntry};
 use wings_artifact::{
-    Handler, INITIALIZER_SYMBOL, MAX_LIBRARY_BYTES, Manifest, direct_handler_symbol,
-    handler_symbol, library_name,
+    DIRECT_META_SYMBOL, Handler, INITIALIZER_SYMBOL, MAX_LIBRARY_BYTES, Manifest,
+    bundle_direct_handler_symbol, bundle_direct_meta_symbol, bundle_handler_symbol,
+    bundle_initializer_symbol, direct_handler_symbol, handler_symbol, library_name,
 };
 
 use crate::{Reservation, ResourceAccount, ResourceLevel, Resources, ScalarProcess, check_status};
@@ -135,8 +136,8 @@ pub(crate) struct ModuleData {
     pub direct_entries: Box<[Option<DirectScalarEntry>]>,
     pub direct_meta: Box<[DirectHandlerMeta]>,
     pub aot_layouts: std::sync::OnceLock<Arc<crate::aot_heap::SharedAotLayouts>>,
-    pub _library: Option<Library>,
-    pub lease: Option<ModuleLease>,
+    pub _library: Option<Arc<Library>>,
+    pub lease: Option<Arc<ModuleLease>>,
 }
 
 pub(crate) struct ModuleLease {
@@ -145,6 +146,8 @@ pub(crate) struct ModuleLease {
     _library_charge: Option<Reservation>,
     _image_charge: Option<Reservation>,
 }
+
+type OpenedLibrary = (std::path::PathBuf, Arc<Library>, Option<Arc<ModuleLease>>);
 
 #[derive(Clone)]
 pub struct HandlerId {
@@ -204,41 +207,51 @@ impl ScalarModule {
         directory: &Path,
         vm: Option<&ResourceAccount>,
     ) -> Result<(Vec<Self>, usize), String> {
-        let resolved = if vm.is_some() {
-            crate::module_path::resolve(directory)?
-        } else {
-            directory
-                .canonicalize()
-                .map_err(|error| error.to_string())?
-        };
+        let trace = crate::startup_trace::begin_load();
+        crate::startup_trace::mark(trace, "module_load_begin");
+        let (resolved, library, lease) = unsafe { Self::open_library(directory, vm, trace)? };
         let bundle = wings_artifact::BundleManifest::read(&resolved)?;
-        let actors_dir = resolved.join("actors");
+        crate::startup_trace::mark(trace, "module_manifest_ready");
+        let entry_idx = bundle
+            .actors
+            .iter()
+            .position(|actor| actor.process == bundle.entry)
+            .ok_or("bundle entry actor missing")?;
         let mut modules = Vec::new();
         modules
             .try_reserve_exact(bundle.actors.len())
             .map_err(|error| error.to_string())?;
-        for actor_name in &bundle.actors {
-            let module = unsafe { Self::load(&actors_dir.join(actor_name), vm) }?;
-            if &module.manifest().process != actor_name {
-                return Err(format!(
-                    "bundle actor '{}' manifest declares '{}'",
-                    actor_name,
-                    module.manifest().process
-                ));
-            }
+        for (actor_idx, manifest) in bundle.actors.into_iter().enumerate() {
+            let module = unsafe {
+                Self::resolve_symbols(
+                    manifest,
+                    Arc::clone(&library),
+                    lease.clone(),
+                    Some(actor_idx),
+                )
+            }?;
             modules.push(module);
         }
-        let entry_idx = bundle
-            .actors
-            .iter()
-            .position(|name| name == &bundle.entry)
-            .ok_or("bundle entry actor missing")?;
+        crate::startup_trace::mark(trace, "module_symbols_ready");
         Ok((modules, entry_idx))
     }
 
     unsafe fn load(directory: &Path, vm: Option<&ResourceAccount>) -> Result<Self, String> {
         let trace = crate::startup_trace::begin_load();
         crate::startup_trace::mark(trace, "module_load_begin");
+        let (resolved, library, lease) = unsafe { Self::open_library(directory, vm, trace)? };
+        let manifest = Manifest::read(&resolved)?;
+        crate::startup_trace::mark(trace, "module_manifest_ready");
+        let module = unsafe { Self::resolve_symbols(manifest, library, lease, None) }?;
+        crate::startup_trace::mark(trace, "module_symbols_ready");
+        Ok(module)
+    }
+
+    unsafe fn open_library(
+        directory: &Path,
+        vm: Option<&ResourceAccount>,
+        trace: u64,
+    ) -> Result<OpenedLibrary, String> {
         let mut lease = vm
             .map(|vm| {
                 let charge = vm.reserve(Resources {
@@ -270,16 +283,12 @@ impl ScalarModule {
         }
         crate::startup_trace::mark(trace, "module_metadata_ready");
         if let Some(lease) = lease.as_mut() {
+            let file_bytes = metadata.len().div_ceil(4096) * 4096;
             lease._library_charge = Some(lease.vm.reserve(Resources {
-                bytes: metadata.len().div_ceil(4096) * 4096,
+                bytes: file_bytes,
                 ..Resources::default()
             })?);
-        }
-        let manifest = Manifest::read(&directory)?;
-        crate::startup_trace::mark(trace, "module_manifest_ready");
-        if let Some(lease) = lease.as_mut() {
             crate::startup_trace::mark(trace, "module_image_begin");
-            let file_bytes = metadata.len().div_ceil(4096) * 4096;
             let image_bytes = crate::module_image::read_image_bytes(&library_path, metadata.len())?;
             lease._image_charge = Some(lease.vm.reserve(Resources {
                 bytes: image_bytes.saturating_sub(file_bytes),
@@ -288,11 +297,29 @@ impl ScalarModule {
             crate::startup_trace::mark(trace, "module_image_ready");
         }
         crate::startup_trace::mark(trace, "module_dlopen_begin");
-        let library = unsafe { Library::new(&library_path) }.map_err(|error| error.to_string())?;
+        let library =
+            Arc::new(unsafe { Library::new(&library_path) }.map_err(|error| error.to_string())?);
         crate::startup_trace::mark(trace, "module_dlopen_ready");
+        Ok((directory, library, lease.map(Arc::new)))
+    }
+
+    unsafe fn resolve_symbols(
+        manifest: Manifest,
+        library: Arc<Library>,
+        lease: Option<Arc<ModuleLease>>,
+        actor_index: Option<usize>,
+    ) -> Result<Self, String> {
+        let init_sym = match actor_index {
+            Some(a) => bundle_initializer_symbol(a),
+            None => INITIALIZER_SYMBOL.to_string(),
+        };
+        let meta_sym = match actor_index {
+            Some(a) => format!("{}\0", bundle_direct_meta_symbol(a)),
+            None => format!("{DIRECT_META_SYMBOL}\0"),
+        };
         let initializer = unsafe {
             *library
-                .get::<ScalarEntry>(INITIALIZER_SYMBOL.as_bytes())
+                .get::<ScalarEntry>(init_sym.as_bytes())
                 .map_err(|error| error.to_string())?
         };
         let mut entries = Vec::new();
@@ -304,21 +331,29 @@ impl ScalarModule {
             .try_reserve_exact(manifest.handlers.len())
             .map_err(|error| error.to_string())?;
         for index in 0..manifest.handlers.len() {
+            let h_sym = match actor_index {
+                Some(a) => bundle_handler_symbol(a, index),
+                None => handler_symbol(index),
+            };
             entries.push(unsafe {
                 *library
-                    .get::<ScalarEntry>(handler_symbol(index).as_bytes())
+                    .get::<ScalarEntry>(h_sym.as_bytes())
                     .map_err(|error| error.to_string())?
             });
+            let d_sym = match actor_index {
+                Some(a) => bundle_direct_handler_symbol(a, index),
+                None => direct_handler_symbol(index),
+            };
             let direct = unsafe {
                 library
-                    .get::<DirectScalarEntry>(direct_handler_symbol(index).as_bytes())
+                    .get::<DirectScalarEntry>(d_sym.as_bytes())
                     .ok()
                     .map(|symbol| *symbol)
             };
             direct_entries.push(direct);
         }
         let mut direct_meta = Vec::new();
-        if let Ok(raw_meta) = unsafe { library.get::<*const u64>(b"wings_scalar_direct_meta\0") } {
+        if let Ok(raw_meta) = unsafe { library.get::<*const u64>(meta_sym.as_bytes()) } {
             let base_ptr = *raw_meta;
             if !base_ptr.is_null()
                 && direct_meta
@@ -346,7 +381,6 @@ impl ScalarModule {
                 }
             }
         }
-        crate::startup_trace::mark(trace, "module_symbols_ready");
         Ok(Self {
             inner: Arc::new(ModuleData {
                 manifest,
@@ -746,7 +780,7 @@ mod tests {
                 direct_meta: Box::new([]),
                 aot_layouts: std::sync::OnceLock::new(),
                 _library: None,
-                lease: Some(ModuleLease {
+                lease: Some(Arc::new(ModuleLease {
                     vm: vm.clone(),
                     _library_charge: None,
                     _image_charge: None,
@@ -756,7 +790,7 @@ mod tests {
                             ..Resources::default()
                         })
                         .unwrap(),
-                }),
+                })),
             }),
         };
         let baseline = vm.used();
@@ -863,12 +897,12 @@ mod tests {
                 direct_meta: Box::new([]),
                 aot_layouts: std::sync::OnceLock::new(),
                 _library: None,
-                lease: Some(ModuleLease {
+                lease: Some(Arc::new(ModuleLease {
                     vm: vm.clone(),
                     _charge: charge,
                     _library_charge: Some(library_charge),
                     _image_charge: Some(image_charge),
-                }),
+                })),
             }),
         };
         let data = module.inner.clone();

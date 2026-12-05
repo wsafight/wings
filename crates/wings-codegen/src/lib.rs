@@ -17,8 +17,9 @@ use wings_abi::{
     ScalarContext, ShadowFrame, host_target,
 };
 use wings_artifact::{
-    BUNDLE_FORMAT_VERSION, BundleManifest, FORMAT_VERSION, INITIALIZER_SYMBOL, Manifest,
-    direct_handler_symbol, handler_symbol, library_name,
+    BUNDLE_FORMAT_VERSION, BundleManifest, DIRECT_META_SYMBOL, FORMAT_VERSION, INITIALIZER_SYMBOL,
+    Manifest, bundle_direct_handler_symbol, bundle_direct_meta_symbol, bundle_handler_symbol,
+    bundle_initializer_symbol, direct_handler_symbol, handler_symbol, library_name,
 };
 use wings_ir::{Comparison, Function, Operation, Operator, Program};
 
@@ -48,37 +49,43 @@ pub fn build_app(programs: &[Program], directory: &Path) -> Result<(), String> {
     if programs.is_empty() || programs.len() > wings_artifact::MAX_BUNDLE_ACTORS {
         return Err("application bundle requires 1..=32 actors".into());
     }
-    let actors: Vec<String> = programs.iter().map(|p| p.name.clone()).collect();
-    let entry = actors
+    let mut manifests = Vec::with_capacity(programs.len());
+    let mut module = new_object_module()?;
+    for (actor_index, program) in programs.iter().enumerate() {
+        let manifest = compile_actor_into_module(
+            &mut module,
+            program,
+            MAX_SCALAR_FRAME_BYTES,
+            Some(actor_index),
+        )?;
+        manifests.push(manifest);
+    }
+    let entry = manifests
         .iter()
-        .find(|name| name.as_str() == "Main")
-        .or_else(|| actors.last())
-        .cloned()
+        .find(|m| m.process.as_str() == "Main")
+        .or_else(|| manifests.last())
+        .map(|m| m.process.clone())
         .ok_or_else(|| "application bundle requires 1..=32 actors".to_string())?;
     let bundle_bytes = BundleManifest {
         format: BUNDLE_FORMAT_VERSION,
         abi: SCALAR_ABI_VERSION,
         target: host_target()?.into(),
         entry,
-        actors,
+        actors: manifests,
     }
     .encode()?;
-
+    let bytes = module.finish().emit().map_err(|error| error.to_string())?;
     fs::create_dir(directory).map_err(|error| format!("create new bundle directory: {error}"))?;
-    let build_inner = (|| -> Result<(), String> {
-        let actors_dir = directory.join("actors");
-        fs::create_dir(&actors_dir).map_err(|error| error.to_string())?;
-        for program in programs {
-            build(program, &actors_dir.join(&program.name))?;
-        }
+    let write_inner = (|| -> Result<(), String> {
+        link_object_to_library(directory, bytes)?;
         fs::write(directory.join("bundle.json"), bundle_bytes)
             .map_err(|error| error.to_string())?;
         Ok(())
     })();
-    if build_inner.is_err() {
+    if write_inner.is_err() {
         let _ = fs::remove_dir_all(directory);
     }
-    build_inner
+    write_inner
 }
 
 pub fn build_with_frame_limit(
@@ -89,26 +96,18 @@ pub fn build_with_frame_limit(
     if max_frame_bytes == 0 || max_frame_bytes > MAX_SCALAR_FRAME_BYTES {
         return Err("scalar frame limit must be within 1..=65536 bytes".into());
     }
-    program.validate()?;
-    let manifest = Manifest {
-        records: program.records.clone(),
-        format: FORMAT_VERSION,
-        abi: SCALAR_ABI_VERSION,
-        target: host_target()?.into(),
-        process: program.name.clone(),
-        state: program.state,
-        handlers: program
-            .handlers
-            .iter()
-            .map(|handler| wings_artifact::Handler {
-                name: handler.name.clone(),
-                parameters: handler.parameters.clone(),
-                reply: handler.reply,
-                completion: handler.completion,
-            })
-            .collect(),
-    }
-    .encode()?;
+    let mut module = new_object_module()?;
+    let manifest = compile_actor_into_module(&mut module, program, max_frame_bytes, None)?;
+    let manifest_bytes = manifest.encode()?;
+    let bytes = module.finish().emit().map_err(|error| error.to_string())?;
+    fs::create_dir(directory).map_err(|error| format!("create new artifact directory: {error}"))?;
+    link_object_to_library(directory, bytes)?;
+    fs::write(directory.join("manifest.json"), manifest_bytes)
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn new_object_module() -> Result<ObjectModule, String> {
     let mut flags = settings::builder();
     flags
         .set("is_pic", "true")
@@ -128,7 +127,76 @@ pub fn build_with_frame_limit(
         .map_err(|error| error.to_string())?;
     let object = ObjectBuilder::new(isa, "wings_scalar", default_libcall_names())
         .map_err(|error| error.to_string())?;
-    let mut module = ObjectModule::new(object);
+    Ok(ObjectModule::new(object))
+}
+
+fn link_object_to_library(directory: &Path, object_bytes: Vec<u8>) -> Result<(), String> {
+    let directory = directory
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let object_path = directory.join("program.o");
+    fs::write(&object_path, object_bytes).map_err(|error| error.to_string())?;
+    let linker = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+    let mut command = Command::new(linker);
+    if cfg!(target_os = "macos") {
+        command.arg("-dynamiclib");
+    } else {
+        command.args(["-shared", "-Wl,-z,defs", "-Wl,-z,noexecstack"]);
+    }
+    let output = command
+        .arg(&object_path)
+        .arg("-o")
+        .arg(directory.join(library_name()))
+        .output()
+        .map_err(|error| format!("start system linker (cc or CC): {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "system linker failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    fs::remove_file(&object_path).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn compile_actor_into_module(
+    module: &mut ObjectModule,
+    program: &Program,
+    max_frame_bytes: u32,
+    actor_index: Option<usize>,
+) -> Result<Manifest, String> {
+    program.validate()?;
+    let manifest = Manifest {
+        records: program.records.clone(),
+        format: FORMAT_VERSION,
+        abi: SCALAR_ABI_VERSION,
+        target: host_target()?.into(),
+        process: program.name.clone(),
+        state: program.state,
+        handlers: program
+            .handlers
+            .iter()
+            .map(|handler| wings_artifact::Handler {
+                name: handler.name.clone(),
+                parameters: handler.parameters.clone(),
+                reply: handler.reply,
+                completion: handler.completion,
+            })
+            .collect(),
+    };
+    manifest.encode()?;
+    let proc_symbol = |idx: usize| match actor_index {
+        Some(a) => format!("wings_actor_{a}_fn_{idx}"),
+        None => format!("wings_managed_function_{idx}"),
+    };
+    let init_symbol = match actor_index {
+        Some(a) => bundle_initializer_symbol(a),
+        None => INITIALIZER_SYMBOL.to_string(),
+    };
+    let meta_symbol = match actor_index {
+        Some(a) => bundle_direct_meta_symbol(a),
+        None => DIRECT_META_SYMBOL.to_string(),
+    };
     let mut procedures = Vec::with_capacity(program.functions.len());
     for (index, procedure) in program.functions.iter().enumerate() {
         let mut proc_sig = module.make_signature();
@@ -136,11 +204,7 @@ pub fn build_with_frame_limit(
         proc_sig.params = vec![AbiParam::new(types::I64); procedure.parameters.len()];
         proc_sig.returns = vec![AbiParam::new(types::I32), AbiParam::new(types::I64)];
         let func_id = module
-            .declare_function(
-                &format!("wings_managed_function_{index}"),
-                Linkage::Local,
-                &proc_sig,
-            )
+            .declare_function(&proc_symbol(index), Linkage::Local, &proc_sig)
             .map_err(|error| error.to_string())?;
         procedures.push(func_id);
     }
@@ -148,8 +212,8 @@ pub fn build_with_frame_limit(
     let mut procedure_frames = Vec::with_capacity(optimized_procedures.len());
     for (index, procedure) in optimized_procedures.iter().enumerate() {
         let (_, entry_frame) = compile_procedure(
-            &mut module,
-            &format!("wings_managed_function_{index}"),
+            module,
+            &proc_symbol(index),
             &procedure.function,
             procedure.parameters.len(),
             max_frame_bytes,
@@ -185,8 +249,8 @@ pub fn build_with_frame_limit(
         inline::inline_small_leaf_calls(&program.initializer, &optimized_procedures);
     constfold::fold_constants(&mut inlined_initializer);
     compile_function(
-        &mut module,
-        INITIALIZER_SYMBOL,
+        module,
+        &init_symbol,
         &inlined_initializer,
         max_frame_bytes,
         Linkage::Export,
@@ -198,9 +262,13 @@ pub fn build_with_frame_limit(
         let mut inlined_handler =
             inline::inline_small_leaf_calls(&handler.function, &optimized_procedures);
         constfold::fold_constants(&mut inlined_handler);
+        let h_sym = match actor_index {
+            Some(a) => bundle_handler_symbol(a, index),
+            None => handler_symbol(index),
+        };
         let (_, entry_frame) = compile_function(
-            &mut module,
-            &handler_symbol(index),
+            module,
+            &h_sym,
             &inlined_handler,
             max_frame_bytes,
             Linkage::Export,
@@ -210,18 +278,18 @@ pub fn build_with_frame_limit(
         let summary =
             summarize_direct_function(&inlined_handler, entry_frame, &procedure_summaries);
         if summary.eligible && !summary.uses_heap && !summary.uses_inline_effects {
-            direct::try_compile_direct_scalar(
-                &mut module,
-                &direct_handler_symbol(index),
-                &inlined_handler,
-            )?;
+            let d_sym = match actor_index {
+                Some(a) => bundle_direct_handler_symbol(a, index),
+                None => direct_handler_symbol(index),
+            };
+            direct::try_compile_direct_scalar(module, &d_sym, &inlined_handler)?;
         }
         let (word0, word1) = summary.encode();
         direct_meta_bytes.extend_from_slice(&word0.to_ne_bytes());
         direct_meta_bytes.extend_from_slice(&word1.to_ne_bytes());
     }
     let meta_id = module
-        .declare_data("wings_scalar_direct_meta", Linkage::Export, false, false)
+        .declare_data(&meta_symbol, Linkage::Export, false, false)
         .map_err(|error| error.to_string())?;
     let mut meta_data = DataDescription::new();
     meta_data.define(if direct_meta_bytes.is_empty() {
@@ -233,35 +301,7 @@ pub fn build_with_frame_limit(
     module
         .define_data(meta_id, &meta_data)
         .map_err(|error| error.to_string())?;
-    let bytes = module.finish().emit().map_err(|error| error.to_string())?;
-    fs::create_dir(directory).map_err(|error| format!("create new artifact directory: {error}"))?;
-    let directory = directory
-        .canonicalize()
-        .map_err(|error| error.to_string())?;
-    let object_path = directory.join("program.o");
-    fs::write(&object_path, bytes).map_err(|error| error.to_string())?;
-    let linker = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
-    let mut command = Command::new(linker);
-    if cfg!(target_os = "macos") {
-        command.arg("-dynamiclib");
-    } else {
-        command.args(["-shared", "-Wl,-z,defs", "-Wl,-z,noexecstack"]);
-    }
-    let output = command
-        .arg(&object_path)
-        .arg("-o")
-        .arg(directory.join(library_name()))
-        .output()
-        .map_err(|error| format!("start system linker (cc or CC): {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "system linker failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    fs::write(directory.join("manifest.json"), manifest).map_err(|error| error.to_string())?;
-    fs::remove_file(object_path).map_err(|error| error.to_string())?;
-    Ok(())
+    Ok(manifest)
 }
 
 fn compile_procedure(

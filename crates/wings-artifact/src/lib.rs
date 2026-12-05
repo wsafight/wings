@@ -10,11 +10,13 @@ mod preflight;
 
 pub const MAX_NAME_BYTES: usize = 256;
 pub const FORMAT_VERSION: u32 = 2;
-pub const BUNDLE_FORMAT_VERSION: u32 = 1;
+pub const BUNDLE_FORMAT_VERSION: u32 = 2;
 pub const MAX_BUNDLE_ACTORS: usize = 32;
 pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+pub const MAX_BUNDLE_MANIFEST_BYTES: u64 = 512 * 1024;
 pub const MAX_LIBRARY_BYTES: u64 = 64 * 1024 * 1024;
 pub const INITIALIZER_SYMBOL: &str = "wings_scalar_init";
+pub const DIRECT_META_SYMBOL: &str = "wings_scalar_direct_meta";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,7 +25,7 @@ pub struct BundleManifest {
     pub abi: u32,
     pub target: String,
     pub entry: String,
-    pub actors: Vec<String>,
+    pub actors: Vec<Manifest>,
 }
 
 impl BundleManifest {
@@ -39,11 +41,15 @@ impl BundleManifest {
         }
         let mut seen = HashSet::new();
         for actor in &self.actors {
-            if !valid_name(actor) || actor.contains(['/', '\\', '.']) || !seen.insert(actor) {
+            actor.validate()?;
+            if actor.target != self.target || actor.abi != self.abi {
+                return Err("bundle actor target or ABI does not match bundle".into());
+            }
+            if actor.process.contains(['/', '\\', '.']) || !seen.insert(actor.process.as_str()) {
                 return Err("invalid or duplicate actor name in bundle".into());
             }
         }
-        if !seen.contains(&self.entry) {
+        if !seen.contains(self.entry.as_str()) {
             return Err("bundle entry actor is not listed in bundle actors".into());
         }
         Ok(())
@@ -52,17 +58,23 @@ impl BundleManifest {
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         self.validate()?;
         let bytes = serde_json::to_vec_pretty(self).map_err(|error| error.to_string())?;
-        if bytes.len() as u64 > MAX_MANIFEST_BYTES {
-            return Err("bundle manifest exceeds 64 KiB".into());
+        if bytes.len() as u64 > MAX_BUNDLE_MANIFEST_BYTES {
+            return Err("bundle manifest exceeds 512 KiB".into());
         }
         Ok(bytes)
     }
 
     pub fn read(directory: &Path) -> Result<Self, String> {
         let path = directory.join("bundle.json");
-        manifest_file_size(&std::fs::metadata(&path).map_err(|error| error.to_string())?)?;
+        manifest_file_size_with_limit(
+            &std::fs::metadata(&path).map_err(|error| error.to_string())?,
+            MAX_BUNDLE_MANIFEST_BYTES,
+        )?;
         let mut file = File::open(path).map_err(|error| error.to_string())?;
-        let length = manifest_file_size(&file.metadata().map_err(|error| error.to_string())?)?;
+        let length = manifest_file_size_with_limit(
+            &file.metadata().map_err(|error| error.to_string())?,
+            MAX_BUNDLE_MANIFEST_BYTES,
+        )?;
         let bytes = read_manifest_bytes(&mut file, length)?;
         preflight::check(&bytes)?;
         let manifest: Self = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
@@ -130,6 +142,22 @@ pub fn handler_symbol(index: usize) -> String {
 
 pub fn direct_handler_symbol(index: usize) -> String {
     format!("wings_direct_handler_{index}")
+}
+
+pub fn bundle_initializer_symbol(actor_index: usize) -> String {
+    format!("wings_actor_{actor_index}_init")
+}
+
+pub fn bundle_handler_symbol(actor_index: usize, handler_index: usize) -> String {
+    format!("wings_actor_{actor_index}_handler_{handler_index}")
+}
+
+pub fn bundle_direct_handler_symbol(actor_index: usize, handler_index: usize) -> String {
+    format!("wings_actor_{actor_index}_direct_{handler_index}")
+}
+
+pub fn bundle_direct_meta_symbol(actor_index: usize) -> String {
+    format!("wings_actor_{actor_index}_direct_meta")
 }
 
 pub fn library_name() -> &'static str {
@@ -257,11 +285,22 @@ fn read_manifest_bytes(reader: &mut impl Read, length: usize) -> Result<Vec<u8>,
 }
 
 fn manifest_file_size(metadata: &std::fs::Metadata) -> Result<usize, String> {
+    manifest_file_size_with_limit(metadata, MAX_MANIFEST_BYTES)
+}
+
+fn manifest_file_size_with_limit(
+    metadata: &std::fs::Metadata,
+    limit: u64,
+) -> Result<usize, String> {
     if !metadata.is_file() {
         return Err("artifact manifest must be a regular file".into());
     }
-    if metadata.len() > MAX_MANIFEST_BYTES {
-        return Err("artifact manifest exceeds 64 KiB".into());
+    if metadata.len() > limit {
+        return Err(if limit == MAX_MANIFEST_BYTES {
+            "artifact manifest exceeds 64 KiB".into()
+        } else {
+            "bundle manifest exceeds 512 KiB".into()
+        });
     }
     usize::try_from(metadata.len()).map_err(|error| error.to_string())
 }
@@ -343,24 +382,33 @@ mod tests {
         }
 
         let target = host_target().expect("supported host target").to_string();
+        let make_actor = |name: &str| Manifest {
+            format: FORMAT_VERSION,
+            abi: wings_abi::SCALAR_ABI_VERSION,
+            target: target.clone(),
+            process: name.into(),
+            state: ValueType::Int,
+            handlers: vec![],
+            records: vec![],
+        };
         for hostile_actor in ["../evil", "a/b", "a\\b", ".hidden", "A.B"] {
             let bundle = BundleManifest {
                 format: BUNDLE_FORMAT_VERSION,
                 abi: wings_abi::SCALAR_ABI_VERSION,
                 target: target.clone(),
                 entry: hostile_actor.into(),
-                actors: vec![hostile_actor.into()],
+                actors: vec![make_actor(hostile_actor)],
             };
             assert!(bundle.validate().is_err());
         }
 
-        let too_many_actors: Vec<String> = (0..=MAX_BUNDLE_ACTORS)
-            .map(|i| format!("Actor{i}"))
+        let too_many_actors: Vec<Manifest> = (0..=MAX_BUNDLE_ACTORS)
+            .map(|i| make_actor(&format!("Actor{i}")))
             .collect();
         let invalid_bundle = BundleManifest {
             format: BUNDLE_FORMAT_VERSION,
             abi: wings_abi::SCALAR_ABI_VERSION,
-            target: "aarch64-apple-darwin".into(),
+            target: target.clone(),
             entry: "Actor0".into(),
             actors: too_many_actors,
         };

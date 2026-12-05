@@ -370,8 +370,15 @@ fn multi_actor_bundle_and_recursive_functions_build_via_cli() {
     ]);
     assert_exit(&output, 0);
     assert!(bundle.join("bundle.json").is_file());
-    assert!(bundle.join("actors/Worker/manifest.json").is_file());
-    assert!(bundle.join("actors/Main/manifest.json").is_file());
+    let lib = if cfg!(target_os = "macos") {
+        "program.dylib"
+    } else {
+        "program.so"
+    };
+    assert!(bundle.join(lib).is_file());
+    assert!(!bundle.join("actors").exists());
+    let manifest = fs::read_to_string(bundle.join("bundle.json")).unwrap();
+    assert!(manifest.contains("\"Worker\"") && manifest.contains("\"Main\""));
 }
 
 #[cfg(any(
