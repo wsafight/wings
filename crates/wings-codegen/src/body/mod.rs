@@ -6,7 +6,7 @@ mod literals;
 use super::*;
 use crate::emit::{
     ScalarParams, emit_heap_op, emit_pure_scalar, init_budget, is_deferrable_op, is_pure_scalar,
-    needs_inline_roots, poll_control, publish_roots,
+    needs_inline_roots, poll_control, publish_roots_incremental,
 };
 
 #[derive(Clone, Copy)]
@@ -131,6 +131,7 @@ pub(super) fn compile_body(
     // flag observation without bound.
     const DEFER_POLL_MAX: usize = 16;
     let mut deferred_steps = 0usize;
+    let mut published_roots: Option<&[usize]> = Some(&[]);
     let mut index = 0;
     let mut tail_polled = false;
     let is_superblock_op = |idx: usize| -> bool {
@@ -152,6 +153,9 @@ pub(super) fn compile_body(
                     &registers,
                     deferred_steps as i64,
                 );
+                if published_roots != Some(plan.at[index].as_slice()) {
+                    published_roots = None;
+                }
                 deferred_steps = 0;
             }
             let max_end = (index + 32).min(function.instructions.len());
@@ -275,6 +279,7 @@ pub(super) fn compile_body(
                 builder.ins().jump(join_block, &registers[index..end]);
 
                 builder.switch_to_block(join_block);
+                published_roots = None;
                 registers.truncate(index);
                 registers.extend_from_slice(builder.block_params(join_block));
                 index = end;
@@ -297,6 +302,7 @@ pub(super) fn compile_body(
                 let args: Vec<Value> = initials.iter().map(|&reg| registers[reg]).collect();
                 builder.ins().jump(header, &args);
                 builder.switch_to_block(header);
+                published_roots = None;
                 loops.push((header, after, index, arity));
                 registers.extend_from_slice(builder.block_params(header));
                 arity
@@ -306,6 +312,7 @@ pub(super) fn compile_body(
                 let args: Vec<Value> = values.iter().map(|&reg| registers[reg]).collect();
                 builder.ins().jump(merge_block, &args);
                 builder.switch_to_block(merge_block);
+                published_roots = None;
                 registers.extend_from_slice(builder.block_params(merge_block));
                 values.len()
             }
@@ -330,6 +337,9 @@ pub(super) fn compile_body(
                 &registers,
                 (deferred_steps + 1) as i64,
             );
+            if published_roots != Some(plan.at[index].as_slice()) {
+                published_roots = None;
+            }
             deferred_steps = 0;
         }
         if no_op_heap {
@@ -343,13 +353,16 @@ pub(super) fn compile_body(
             continue;
         }
         if needs_inline_roots(&instruction.operation) {
-            publish_roots(
+            let live = plan.at[index].as_slice();
+            publish_roots_incremental(
                 &mut builder,
                 pointer_type,
                 roots,
-                &plan.at[index],
+                live,
+                published_roots,
                 &registers,
             );
+            published_roots = Some(live);
         }
         let value = match instruction.operation {
             Operation::Call {
@@ -409,6 +422,7 @@ pub(super) fn compile_body(
                 let args: Vec<Value> = values.iter().map(|&reg| registers[reg]).collect();
                 builder.ins().jump(header, &args);
                 builder.switch_to_block(after);
+                published_roots = None;
                 registers.extend_from_slice(builder.block_params(after));
                 index += values.len();
                 continue;
@@ -433,6 +447,7 @@ pub(super) fn compile_body(
                 let args: Vec<Value> = values.iter().map(|&reg| registers[reg]).collect();
                 builder.ins().jump(merge_block, &args);
                 builder.switch_to_block(else_block);
+                published_roots = None;
                 builder.ins().iconst(types::I64, 0)
             }
             Operation::EndIf(_) => builder.ins().iconst(types::I64, 0),
