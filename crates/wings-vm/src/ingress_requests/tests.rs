@@ -483,3 +483,72 @@ fn retired_generation_never_wraps_and_old_publisher_cannot_finish_reused_slot() 
     drop((first, second, last, table));
     assert_eq!(account.used(), Resources::default());
 }
+
+#[cfg(unix)]
+#[test]
+fn non_scalar_finish_and_abandon_notify_reactor_wake_fd_immediately() {
+    let limits = Resources {
+        bytes: 16384,
+        processes: 4,
+        requests: 4,
+        ..Resources::default()
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant(limits).unwrap();
+    let account = tenant.process(limits).unwrap();
+    let table = ReplyTable::new(&tenant, 2).unwrap();
+    let mut fds = [-1; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    table.set_reactor_wake_fd(fds[1]);
+
+    // 1. Slow-path `finish` (e.g. non-scalar string/list/record or Failed) wakes pipe.
+    let (mut req1, pub1) = table
+        .start(
+            Instant::now() + Duration::from_secs(10),
+            &account,
+            ValueType::ListRef,
+        )
+        .unwrap();
+    let list_reply = crate::IntListReply::copy(&account, &[10, 20]).unwrap();
+    table.complete(
+        pub1.slot,
+        pub1.generation,
+        RequestOutcome::ReplyList(list_reply),
+    );
+    drop(pub1);
+    let mut byte = 0u8;
+    assert_eq!(
+        unsafe { libc::read(fds[0], std::ptr::from_mut(&mut byte).cast(), 1) },
+        1
+    );
+    table.ack_reactor_wake();
+    assert!(matches!(
+        req1.try_take().unwrap(),
+        Some(RequestOutcome::ReplyList(_))
+    ));
+
+    // 2. Abandon also wakes reactor pipe immediately.
+    let (mut req2, pub2) = table
+        .start(
+            Instant::now() + Duration::from_secs(10),
+            &account,
+            ValueType::Int,
+        )
+        .unwrap();
+    table.abandon(pub2.slot, pub2.generation);
+    drop(pub2);
+    assert_eq!(
+        unsafe { libc::read(fds[0], std::ptr::from_mut(&mut byte).cast(), 1) },
+        1
+    );
+    table.ack_reactor_wake();
+    assert_eq!(req2.try_take().unwrap(), Some(RequestOutcome::Failed));
+
+    table.set_reactor_wake_fd(-1);
+    unsafe {
+        libc::close(fds[0]);
+        libc::close(fds[1]);
+    }
+    drop((req1, req2, table, account, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
