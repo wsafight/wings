@@ -114,6 +114,7 @@ pub(crate) struct AotHeap {
 
 mod hibernate;
 mod ops;
+mod record_transfer;
 mod strings;
 #[cfg(test)]
 mod tests;
@@ -121,9 +122,10 @@ mod transfer;
 
 use ops::string_literal;
 pub(crate) use ops::{allocate_host_bytes, heap_call};
+pub(crate) use record_transfer::export_record_reply;
 #[cfg(test)]
 pub(crate) use transfer::export_bytes;
-pub(crate) use transfer::{export_buffers, export_lists, export_record_reply, import_arguments};
+pub(crate) use transfer::{export_buffers, export_lists, import_arguments};
 
 #[derive(Clone, Copy)]
 struct NamedLayout {

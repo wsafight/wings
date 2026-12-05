@@ -18,11 +18,12 @@ impl RecordHeap {
             self.validate(*reference)?;
         }
         Ok(Collection {
-            phase: CollectionPhase::Clear,
+            phase: CollectionPhase::Roots,
             cursor: 0,
             pending: 0,
             before: self.allocated,
             retained: 0,
+            mark_bits: [0; MARK_BITMAP_WORDS],
         })
     }
 
@@ -42,7 +43,7 @@ impl RecordHeap {
         recycled: &mut Option<ByteBuffer>,
     ) -> Option<CollectionStats> {
         match collection.phase {
-            CollectionPhase::Clear => {
+            CollectionPhase::Roots => {
                 if collection.cursor == 0 {
                     if recycled.is_none() && recycle_len != 0 {
                         if let Some(pos) = self.spare_buffers.iter().position(|spare| {
@@ -57,20 +58,13 @@ impl RecordHeap {
                     }
                     self.spare_buffers.clear();
                 }
-                let end = (collection.cursor + WORK_CHUNK).min(self.slots.len());
-                for slot in &mut self.slots[collection.cursor..end] {
-                    slot.marked = false;
-                }
-                collection.cursor = end;
-                if end == self.slots.len() {
-                    collection.phase = CollectionPhase::Roots;
-                    collection.cursor = 0;
-                }
-            }
-            CollectionPhase::Roots => {
                 let end = (collection.cursor + WORK_CHUNK).min(roots.count);
                 for reference in roots.slots[collection.cursor..end].iter().flatten() {
-                    self.mark(reference.slot as usize, &mut collection.pending);
+                    self.mark(
+                        reference.slot as usize,
+                        &mut collection.mark_bits,
+                        &mut collection.pending,
+                    );
                 }
                 collection.cursor = end;
                 if end == roots.count {
@@ -99,22 +93,43 @@ impl RecordHeap {
                     for (ty, value) in schema.fields[..schema.count].iter().zip(fields) {
                         if *ty == FieldType::Ref {
                             let reference = self.decode_reference(value);
-                            self.mark(reference.slot as usize, &mut collection.pending);
+                            self.mark(
+                                reference.slot as usize,
+                                &mut collection.mark_bits,
+                                &mut collection.pending,
+                            );
                         }
                     }
                 }
                 if collection.pending == 0 {
                     collection.phase = CollectionPhase::Sweep;
+                    collection.cursor = 0;
                 }
             }
             CollectionPhase::Sweep => {
-                let end = (collection.cursor + WORK_CHUNK).min(self.slots.len());
+                let word_index = collection.cursor;
+                let total_words = self.free_bits.len();
                 let mut reclaimed_charge: Option<Reservation> = None;
-                for (index, slot) in self.slots[collection.cursor..end].iter_mut().enumerate() {
-                    if slot.occupied && slot.marked {
-                        collection.retained += 1;
-                        slot.marked = false;
-                    } else if slot.occupied {
+                if word_index < total_words {
+                    let base = word_index * 64;
+                    let count = self.slots.len().saturating_sub(base).min(64);
+                    let valid_mask = if count == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << count) - 1
+                    };
+                    let occupied_approx = (!self.free_bits[word_index]) & valid_mask;
+                    let marked = collection.mark_bits[word_index];
+                    collection.retained += (occupied_approx & marked).count_ones() as usize;
+                    let mut dead = occupied_approx & !marked;
+                    while dead != 0 {
+                        let bit = dead.trailing_zeros() as usize;
+                        dead &= dead - 1;
+                        let slot_index = base + bit;
+                        let slot = &mut self.slots[slot_index];
+                        if !slot.occupied {
+                            continue;
+                        }
                         let extra = std::mem::replace(&mut slot.extra, SlotExtraHandle::NONE);
                         if let Some(overflow_idx) = extra.overflow_index() {
                             if let Some(pool) = self.overflow.as_mut() {
@@ -148,21 +163,20 @@ impl RecordHeap {
                                 }
                             }
                         }
-                        let slot_index = collection.cursor + index;
                         slot.occupied = false;
                         slot.generation = slot.generation.checked_add(1).unwrap_or(0);
                         self.allocated -= 1;
                         if slot.generation == 0 {
                             self.retired += 1;
                         } else {
-                            self.free_bits[slot_index >> 6] |= 1u64 << (slot_index & 63);
+                            self.free_bits[word_index] |= 1u64 << bit;
                             self.free_hint = self.free_hint.min(slot_index);
                         }
                     }
+                    collection.cursor = word_index + 1;
                 }
                 drop(reclaimed_charge);
-                collection.cursor = end;
-                if end == self.slots.len() {
+                if collection.cursor >= total_words {
                     if let Some(pool) = self.overflow.as_mut() {
                         let max_spare = usize::from(pool.live_count() > 0);
                         if pool.compact(&mut self.slots, max_spare) {
@@ -184,9 +198,16 @@ impl RecordHeap {
         None
     }
 
-    pub(super) fn mark(&mut self, index: usize, pending: &mut usize) {
-        if !self.slots[index].marked {
-            self.slots[index].marked = true;
+    pub(super) fn mark(
+        &mut self,
+        index: usize,
+        mark_bits: &mut [u64; MARK_BITMAP_WORDS],
+        pending: &mut usize,
+    ) {
+        let word = index >> 6;
+        let bit = 1u64 << (index & 63);
+        if (mark_bits[word] & bit) == 0 {
+            mark_bits[word] |= bit;
             let cap = self.slots.len();
             let worklist = self
                 .worklist
