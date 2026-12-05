@@ -420,10 +420,12 @@ impl SharedMailbox {
 
     #[cfg(test)]
     pub(in crate::scheduler) fn allocated_segments(&self) -> usize {
-        self.inner
-            .slots
-            .iter()
-            .filter(|seg| !seg.load(Ordering::Acquire).is_null())
-            .count()
+        usize::from(!self.inner.seg0.load(Ordering::Acquire).is_null())
+            + self
+                .inner
+                .extra_segs
+                .iter()
+                .filter(|seg| !seg.load(Ordering::Acquire).is_null())
+                .count()
     }
 }
