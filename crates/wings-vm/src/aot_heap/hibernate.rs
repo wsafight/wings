@@ -11,13 +11,13 @@ impl AotHeap {
     ) {
         let undos = self
             .byte_undos
-            .get_or_insert_with(|| Box::new([None; MAX_BYTE_UNDOS]));
-        undos[self.byte_undo_len] = Some(ByteUndo {
-            reference,
-            offset,
+            .get_or_insert_with(|| Box::new([ByteUndo::EMPTY; MAX_BYTE_UNDOS]));
+        undos[self.byte_undo_len] = ByteUndo {
+            encoded: reference.encoded(),
+            offset: offset as u32,
             width,
             saved,
-        });
+        };
         self.byte_undo_len += 1;
     }
 
@@ -30,16 +30,17 @@ impl AotHeap {
         if self.byte_undo_len == 0 {
             return;
         }
-        let Some(mut undos) = self.byte_undos.take() else {
+        let Some(undos) = self.byte_undos.take() else {
             self.byte_undo_len = 0;
             return;
         };
         while self.byte_undo_len > 0 {
             self.byte_undo_len -= 1;
-            if let Some(undo) = undos[self.byte_undo_len].take() {
+            let undo = undos[self.byte_undo_len];
+            if let Ok(reference) = self.heap.import_reference(undo.encoded) {
                 self.heap.restore_bytes_in_place(
-                    undo.reference,
-                    undo.offset,
+                    reference,
+                    undo.offset as usize,
                     usize::from(undo.width),
                     &undo.saved,
                 );
@@ -53,11 +54,11 @@ impl AotHeap {
         if self.byte_undo_len == 0 {
             return false;
         }
+        let target = reference.encoded();
         self.byte_undos.as_deref().is_some_and(|undos| {
             undos[..self.byte_undo_len]
                 .iter()
-                .flatten()
-                .any(|undo| undo.reference == reference)
+                .any(|undo| undo.encoded == target)
         })
     }
 

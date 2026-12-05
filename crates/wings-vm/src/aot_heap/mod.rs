@@ -90,10 +90,19 @@ pub(crate) const MAX_BYTE_UNDOS: usize = 4;
 
 #[derive(Clone, Copy)]
 struct ByteUndo {
-    reference: HeapRef,
-    offset: usize,
+    encoded: u64,
+    offset: u32,
     width: u8,
     saved: [u8; 8],
+}
+
+impl ByteUndo {
+    const EMPTY: Self = Self {
+        encoded: 0,
+        offset: 0,
+        width: 0,
+        saved: [0; 8],
+    };
 }
 
 pub(crate) struct AotHeap {
@@ -105,8 +114,8 @@ pub(crate) struct AotHeap {
     cached_empty_list: Option<HeapRef>,
     committed: Option<HeapRef>,
     incoming_mask: u64,
-    incoming: Option<Box<[Option<HeapRef>; 64]>>,
-    byte_undos: Option<Box<[Option<ByteUndo>; MAX_BYTE_UNDOS]>>,
+    incoming: Option<Box<[u64; 64]>>,
+    byte_undos: Option<Box<[ByteUndo; MAX_BYTE_UNDOS]>>,
     byte_undo_len: usize,
     named: Arc<[NamedLayout]>,
     _metadata: Reservation,
@@ -180,7 +189,7 @@ impl AotHeap {
             Arc::clone(&shared.schemas),
         )?;
         let metadata = account.reserve(Resources {
-            bytes: (std::mem::size_of::<Self>() + std::mem::size_of::<[Option<HeapRef>; 64]>()
+            bytes: (std::mem::size_of::<Self>() + std::mem::size_of::<[u64; 64]>()
                 - std::mem::size_of::<RecordHeap>()
                 - std::mem::size_of::<ShadowRoots>()) as u64,
             ..Resources::default()
@@ -358,7 +367,7 @@ impl AotHeap {
         &mut self,
         mut frame: *const ShadowFrame,
     ) -> Result<(), ShadowRootError> {
-        let mut references: [std::mem::MaybeUninit<Option<HeapRef>>; MAX_SHADOW_ROOTS + 65] =
+        let mut references: [std::mem::MaybeUninit<u64>; MAX_SHADOW_ROOTS + 65] =
             [const { std::mem::MaybeUninit::uninit() }; MAX_SHADOW_ROOTS + 65];
         let mut count = 0;
         let mut depth = 0;
@@ -377,11 +386,10 @@ impl AotHeap {
             }
             for index in 0..current.count {
                 let encoded = unsafe { *current.slots.add(index) };
-                references[count].write(Some(
-                    self.heap
-                        .import_reference(encoded)
-                        .map_err(|_| ShadowRootError::Invalid)?,
-                ));
+                self.heap
+                    .import_reference(encoded)
+                    .map_err(|_| ShadowRootError::Invalid)?;
+                references[count].write(encoded);
                 count += 1;
             }
             depth += 1;
@@ -395,10 +403,11 @@ impl AotHeap {
             advance_slow = !advance_slow;
         }
         if let Some(committed) = self.committed {
+            let encoded = committed.encoded();
             self.heap
-                .import_reference(committed.encoded())
+                .import_reference(encoded)
                 .map_err(|_| ShadowRootError::Invalid)?;
-            references[count].write(Some(committed));
+            references[count].write(encoded);
             count += 1;
         }
         let mut incoming_bits = self.incoming_mask;
@@ -407,20 +416,20 @@ impl AotHeap {
             while incoming_bits != 0 {
                 let slot = incoming_bits.trailing_zeros() as usize;
                 incoming_bits &= incoming_bits - 1;
-                if let Some(reference) = incoming[slot] {
+                let encoded = incoming[slot];
+                if encoded != 0 {
                     self.heap
-                        .import_reference(reference.encoded())
+                        .import_reference(encoded)
                         .map_err(|_| ShadowRootError::Invalid)?;
-                    references[count].write(Some(reference));
+                    references[count].write(encoded);
                     count += 1;
                 }
             }
         }
-        let initialized = unsafe {
-            std::slice::from_raw_parts(references.as_ptr().cast::<Option<HeapRef>>(), count)
-        };
+        let initialized =
+            unsafe { std::slice::from_raw_parts(references.as_ptr().cast::<u64>(), count) };
         self.roots
-            .try_replace(initialized)
+            .try_replace_encoded(initialized)
             .map_err(|_| ShadowRootError::Exhausted)?;
         Ok(())
     }
@@ -451,7 +460,7 @@ impl AotHeap {
                 while bits != 0 {
                     let slot = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
-                    incoming[slot] = None;
+                    incoming[slot] = 0;
                 }
             }
             self.incoming_mask = 0;
