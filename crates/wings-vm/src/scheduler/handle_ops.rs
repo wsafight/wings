@@ -33,6 +33,12 @@ impl SchedulerHandle {
         }
         if let Some(mut retired) = retired {
             retired.actor.mailbox.retire_clear();
+            self.shared
+                .timers
+                .drain_for_target(pid, &mut retired.timers);
+            self.shared
+                .run_queues
+                .publish_next_timer(self.shared.timers.next_deadline());
             clear_timers(&mut retired.timers);
             clear_monitors(&mut retired.monitors);
             drop(retired.actor);

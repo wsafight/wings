@@ -64,6 +64,7 @@ fn unready_result_still_observes_deadline_and_retains_publisher_capacity() {
 fn readiness_storage_is_admitted_before_allocation_at_each_tier() {
     let required = (std::mem::size_of::<ReplyTable>()
         + 64 * std::mem::size_of::<ReplySlot>()
+        + std::mem::size_of::<AlignedWord>()
         + 128usize.max(crate::native_sync::shared_bytes(1, 1))) as u64;
     for restricted in 0..3 {
         let limits = |level| Resources {

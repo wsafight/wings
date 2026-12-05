@@ -49,7 +49,7 @@ pub use yields::{SchedulerYieldSample, SchedulerYieldStatistics};
 mod tests;
 
 const MAX_ACTORS: usize = 16384;
-const MAX_REQUESTS: usize = 256;
+const MAX_REQUESTS: usize = wings_abi::MAX_CAPABILITY_SLOTS as usize;
 const MAX_MAILBOX: usize = 256;
 // Envelopes each claim prefetch drains from the shared ring into the owner
 // stash, amortizing `head_atomic` stores across that many messages (the same
@@ -150,6 +150,7 @@ pub struct SchedulerHandle {
 pub(crate) struct Shared {
     state: Mutex<State>,
     run_queues: Arc<ready::RunQueues>,
+    timers: timing_wheel::TimerHub,
     fast_slots: Box<[FastSlot]>,
     tenant: ResourceAccount,
     replies: Arc<ReplyTable>,
@@ -175,8 +176,6 @@ pub(crate) struct State {
     /// completion-delivery scan in `maintain` so plain in-flight requests do
     /// not cost a bitmap sweep per lock acquisition.
     completions_pending: u32,
-    timers: timing_wheel::TimerWheel,
-    timer_seq: u64,
     pending_monitors: Option<Box<MonitorEntry>>,
     monitor_count: usize,
     recent_exits: [(i64, i64); 32],
@@ -274,7 +273,6 @@ struct Actor {
     capability_grant: crate::CapabilityGrant,
     heap_records: Option<usize>,
     owned_monitors: u32,
-    pending_timers: u32,
     mailbox: ActorMailbox,
     _charge: Reservation,
     termination: Option<supervisor::ExitPublisher>,
@@ -390,6 +388,7 @@ impl Scheduler {
             }
         }
         let run_queues = ready::RunQueues::new(config.workers, config.capacity)?;
+        let timers = timing_wheel::TimerHub::new(config.workers)?;
         let shared = Arc::new(Shared {
             state: crate::native_sync::mutex(State {
                 closed: false,
@@ -409,10 +408,8 @@ impl Scheduler {
                 requests: requests::RequestTable::new(storage(config.requests, || RequestSlot {
                     generation: 1,
                     pending: None,
-                })?),
+                })?)?,
                 completions_pending: 0,
-                timers: timing_wheel::TimerWheel::new(),
-                timer_seq: 0,
                 pending_monitors: None,
                 monitor_count: 0,
                 recent_exits: [(0, 0); 32],
@@ -421,6 +418,7 @@ impl Scheduler {
                 free: Some(0),
             }),
             run_queues,
+            timers,
             fast_slots: storage(config.capacity, FastSlot::default)?,
             tenant: tenant.clone(),
             replies: ReplyTable::new(tenant, config.requests)?,
@@ -518,7 +516,7 @@ impl Drop for Scheduler {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
         }
-        let timers = std::mem::take(&mut state.timers);
+        let mut timers = self.handle.shared.timers.clear_all();
         let mut monitors: Option<Box<MonitorEntry>> = None;
         for slot in state.slots.iter_mut() {
             while let Some(mut node) = slot.monitors.take() {
@@ -532,7 +530,7 @@ impl Drop for Scheduler {
         state.requests.clear_all();
         state.completions_pending = 0;
         drop(state);
-        drop(timers);
+        clear_timers(&mut timers);
         clear_monitors(&mut monitors);
         clear_monitors(&mut pending_monitors);
         let mut state = self

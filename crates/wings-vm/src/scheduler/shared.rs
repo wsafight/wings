@@ -62,6 +62,14 @@ impl Shared {
                 Err(_) => (wings_abi::STATUS_SPAWN_REJECTED, 0),
             };
         }
+        if matches!(
+            effect.operation,
+            wings_abi::EFFECT_SEND_AFTER_SELF | wings_abi::EFFECT_SEND_AFTER
+        ) && !self.run_queues.closed.load(Ordering::Acquire)
+        {
+            return self.execute_send_after_fast(pid, effect, budget);
+        }
+        let mut drain_timers_after = false;
         let mut state = self.lock();
         if state.closed || state.actor_checked(self.identity, pid).is_err() {
             return (wings_abi::STATUS_CANCELLED, 0);
@@ -201,22 +209,33 @@ impl Shared {
                     if is_after {
                         if schema.reply.is_some()
                             || !(0..=86_400_000).contains(&effect.timeout_ms)
-                            || state.timers.len() >= MAX_TIMERS
+                            || !self.timers.try_reserve_slot(MAX_TIMERS)
                         {
                             return Err(crate::VmError::InvalidArguments(
                                 "invalid send_after parameters or timer capacity",
                             ));
                         }
-                        let deadline = Instant::now()
+                        let Some(deadline) = Instant::now()
                             .checked_add(Duration::from_millis(effect.timeout_ms as u64))
-                            .ok_or(crate::VmError::InvalidArguments("timer deadline overflow"))?;
+                        else {
+                            self.timers.release_slot();
+                            return Err(crate::VmError::InvalidArguments(
+                                "timer deadline overflow",
+                            ));
+                        };
                         let node_bytes = std::mem::size_of::<ScheduledTimer>()
                             .saturating_sub(std::mem::size_of::<Envelope>());
-                        let node_charge = target_actor.account.reserve_checked(Resources {
+                        let node_charge = match target_actor.account.reserve_checked(Resources {
                             bytes: node_bytes as u64,
                             ..Resources::default()
-                        })?;
-                        let message = delayed_envelope_checked(
+                        }) {
+                            Ok(charge) => charge,
+                            Err(err) => {
+                                self.timers.release_slot();
+                                return Err(err);
+                            }
+                        };
+                        let message = match delayed_envelope_checked(
                             target_actor,
                             &handler,
                             arguments,
@@ -224,26 +243,19 @@ impl Shared {
                             effect.lists,
                             effect.bytes,
                             Reply::None,
-                        )?;
-                        let inserted_at_head = state
-                            .timers
-                            .next_deadline()
-                            .is_none_or(|head| deadline < head);
-                        let seq = state.timer_seq;
-                        state.timer_seq = state.timer_seq.wrapping_add(1);
-                        state.timers.push(TimerEntry(Box::new(ScheduledTimer {
-                            target,
-                            deadline,
-                            seq,
-                            envelope: message,
-                            _node_charge: node_charge,
-                        })));
-                        if let Some(target_actor) = state.slots[target.slot as usize].actor.as_mut()
-                        {
-                            target_actor.pending_timers += 1;
-                        }
+                        ) {
+                            Ok(message) => message,
+                            Err(err) => {
+                                self.timers.release_slot();
+                                return Err(err);
+                            }
+                        };
+                        let (inserted_at_head, next_deadline) =
+                            self.timers
+                                .push_admitted(target, deadline, message, node_charge);
+                        self.run_queues.publish_next_timer(next_deadline);
                         if effect.timeout_ms == 0 {
-                            wake = state.maintain(self.identity);
+                            drain_timers_after = true;
                         } else if inserted_at_head && effect.timeout_ms <= 1 {
                             wake = state.wake_all_parked();
                         }
@@ -291,8 +303,7 @@ impl Shared {
                     }
                     let index = state
                         .requests
-                        .iter()
-                        .position(|slot| slot.generation != 0 && slot.pending.is_none())
+                        .find_free_slot()
                         .ok_or(crate::VmError::RequestTableFull)?;
                     let owner = state.actor_checked(self.identity, pid)?;
                     let request_charge = owner.account.reserve_checked(Resources {
@@ -357,6 +368,7 @@ impl Shared {
                         .mailbox
                         .push_checked(message)?;
                     state.completions_pending += 1;
+                    state.requests.mark_occupied(index);
                     state.requests[index].pending = Some(pending);
                     wake = state.enqueue(target);
                     Ok(capability)
@@ -367,6 +379,9 @@ impl Shared {
         self.publish_signal(&mut state);
         drop(state);
         wake.fire(&self.run_queues.changed);
+        if drain_timers_after {
+            self.drain_due_timers(Instant::now());
+        }
         match result {
             Ok(value) => (wings_abi::STATUS_OK, value),
             Err(_) => (
@@ -386,5 +401,146 @@ impl Shared {
                 0,
             ),
         }
+    }
+
+    fn execute_send_after_fast(
+        &self,
+        pid: SchedulerPid,
+        mut effect: crate::execution::ProcessEffect,
+        budget: u64,
+    ) -> (u32, i64) {
+        if !(0..=86_400_000).contains(&effect.timeout_ms) {
+            return (wings_abi::STATUS_SEND_REJECTED, 0);
+        }
+        let target = if effect.operation == wings_abi::EFFECT_SEND_AFTER_SELF {
+            pid
+        } else {
+            let Some((slot, generation)) =
+                wings_abi::decode_capability(self.identity, effect.target)
+            else {
+                return (wings_abi::STATUS_SEND_REJECTED, 0);
+            };
+            SchedulerPid {
+                scheduler: self.identity,
+                slot: slot as u32,
+                generation,
+            }
+        };
+        let Some(sender_slot) = self.fast_slots.get(pid.slot as usize) else {
+            return (wings_abi::STATUS_SEND_REJECTED, 0);
+        };
+        let Some(sender_module) =
+            sender_slot.with_mailbox(pid.generation, self.fast_slot_contention(), |mailbox| {
+                (!mailbox.inner.stopping.load(Ordering::Acquire))
+                    .then(|| mailbox.inner.module.clone())
+            })
+        else {
+            return (wings_abi::STATUS_SEND_REJECTED, 0);
+        };
+        let Some(sender_module) = sender_module else {
+            return (wings_abi::STATUS_SEND_REJECTED, 0);
+        };
+        let Ok(handler) = sender_module.handler_by_index(effect.handler) else {
+            return (wings_abi::STATUS_SEND_REJECTED, 0);
+        };
+        let schema = handler.schema();
+        if schema.is_completion() || schema.reply.is_some() {
+            return (wings_abi::STATUS_SEND_REJECTED, 0);
+        }
+        let arguments = effect.arguments.as_slice();
+        if crate::message_values::validate_message_payload(
+            &schema.parameters,
+            arguments,
+            false,
+            true,
+            &effect.lists,
+            &effect.bytes,
+        )
+        .is_err()
+        {
+            return (wings_abi::STATUS_SEND_REJECTED, 0);
+        }
+        let Some(deadline) =
+            Instant::now().checked_add(Duration::from_millis(effect.timeout_ms as u64))
+        else {
+            return (wings_abi::STATUS_SEND_REJECTED, 0);
+        };
+        let Some(target_slot) = self.fast_slots.get(target.slot as usize) else {
+            return (wings_abi::STATUS_SEND_REJECTED, 0);
+        };
+        let mut lists = std::mem::take(&mut effect.lists);
+        let mut bytes = std::mem::take(&mut effect.bytes);
+        let pushed =
+            target_slot.with_mailbox(target.generation, self.fast_slot_contention(), |mailbox| {
+                if self.run_queues.closed.load(Ordering::Acquire)
+                    || mailbox.inner.stopping.load(Ordering::Acquire)
+                    || mailbox.is_retired()
+                    || !Arc::ptr_eq(&mailbox.inner.module.inner, &handler.module.inner)
+                {
+                    return Err(());
+                }
+                if !self.timers.try_reserve_slot(MAX_TIMERS) {
+                    return Err(());
+                }
+                let node_bytes = std::mem::size_of::<ScheduledTimer>()
+                    .saturating_sub(std::mem::size_of::<Envelope>());
+                let node_charge = match mailbox.inner.account.reserve_checked(Resources {
+                    bytes: node_bytes as u64,
+                    ..Resources::default()
+                }) {
+                    Ok(charge) => charge,
+                    Err(_) => {
+                        self.timers.release_slot();
+                        return Err(());
+                    }
+                };
+                let mut local_bytes = std::mem::take(&mut bytes);
+                let local_lists = std::mem::take(&mut lists);
+                if local_bytes
+                    .transfer_checked(&mailbox.inner.account)
+                    .is_err()
+                {
+                    self.timers.release_slot();
+                    return Err(());
+                }
+                let charge = match mailbox.inner.account.reserve_envelope(
+                    std::mem::size_of::<Envelope>() as u64
+                        + MessageArguments::overflow_bytes(arguments.len())
+                        + local_lists.overflow_bytes(),
+                ) {
+                    Ok(charge) => charge,
+                    Err(_) => {
+                        self.timers.release_slot();
+                        return Err(());
+                    }
+                };
+                let Ok(message_arguments) = MessageArguments::try_from_slice(arguments) else {
+                    self.timers.release_slot();
+                    return Err(());
+                };
+                let fast_eligible = envelope_fast_eligible(&handler, &local_lists, &local_bytes);
+                let envelope = Envelope {
+                    handler: handler.index as u16,
+                    fast_eligible,
+                    arguments: message_arguments,
+                    max_steps: budget,
+                    payload: box_envelope_payload(local_lists, local_bytes),
+                    reply: Reply::None,
+                    _charge: charge,
+                };
+                Ok(self
+                    .timers
+                    .push_admitted(target, deadline, envelope, node_charge))
+            });
+        let Some(Ok((inserted_at_head, next_deadline))) = pushed else {
+            return (wings_abi::STATUS_SEND_REJECTED, 0);
+        };
+        self.run_queues.publish_next_timer(next_deadline);
+        if effect.timeout_ms == 0 {
+            self.drain_due_timers(Instant::now());
+        } else if inserted_at_head && effect.timeout_ms <= 1 {
+            WakeSignal::ALL.fire(&self.run_queues.changed);
+        }
+        (wings_abi::STATUS_OK, 0)
     }
 }

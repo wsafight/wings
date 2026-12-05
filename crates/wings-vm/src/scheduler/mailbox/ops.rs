@@ -60,14 +60,23 @@ impl SharedMailbox {
         closed: &AtomicBool,
         message: Envelope,
     ) -> Result<bool, FastPushError> {
+        self.try_push_fast_returning(closed, message)
+            .map_err(|(err, _)| err)
+    }
+
+    pub(in crate::scheduler) fn try_push_fast_returning(
+        &self,
+        closed: &AtomicBool,
+        message: Envelope,
+    ) -> Result<bool, (FastPushError, Envelope)> {
         if closed.load(Ordering::Acquire)
             || self.inner.stopping.load(Ordering::Acquire)
             || self.is_retired()
         {
-            return Err(FastPushError::ClosedOrStopped);
+            return Err((FastPushError::ClosedOrStopped, message));
         }
         let Some(pos) = self.reserve_position() else {
-            return Err(FastPushError::MailboxFull);
+            return Err((FastPushError::MailboxFull, message));
         };
         unsafe {
             self.publish_position(pos, message);

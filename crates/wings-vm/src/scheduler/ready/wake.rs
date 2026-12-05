@@ -220,15 +220,6 @@ impl State {
                 || (self.run_queues.is_empty(worker) && !self.run_queues.has_stealable(worker)))
     }
 
-    pub(in crate::scheduler) fn next_park_timeout(&self, default: Duration) -> Duration {
-        match self.timers.next_deadline() {
-            Some(deadline) => deadline
-                .saturating_duration_since(Instant::now())
-                .min(default),
-            None => default,
-        }
-    }
-
     pub(in crate::scheduler) fn reserve_slot(&mut self) -> Result<usize, String> {
         let index = self.free.ok_or("scheduler process table full")?;
         let slot = &mut self.slots[index];
