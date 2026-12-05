@@ -337,15 +337,43 @@ pub(super) fn publish_roots(
     live: &[usize],
     registers: &[Value],
 ) {
-    if let Some((frame, slots, _)) = roots {
-        for (index, register) in live.iter().enumerate() {
-            builder.ins().store(
-                MemFlags::new(),
-                registers[*register],
-                slots,
-                (index * 8) as i32,
-            );
-        }
+    publish_roots_incremental(builder, pointer_type, roots, live, None, registers);
+}
+
+/// Publishes live reference registers into the function's `ShadowFrame`,
+/// skipping redundant stores when `previously_published` already matches a
+/// prefix (or the entirety) of `live` along the current straight-line block.
+pub(super) fn publish_roots_incremental(
+    builder: &mut FunctionBuilder<'_>,
+    pointer_type: types::Type,
+    roots: Option<(Value, Value, Value)>,
+    live: &[usize],
+    previously_published: Option<&[usize]>,
+    registers: &[Value],
+) {
+    let Some((frame, slots, _)) = roots else {
+        return;
+    };
+    if previously_published == Some(live) {
+        return;
+    }
+    let common_prefix = previously_published
+        .map(|prev| {
+            prev.iter()
+                .zip(live.iter())
+                .take_while(|(a, b)| a == b)
+                .count()
+        })
+        .unwrap_or(0);
+    for (index, register) in live.iter().enumerate().skip(common_prefix) {
+        builder.ins().store(
+            MemFlags::new(),
+            registers[*register],
+            slots,
+            (index * 8) as i32,
+        );
+    }
+    if previously_published.map(<[usize]>::len) != Some(live.len()) {
         let count = builder.ins().iconst(pointer_type, live.len() as i64);
         builder.ins().store(
             MemFlags::new(),
