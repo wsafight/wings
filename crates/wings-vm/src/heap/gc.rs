@@ -233,7 +233,7 @@ impl RecordHeap {
 
     #[inline]
     pub(crate) fn has_spare_buffers(&self) -> bool {
-        !self.spare_buffers.is_empty()
+        !self.spare_buffers.is_empty() || self.buffers.as_deref().is_some_and(BufferPool::has_spare)
     }
 
     pub(crate) fn drop_spare_buffer(&mut self) {
@@ -244,8 +244,10 @@ impl RecordHeap {
                 self.overflow = None;
             }
         }
-        if self.buffers.as_deref().is_some_and(BufferPool::is_empty) {
-            self.buffers = None;
+        if let Some(pool) = self.buffers.as_mut() {
+            if pool.compact(&mut self.slots) {
+                self.buffers = None;
+            }
         }
     }
 
@@ -282,49 +284,6 @@ impl RecordHeap {
         buf.clear_if_owned();
         buf.heap = self.identity;
         Some(buf)
-    }
-
-    pub(crate) fn try_recycle_sole_leaf(&mut self, old_ref: HeapRef, new_ref: HeapRef) {
-        if self.allocated != 2 || old_ref == new_ref {
-            return;
-        }
-        let old_idx = old_ref.slot as usize;
-        let new_idx = new_ref.slot as usize;
-        let old_layout = match self.slots.get(old_idx) {
-            Some(s) if s.occupied && s.generation == old_ref.generation => s.layout,
-            _ => return,
-        };
-        let new_layout = match self.slots.get(new_idx) {
-            Some(s) if s.occupied && s.generation == new_ref.generation => s.layout,
-            _ => return,
-        };
-        if !self.layout_is_leaf(old_layout) || !self.layout_is_leaf(new_layout) {
-            return;
-        }
-        let extra = std::mem::replace(&mut self.slots[old_idx].extra, SlotExtraHandle::NONE);
-        if let Some(overflow_idx) = extra.overflow_index() {
-            if let Some(pool) = self.overflow.as_mut() {
-                pool.free_entry(overflow_idx);
-            }
-        } else if let Some(buf_idx) = extra.buffer_index() {
-            if let Some(buffer) = self.buffers.as_mut().and_then(|pool| pool.remove(buf_idx)) {
-                self.buffer_bytes -= buffer._charge.amount().bytes;
-                self.push_spare_buffer(buffer);
-            }
-        }
-        let retired = {
-            let slot = &mut self.slots[old_idx];
-            slot.occupied = false;
-            slot.generation = slot.generation.checked_add(1).unwrap_or(0);
-            slot.generation == 0
-        };
-        self.allocated -= 1;
-        if retired {
-            self.retired += 1;
-        } else {
-            self.mark_slot_free(old_idx);
-            self.free_hint = self.free_hint.min(old_idx);
-        }
     }
 
     pub(crate) fn prepare_bytes(&self, length: usize) -> Result<ByteBuffer, String> {
