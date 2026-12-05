@@ -361,6 +361,62 @@ impl RecordHeap {
         Ok(Some(shared))
     }
 
+    pub(crate) fn try_replace_bytes_in_place(
+        &mut self,
+        reference: HeapRef,
+        offset: usize,
+        width: usize,
+        value: u64,
+    ) -> Option<[u8; 8]> {
+        let slot = self.validate(reference).ok()?;
+        if slot.layout != BYTES_LAYOUT {
+            return None;
+        }
+        let buf_idx = slot.extra.buffer_index()?;
+        let buffer = self.buffers.as_mut()?.get_mut(buf_idx)?;
+        let ByteStorage::Owned(vec) = &mut buffer.storage else {
+            return None;
+        };
+        let end = offset.checked_add(width)?;
+        if end > vec.len() {
+            return None;
+        }
+        let mut saved = [0u8; 8];
+        saved[..width].copy_from_slice(&vec[offset..end]);
+        if width == 8 {
+            vec[offset..end].copy_from_slice(&value.to_be_bytes());
+        } else {
+            vec[offset] = value as u8;
+        }
+        Some(saved)
+    }
+
+    pub(crate) fn restore_bytes_in_place(
+        &mut self,
+        reference: HeapRef,
+        offset: usize,
+        width: usize,
+        saved: &[u8; 8],
+    ) {
+        let Ok(slot) = self.validate(reference) else {
+            return;
+        };
+        if slot.layout != BYTES_LAYOUT {
+            return;
+        }
+        let Some(buf_idx) = slot.extra.buffer_index() else {
+            return;
+        };
+        let Some(buffer) = self.buffers.as_mut().and_then(|pool| pool.get_mut(buf_idx)) else {
+            return;
+        };
+        if let ByteStorage::Owned(vec) = &mut buffer.storage {
+            if let Some(target) = vec.get_mut(offset..offset + width) {
+                target.copy_from_slice(&saved[..width]);
+            }
+        }
+    }
+
     pub(crate) fn bytes(&self, reference: HeapRef) -> Result<&[u8], String> {
         let slot = self.validate(reference)?;
         if slot.layout != BYTES_LAYOUT {

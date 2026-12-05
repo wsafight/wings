@@ -86,6 +86,16 @@ impl SharedAotLayouts {
     }
 }
 
+pub(crate) const MAX_BYTE_UNDOS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct ByteUndo {
+    reference: HeapRef,
+    offset: usize,
+    width: u8,
+    saved: [u8; 8],
+}
+
 pub(crate) struct AotHeap {
     pub(crate) account: ResourceAccount,
     heap: RecordHeap,
@@ -96,6 +106,8 @@ pub(crate) struct AotHeap {
     committed: Option<HeapRef>,
     incoming_mask: u64,
     incoming: Option<Box<[Option<HeapRef>; 64]>>,
+    byte_undos: [Option<ByteUndo>; MAX_BYTE_UNDOS],
+    byte_undo_len: usize,
     named: Arc<[NamedLayout]>,
     _metadata: Reservation,
 }
@@ -188,11 +200,57 @@ impl AotHeap {
                 committed: None,
                 incoming_mask: 0,
                 incoming: None,
+                byte_undos: [None; MAX_BYTE_UNDOS],
+                byte_undo_len: 0,
                 named: Arc::clone(&shared.named),
                 _metadata: metadata,
             })
         };
         Ok(unsafe { Box::from_raw(pointer) })
+    }
+
+    #[inline]
+    pub(crate) fn record_byte_undo(
+        &mut self,
+        reference: HeapRef,
+        offset: usize,
+        width: u8,
+        saved: [u8; 8],
+    ) {
+        self.byte_undos[self.byte_undo_len] = Some(ByteUndo {
+            reference,
+            offset,
+            width,
+            saved,
+        });
+        self.byte_undo_len += 1;
+    }
+
+    #[inline]
+    pub(crate) fn commit_byte_undos(&mut self) {
+        self.byte_undo_len = 0;
+    }
+
+    pub(crate) fn rollback_byte_undos(&mut self) {
+        while self.byte_undo_len > 0 {
+            self.byte_undo_len -= 1;
+            if let Some(undo) = self.byte_undos[self.byte_undo_len].take() {
+                self.heap.restore_bytes_in_place(
+                    undo.reference,
+                    undo.offset,
+                    usize::from(undo.width),
+                    &undo.saved,
+                );
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_byte_undos_for(&self, reference: HeapRef) -> bool {
+        self.byte_undos[..self.byte_undo_len]
+            .iter()
+            .flatten()
+            .any(|undo| undo.reference == reference)
     }
 
     #[inline]

@@ -383,6 +383,9 @@ impl ScalarProcess {
         record: Option<RecordReply>,
     ) -> Result<ExecutionStatus, String> {
         if let Err(error) = check_status(status) {
+            if let Some(heap) = &mut self.heap {
+                heap.rollback_byte_undos();
+            }
             self.failed = true;
             return Err(error);
         }
@@ -407,6 +410,9 @@ impl ScalarProcess {
         {
             output.reply
         } else {
+            if let Some(heap) = &mut self.heap {
+                heap.rollback_byte_undos();
+            }
             self.failed = true;
             return Err("entry returned an invalid scalar state or reply".into());
         };
@@ -415,8 +421,14 @@ impl ScalarProcess {
             &mut self.heap,
             output.state,
         ) {
+            if let Some(heap) = &mut self.heap {
+                heap.rollback_byte_undos();
+            }
             self.failed = true;
             return Err(error);
+        }
+        if let Some(heap) = &mut self.heap {
+            heap.commit_byte_undos();
         }
         self.state = output.state;
         if let Some(bytes) = bytes {

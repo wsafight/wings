@@ -74,6 +74,10 @@ pub const HEAP_STRING_SLICE: u32 = 23;
 pub const HEAP_INT_TO_STRING: u32 = 24;
 pub const HEAP_BOOL_TO_STRING: u32 = 25;
 pub const HEAP_BYTES_LITERAL: u32 = 26;
+/// Bit flag on `HEAP_REPLACE_BYTE` / `HEAP_REPLACE_I64_BE` indicating the
+/// compiler proved the source reference is linearly consumed (dead after the
+/// operation), permitting FBIP in-place mutation when uniquely owned.
+pub const HEAP_OP_INPLACE_FLAG: u32 = 1 << 31;
 pub const MAX_SHADOW_ROOTS: usize = 64;
 pub const MAX_RECORD_REPLY_NODES: usize = 64;
 pub const DEFAULT_MAX_STEPS: u64 = 1_000_000;
