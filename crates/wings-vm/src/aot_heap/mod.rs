@@ -283,6 +283,7 @@ impl AotHeap {
 
     pub(crate) fn commit_list(&mut self, encoded: i64) -> Result<(), String> {
         let reference = self.list_reference(encoded as u64)?;
+        self.heap.pin_shared(reference);
         self.committed = Some(reference);
         Ok(())
     }
@@ -296,6 +297,7 @@ impl AotHeap {
             let reference = self
                 .typed_reference(ty, encoded)
                 .map_err(|_| "invalid named record state")?;
+            self.heap.pin_shared(reference);
             let previous = self.committed.replace(reference);
             if let Some(old_ref) = previous {
                 if old_ref != reference && self.incoming_mask == 0 && self.roots.is_empty() {
@@ -307,6 +309,7 @@ impl AotHeap {
         } else if ty == wings_abi::ValueType::StringRef {
             let reference = self.heap.import_reference(encoded as u64)?;
             self.heap.string_bytes(reference)?;
+            self.heap.pin_shared(reference);
             let previous = self.committed.replace(reference);
             if let Some(old_ref) = previous {
                 if old_ref != reference && self.incoming_mask == 0 && self.roots.is_empty() {
@@ -318,6 +321,7 @@ impl AotHeap {
         } else if ty == wings_abi::ValueType::BytesRef {
             let reference = self.heap.import_reference(encoded as u64)?;
             self.heap.bytes(reference)?;
+            self.heap.pin_shared(reference);
             let previous = self.committed.replace(reference);
             if let Some(old_ref) = previous {
                 if old_ref != reference && self.incoming_mask == 0 && self.roots.is_empty() {

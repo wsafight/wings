@@ -389,6 +389,7 @@ unsafe fn root_incoming(
         .heap
         .import_reference(encoded)
         .map_err(|_| STATUS_INVALID_ROOT)?;
+    heap.heap.pin_shared(reference);
     let slots = match heap.incoming.as_mut() {
         Some(slots) => slots,
         None => {

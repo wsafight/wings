@@ -29,6 +29,7 @@ mod direct;
 mod emit;
 mod emit_heap;
 mod emit_heap_alloc;
+mod emit_heap_reuse;
 mod emit_string;
 mod inline;
 mod sra;

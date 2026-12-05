@@ -91,6 +91,7 @@ pub(super) fn compile_body(
     let analysis = crate::sra::RecordAnalysis::analyze(function);
     let mut plan = function.root_plan();
     analysis.rewrite_root_plan(function, &mut plan);
+    let reuse_donors = analysis.compute_reuse_donors(function, &plan);
     let uses_heap = function
         .instructions
         .iter()
@@ -331,15 +332,17 @@ pub(super) fn compile_body(
         }
         let value = match instruction.operation {
             Operation::Call {
-                function,
+                function: callee_idx,
                 ref arguments,
             } => calls::emit_call_op(
                 &mut builder,
+                pointer_type,
                 context_ptr,
                 budget,
                 roots,
-                &callees,
                 function,
+                &callees,
+                callee_idx,
                 arguments,
                 &registers,
                 exit,
@@ -531,6 +534,7 @@ pub(super) fn compile_body(
                 heap_output.ok_or("missing heap operation scratch")?,
                 function,
                 &instruction.operation,
+                reuse_donors[index].map(|reg| registers[reg]),
                 roots,
                 &plan.at[index],
                 &plan.at[index + 1],

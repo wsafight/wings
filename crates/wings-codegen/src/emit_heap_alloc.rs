@@ -1,5 +1,6 @@
 use super::emit::publish_roots;
 use super::emit_heap::emit_inline_slot_checked;
+use super::emit_heap_reuse::emit_reuse_or_alloc;
 use super::*;
 
 pub(super) fn is_inline_alloc_op(function: &Function, operation: &Operation) -> bool {
@@ -29,11 +30,13 @@ pub(super) fn emit_inline_record_new(
     function: &Function,
     schema: u16,
     arguments: &[usize],
+    donor: Option<Value>,
     roots: Option<(Value, Value, Value)>,
     live: &[usize],
     registers: &[Value],
     slow: impl Fn(&mut FunctionBuilder<'_>) -> Value,
 ) -> Value {
+    let layout_id = wings_abi::HEAP_LAYOUT_NAMED_BASE + schema;
     let needs_check = arguments.iter().any(|&r| {
         !matches!(
             function.instructions[r].ty,
@@ -58,18 +61,44 @@ pub(super) fn emit_inline_record_new(
                 slow_arg,
             );
         }
-        let allocated = emit_inline_slot_alloc(
-            builder,
-            pointer_type,
-            context,
-            wings_abi::HEAP_LAYOUT_NAMED_BASE + schema,
-            f0,
-            f1,
-            roots,
-            live,
-            registers,
-            &slow,
-        );
+        let allocated = if let Some(donor_val) = donor {
+            emit_reuse_or_alloc(
+                builder,
+                pointer_type,
+                context,
+                donor_val,
+                layout_id,
+                f0,
+                f1,
+                |builder| {
+                    emit_inline_slot_alloc(
+                        builder,
+                        pointer_type,
+                        context,
+                        layout_id,
+                        f0,
+                        f1,
+                        roots,
+                        live,
+                        registers,
+                        &slow,
+                    )
+                },
+            )
+        } else {
+            emit_inline_slot_alloc(
+                builder,
+                pointer_type,
+                context,
+                layout_id,
+                f0,
+                f1,
+                roots,
+                live,
+                registers,
+                &slow,
+            )
+        };
         builder.ins().jump(done, &[allocated]);
         builder.switch_to_block(slow_arg);
         publish_roots(builder, pointer_type, roots, live, registers);
@@ -77,12 +106,36 @@ pub(super) fn emit_inline_record_new(
         builder.ins().jump(done, &[fallback]);
         builder.switch_to_block(done);
         builder.block_params(done)[0]
+    } else if let Some(donor_val) = donor {
+        emit_reuse_or_alloc(
+            builder,
+            pointer_type,
+            context,
+            donor_val,
+            layout_id,
+            f0,
+            f1,
+            |builder| {
+                emit_inline_slot_alloc(
+                    builder,
+                    pointer_type,
+                    context,
+                    layout_id,
+                    f0,
+                    f1,
+                    roots,
+                    live,
+                    registers,
+                    slow,
+                )
+            },
+        )
     } else {
         emit_inline_slot_alloc(
             builder,
             pointer_type,
             context,
-            wings_abi::HEAP_LAYOUT_NAMED_BASE + schema,
+            layout_id,
             f0,
             f1,
             roots,
@@ -115,7 +168,7 @@ pub(super) fn emit_inline_arg_check(
             builder.switch_to_block(next);
         }
         wings_abi::ValueType::ListRef => {
-            let _ = emit_inline_slot_checked(
+            let (slot_ptr, _) = emit_inline_slot_checked(
                 builder,
                 pointer_type,
                 context,
@@ -128,6 +181,13 @@ pub(super) fn emit_inline_arg_check(
                         i64::from(wings_abi::HEAP_LAYOUT_CONS_LIST),
                     )
                 },
+            );
+            let zero_i8 = builder.ins().iconst(types::I8, 0);
+            builder.ins().store(
+                MemFlags::new(),
+                zero_i8,
+                slot_ptr,
+                wings_abi::HEAP_SLOT_UNIQUE_OFFSET,
             );
         }
         wings_abi::ValueType::BytesRef => {
@@ -164,13 +224,20 @@ pub(super) fn emit_inline_arg_check(
         }
         wings_abi::ValueType::RecordRef(schema) => {
             let expected = i64::from(wings_abi::HEAP_LAYOUT_NAMED_BASE + schema);
-            let _ = emit_inline_slot_checked(
+            let (slot_ptr, _) = emit_inline_slot_checked(
                 builder,
                 pointer_type,
                 context,
                 value,
                 slow_block,
                 |builder, slot_layout| builder.ins().icmp_imm(IntCC::Equal, slot_layout, expected),
+            );
+            let zero_i8 = builder.ins().iconst(types::I8, 0);
+            builder.ins().store(
+                MemFlags::new(),
+                zero_i8,
+                slot_ptr,
+                wings_abi::HEAP_SLOT_UNIQUE_OFFSET,
             );
         }
         wings_abi::ValueType::RequestId => {
@@ -431,6 +498,12 @@ pub(super) fn emit_inline_slot_alloc(
         one_byte,
         slot_ptr,
         wings_abi::HEAP_SLOT_OCCUPIED_OFFSET,
+    );
+    builder.ins().store(
+        MemFlags::new(),
+        one_byte,
+        slot_ptr,
+        wings_abi::HEAP_SLOT_UNIQUE_OFFSET,
     );
     let next_hint = builder.ins().iadd_imm(hint, 1);
     builder.ins().store(
