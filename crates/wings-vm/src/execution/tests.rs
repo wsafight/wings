@@ -41,6 +41,7 @@ fn effect_reference_masks_reject_overlap_missing_heap_and_invalid_bits_before_yi
         heap_free_hint: 0,
         heap_inline_allocs: 0,
         _heap_pad: 0,
+        heap_empty_list: 0,
         effect_call: None,
     };
     let arguments = [1];
@@ -157,6 +158,7 @@ fn runtime_chunks_recheck_cancellation_budget_and_atomic_yield_before_work() {
         heap_free_hint: 0,
         heap_inline_allocs: 0,
         _heap_pad: 0,
+        heap_empty_list: 0,
         effect_call: None,
     };
     assert_eq!(runtime_checkpoint(&mut context, false), Ok(()));

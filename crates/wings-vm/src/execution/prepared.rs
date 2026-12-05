@@ -196,6 +196,7 @@ impl PreparedDirect {
             heap_free_hint: 0,
             heap_inline_allocs: 0,
             _heap_pad: 0,
+            heap_empty_list: 0,
             effect_call: None,
         };
         unsafe { AotHeap::sync_to_context_ptr(&mut context) };
@@ -491,6 +492,7 @@ pub(super) fn new_reusable_coroutine(
                 heap_free_hint: 0,
                 heap_inline_allocs: 0,
                 _heap_pad: 0,
+                heap_empty_list: 0,
                 effect_call: start
                     .effects_enabled
                     .then_some(send_self_reusable as wings_abi::EffectCall),

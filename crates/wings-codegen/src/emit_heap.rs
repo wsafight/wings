@@ -1,12 +1,14 @@
 use super::emit::{BudgetVars, call_heap, publish_roots};
-use super::emit_heap_alloc::emit_inline_slot_alloc;
 pub(super) use super::emit_heap_alloc::is_inline_alloc_op;
+use super::emit_heap_alloc::{
+    emit_inline_bytes_read, emit_inline_empty_ints, emit_inline_record_new, emit_inline_slot_alloc,
+};
 use super::*;
 
 /// Shared inline slot-table lookup and generation/occupied validation for
 /// 32-byte `#[repr(C)]` `RecordHeap::Slot` fast paths. Returns `(slot_ptr, slot_layout)`
 /// inside a validated block, branching to `slow_block` on any mismatch.
-fn emit_inline_slot_checked(
+pub(super) fn emit_inline_slot_checked(
     builder: &mut FunctionBuilder<'_>,
     pointer_type: types::Type,
     context: Value,
@@ -183,11 +185,53 @@ pub(super) fn emit_heap_op(
     exit: Block,
 ) -> Value {
     match *operation {
+        Operation::BytesLen(value)
+        | Operation::ByteAt(value, _)
+        | Operation::ReadI64Be(value, _) => {
+            let (op_code, index_reg, width) = match *operation {
+                Operation::BytesLen(_) => (wings_abi::HEAP_BYTES_LEN, None, 0),
+                Operation::ByteAt(_, idx) => (wings_abi::HEAP_BYTE_AT, Some(idx), 1),
+                Operation::ReadI64Be(_, idx) => (wings_abi::HEAP_READ_I64_BE, Some(idx), 8),
+                _ => unreachable!(),
+            };
+            let index_val = index_reg.map(|idx| registers[idx]);
+            emit_inline_bytes_read(
+                builder,
+                pointer_type,
+                context,
+                registers[value],
+                index_val,
+                width,
+                |builder| {
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    builder
+                        .ins()
+                        .store(MemFlags::new(), registers[value], output, 0);
+                    builder
+                        .ins()
+                        .store(MemFlags::new(), index_val.unwrap_or(zero), output, 8);
+                    builder.ins().store(MemFlags::new(), zero, output, 16);
+                    let argument = if pointer_type == types::I64 {
+                        output
+                    } else {
+                        builder.ins().uextend(types::I64, output)
+                    };
+                    call_heap(
+                        builder,
+                        pointer_type,
+                        context,
+                        budget,
+                        heap_signature,
+                        op_code,
+                        argument,
+                        output,
+                        exit,
+                    )
+                },
+            )
+        }
         Operation::FillBytes(_, _)
-        | Operation::BytesLen(_)
-        | Operation::ByteAt(_, _)
         | Operation::ReplaceByte(_)
-        | Operation::ReadI64Be(_, _)
         | Operation::ReplaceI64Be(_)
         | Operation::StringFromBytes(_)
         | Operation::StringBytes(_)
@@ -225,19 +269,9 @@ pub(super) fn emit_heap_op(
                     wings_abi::HEAP_FILL_BYTES,
                     [Some(length), Some(value), None],
                 ),
-                Operation::BytesLen(value) => {
-                    (wings_abi::HEAP_BYTES_LEN, [Some(value), None, None])
-                }
-                Operation::ByteAt(value, index) => {
-                    (wings_abi::HEAP_BYTE_AT, [Some(value), Some(index), None])
-                }
                 Operation::ReplaceByte([value, index, byte]) => (
                     wings_abi::HEAP_REPLACE_BYTE,
                     [Some(value), Some(index), Some(byte)],
-                ),
-                Operation::ReadI64Be(value, index) => (
-                    wings_abi::HEAP_READ_I64_BE,
-                    [Some(value), Some(index), None],
                 ),
                 Operation::ReplaceI64Be([value, index, number]) => (
                     wings_abi::HEAP_REPLACE_I64_BE,
@@ -303,16 +337,13 @@ pub(super) fn emit_heap_op(
                 )
             };
             if is_inline_alloc_op(function, operation) {
-                let zero = builder.ins().iconst(types::I64, 0);
-                let f0 = arguments.first().map_or(zero, |&r| registers[r]);
-                let f1 = arguments.get(1).map_or(zero, |&r| registers[r]);
-                emit_inline_slot_alloc(
+                emit_inline_record_new(
                     builder,
                     pointer_type,
                     context,
-                    wings_abi::HEAP_LAYOUT_NAMED_BASE + schema,
-                    f0,
-                    f1,
+                    function,
+                    schema,
+                    arguments,
                     roots,
                     live,
                     registers,
@@ -495,7 +526,29 @@ pub(super) fn emit_heap_op(
                 )
             },
         ),
-        Operation::Collect | Operation::EmptyInts => {
+        Operation::EmptyInts => emit_inline_empty_ints(
+            builder,
+            pointer_type,
+            context,
+            roots,
+            live,
+            registers,
+            |builder| {
+                let argument = builder.ins().iconst(types::I64, 0);
+                call_heap(
+                    builder,
+                    pointer_type,
+                    context,
+                    budget,
+                    heap_signature,
+                    HEAP_EMPTY_INTS,
+                    argument,
+                    output,
+                    exit,
+                )
+            },
+        ),
+        Operation::Collect => {
             let argument = builder.ins().iconst(types::I64, 0);
             call_heap(
                 builder,
@@ -503,11 +556,7 @@ pub(super) fn emit_heap_op(
                 context,
                 budget,
                 heap_signature,
-                if matches!(*operation, Operation::Collect) {
-                    HEAP_COLLECT
-                } else {
-                    HEAP_EMPTY_INTS
-                },
+                HEAP_COLLECT,
                 argument,
                 output,
                 exit,

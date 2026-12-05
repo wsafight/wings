@@ -340,6 +340,7 @@ pub(crate) fn copied_string_reply(account: &ResourceAccount, text: &str) -> Stri
         heap_free_hint: 0,
         heap_inline_allocs: 0,
         _heap_pad: 0,
+        heap_empty_list: 0,
         effect_call: None,
     };
     let mut payload = crate::message_values::BytePayload::new(account, 1, text.len()).unwrap();
