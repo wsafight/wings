@@ -86,8 +86,11 @@ impl Shared {
         let mut state = self.lock();
         state.closed = true;
         self.run_queues.closed.store(true, Ordering::Release);
+        let mut detached = Vec::new();
         for index in 0..self.fast_slots.len() {
-            self.fast_slots[index].clear(self.fast_slot_contention());
+            if let Some(slot) = self.fast_slots[index].detach() {
+                detached.push(slot);
+            }
         }
         for actor in state.slots.iter().filter_map(|slot| slot.actor.as_ref()) {
             actor.mailbox.mark_stopping();
@@ -96,6 +99,7 @@ impl Shared {
         let wake = state.wake_all_parked();
         self.publish_signal(&mut state);
         drop(state);
+        DetachedFastSlot::reclaim_batch(detached, self.fast_slot_contention());
         wake.fire(&self.run_queues.changed);
     }
 }

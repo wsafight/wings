@@ -1,9 +1,56 @@
 use super::*;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicPtr, AtomicU64};
+use std::sync::atomic::{AtomicPtr, AtomicU64, compiler_fence};
 
 static GLOBAL_EPOCH: AtomicU64 = AtomicU64::new(1);
 static READER_HEAD: AtomicPtr<ReaderSlot> = AtomicPtr::new(std::ptr::null_mut());
+
+#[cfg(target_os = "linux")]
+mod asymmetric_barrier {
+    use std::sync::OnceLock;
+
+    const MEMBARRIER_CMD_QUERY: libc::c_int = 0;
+    const MEMBARRIER_CMD_PRIVATE_EXPEDITED: libc::c_int = 1 << 3;
+    const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED: libc::c_int = 1 << 4;
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+
+    pub(super) fn is_enabled() -> bool {
+        *ENABLED.get_or_init(|| unsafe {
+            let supported = libc::syscall(libc::SYS_membarrier, MEMBARRIER_CMD_QUERY, 0);
+            if supported < 0
+                || (supported & libc::c_long::from(MEMBARRIER_CMD_PRIVATE_EXPEDITED)) == 0
+            {
+                return false;
+            }
+            libc::syscall(
+                libc::SYS_membarrier,
+                MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED,
+                0,
+            ) == 0
+        })
+    }
+
+    #[inline]
+    pub(super) fn synchronize() {
+        if is_enabled() {
+            unsafe {
+                libc::syscall(libc::SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod asymmetric_barrier {
+    #[inline]
+    pub(super) fn is_enabled() -> bool {
+        false
+    }
+
+    #[inline]
+    pub(super) fn synchronize() {}
+}
 
 #[repr(align(64))]
 struct ReaderSlot {
@@ -19,6 +66,7 @@ struct ReaderSlot {
 struct ThreadReader {
     slot: *const ReaderSlot,
     depth: Cell<u32>,
+    asymmetric: bool,
 }
 
 impl Drop for ThreadReader {
@@ -62,6 +110,7 @@ thread_local! {
     static THREAD_READER: ThreadReader = ThreadReader {
         slot: acquire_reader_slot(),
         depth: Cell::new(0),
+        asymmetric: asymmetric_barrier::is_enabled(),
     };
 }
 
@@ -78,12 +127,23 @@ impl EpochGuard {
             reader.depth.set(depth + 1);
             if depth == 0 {
                 let epoch = GLOBAL_EPOCH.load(Ordering::Relaxed);
-                // SeqCst pairs with `synchronize_readers`'s `fetch_add(SeqCst)`
-                // so a reader that loads an entry before it is cleared is
-                // guaranteed to be observed as pinned at `<= retired_epoch`.
-                unsafe { &*reader.slot }
-                    .epoch
-                    .store(epoch, Ordering::SeqCst);
+                if reader.asymmetric {
+                    // Asymmetric RCU (Linux `membarrier(PRIVATE_EXPEDITED)`):
+                    // elides the hardware full fence on every cross-actor send;
+                    // `synchronize_readers` runs outside `Mutex<State>` and
+                    // issues one expedited process-wide barrier on retirement.
+                    unsafe { &*reader.slot }
+                        .epoch
+                        .store(epoch, Ordering::Relaxed);
+                    compiler_fence(Ordering::SeqCst);
+                } else {
+                    // SeqCst pairs with `synchronize_readers`'s `fetch_add(SeqCst)`
+                    // so a reader that loads an entry before it is cleared is
+                    // guaranteed to be observed as pinned at `<= retired_epoch`.
+                    unsafe { &*reader.slot }
+                        .epoch
+                        .store(epoch, Ordering::SeqCst);
+                }
                 (Some(reader.slot), false)
             } else {
                 (Some(reader.slot), true)
@@ -115,6 +175,7 @@ impl Drop for EpochGuard {
 
 fn synchronize_readers(observation: Option<&locks::ContentionCounters>) {
     let retired_epoch = GLOBAL_EPOCH.fetch_add(1, Ordering::SeqCst);
+    asymmetric_barrier::synchronize();
     let mut backoff = locks::Backoff::new();
     let mut failures = 0u64;
     let mut yields = 0u64;
@@ -176,6 +237,50 @@ impl Drop for FastSlot {
     }
 }
 
+/// Detached raw `Arc<SharedMailboxInner>` removed from a `FastSlot` under
+/// `Mutex<State>` so the RCU grace period (`synchronize_readers`) and drop
+/// execute outside the global scheduler lock.
+pub(in crate::scheduler) struct DetachedFastSlot(*mut SharedMailboxInner);
+
+unsafe impl Send for DetachedFastSlot {}
+
+impl DetachedFastSlot {
+    pub(in crate::scheduler) fn reclaim(self, observation: Option<&locks::ContentionCounters>) {
+        let ptr = self.0;
+        std::mem::forget(self);
+        synchronize_readers(observation);
+        unsafe {
+            drop(Arc::from_raw(ptr));
+        }
+    }
+
+    pub(in crate::scheduler) fn reclaim_batch(
+        mut slots: Vec<Self>,
+        observation: Option<&locks::ContentionCounters>,
+    ) {
+        if slots.is_empty() {
+            return;
+        }
+        synchronize_readers(observation);
+        for slot in slots.drain(..) {
+            let ptr = slot.0;
+            std::mem::forget(slot);
+            unsafe {
+                drop(Arc::from_raw(ptr));
+            }
+        }
+    }
+}
+
+impl Drop for DetachedFastSlot {
+    fn drop(&mut self) {
+        synchronize_readers(None);
+        unsafe {
+            drop(Arc::from_raw(self.0));
+        }
+    }
+}
+
 impl FastSlot {
     pub(in crate::scheduler) fn set(
         &self,
@@ -187,21 +292,20 @@ impl FastSlot {
         let previous = self.entry.swap(raw, Ordering::AcqRel);
         self.generation.store(generation, Ordering::Release);
         if !previous.is_null() {
-            synchronize_readers(observation);
-            unsafe {
-                drop(Arc::from_raw(previous));
-            }
+            DetachedFastSlot(previous).reclaim(observation);
         }
     }
 
-    pub(in crate::scheduler) fn clear(&self, observation: Option<&locks::ContentionCounters>) {
+    #[inline]
+    pub(in crate::scheduler) fn detach(&self) -> Option<DetachedFastSlot> {
         self.generation.store(0, Ordering::Release);
         let previous = self.entry.swap(std::ptr::null_mut(), Ordering::AcqRel);
-        if !previous.is_null() {
-            synchronize_readers(observation);
-            unsafe {
-                drop(Arc::from_raw(previous));
-            }
+        (!previous.is_null()).then(|| DetachedFastSlot(previous))
+    }
+
+    pub(in crate::scheduler) fn clear(&self, observation: Option<&locks::ContentionCounters>) {
+        if let Some(detached) = self.detach() {
+            detached.reclaim(observation);
         }
     }
 

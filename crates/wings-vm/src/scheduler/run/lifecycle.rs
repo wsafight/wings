@@ -155,9 +155,9 @@ pub(super) fn rollback_failed_start(shared: &Shared, index: usize, claim: Claim)
         None
     };
     let failed = actor.stopping || closed;
-    if failed {
-        shared.fast_slots[pid.slot as usize].clear(shared.fast_slot_contention());
-    }
+    let detached = failed
+        .then(|| shared.fast_slots[pid.slot as usize].detach())
+        .flatten();
     let exit_reason = if closed {
         i64::from(wings_abi::STATUS_CANCELLED)
     } else {
@@ -168,6 +168,14 @@ pub(super) fn rollback_failed_start(shared: &Shared, index: usize, claim: Claim)
     } else {
         None
     };
+    let wake = state
+        .finish_enqueue(pid, failed)
+        .combine(state.maintain(shared.identity));
+    shared.publish_signal(&mut state);
+    drop(state);
+    if let Some(detached) = detached {
+        detached.reclaim(shared.fast_slot_contention());
+    }
     if let Some(mut retired) = retired {
         retired.actor.mailbox.retire_clear();
         clear_timers(&mut retired.timers);
@@ -175,11 +183,6 @@ pub(super) fn rollback_failed_start(shared: &Shared, index: usize, claim: Claim)
         drop(retired.actor);
     }
     drop(claim.mailbox);
-    let wake = state
-        .finish_enqueue(pid, failed)
-        .combine(state.maintain(shared.identity));
-    shared.publish_signal(&mut state);
-    drop(state);
     if let Some(mut publisher) = closed_termination.take() {
         publisher.set(SchedulerTermination::Closed);
     }
@@ -348,6 +351,7 @@ pub(super) fn finish_process(
     };
     let exit_reason;
     let mut termination = None;
+    let mut detached = None;
     let diagnostic;
     let release;
     {
@@ -429,7 +433,7 @@ pub(super) fn finish_process(
         }
         drop(exec);
         if failed {
-            shared.fast_slots[pid.slot as usize].clear(shared.fast_slot_contention());
+            detached = shared.fast_slots[pid.slot as usize].detach();
             termination = actor.termination.take().map(|publisher| {
                 (
                     publisher,
@@ -469,12 +473,6 @@ pub(super) fn finish_process(
     } else {
         None
     };
-    if let Some(mut retired) = retired {
-        retired.actor.mailbox.retire_clear();
-        clear_timers(&mut retired.timers);
-        clear_monitors(&mut retired.monitors);
-        drop(retired.actor);
-    }
     let wake = if continuation.is_some() {
         state.maintain(shared.identity)
     } else {
@@ -485,6 +483,15 @@ pub(super) fn finish_process(
     shared.publish_signal(&mut state);
     drop(state);
     drop(deferred_charge);
+    if let Some(detached) = detached {
+        detached.reclaim(shared.fast_slot_contention());
+    }
+    if let Some(mut retired) = retired {
+        retired.actor.mailbox.retire_clear();
+        clear_timers(&mut retired.timers);
+        clear_monitors(&mut retired.monitors);
+        drop(retired.actor);
+    }
     let continued = continuation.and_then(|message| {
         image.take().map(|claim_image| Claim {
             image: claim_image,
