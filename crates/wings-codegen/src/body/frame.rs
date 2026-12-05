@@ -131,7 +131,7 @@ pub(super) fn emit_epilogue(
     block_terminated: bool,
 ) {
     match kind {
-        BodyKind::Handler => {
+        BodyKind::Handler | BodyKind::LeafHandler => {
             builder
                 .ins()
                 .store(MemFlags::new(), registers[function.state], parameters[2], 0);

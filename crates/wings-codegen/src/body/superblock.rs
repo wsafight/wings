@@ -102,7 +102,7 @@ pub(super) fn try_emit_superblock(
                 builder,
                 &function.instructions[current].operation,
                 match kind {
-                    BodyKind::Handler => ScalarParams::Handler {
+                    BodyKind::Handler | BodyKind::LeafHandler => ScalarParams::Handler {
                         state: parameters[0],
                         args_ptr: parameters[1],
                     },
@@ -144,7 +144,7 @@ pub(super) fn try_emit_superblock(
                 builder,
                 &function.instructions[current].operation,
                 match kind {
-                    BodyKind::Handler => ScalarParams::Handler {
+                    BodyKind::Handler | BodyKind::LeafHandler => ScalarParams::Handler {
                         state: parameters[0],
                         args_ptr: parameters[1],
                     },

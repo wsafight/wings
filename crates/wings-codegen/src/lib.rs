@@ -406,11 +406,19 @@ fn compile_function(
     declared_id: Option<FuncId>,
     procedures: &[FuncId],
 ) -> Result<(FuncId, u32), String> {
+    let is_leaf_handler = !function
+        .instructions
+        .iter()
+        .any(|inst| matches!(inst.operation, Operation::Call { .. }));
     let (body, frame_bytes) = compile_body(
         module,
         name,
         function,
-        BodyKind::Handler,
+        if is_leaf_handler {
+            BodyKind::LeafHandler
+        } else {
+            BodyKind::Handler
+        },
         max_frame_bytes,
         procedures,
     )?;
@@ -456,16 +464,25 @@ fn compile_function(
         i64::from(frame_bytes + ENTRY_STACK_MARGIN),
     );
     fail_if(&mut builder, insufficient, STATUS_STACK_EXHAUSTED);
-    // Pin `ScalarContext*` in Cranelift's dedicated callee-saved pinned
-    // register (`r15` on x86-64 / `x21` on AArch64) across the entire managed
-    // call tree and restore the caller's value before returning to Rust.
-    let saved_pinned = builder.ins().get_pinned_reg(pointer_type);
-    builder.ins().set_pinned_reg(parameters[3]);
-    let call = builder
-        .ins()
-        .call(body, &[parameters[0], parameters[1], parameters[2]]);
-    let status = builder.inst_results(call)[0];
-    builder.ins().set_pinned_reg(saved_pinned);
+    let status = if is_leaf_handler {
+        let call = builder.ins().call(
+            body,
+            &[parameters[0], parameters[1], parameters[2], parameters[3]],
+        );
+        builder.inst_results(call)[0]
+    } else {
+        // Pin `ScalarContext*` in Cranelift's dedicated callee-saved pinned
+        // register (`r15` on x86-64 / `x21` on AArch64) across the entire
+        // managed call tree and restore the caller's value before returning.
+        let saved_pinned = builder.ins().get_pinned_reg(pointer_type);
+        builder.ins().set_pinned_reg(parameters[3]);
+        let call = builder
+            .ins()
+            .call(body, &[parameters[0], parameters[1], parameters[2]]);
+        let status = builder.inst_results(call)[0];
+        builder.ins().set_pinned_reg(saved_pinned);
+        status
+    };
     builder.ins().return_(&[status]);
     builder.seal_all_blocks();
     builder.finalize();

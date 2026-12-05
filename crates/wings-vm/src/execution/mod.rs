@@ -43,6 +43,7 @@ pub(crate) use abi::{copy_effect_payload, runtime_checkpoint, runtime_checkpoint
 use abi::{new_coroutine, resume_invocation, send_self_reusable, suspend_reusable};
 use fibers::{ActiveReusableFiber, FiberCommand, FiberEvent, ReusableControl};
 pub(crate) use fibers::{PreparedDirect, WorkerFibers};
+pub(crate) use prepared::DirectBatchContext;
 
 enum InvocationBackend {
     OneShot(ExecutionCoroutine),

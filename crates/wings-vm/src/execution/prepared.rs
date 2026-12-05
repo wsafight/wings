@@ -78,6 +78,45 @@ unsafe extern "C" fn direct_inline_effect(
         .unwrap_or(wings_abi::STATUS_INVALID_CONTROL)
 }
 
+pub(crate) struct DirectBatchContext {
+    context: ScalarContext,
+    initialized: bool,
+}
+
+impl DirectBatchContext {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            context: ScalarContext {
+                cancellation: &DIRECT_NEVER_YIELD,
+                remaining_steps: 0,
+                yield_request: &DIRECT_NEVER_YIELD,
+                slice_remaining: 0,
+                slow_path: Some(direct_unexpected_slow),
+                data: std::ptr::null_mut(),
+                stack_limit: 0,
+                roots: std::ptr::null(),
+                heap_call: None,
+                heap_data: std::ptr::null_mut(),
+                heap_slots: std::ptr::null_mut(),
+                heap_free_bits: std::ptr::null_mut(),
+                heap_capacity: 0,
+                heap_free_hint: 0,
+                heap_inline_allocs: 0,
+                _heap_pad: 0,
+                heap_empty_list: 0,
+                effect_call: None,
+            },
+            initialized: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn invalidate(&mut self) {
+        self.initialized = false;
+    }
+}
+
 impl PreparedDirect {
     pub(crate) fn release(mut self, fibers: &mut WorkerFibers) {
         if let Some(lease) = self.stack_lease.take() {
@@ -143,6 +182,7 @@ impl PreparedDirect {
         slice_steps: u64,
         cancellation: &CancellationToken,
         inline: Option<&crate::scheduler::EffectSendTarget>,
+        batch_ctx: &mut DirectBatchContext,
     ) -> (
         ScalarProcess,
         ExecutionSnapshot,
@@ -169,7 +209,6 @@ impl PreparedDirect {
                 )
             };
             let remaining_steps = max_steps.saturating_sub(initial_budget.saturating_sub(budget));
-            let heap_stats = process.heap.as_deref().map(AotHeap::stats);
             let result = process.finish_invocation(handler, status, output, None, None, None);
             let snapshot = ExecutionSnapshot {
                 phase: if result.is_ok() {
@@ -187,53 +226,52 @@ impl PreparedDirect {
                 },
                 max_steps,
                 remaining_steps,
-                heap: heap_stats,
+                heap: None,
             };
             return (process, snapshot, result);
         }
-        let mut heap = process.heap.take();
-        let mut context = ScalarContext {
-            cancellation: &*cancellation.flag,
-            remaining_steps: max_steps,
-            yield_request: &DIRECT_NEVER_YIELD,
-            slice_remaining: slice_steps,
-            slow_path: Some(direct_unexpected_slow),
-            data: inline.map_or(std::ptr::null_mut(), |target| {
-                std::ptr::from_ref(target).cast_mut().cast()
-            }),
-            stack_limit: self.native_stack_limit,
-            roots: std::ptr::null(),
-            heap_call: heap
+        let old_state = process.state;
+        let ctx = &mut batch_ctx.context;
+        if !batch_ctx.initialized {
+            ctx.cancellation = &*cancellation.flag;
+            ctx.yield_request = &DIRECT_NEVER_YIELD;
+            ctx.slow_path = Some(direct_unexpected_slow);
+            ctx.stack_limit = self.native_stack_limit;
+            ctx.heap_call = process
+                .heap
                 .as_ref()
-                .map(|_| crate::aot_heap::heap_call as wings_abi::HeapCall),
-            heap_data: heap.as_mut().map_or(std::ptr::null_mut(), |heap| {
-                std::ptr::from_mut(&mut **heap).cast()
-            }),
-            heap_slots: std::ptr::null_mut(),
-            heap_free_bits: std::ptr::null_mut(),
-            heap_capacity: 0,
-            heap_free_hint: 0,
-            heap_inline_allocs: 0,
-            _heap_pad: 0,
-            heap_empty_list: 0,
-            effect_call: inline.map(|_| direct_inline_effect as wings_abi::EffectCall),
-        };
-        unsafe { AotHeap::sync_to_context_ptr(&mut context) };
+                .map(|_| crate::aot_heap::heap_call as wings_abi::HeapCall);
+            ctx.heap_data = process
+                .heap
+                .as_deref_mut()
+                .map_or(std::ptr::null_mut(), |heap| std::ptr::from_mut(heap).cast());
+            unsafe { AotHeap::sync_to_context_ptr(ctx) };
+            batch_ctx.initialized = true;
+        }
+        ctx.remaining_steps = max_steps;
+        ctx.slice_remaining = slice_steps;
+        ctx.roots = std::ptr::null();
+        ctx.data = inline.map_or(std::ptr::null_mut(), |target| {
+            std::ptr::from_ref(target).cast_mut().cast()
+        });
+        ctx.effect_call = inline.map(|_| direct_inline_effect as wings_abi::EffectCall);
         let entry = process.module.inner.entries[handler];
-        let status = unsafe { entry(process.state, arguments.as_ptr(), &mut output, &mut context) };
-        unsafe { AotHeap::sync_from_context_ptr(&mut context) };
-        let status = if context.roots.is_null() {
+        let status = unsafe { entry(old_state, arguments.as_ptr(), &mut output, ctx) };
+        if ctx.heap_inline_allocs != 0 {
+            unsafe { AotHeap::sync_from_context_ptr(ctx) };
+        }
+        let status = if ctx.roots.is_null() {
             status
         } else {
             wings_abi::STATUS_INVALID_ROOT
         };
-        if let Some(heap_ref) = &mut heap {
-            heap_ref.clear_incoming();
-        }
-        let remaining_steps = context.remaining_steps;
-        let heap_stats = heap.as_deref().map(AotHeap::stats);
-        process.heap = heap;
+        let remaining_steps = ctx.remaining_steps;
         let result = process.finish_invocation(handler, status, output, None, None, None);
+        if output.state != old_state && process.heap.is_some() {
+            // Non-FBIP state replacement may have recycled a sole leaf slot;
+            // re-sync `heap_free_hint` / table pointers for the next batch step.
+            unsafe { AotHeap::sync_to_context_ptr(ctx) };
+        }
         let snapshot = ExecutionSnapshot {
             phase: if result.is_ok() {
                 ExecutionPhase::Complete
@@ -247,7 +285,7 @@ impl PreparedDirect {
             },
             max_steps,
             remaining_steps,
-            heap: heap_stats,
+            heap: None,
         };
         (process, snapshot, result)
     }
