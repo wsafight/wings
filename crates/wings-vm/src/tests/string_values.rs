@@ -2,9 +2,11 @@ use super::*;
 
 unsafe extern "C" fn string_candidate(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     let Some(call) = (unsafe { (*context).heap_call }) else {
         return STATUS_INVALID_CONTROL;
@@ -45,7 +47,7 @@ unsafe extern "C" fn string_candidate(
         return status;
     }
     unsafe {
-        *output = ScalarOutput {
+        (*context).output = ScalarOutput {
             state: string as i64,
             reply: value,
         }
@@ -59,11 +61,13 @@ unsafe extern "C" fn string_candidate(
 
 unsafe extern "C" fn string_initialize(
     state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
-    unsafe { string_candidate(state, [0].as_ptr(), output, context) }
+    unsafe { string_candidate(state, 0, 0, 0, [0].as_ptr(), context) }
 }
 
 #[test]

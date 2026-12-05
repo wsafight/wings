@@ -2,7 +2,7 @@ use super::*;
 use crate::RequestOutcome;
 use crate::execution::INVOCATION_OVERHEAD as INVOCATION_BYTES;
 use crate::module::ModuleData;
-use wings_abi::{ScalarContext, ScalarOutput, ValueType};
+use wings_abi::{ScalarOutput, ValueType};
 use wings_artifact::{Handler, Manifest};
 
 #[test]
@@ -303,11 +303,13 @@ fn reference_completion_keeps_full_mailbox_route_until_delivery_or_owner_retirem
 
 unsafe extern "C" fn entry(
     state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _arguments: *const i64,
-    output: *mut ScalarOutput,
-    _context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
-    unsafe { *output = ScalarOutput { state, reply: 0 } };
+    unsafe { (*context).output = ScalarOutput { state, reply: 0 } };
     wings_abi::STATUS_OK
 }
 
@@ -369,12 +371,14 @@ pub(super) fn module() -> ScalarModule {
 
 unsafe extern "C" fn invalid_scalar_reply(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _arguments: *const i64,
-    output: *mut ScalarOutput,
-    _context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     unsafe {
-        *output = ScalarOutput {
+        (*context).output = ScalarOutput {
             state: 77,
             reply: 2,
         };
@@ -384,12 +388,14 @@ unsafe extern "C" fn invalid_scalar_reply(
 
 unsafe extern "C" fn scalar_completion(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     arguments: *const i64,
-    output: *mut ScalarOutput,
-    _context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     unsafe {
-        *output = ScalarOutput {
+        (*context).output = ScalarOutput {
             state: *arguments.add(1) * 100 + *arguments.add(2),
             reply: 0,
         };
@@ -1889,8 +1895,10 @@ fn work_stealing_claims_congested_peer_without_stealing_uncontested_single_actor
 fn scheduler_hostcall_metrics_and_graceful_drain_end_to_end() {
     unsafe extern "C" fn hostcall_entry(
         state: i64,
+        _a0: i64,
+        _a1: i64,
+        _a2: i64,
         arguments: *const i64,
-        output: *mut wings_abi::ScalarOutput,
         context: *mut wings_abi::ScalarContext,
     ) -> u32 {
         let Some(effect_call) = (unsafe { (*context).effect_call }) else {
@@ -1923,8 +1931,8 @@ fn scheduler_hostcall_metrics_and_graceful_drain_end_to_end() {
         unsafe {
             (*context).roots = std::ptr::null();
             if status == wings_abi::STATUS_OK {
-                (*output).state = state;
-                (*output).reply = reply_ref;
+                ((*context).output).state = state;
+                ((*context).output).reply = reply_ref;
             }
         }
         status

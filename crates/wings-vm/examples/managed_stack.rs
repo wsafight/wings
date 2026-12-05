@@ -60,12 +60,14 @@ fn main() {
                     _heap_pad: 0,
                     heap_empty_list: 0,
                     effect_call: None,
+                    output: ScalarOutput {
+                        state: 71,
+                        reply: 91,
+                    },
                 };
-                let mut output = ScalarOutput {
-                    state: 71,
-                    reply: 91,
-                };
-                let status = unsafe { handler(0, [2].as_ptr(), &mut output, &mut context) };
+                let status =
+                    unsafe { wings_abi::call_scalar_entry(handler, 0, &[2], &mut context) };
+                let output = context.output;
                 (
                     status,
                     output,

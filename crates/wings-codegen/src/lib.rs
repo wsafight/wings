@@ -410,6 +410,23 @@ fn compile_function(
         .instructions
         .iter()
         .any(|inst| matches!(inst.operation, Operation::Call { .. }));
+    if is_leaf_handler
+        && max_frame_bytes >= ENTRY_STACK_MARGIN
+        && function.instructions.len() <= 256
+    {
+        let (identifier, frame_bytes) = compile_body(
+            module,
+            name,
+            function,
+            BodyKind::InlineLeafHandler {
+                linkage,
+                declared_id,
+            },
+            ENTRY_STACK_MARGIN,
+            procedures,
+        )?;
+        return Ok((identifier, frame_bytes + ENTRY_STACK_MARGIN));
+    }
     let (body, frame_bytes) = compile_body(
         module,
         name,
@@ -426,7 +443,9 @@ fn compile_function(
     let pointer_type = module.target_config().pointer_type();
     context.func.signature.params = vec![
         AbiParam::new(types::I64),
-        AbiParam::new(pointer_type),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I64),
         AbiParam::new(pointer_type),
         AbiParam::new(pointer_type),
     ];
@@ -447,7 +466,7 @@ fn compile_function(
     let limit = builder.ins().load(
         pointer_type,
         MemFlags::new(),
-        parameters[3],
+        parameters[5],
         std::mem::offset_of!(ScalarContext, stack_limit) as i32,
     );
     let missing = builder.ins().icmp_imm(IntCC::Equal, limit, 0);
@@ -467,7 +486,14 @@ fn compile_function(
     let status = if is_leaf_handler {
         let call = builder.ins().call(
             body,
-            &[parameters[0], parameters[1], parameters[2], parameters[3]],
+            &[
+                parameters[0],
+                parameters[1],
+                parameters[2],
+                parameters[3],
+                parameters[4],
+                parameters[5],
+            ],
         );
         builder.inst_results(call)[0]
     } else {
@@ -475,10 +501,17 @@ fn compile_function(
         // register (`r15` on x86-64 / `x21` on AArch64) across the entire
         // managed call tree and restore the caller's value before returning.
         let saved_pinned = builder.ins().get_pinned_reg(pointer_type);
-        builder.ins().set_pinned_reg(parameters[3]);
-        let call = builder
-            .ins()
-            .call(body, &[parameters[0], parameters[1], parameters[2]]);
+        builder.ins().set_pinned_reg(parameters[5]);
+        let call = builder.ins().call(
+            body,
+            &[
+                parameters[0],
+                parameters[1],
+                parameters[2],
+                parameters[3],
+                parameters[4],
+            ],
+        );
         let status = builder.inst_results(call)[0];
         builder.ins().set_pinned_reg(saved_pinned);
         status

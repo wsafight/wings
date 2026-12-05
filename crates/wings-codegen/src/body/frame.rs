@@ -122,7 +122,6 @@ pub(super) fn emit_epilogue(
     mut builder: FunctionBuilder<'_>,
     kind: BodyKind,
     function: &Function,
-    parameters: &[Value],
     registers: &[Value],
     exit: Block,
     roots: Option<(Value, Value, Value)>,
@@ -131,13 +130,20 @@ pub(super) fn emit_epilogue(
     block_terminated: bool,
 ) {
     match kind {
-        BodyKind::Handler | BodyKind::LeafHandler => {
-            builder
-                .ins()
-                .store(MemFlags::new(), registers[function.state], parameters[2], 0);
-            builder
-                .ins()
-                .store(MemFlags::new(), registers[function.reply], parameters[2], 8);
+        BodyKind::Handler | BodyKind::LeafHandler | BodyKind::InlineLeafHandler { .. } => {
+            let output_offset = std::mem::offset_of!(ScalarContext, output) as i32;
+            builder.ins().store(
+                MemFlags::new(),
+                registers[function.state],
+                context_ptr,
+                output_offset,
+            );
+            builder.ins().store(
+                MemFlags::new(),
+                registers[function.reply],
+                context_ptr,
+                output_offset + 8,
+            );
             let status = builder.ins().iconst(types::I32, 0);
             builder.ins().jump(exit, &[status]);
             builder.switch_to_block(exit);

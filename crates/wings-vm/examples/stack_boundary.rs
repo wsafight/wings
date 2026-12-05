@@ -75,13 +75,15 @@ fn verify(directory: &Path, name: &str, argument: i64, expected: i64) {
                         roots: std::ptr::null(),
                         heap_call: None,
                         heap_data: std::ptr::null_mut(),
+                        output: ScalarOutput {
+                            state: 71,
+                            reply: 91,
+                        },
                     };
-                    let mut output = ScalarOutput {
-                        state: 71,
-                        reply: 91,
+                    let status = unsafe {
+                        wings_abi::call_scalar_entry(entry, 0, &[argument], &mut context)
                     };
-                    let status =
-                        unsafe { entry(0, [argument].as_ptr(), &mut output, &mut context) };
+                    let output = context.output;
                     (status, output, context.remaining_steps, called)
                 },
             );

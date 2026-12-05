@@ -43,6 +43,7 @@ fn effect_reference_masks_reject_overlap_missing_heap_and_invalid_bits_before_yi
         _heap_pad: 0,
         heap_empty_list: 0,
         effect_call: None,
+        output: wings_abi::ScalarOutput::default(),
     };
     let arguments = [1];
     let mut request = wings_abi::EffectRequest {
@@ -160,6 +161,7 @@ fn runtime_chunks_recheck_cancellation_budget_and_atomic_yield_before_work() {
         _heap_pad: 0,
         heap_empty_list: 0,
         effect_call: None,
+        output: wings_abi::ScalarOutput::default(),
     };
     assert_eq!(runtime_checkpoint(&mut context, false), Ok(()));
     assert_eq!(

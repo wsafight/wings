@@ -638,13 +638,15 @@ mod tests {
         static ENTRIES: AtomicUsize = AtomicUsize::new(0);
         unsafe extern "C" fn entry(
             state: i64,
+            _a0: i64,
+            _a1: i64,
+            _a2: i64,
             _arguments: *const i64,
-            output: *mut wings_abi::ScalarOutput,
-            _context: *mut wings_abi::ScalarContext,
+            context: *mut wings_abi::ScalarContext,
         ) -> u32 {
             ENTRIES.fetch_add(1, Ordering::SeqCst);
             unsafe {
-                *output = wings_abi::ScalarOutput {
+                (*context).output = wings_abi::ScalarOutput {
                     state,
                     reply: state,
                 }
@@ -736,13 +738,15 @@ mod tests {
         static ENTRIES: AtomicUsize = AtomicUsize::new(0);
         unsafe extern "C" fn entry(
             state: i64,
+            _a0: i64,
+            _a1: i64,
+            _a2: i64,
             _arguments: *const i64,
-            output: *mut wings_abi::ScalarOutput,
-            _context: *mut wings_abi::ScalarContext,
+            context: *mut wings_abi::ScalarContext,
         ) -> u32 {
             ENTRIES.fetch_add(1, Ordering::SeqCst);
             unsafe {
-                *output = wings_abi::ScalarOutput {
+                (*context).output = wings_abi::ScalarOutput {
                     state,
                     reply: state,
                 }
@@ -874,8 +878,10 @@ mod tests {
             .unwrap();
         unsafe extern "C" fn entry(
             _state: i64,
+            _a0: i64,
+            _a1: i64,
+            _a2: i64,
             _arguments: *const i64,
-            _output: *mut wings_abi::ScalarOutput,
             _context: *mut wings_abi::ScalarContext,
         ) -> u32 {
             wings_abi::STATUS_OK

@@ -4,7 +4,7 @@ use cranelift_codegen::ir::{
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{Linkage, Module};
 use cranelift_object::ObjectModule;
-use wings_abi::{STATUS_BUDGET_EXHAUSTED, STATUS_CANCELLED};
+use wings_abi::{DirectScalarIo, STATUS_BUDGET_EXHAUSTED, STATUS_CANCELLED};
 use wings_ir::{Function, Operation};
 
 use crate::emit::{ScalarParams, emit_pure_scalar, is_pure_scalar};
@@ -209,8 +209,9 @@ pub(super) fn try_compile_direct_scalar(
     let mut context = module.make_context();
     context.func.signature.params = vec![
         AbiParam::new(types::I64),
-        AbiParam::new(pointer_type),
-        AbiParam::new(pointer_type),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I64),
+        AbiParam::new(types::I64),
         AbiParam::new(pointer_type),
         AbiParam::new(pointer_type),
     ];
@@ -226,10 +227,12 @@ pub(super) fn try_compile_direct_scalar(
     builder.switch_to_block(entry);
     let params = builder.block_params(entry).to_vec();
     let state_param = params[0];
-    let args_ptr = params[1];
-    let output_ptr = params[2];
-    let cancellation_ptr = params[3];
-    let budget_ptr = params[4];
+    let inline_args = [params[1], params[2], params[3]];
+    let cancellation_ptr = params[4];
+    let io_ptr = params[5];
+    let budget_offset = std::mem::offset_of!(DirectScalarIo, budget) as i32;
+    let output_offset = std::mem::offset_of!(DirectScalarIo, output) as i32;
+    let args_ptr_offset = std::mem::offset_of!(DirectScalarIo, args_ptr) as i32;
 
     let exit = builder.create_block();
     builder.append_block_param(exit, types::I32);
@@ -255,7 +258,7 @@ pub(super) fn try_compile_direct_scalar(
     let total_steps = (function.instructions.len() + 1) as i64;
     let budget = builder
         .ins()
-        .load(types::I64, MemFlags::new(), budget_ptr, 0);
+        .load(types::I64, MemFlags::new(), io_ptr, budget_offset);
     let has_budget = builder
         .ins()
         .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, budget, total_steps);
@@ -268,14 +271,29 @@ pub(super) fn try_compile_direct_scalar(
 
     builder.switch_to_block(exhausted_block);
     let zero = builder.ins().iconst(types::I64, 0);
-    builder.ins().store(MemFlags::new(), zero, budget_ptr, 0);
+    builder
+        .ins()
+        .store(MemFlags::new(), zero, io_ptr, budget_offset);
     let exhausted_status = builder
         .ins()
         .iconst(types::I32, i64::from(STATUS_BUDGET_EXHAUSTED));
     builder.ins().jump(exit, &[exhausted_status]);
 
     builder.switch_to_block(body_block);
-    let scalar_params = [state_param, args_ptr];
+    let needs_args_ptr = function
+        .instructions
+        .iter()
+        .any(|inst| matches!(inst.operation, Operation::Argument(idx) if idx >= 3));
+    let args_ptr = if needs_args_ptr {
+        builder.ins().load(
+            pointer_type,
+            MemFlags::new().with_readonly(),
+            io_ptr,
+            args_ptr_offset,
+        )
+    } else {
+        io_ptr
+    };
     let mut registers = Vec::with_capacity(function.instructions.len());
     let mut branches: Vec<(Block, Block, Value)> = Vec::new();
     let mut rem_budget = budget;
@@ -360,8 +378,9 @@ pub(super) fn try_compile_direct_scalar(
                     &mut builder,
                     &instruction.operation,
                     ScalarParams::Handler {
-                        state: scalar_params[0],
-                        args_ptr: scalar_params[1],
+                        state: state_param,
+                        inline_args,
+                        args_ptr,
                     },
                     &registers,
                     fault_exit,
@@ -375,7 +394,7 @@ pub(super) fn try_compile_direct_scalar(
                 let next_budget = builder.ins().iadd_imm(rem_budget, -(segment_steps + 1));
                 builder
                     .ins()
-                    .store(MemFlags::new(), next_budget, budget_ptr, 0);
+                    .store(MemFlags::new(), next_budget, io_ptr, budget_offset);
                 builder.ins().jump(exit, &[fault_status]);
 
                 builder.switch_to_block(next_block);
@@ -392,13 +411,19 @@ pub(super) fn try_compile_direct_scalar(
     let remaining = builder.ins().iadd_imm(rem_budget, -(segment_steps + 1));
     builder
         .ins()
-        .store(MemFlags::new(), remaining, budget_ptr, 0);
-    builder
-        .ins()
-        .store(MemFlags::new(), registers[function.state], output_ptr, 0);
-    builder
-        .ins()
-        .store(MemFlags::new(), registers[function.reply], output_ptr, 8);
+        .store(MemFlags::new(), remaining, io_ptr, budget_offset);
+    builder.ins().store(
+        MemFlags::new(),
+        registers[function.state],
+        io_ptr,
+        output_offset,
+    );
+    builder.ins().store(
+        MemFlags::new(),
+        registers[function.reply],
+        io_ptr,
+        output_offset + 8,
+    );
     let ok_status = builder.ins().iconst(types::I32, 0);
     builder.ins().jump(exit, &[ok_status]);
 

@@ -230,9 +230,14 @@ fn control_context_layout_matches_the_native_codegen_contract() {
     assert_eq!(offset_of!(ScalarContext, _heap_pad), 108);
     assert_eq!(offset_of!(ScalarContext, heap_empty_list), 112);
     assert_eq!(offset_of!(ScalarContext, effect_call), 120);
-    assert_eq!(size_of::<ScalarContext>(), 128);
+    assert_eq!(offset_of!(ScalarContext, output), 128);
+    assert_eq!(size_of::<ScalarContext>(), 144);
     assert_eq!(align_of::<ScalarContext>(), 8);
     assert_eq!(size_of::<AtomicU32>(), 4);
+    assert_eq!(offset_of!(wings_abi::DirectScalarIo, output), 0);
+    assert_eq!(offset_of!(wings_abi::DirectScalarIo, budget), 16);
+    assert_eq!(offset_of!(wings_abi::DirectScalarIo, args_ptr), 24);
+    assert_eq!(size_of::<wings_abi::DirectScalarIo>(), 32);
 }
 
 #[test]
@@ -264,7 +269,7 @@ fn process_effect_request_is_a_fixed_native_c_layout() {
 
 #[test]
 fn scalar_status_codes_and_version_remain_wire_compatible() {
-    assert_eq!(SCALAR_ABI_VERSION, 27);
+    assert_eq!(SCALAR_ABI_VERSION, 28);
     assert_eq!(wings_abi::HEAP_SLOT_BYTES, 32);
     assert_eq!(wings_abi::HEAP_SLOT_SHIFT, 5);
     assert_eq!(wings_abi::MAX_RECORD_REPLY_NODES, 64);

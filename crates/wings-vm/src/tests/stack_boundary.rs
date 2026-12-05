@@ -3,9 +3,11 @@ use crate::message_values::{BytePayload, ListPayload};
 
 unsafe extern "C" fn check_stack(
     state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     let marker = 0_u64;
     let address = std::ptr::addr_of!(marker) as usize;
@@ -14,7 +16,7 @@ unsafe extern "C" fn check_stack(
         return STATUS_STACK_EXHAUSTED;
     }
     unsafe {
-        *output = ScalarOutput {
+        (*context).output = ScalarOutput {
             state,
             reply: state,
         }
@@ -24,12 +26,14 @@ unsafe extern "C" fn check_stack(
 
 unsafe extern "C" fn stack_failure(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _arguments: *const i64,
-    output: *mut ScalarOutput,
-    _context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     unsafe {
-        *output = ScalarOutput {
+        (*context).output = ScalarOutput {
             state: 99,
             reply: 99,
         }
@@ -437,9 +441,11 @@ thread_local! {
 
 unsafe extern "C" fn observed_control_account(
     state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _arguments: *const i64,
-    output: *mut ScalarOutput,
-    _context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     EXECUTION_ACCOUNT.with(|slot| {
         let slot = slot.borrow();
@@ -447,7 +453,7 @@ unsafe extern "C" fn observed_control_account(
             return STATUS_INVALID_CONTROL;
         };
         unsafe {
-            *output = ScalarOutput {
+            (*context).output = ScalarOutput {
                 state,
                 reply: account.used().bytes as i64,
             };

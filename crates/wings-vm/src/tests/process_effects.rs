@@ -7,8 +7,10 @@ thread_local! {
 
 unsafe extern "C" fn identity(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _arguments: *const i64,
-    output: *mut ScalarOutput,
     context: *mut ScalarContext,
 ) -> u32 {
     let request = EffectRequest {
@@ -23,13 +25,15 @@ unsafe extern "C" fn identity(
         arguments: std::ptr::null(),
         count: 0,
     };
-    unsafe { ((*context).effect_call.unwrap())(context, &request, &mut (*output).reply) }
+    unsafe { ((*context).effect_call.unwrap())(context, &request, &mut (*context).output.reply) }
 }
 
 unsafe extern "C" fn send_to(
     state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     arguments: *const i64,
-    output: *mut ScalarOutput,
     context: *mut ScalarContext,
 ) -> u32 {
     let request = EffectRequest {
@@ -47,15 +51,17 @@ unsafe extern "C" fn send_to(
     let mut ignored = 0;
     let status = unsafe { ((*context).effect_call.unwrap())(context, &request, &mut ignored) };
     unsafe {
-        (*output).state = state;
+        (*context).output.state = state;
     }
     status
 }
 
 unsafe extern "C" fn spawn_child(
     state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _arguments: *const i64,
-    output: *mut ScalarOutput,
     context: *mut ScalarContext,
 ) -> u32 {
     for _ in 0..2 {
@@ -76,10 +82,11 @@ unsafe extern "C" fn spawn_child(
         arguments: std::ptr::null(),
         count: 0,
     };
-    let status =
-        unsafe { ((*context).effect_call.unwrap())(context, &request, &mut (*output).reply) };
+    let status = unsafe {
+        ((*context).effect_call.unwrap())(context, &request, &mut (*context).output.reply)
+    };
     unsafe {
-        (*output).state = state;
+        (*context).output.state = state;
     }
     status
 }
@@ -162,14 +169,16 @@ fn capabilities_do_not_alias_exited_slots_other_workers_or_other_modules() {
 
 unsafe extern "C" fn conditional_initializer(
     state: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
     arguments: *const i64,
-    output: *mut ScalarOutput,
     context: *mut ScalarContext,
 ) -> u32 {
     if FAIL_INITIALIZER.with(std::cell::Cell::get) {
         STATUS_DIVISION_BY_ZERO
     } else {
-        unsafe { initialize(state, arguments, output, context) }
+        unsafe { initialize(state, a0, a1, a2, arguments, context) }
     }
 }
 

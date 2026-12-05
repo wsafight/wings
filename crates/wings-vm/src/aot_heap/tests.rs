@@ -656,6 +656,7 @@ fn context(heap: &mut AotHeap, flag: &std::sync::atomic::AtomicU32) -> ScalarCon
         _heap_pad: 0,
         heap_empty_list: 0,
         effect_call: None,
+        output: wings_abi::ScalarOutput::default(),
     }
 }
 
@@ -1777,6 +1778,7 @@ fn incoming_parameters_survive_gc_before_entry_and_later_parameter_allocation() 
         _heap_pad: 0,
         heap_empty_list: 0,
         effect_call: None,
+        output: wings_abi::ScalarOutput::default(),
     };
     let mut arguments = [0, 0];
     let lists = ListPayload {

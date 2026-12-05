@@ -106,6 +106,7 @@ impl DirectBatchContext {
                 _heap_pad: 0,
                 heap_empty_list: 0,
                 effect_call: None,
+                output: ScalarOutput::default(),
             },
             initialized: false,
         }
@@ -188,7 +189,6 @@ impl PreparedDirect {
         ExecutionSnapshot,
         Result<ExecutionStatus, String>,
     ) {
-        let mut output = ScalarOutput::default();
         if let Some(direct_entry) = process
             .module
             .inner
@@ -198,18 +198,23 @@ impl PreparedDirect {
             .flatten()
         {
             let initial_budget = max_steps.min(slice_steps);
-            let mut budget = initial_budget;
+            let mut io = wings_abi::DirectScalarIo {
+                output: ScalarOutput::default(),
+                budget: initial_budget,
+                args_ptr: arguments.as_ptr(),
+            };
             let status = unsafe {
-                direct_entry(
+                wings_abi::call_direct_scalar_entry(
+                    direct_entry,
                     process.state,
-                    arguments.as_ptr(),
-                    &mut output,
+                    arguments,
                     &*cancellation.flag,
-                    &mut budget,
+                    &mut io,
                 )
             };
-            let remaining_steps = max_steps.saturating_sub(initial_budget.saturating_sub(budget));
-            let result = process.finish_invocation(handler, status, output, None, None, None);
+            let remaining_steps =
+                max_steps.saturating_sub(initial_budget.saturating_sub(io.budget));
+            let result = process.finish_invocation(handler, status, io.output, None, None, None);
             let snapshot = ExecutionSnapshot {
                 phase: if result.is_ok() {
                     ExecutionPhase::Complete
@@ -255,8 +260,10 @@ impl PreparedDirect {
             std::ptr::from_ref(target).cast_mut().cast()
         });
         ctx.effect_call = inline.map(|_| direct_inline_effect as wings_abi::EffectCall);
+        ctx.output = ScalarOutput::default();
         let entry = process.module.inner.entries[handler];
-        let status = unsafe { entry(old_state, arguments.as_ptr(), &mut output, ctx) };
+        let status = unsafe { wings_abi::call_scalar_entry(entry, old_state, arguments, ctx) };
+        let output = ctx.output;
         if ctx.heap_inline_allocs != 0 {
             unsafe { AotHeap::sync_from_context_ptr(ctx) };
         }
@@ -553,11 +560,18 @@ pub(super) fn new_reusable_coroutine(
                 effect_call: start
                     .effects_enabled
                     .then_some(send_self_reusable as wings_abi::EffectCall),
+                output: ScalarOutput::default(),
             };
             unsafe { AotHeap::sync_to_context_ptr(&mut context) };
             let raw_status = unsafe {
-                (start.entry)(start.state, arguments.as_ptr(), &mut output, &mut context)
+                wings_abi::call_scalar_entry(
+                    start.entry,
+                    start.state,
+                    &arguments[..start.argument_count],
+                    &mut context,
+                )
             };
+            output = context.output;
             unsafe { AotHeap::sync_from_context_ptr(&mut context) };
             let status = if context.roots.is_null() {
                 raw_status
