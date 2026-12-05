@@ -1,4 +1,4 @@
-use super::emit::call_heap;
+use super::emit::{BudgetVars, call_heap};
 use super::*;
 
 #[allow(clippy::too_many_arguments)]
@@ -199,6 +199,7 @@ pub(super) fn emit_heap_op(
     builder: &mut FunctionBuilder<'_>,
     pointer_type: types::Type,
     context: Value,
+    budget: BudgetVars,
     heap_signature: SigRef,
     output: Value,
     function: &Function,
@@ -286,6 +287,7 @@ pub(super) fn emit_heap_op(
                 builder,
                 pointer_type,
                 context,
+                budget,
                 heap_signature,
                 operation,
                 argument,
@@ -316,6 +318,7 @@ pub(super) fn emit_heap_op(
                 builder,
                 pointer_type,
                 context,
+                budget,
                 heap_signature,
                 wings_abi::HEAP_RECORD_NEW,
                 argument,
@@ -344,6 +347,7 @@ pub(super) fn emit_heap_op(
                     builder,
                     pointer_type,
                     context,
+                    budget,
                     heap_signature,
                     wings_abi::HEAP_RECORD_FIELD,
                     argument,
@@ -373,6 +377,7 @@ pub(super) fn emit_heap_op(
                 builder,
                 pointer_type,
                 context,
+                budget,
                 heap_signature,
                 HEAP_PREPEND_INT,
                 registers[value],
@@ -392,6 +397,7 @@ pub(super) fn emit_heap_op(
                     builder,
                     pointer_type,
                     context,
+                    budget,
                     heap_signature,
                     HEAP_HEAD_INT,
                     registers[value],
@@ -412,6 +418,7 @@ pub(super) fn emit_heap_op(
                     builder,
                     pointer_type,
                     context,
+                    budget,
                     heap_signature,
                     HEAP_TAIL_INTS,
                     registers[value],
@@ -430,6 +437,7 @@ pub(super) fn emit_heap_op(
                     builder,
                     pointer_type,
                     context,
+                    budget,
                     heap_signature,
                     HEAP_IS_EMPTY_INTS,
                     registers[value],
@@ -444,6 +452,7 @@ pub(super) fn emit_heap_op(
                 builder,
                 pointer_type,
                 context,
+                budget,
                 heap_signature,
                 if matches!(*operation, Operation::Collect) {
                     HEAP_COLLECT

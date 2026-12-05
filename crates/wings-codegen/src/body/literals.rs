@@ -1,5 +1,5 @@
 use super::*;
-use crate::emit::call_heap;
+use crate::emit::{BudgetVars, call_heap};
 use cranelift_codegen::ir::GlobalValue;
 
 pub(super) fn declare_literals(
@@ -41,6 +41,7 @@ pub(super) fn emit_literal_op(
     builder: &mut FunctionBuilder<'_>,
     pointer_type: types::Type,
     context_ptr: Value,
+    budget: BudgetVars,
     heap_signature: SigRef,
     heap_output: Option<Value>,
     literal: Option<GlobalValue>,
@@ -61,6 +62,7 @@ pub(super) fn emit_literal_op(
         builder,
         pointer_type,
         context_ptr,
+        budget,
         heap_signature,
         op_code,
         output,
@@ -74,6 +76,7 @@ pub(super) fn emit_to_string_op(
     builder: &mut FunctionBuilder<'_>,
     pointer_type: types::Type,
     context_ptr: Value,
+    budget: BudgetVars,
     heap_signature: SigRef,
     heap_output: Option<Value>,
     op_code: u32,
@@ -84,6 +87,7 @@ pub(super) fn emit_to_string_op(
         builder,
         pointer_type,
         context_ptr,
+        budget,
         heap_signature,
         op_code,
         operand,
