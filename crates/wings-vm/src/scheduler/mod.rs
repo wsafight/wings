@@ -176,7 +176,6 @@ pub(crate) struct State {
     completions_pending: u32,
     timers: std::collections::BinaryHeap<TimerEntry>,
     timer_seq: u64,
-    monitors: Option<Box<MonitorEntry>>,
     pending_monitors: Option<Box<MonitorEntry>>,
     monitor_count: usize,
     recent_exits: [(i64, i64); 32],
@@ -262,6 +261,7 @@ struct Slot {
     generation: u32,
     creating: bool,
     actor: Option<Actor>,
+    monitors: Option<Box<MonitorEntry>>,
     free_next: Option<usize>,
 }
 
@@ -272,6 +272,7 @@ struct Actor {
     capability: i64,
     capability_grant: crate::CapabilityGrant,
     heap_records: Option<usize>,
+    owned_monitors: u32,
     mailbox: ActorMailbox,
     _charge: Reservation,
     termination: Option<supervisor::ExitPublisher>,
@@ -399,6 +400,7 @@ impl Scheduler {
                         generation: 1,
                         creating: false,
                         actor: None,
+                        monitors: None,
                         free_next: (next_slot < config.capacity).then_some(next_slot),
                     }
                 })?,
@@ -409,7 +411,6 @@ impl Scheduler {
                 completions_pending: 0,
                 timers: std::collections::BinaryHeap::new(),
                 timer_seq: 0,
-                monitors: None,
                 pending_monitors: None,
                 monitor_count: 0,
                 recent_exits: [(0, 0); 32],
@@ -516,7 +517,14 @@ impl Drop for Scheduler {
                 .unwrap_or_else(|error| error.into_inner());
         }
         let timers = std::mem::take(&mut state.timers);
-        let mut monitors = state.monitors.take();
+        let mut monitors: Option<Box<MonitorEntry>> = None;
+        for slot in state.slots.iter_mut() {
+            while let Some(mut node) = slot.monitors.take() {
+                slot.monitors = node.next.take();
+                node.next = monitors;
+                monitors = Some(node);
+            }
+        }
         let mut pending_monitors = state.pending_monitors.take();
         state.monitor_count = 0;
         state.requests.clear_all();
