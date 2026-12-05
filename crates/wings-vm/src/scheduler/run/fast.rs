@@ -297,7 +297,7 @@ pub(super) fn run_fast_claim(
                                 }
                                 {
                                     let mut exec = mailbox.exec_lock();
-                                    exec.execution = Some(snapshot);
+                                    exec.set_execution(Some(snapshot));
                                     exec.committed_state = committed_state;
                                 }
                                 if let Some(key) = reply.take_language() {
@@ -329,7 +329,7 @@ pub(super) fn run_fast_claim(
                             }
                             {
                                 let mut exec = mailbox.exec_lock();
-                                exec.execution = Some(snapshot);
+                                exec.set_execution(Some(snapshot));
                                 exec.committed_state = committed_state;
                             }
                             reply.complete_external(&shared.replies, outcome);
@@ -411,7 +411,7 @@ pub(super) fn run_fast_claim(
                 }
                 let snapshot = task.snapshot();
                 mailbox.set_live_execution(snapshot);
-                mailbox.exec_lock().execution = snapshot;
+                mailbox.exec_lock().set_execution(snapshot);
                 let charge = crate::resources::EnvelopeCharge::from_raw(
                     &mailbox.inner.account,
                     raw_charge.0,

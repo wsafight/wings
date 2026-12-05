@@ -504,7 +504,7 @@ fn run_active_slice(
                 let snapshot = active.task.snapshot();
                 active.mailbox.set_live_execution(snapshot);
                 if !active.snapshot_published {
-                    active.mailbox.exec_lock().execution = snapshot;
+                    active.mailbox.exec_lock().set_execution(snapshot);
                     active.snapshot_published = true;
                 }
                 local.push_back(active);

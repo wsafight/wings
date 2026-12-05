@@ -271,7 +271,7 @@ pub(super) fn finish_process(
             && !shared.run_queues.closed.load(Ordering::Acquire)
         {
             assert_eq!(exec.owner, Some(index));
-            exec.execution = snapshot;
+            exec.set_execution(snapshot);
             exec.committed_state = committed_state;
             if allow_continue
                 && shared.run_queues.is_empty(index)
@@ -441,7 +441,7 @@ pub(super) fn finish_process(
             None
         };
         release = continuation.is_none();
-        exec.execution = snapshot;
+        exec.set_execution(snapshot);
         exec.committed_state = committed_state;
         if release {
             exec.owner = None;
