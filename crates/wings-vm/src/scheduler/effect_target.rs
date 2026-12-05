@@ -79,7 +79,7 @@ impl Shared {
             }
         }
         self.run_queues
-            .publish_next_timer(state.timers.peek().map(|head| head.0.deadline));
+            .publish_next_timer(state.timers.next_deadline());
     }
 
     pub(super) fn close(&self) {

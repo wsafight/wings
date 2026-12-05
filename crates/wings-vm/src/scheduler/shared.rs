@@ -227,8 +227,8 @@ impl Shared {
                         )?;
                         let inserted_at_head = state
                             .timers
-                            .peek()
-                            .is_none_or(|head| deadline < head.0.deadline);
+                            .next_deadline()
+                            .is_none_or(|head| deadline < head);
                         let seq = state.timer_seq;
                         state.timer_seq = state.timer_seq.wrapping_add(1);
                         state.timers.push(TimerEntry(Box::new(ScheduledTimer {
@@ -238,6 +238,10 @@ impl Shared {
                             envelope: message,
                             _node_charge: node_charge,
                         })));
+                        if let Some(target_actor) = state.slots[target.slot as usize].actor.as_mut()
+                        {
+                            target_actor.pending_timers += 1;
+                        }
                         if effect.timeout_ms == 0 {
                             wake = state.maintain(self.identity);
                         } else if inserted_at_head && effect.timeout_ms <= 1 {

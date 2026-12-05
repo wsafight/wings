@@ -138,16 +138,8 @@ impl State {
             }
         }
         let mut retired_timers = Vec::new();
-        if !self.timers.is_empty() {
-            let mut kept = std::collections::BinaryHeap::with_capacity(self.timers.len());
-            for entry in self.timers.drain() {
-                if entry.0.target == pid {
-                    retired_timers.push(entry);
-                } else {
-                    kept.push(entry);
-                }
-            }
-            self.timers = kept;
+        if actor.pending_timers > 0 {
+            self.timers.drain_for_target(pid, &mut retired_timers);
         }
         let mut retired_monitors: Option<Box<MonitorEntry>> = None;
         let mut remaining_owned = actor.owned_monitors;
@@ -276,18 +268,9 @@ impl State {
         }
         let mut wake = WakeSignal::NONE;
         let now = Instant::now();
-        if self
-            .timers
-            .peek()
-            .is_some_and(|head| head.0.deadline <= now)
-        {
+        if self.timers.next_deadline().is_some_and(|head| head <= now) {
             let mut deferred = Vec::new();
-            while self
-                .timers
-                .peek()
-                .is_some_and(|head| head.0.deadline <= now)
-            {
-                let mut entry = self.timers.pop().expect("due timer entry");
+            while let Some(mut entry) = self.timers.pop_due(now) {
                 let target = entry.0.target;
                 let can_deliver = match self.actor(identity, target) {
                     Ok(actor) => {
@@ -303,13 +286,10 @@ impl State {
                     continue;
                 }
                 let envelope = entry.0.envelope;
-                match self
-                    .actor_mut(identity, target)
-                    .expect("timer target")
-                    .mailbox
-                    .push_admitted(envelope)
-                {
+                let target_actor = self.actor_mut(identity, target).expect("timer target");
+                match target_actor.mailbox.push_admitted(envelope) {
                     None => {
+                        target_actor.pending_timers = target_actor.pending_timers.saturating_sub(1);
                         wake = wake.combine(self.enqueue(target));
                     }
                     Some(envelope) => {

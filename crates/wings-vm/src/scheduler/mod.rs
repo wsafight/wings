@@ -29,6 +29,7 @@ mod shared;
 mod slices;
 mod state;
 mod supervisor;
+mod timing_wheel;
 mod yields;
 
 pub use cpu::SchedulerWorkerCpu;
@@ -174,7 +175,7 @@ pub(crate) struct State {
     /// completion-delivery scan in `maintain` so plain in-flight requests do
     /// not cost a bitmap sweep per lock acquisition.
     completions_pending: u32,
-    timers: std::collections::BinaryHeap<TimerEntry>,
+    timers: timing_wheel::TimerWheel,
     timer_seq: u64,
     pending_monitors: Option<Box<MonitorEntry>>,
     monitor_count: usize,
@@ -273,6 +274,7 @@ struct Actor {
     capability_grant: crate::CapabilityGrant,
     heap_records: Option<usize>,
     owned_monitors: u32,
+    pending_timers: u32,
     mailbox: ActorMailbox,
     _charge: Reservation,
     termination: Option<supervisor::ExitPublisher>,
@@ -409,7 +411,7 @@ impl Scheduler {
                     pending: None,
                 })?),
                 completions_pending: 0,
-                timers: std::collections::BinaryHeap::new(),
+                timers: timing_wheel::TimerWheel::new(),
                 timer_seq: 0,
                 pending_monitors: None,
                 monitor_count: 0,
