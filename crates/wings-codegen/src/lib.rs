@@ -118,6 +118,9 @@ pub fn build_with_frame_limit(
     flags
         .set("enable_pinned_reg", "true")
         .map_err(|error| error.to_string())?;
+    flags
+        .set("preserve_frame_pointers", "true")
+        .map_err(|error| error.to_string())?;
     let isa = cranelift_native::builder_with_options(false)
         .map_err(|error| error.to_string())?
         .finish(settings::Flags::new(flags))
