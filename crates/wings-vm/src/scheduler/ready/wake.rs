@@ -291,7 +291,7 @@ mod tests {
     #[test]
     fn worker_run_queue_isolates_telemetry_cache_line_and_aggregates_counters() {
         assert!(std::mem::align_of::<WorkerRunQueue>() >= 64);
-        let rq = RunQueues::new(4, 8).expect("run queues");
+        let rq = RunQueues::new(4).expect("run queues");
         let base = std::ptr::from_ref(&rq.queues[0].fast_slot) as usize;
         let telemetry = std::ptr::from_ref(&rq.queues[0].completed_messages) as usize;
         assert!(

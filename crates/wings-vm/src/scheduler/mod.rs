@@ -329,9 +329,7 @@ impl Scheduler {
             + std::mem::size_of::<ready::RunQueues>()
             + config.capacity * (std::mem::size_of::<Slot>() + std::mem::size_of::<FastSlot>())
             + config.requests * std::mem::size_of::<RequestSlot>()
-            + config.workers
-                * (std::mem::size_of::<ready::WorkerRunQueue>()
-                    + config.capacity * std::mem::size_of::<SharedMailbox>())
+            + config.workers * std::mem::size_of::<ready::WorkerRunQueue>()
             + if config.yield_samples == 0 {
                 0
             } else {
@@ -397,7 +395,7 @@ impl Scheduler {
                 )?);
             }
         }
-        let run_queues = ready::RunQueues::new(config.workers, config.capacity)?;
+        let run_queues = ready::RunQueues::new(config.workers)?;
         let timers = timing_wheel::TimerHub::new(config.workers)?;
         let shared = Arc::new(Shared {
             state: crate::native_sync::mutex(State {

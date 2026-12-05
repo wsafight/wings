@@ -760,7 +760,7 @@ fn ready_publication_after_an_empty_claim_prevents_parking_without_removing_retr
     let handler = module.handler("Drop").unwrap();
     let mut state = handle.shared.lock();
     let original_queues =
-        std::mem::replace(&mut state.run_queues, ready::RunQueues::new(2, 2).unwrap());
+        std::mem::replace(&mut state.run_queues, ready::RunQueues::new(2).unwrap());
     assert!(state.pop_ready(0).is_none());
     assert!(state.should_park(0, false, false));
     let actor = state.actor_mut(handle.shared.identity, pid).unwrap();
@@ -1839,7 +1839,7 @@ fn work_stealing_claims_congested_peer_without_stealing_uncontested_single_actor
         .unwrap()
         .mailbox
         .clone();
-    let queues = ready::RunQueues::new(2, 4).unwrap();
+    let queues = ready::RunQueues::new(2).unwrap();
 
     // Enqueue one actor on worker 0 while worker 0 is idle (active == 0):
     // worker 1 must not steal an uncontested single ready actor.
@@ -2166,7 +2166,7 @@ fn lifo_slot_prioritizes_woken_peer_and_bounds_fifo_starvation() {
             })
             .collect()
     };
-    let queues = ready::RunQueues::new(1, 8).unwrap();
+    let queues = ready::RunQueues::new(1).unwrap();
 
     // Put pids[0] in FIFO; push pids[1..=4] via LIFO and verify:
     // - first 3 pops serve LIFO (pids[1], pids[2], pids[3]),

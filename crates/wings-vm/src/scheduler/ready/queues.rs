@@ -13,13 +13,13 @@ pub(in crate::scheduler) struct RunQueues {
 }
 
 impl RunQueues {
-    pub(in crate::scheduler) fn new(workers: usize, capacity: usize) -> Result<Arc<Self>, String> {
+    pub(in crate::scheduler) fn new(workers: usize) -> Result<Arc<Self>, String> {
         let mut queues = Vec::new();
         queues
             .try_reserve_exact(workers)
             .map_err(|_| "scheduler run queue vector allocation failed")?;
         for _ in 0..workers {
-            queues.push(WorkerRunQueue::new(capacity)?);
+            queues.push(WorkerRunQueue::new());
         }
         Ok(Arc::new(Self {
             queues: queues.into_boxed_slice(),
