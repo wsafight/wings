@@ -52,8 +52,12 @@ fn verify(directory: &Path, name: &str, argument: i64, expected: i64) {
                     let request = AtomicU32::new(0);
                     let mut called = false;
                     let mut context = ScalarContext {
-                        heap_slots: std::ptr::null(),
+                        heap_slots: std::ptr::null_mut(),
+                        heap_free_bits: std::ptr::null_mut(),
                         heap_capacity: 0,
+                        heap_free_hint: 0,
+                        heap_inline_allocs: 0,
+                        _heap_pad: 0,
                         effect_call: None,
                         cancellation: &cancellation,
                         remaining_steps: 100_000,

@@ -1,4 +1,6 @@
-use super::emit::{BudgetVars, call_heap};
+use super::emit::{BudgetVars, call_heap, publish_roots};
+use super::emit_heap_alloc::emit_inline_slot_alloc;
+pub(super) use super::emit_heap_alloc::is_inline_alloc_op;
 use super::*;
 
 /// Shared inline slot-table lookup and generation/occupied validation for
@@ -12,16 +14,15 @@ fn emit_inline_slot_checked(
     slow_block: Block,
     layout_ok: impl FnOnce(&mut FunctionBuilder<'_>, Value) -> Value,
 ) -> (Value, Value) {
-    let readonly = MemFlags::new().with_readonly();
     let slots_ptr = builder.ins().load(
         pointer_type,
-        readonly,
+        MemFlags::new(),
         context,
         std::mem::offset_of!(ScalarContext, heap_slots) as i32,
     );
     let capacity = builder.ins().load(
         types::I32,
-        readonly,
+        MemFlags::new(),
         context,
         std::mem::offset_of!(ScalarContext, heap_capacity) as i32,
     );
@@ -176,6 +177,8 @@ pub(super) fn emit_heap_op(
     output: Value,
     function: &Function,
     operation: &Operation,
+    roots: Option<(Value, Value, Value)>,
+    live: &[usize],
     registers: &[Value],
     exit: Block,
 ) -> Value {
@@ -271,32 +274,53 @@ pub(super) fn emit_heap_op(
             schema,
             ref arguments,
         } => {
-            let identifier = builder.ins().iconst(types::I64, i64::from(schema));
-            builder.ins().store(MemFlags::new(), identifier, output, 0);
-            for (index, register) in arguments.iter().enumerate() {
-                builder.ins().store(
-                    MemFlags::new(),
-                    registers[*register],
+            let slow = |builder: &mut FunctionBuilder<'_>| {
+                let identifier = builder.ins().iconst(types::I64, i64::from(schema));
+                builder.ins().store(MemFlags::new(), identifier, output, 0);
+                for (index, register) in arguments.iter().enumerate() {
+                    builder.ins().store(
+                        MemFlags::new(),
+                        registers[*register],
+                        output,
+                        ((index + 1) * 8) as i32,
+                    );
+                }
+                let argument = if pointer_type == types::I64 {
+                    output
+                } else {
+                    builder.ins().uextend(types::I64, output)
+                };
+                call_heap(
+                    builder,
+                    pointer_type,
+                    context,
+                    budget,
+                    heap_signature,
+                    wings_abi::HEAP_RECORD_NEW,
+                    argument,
                     output,
-                    ((index + 1) * 8) as i32,
-                );
-            }
-            let argument = if pointer_type == types::I64 {
-                output
-            } else {
-                builder.ins().uextend(types::I64, output)
+                    exit,
+                )
             };
-            call_heap(
-                builder,
-                pointer_type,
-                context,
-                budget,
-                heap_signature,
-                wings_abi::HEAP_RECORD_NEW,
-                argument,
-                output,
-                exit,
-            )
+            if is_inline_alloc_op(function, operation) {
+                let zero = builder.ins().iconst(types::I64, 0);
+                let f0 = arguments.first().map_or(zero, |&r| registers[r]);
+                let f1 = arguments.get(1).map_or(zero, |&r| registers[r]);
+                emit_inline_slot_alloc(
+                    builder,
+                    pointer_type,
+                    context,
+                    wings_abi::HEAP_LAYOUT_NAMED_BASE + schema,
+                    f0,
+                    f1,
+                    roots,
+                    live,
+                    registers,
+                    slow,
+                )
+            } else {
+                slow(builder)
+            }
         }
         Operation::RecordField { value, field } => {
             let wings_abi::ValueType::RecordRef(schema) = function.instructions[value].ty else {
@@ -342,10 +366,59 @@ pub(super) fn emit_heap_op(
             }
         }
         Operation::PrependInt(value, tail) => {
+            let slow_tail = builder.create_block();
+            builder.set_cold_block(slow_tail);
+            let done = builder.create_block();
+            builder.append_block_param(done, types::I64);
+            let _ = emit_inline_slot_checked(
+                builder,
+                pointer_type,
+                context,
+                registers[tail],
+                slow_tail,
+                |builder, slot_layout| {
+                    builder.ins().icmp_imm(
+                        IntCC::UnsignedLessThanOrEqual,
+                        slot_layout,
+                        i64::from(wings_abi::HEAP_LAYOUT_CONS_LIST),
+                    )
+                },
+            );
+            let allocated = emit_inline_slot_alloc(
+                builder,
+                pointer_type,
+                context,
+                wings_abi::HEAP_LAYOUT_CONS_LIST,
+                registers[value],
+                registers[tail],
+                roots,
+                live,
+                registers,
+                |builder| {
+                    builder
+                        .ins()
+                        .store(MemFlags::new(), registers[tail], output, 0);
+                    call_heap(
+                        builder,
+                        pointer_type,
+                        context,
+                        budget,
+                        heap_signature,
+                        HEAP_PREPEND_INT,
+                        registers[value],
+                        output,
+                        exit,
+                    )
+                },
+            );
+            builder.ins().jump(done, &[allocated]);
+
+            builder.switch_to_block(slow_tail);
+            publish_roots(builder, pointer_type, roots, live, registers);
             builder
                 .ins()
                 .store(MemFlags::new(), registers[tail], output, 0);
-            call_heap(
+            let fallback = call_heap(
                 builder,
                 pointer_type,
                 context,
@@ -355,7 +428,11 @@ pub(super) fn emit_heap_op(
                 registers[value],
                 output,
                 exit,
-            )
+            );
+            builder.ins().jump(done, &[fallback]);
+
+            builder.switch_to_block(done);
+            builder.block_params(done)[0]
         }
         Operation::HeadInt(value) => emit_inline_slot_read(
             builder,

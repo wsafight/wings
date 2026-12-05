@@ -175,9 +175,6 @@ impl PreparedDirect {
             return (process, snapshot, result);
         }
         let mut heap = process.heap.take();
-        let (heap_slots, heap_capacity) = heap
-            .as_ref()
-            .map_or((std::ptr::null(), 0), |heap| heap.slots_raw());
         let mut context = ScalarContext {
             cancellation: &*cancellation.flag,
             remaining_steps: max_steps,
@@ -193,12 +190,18 @@ impl PreparedDirect {
             heap_data: heap.as_mut().map_or(std::ptr::null_mut(), |heap| {
                 std::ptr::from_mut(&mut **heap).cast()
             }),
-            heap_slots,
-            heap_capacity,
+            heap_slots: std::ptr::null_mut(),
+            heap_free_bits: std::ptr::null_mut(),
+            heap_capacity: 0,
+            heap_free_hint: 0,
+            heap_inline_allocs: 0,
+            _heap_pad: 0,
             effect_call: None,
         };
+        unsafe { AotHeap::sync_to_context_ptr(&mut context) };
         let entry = process.module.inner.entries[handler];
         let status = unsafe { entry(process.state, arguments.as_ptr(), &mut output, &mut context) };
+        unsafe { AotHeap::sync_from_context_ptr(&mut context) };
         let status = if context.roots.is_null() {
             status
         } else {
@@ -466,10 +469,6 @@ pub(super) fn new_reusable_coroutine(
                 inline: start.inline.as_ref(),
                 budget: start.max_steps,
             };
-            let (heap_slots, heap_capacity) = start
-                .heap
-                .as_ref()
-                .map_or((std::ptr::null(), 0), |heap| heap.slots_raw());
             let mut context = ScalarContext {
                 cancellation: start.cancellation,
                 remaining_steps: start.max_steps,
@@ -486,15 +485,21 @@ pub(super) fn new_reusable_coroutine(
                 heap_data: start.heap.as_mut().map_or(std::ptr::null_mut(), |heap| {
                     std::ptr::from_mut(&mut **heap).cast()
                 }),
-                heap_slots,
-                heap_capacity,
+                heap_slots: std::ptr::null_mut(),
+                heap_free_bits: std::ptr::null_mut(),
+                heap_capacity: 0,
+                heap_free_hint: 0,
+                heap_inline_allocs: 0,
+                _heap_pad: 0,
                 effect_call: start
                     .effects_enabled
                     .then_some(send_self_reusable as wings_abi::EffectCall),
             };
+            unsafe { AotHeap::sync_to_context_ptr(&mut context) };
             let raw_status = unsafe {
                 (start.entry)(start.state, arguments.as_ptr(), &mut output, &mut context)
             };
+            unsafe { AotHeap::sync_from_context_ptr(&mut context) };
             let status = if context.roots.is_null() {
                 raw_status
             } else {

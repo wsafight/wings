@@ -175,6 +175,7 @@ impl EffectSendTarget {
                     return Some(reject());
                 }
                 let mut deliver = |target: &SharedMailbox| -> (u32, Option<SharedMailbox>) {
+                    unsafe { crate::aot_heap::AotHeap::sync_from_context_ptr(context) };
                     let (arguments, lists, mut bytes) =
                         match unsafe { crate::execution::copy_effect_payload(context, request) } {
                             Ok(payload) => payload,

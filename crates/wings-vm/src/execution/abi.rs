@@ -36,9 +36,6 @@ pub(super) fn new_coroutine(
             yielder,
             preemption: &preemption,
         };
-        let (heap_slots, heap_capacity) = heap
-            .as_ref()
-            .map_or((std::ptr::null(), 0), |heap| heap.slots_raw());
         let mut context = ScalarContext {
             cancellation: &*cancellation.flag,
             remaining_steps: max_steps,
@@ -54,8 +51,12 @@ pub(super) fn new_coroutine(
             heap_data: heap.as_mut().map_or(std::ptr::null_mut(), |heap| {
                 std::ptr::from_mut(&mut **heap).cast()
             }),
-            heap_slots,
-            heap_capacity,
+            heap_slots: std::ptr::null_mut(),
+            heap_free_bits: std::ptr::null_mut(),
+            heap_capacity: 0,
+            heap_free_hint: 0,
+            heap_inline_allocs: 0,
+            _heap_pad: 0,
             effect_call: effects_enabled.then_some(send_self as wings_abi::EffectCall),
         };
         let imported = unsafe {
@@ -68,7 +69,13 @@ pub(super) fn new_coroutine(
         };
         drop(bytes);
         let status = match imported {
-            Ok(()) => unsafe { entry(state, owned_arguments.as_ptr(), &mut output, &mut context) },
+            Ok(()) => {
+                unsafe { AotHeap::sync_to_context_ptr(&mut context) };
+                let s =
+                    unsafe { entry(state, owned_arguments.as_ptr(), &mut output, &mut context) };
+                unsafe { AotHeap::sync_from_context_ptr(&mut context) };
+                s
+            }
             Err(status) => status,
         };
         let mut status = if context.roots.is_null() {

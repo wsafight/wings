@@ -452,4 +452,4 @@ pub(super) fn fail_if(builder: &mut FunctionBuilder<'_>, condition: Value, statu
 /// a 32-byte `#[repr(C)]` `RecordHeap::Slot` directly from `ScalarContext::heap_slots`,
 /// falling back to `slow_fallback` on any invalid reference, layout mismatch,
 /// or absent slot table.
-pub(super) use super::emit_heap::emit_heap_op;
+pub(super) use super::emit_heap::{emit_heap_op, is_inline_alloc_op};

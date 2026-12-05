@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) unsafe extern "C" fn suspend_reusable(context: *mut ScalarContext) -> u32 {
     let context = unsafe { &mut *context };
+    unsafe { AotHeap::sync_from_context_ptr(context) };
     let control = unsafe { &*context.data.cast::<ReusableControl<'_>>() };
     let yield_requested = control.preemption.take_request();
     let checkpoint = Checkpoint {
@@ -21,6 +22,7 @@ pub(super) unsafe extern "C" fn suspend_reusable(context: *mut ScalarContext) ->
 
 pub(super) unsafe extern "C" fn suspend_scalar(context: *mut ScalarContext) -> u32 {
     let context = unsafe { &mut *context };
+    unsafe { AotHeap::sync_from_context_ptr(context) };
     let control = unsafe { &*context.data.cast::<InvocationControl<'_>>() };
     let yield_requested = control.preemption.take_request();
     let checkpoint = Checkpoint {
@@ -158,6 +160,7 @@ unsafe fn prepare_effect_checkpoint(
         return Err(wings_abi::STATUS_INVALID_CONTROL);
     }
     let context = unsafe { &mut *context };
+    unsafe { AotHeap::sync_from_context_ptr(context) };
     let (copied, lists, bytes) = unsafe { copy_effect_payload(context, request) }?;
     let boxed_effect = {
         let layout = std::alloc::Layout::new::<ProcessEffect>();
