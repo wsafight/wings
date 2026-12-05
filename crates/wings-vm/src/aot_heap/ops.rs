@@ -380,24 +380,49 @@ pub(crate) unsafe extern "C" fn heap_call(
         }
         return STATUS_OK;
     }
-    if matches!(operation, HEAP_EMPTY_INTS | HEAP_PREPEND_INT) {
-        let (layout, values, count) = {
-            let heap = unsafe { heap_ref(pointer) };
-            match operation {
-                HEAP_EMPTY_INTS => (heap.empty_list, [RecordValue::Unit; 2], 1),
-                _ => {
-                    let Ok(tail) = heap.list_reference(unsafe { *output }) else {
-                        return STATUS_INVALID_ROOT;
-                    };
-                    (
-                        heap.cons_list,
-                        [RecordValue::Int(argument as i64), RecordValue::Ref(tail)],
-                        2,
-                    )
-                }
+    if operation == HEAP_EMPTY_INTS {
+        let cached = unsafe { heap_ref(pointer) }
+            .cached_empty_list
+            .filter(|reference| {
+                unsafe { heap_ref(pointer) }
+                    .heap
+                    .import_reference(reference.encoded())
+                    .is_ok()
+            });
+        if let Some(reference) = cached {
+            if let Err(status) = crate::execution::runtime_checkpoint(context, true) {
+                return status;
             }
+            unsafe {
+                *output = reference.encoded();
+            }
+            return STATUS_OK;
+        }
+        let layout = unsafe { heap_ref(pointer) }.empty_list;
+        return match unsafe { allocate_managed(context, layout, &[RecordValue::Unit]) } {
+            Ok(value) => {
+                let heap = unsafe { heap_mut(pointer) };
+                heap.cached_empty_list = heap.heap.import_reference(value).ok();
+                unsafe {
+                    *output = value;
+                }
+                STATUS_OK
+            }
+            Err(status) => status,
         };
-        match unsafe { allocate_managed(context, layout, &values[..count]) } {
+    }
+    if operation == HEAP_PREPEND_INT {
+        let (layout, values) = {
+            let heap = unsafe { heap_ref(pointer) };
+            let Ok(tail) = heap.list_reference(unsafe { *output }) else {
+                return STATUS_INVALID_ROOT;
+            };
+            (
+                heap.cons_list,
+                [RecordValue::Int(argument as i64), RecordValue::Ref(tail)],
+            )
+        };
+        match unsafe { allocate_managed(context, layout, &values) } {
             Ok(value) => {
                 unsafe {
                     *output = value;

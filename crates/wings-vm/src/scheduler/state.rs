@@ -150,27 +150,55 @@ impl State {
             self.timers = kept;
         }
         let mut retired_monitors: Option<Box<MonitorEntry>> = None;
+        let mut remaining_owned = actor.owned_monitors;
+        // O(watchers_of_pid): only visit monitors attached to this exiting slot.
+        let mut watchers = self.slots[pid.slot as usize].monitors.take();
         let mut pending_monitors = self.pending_monitors.take();
-        let mut mon_cursor = &mut self.monitors;
-        while mon_cursor.is_some() {
-            let entry = mon_cursor.as_ref().expect("monitor node");
-            if entry.owner == pid {
-                let mut removed = mon_cursor.take().expect("removed monitor");
-                *mon_cursor = removed.next.take();
+        while let Some(mut node) = watchers {
+            watchers = node.next.take();
+            if node.owner == pid {
                 self.monitor_count -= 1;
-                removed.next = retired_monitors;
-                retired_monitors = Some(removed);
-            } else if entry.target_capability == dead_capability && entry.reason.is_none() {
-                let mut moved = mon_cursor.take().expect("pending monitor");
-                *mon_cursor = moved.next.take();
-                moved.reason = Some(exit_reason);
-                moved.next = pending_monitors;
-                pending_monitors = Some(moved);
+                remaining_owned = remaining_owned.saturating_sub(1);
+                node.next = retired_monitors;
+                retired_monitors = Some(node);
             } else {
-                mon_cursor = &mut mon_cursor.as_mut().expect("monitor node").next;
+                if let Some(watcher_actor) = self
+                    .slots
+                    .get_mut(node.owner.slot as usize)
+                    .and_then(|s| s.actor.as_mut())
+                {
+                    watcher_actor.owned_monitors = watcher_actor.owned_monitors.saturating_sub(1);
+                }
+                node.reason = Some(exit_reason);
+                node.next = pending_monitors;
+                pending_monitors = Some(node);
             }
         }
         self.pending_monitors = pending_monitors;
+        // Only scan other slots if this exiting actor actually owned live monitors.
+        if remaining_owned > 0 {
+            for target_slot in self.slots.iter_mut() {
+                if remaining_owned == 0 {
+                    break;
+                }
+                let mut mon_cursor = &mut target_slot.monitors;
+                while mon_cursor.is_some() {
+                    if mon_cursor.as_ref().expect("monitor node").owner == pid {
+                        let mut removed = mon_cursor.take().expect("removed monitor");
+                        *mon_cursor = removed.next.take();
+                        self.monitor_count -= 1;
+                        remaining_owned = remaining_owned.saturating_sub(1);
+                        removed.next = retired_monitors;
+                        retired_monitors = Some(removed);
+                        if remaining_owned == 0 {
+                            break;
+                        }
+                    } else {
+                        mon_cursor = &mut mon_cursor.as_mut().expect("monitor node").next;
+                    }
+                }
+            }
+        }
         let mut pending_cursor = &mut self.pending_monitors;
         while pending_cursor.is_some() {
             if pending_cursor.as_ref().expect("pending monitor").owner == pid {
