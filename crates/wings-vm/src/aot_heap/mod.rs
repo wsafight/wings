@@ -100,6 +100,7 @@ pub(crate) struct AotHeap {
 }
 
 mod ops;
+mod strings;
 #[cfg(test)]
 mod tests;
 mod transfer;

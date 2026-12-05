@@ -1,0 +1,391 @@
+use super::*;
+
+impl RecordHeap {
+    pub fn grow(&mut self) -> Result<usize, String> {
+        let old_cap = self.slots.len();
+        if old_cap >= self.max_capacity {
+            return Err(crate::VmError::HeapCapacityExhausted.into());
+        }
+        let new_cap = (old_cap.saturating_mul(2)).min(self.max_capacity);
+        let old_bytes = Self::table_bytes(old_cap, self.schemas.owned_len());
+        let new_bytes = Self::table_bytes(new_cap, self.schemas.owned_len());
+        let delta_bytes = new_bytes.saturating_sub(old_bytes) as u64;
+        let delta_charge = self.account.reserve(Resources {
+            bytes: delta_bytes,
+            ..Resources::default()
+        })?;
+
+        let mut new_slots = Vec::new();
+        new_slots
+            .try_reserve_exact(new_cap)
+            .map_err(|error| error.to_string())?;
+        let new_worklist = allocate_array(new_cap, 0u16)?;
+        let new_bitmap_words = new_cap.div_ceil(64);
+        let mut new_free_bits = allocate_array(new_bitmap_words, u64::MAX)?;
+        let tail_bits = new_cap & 63;
+        if tail_bits != 0 {
+            new_free_bits[new_bitmap_words - 1] = (1u64 << tail_bits) - 1;
+        }
+        for (idx, &word) in self.free_bits.iter().enumerate() {
+            new_free_bits[idx] = word;
+        }
+        // Set newly added bits in the partial old tail word (if any).
+        let old_tail = old_cap & 63;
+        if old_tail != 0 {
+            let tail_word = old_cap >> 6;
+            let new_bits_in_word = if (new_cap >> 6) == tail_word {
+                ((1u64 << (new_cap & 63)) - 1) & !((1u64 << old_tail) - 1)
+            } else {
+                !((1u64 << old_tail) - 1)
+            };
+            new_free_bits[tail_word] |= new_bits_in_word;
+        }
+
+        let old_slots = std::mem::take(&mut self.slots);
+        new_slots.extend(old_slots.into_vec());
+        new_slots.resize_with(new_cap, Slot::empty);
+
+        self.slots = new_slots.into_boxed_slice();
+        self.worklist = new_worklist;
+        self.free_bits = new_free_bits;
+        self.charge.merge(delta_charge);
+        self.free_hint = self.free_hint.min(old_cap);
+        self.hibernate_needed = true;
+        Ok(new_cap)
+    }
+
+    pub fn try_shrink(&mut self) -> Result<bool, String> {
+        let old_cap = self.slots.len();
+        if old_cap <= self.min_capacity {
+            return Ok(false);
+        }
+        let target_cap = (old_cap / 2).max(self.min_capacity);
+        if target_cap >= old_cap {
+            return Ok(false);
+        }
+        let upper_clean = self.slots[target_cap..]
+            .iter()
+            .all(|s| !s.occupied && s.generation != 0 && s.extra.is_none());
+        if !upper_clean {
+            return Ok(false);
+        }
+
+        let new_bytes = Self::table_bytes(target_cap, self.schemas.owned_len()) as u64;
+        let mut new_slots = Vec::new();
+        new_slots
+            .try_reserve_exact(target_cap)
+            .map_err(|error| error.to_string())?;
+        let new_worklist = allocate_array(target_cap, 0u16)?;
+        let new_bitmap_words = target_cap.div_ceil(64);
+        let mut new_free_bits = allocate_array(new_bitmap_words, 0)?;
+        new_free_bits.copy_from_slice(&self.free_bits[..new_bitmap_words]);
+        let tail_bits = target_cap & 63;
+        if tail_bits != 0 {
+            new_free_bits[new_bitmap_words - 1] &= (1u64 << tail_bits) - 1;
+        }
+
+        let old_slots = std::mem::take(&mut self.slots);
+        new_slots.extend(old_slots.into_vec().into_iter().take(target_cap));
+
+        self.slots = new_slots.into_boxed_slice();
+        self.worklist = new_worklist;
+        self.free_bits = new_free_bits;
+        self.free_hint = self.free_hint.min(target_cap);
+        self.drop_spare_buffer();
+
+        // Replace charge with exact smaller reservation, refunding the delta.
+        let old_charge = std::mem::replace(
+            &mut self.charge,
+            self.account.reserve(Resources::default())?,
+        );
+        drop(old_charge);
+        self.charge = self.account.reserve(Resources {
+            bytes: new_bytes,
+            ..Resources::default()
+        })?;
+        Ok(true)
+    }
+
+    pub fn register_layout(&mut self, fields: &[FieldType]) -> Result<RecordLayout, String> {
+        if fields.len() > MAX_FIELDS {
+            return Err("record layout exceeds eight fields".into());
+        }
+        if let Some(index) = self.schemas.as_slice()[..self.layout_count]
+            .iter()
+            .position(|schema| schema.fields[..schema.count] == *fields)
+        {
+            return Ok(RecordLayout {
+                heap: self.identity,
+                index: index as u16,
+            });
+        }
+        self.register_distinct_layout(fields)
+    }
+
+    pub(crate) fn register_distinct_layout(
+        &mut self,
+        fields: &[FieldType],
+    ) -> Result<RecordLayout, String> {
+        if fields.len() > MAX_FIELDS {
+            return Err("record layout exceeds eight fields".into());
+        }
+        let SchemaTable::Owned(schemas) = &mut self.schemas else {
+            return Err("shared record schema table is read-only".into());
+        };
+        if self.layout_count == schemas.len() {
+            return Err("record layout capacity exhausted".into());
+        }
+        let index = self.layout_count;
+        schemas[index].fields[..fields.len()].copy_from_slice(fields);
+        schemas[index].count = fields.len();
+        self.layout_count += 1;
+        Ok(RecordLayout {
+            heap: self.identity,
+            index: index as u16,
+        })
+    }
+
+    pub fn allocate(
+        &mut self,
+        layout: RecordLayout,
+        values: &[RecordValue],
+    ) -> Result<HeapRef, String> {
+        let mut cursor = 0;
+        loop {
+            if let Some(reference) = self.allocate_chunk(layout, values, &mut cursor)? {
+                return Ok(reference);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn mark_slot_occupied(&mut self, index: usize) {
+        self.free_bits[index >> 6] &= !(1u64 << (index & 63));
+    }
+
+    #[inline]
+    pub(super) fn mark_slot_free(&mut self, index: usize) {
+        self.free_bits[index >> 6] |= 1u64 << (index & 63);
+    }
+
+    #[inline]
+    pub(super) fn find_free_slot(&self, start: usize, end: usize) -> Option<usize> {
+        if start == 0 {
+            if self.free_hint < self.slots.len()
+                && (self.free_bits[self.free_hint >> 6] & (1u64 << (self.free_hint & 63))) != 0
+            {
+                return Some(self.free_hint);
+            }
+            for (word_idx, &word) in self.free_bits.iter().enumerate() {
+                if word != 0 {
+                    return Some((word_idx << 6) + word.trailing_zeros() as usize);
+                }
+            }
+            return None;
+        }
+        let mut idx = start;
+        while idx < end {
+            let word_idx = idx >> 6;
+            let bit = idx & 63;
+            let width = (end - idx).min(64 - bit);
+            let mask = if width == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << width) - 1) << bit
+            };
+            let masked = self.free_bits[word_idx] & mask;
+            if masked != 0 {
+                return Some((word_idx << 6) + masked.trailing_zeros() as usize);
+            }
+            idx += width;
+        }
+        None
+    }
+
+    pub(crate) fn allocate_chunk(
+        &mut self,
+        layout: RecordLayout,
+        values: &[RecordValue],
+        cursor: &mut usize,
+    ) -> Result<Option<HeapRef>, String> {
+        let schema = *self.schema(layout)?;
+        if values.len() != schema.count {
+            return Err("record field count mismatch".into());
+        }
+        let mut fields = [0; MAX_FIELDS];
+        for (index, (ty, value)) in schema.fields[..schema.count].iter().zip(values).enumerate() {
+            fields[index] = match (ty, value) {
+                (FieldType::Int, RecordValue::Int(value)) => *value as u64,
+                (FieldType::Bool, RecordValue::Bool(value)) => u64::from(*value),
+                (FieldType::Unit, RecordValue::Unit) => 0,
+                (FieldType::Ref, RecordValue::Ref(reference)) => {
+                    self.validate(*reference)?;
+                    (u64::from(reference.generation) << 32) | u64::from(reference.slot)
+                }
+                _ => return Err("record field type mismatch".into()),
+            };
+        }
+        let end = (*cursor + WORK_CHUNK).min(self.slots.len());
+        let index = match self.find_free_slot(*cursor, end) {
+            Some(index) => index,
+            None => {
+                *cursor = end;
+                if end == self.slots.len() {
+                    if self.slots.len() < self.max_capacity {
+                        self.grow()?;
+                        self.find_free_slot(0, self.slots.len())
+                            .ok_or(crate::VmError::HeapCapacityExhausted)?
+                    } else {
+                        return Err(crate::VmError::HeapCapacityExhausted.into());
+                    }
+                } else {
+                    return Ok(None);
+                }
+            }
+        };
+        if schema.count > INLINE_RECORD_FIELDS && !self.slots[index].has_overflow() {
+            if let Some(overflow) = self.spare_overflow.take() {
+                self.slots[index].extra = Some(overflow);
+            } else {
+                let overflow_req = Resources {
+                    bytes: OVERFLOW_FIELD_BYTES,
+                    ..Resources::default()
+                };
+                let charge = match self.account.reserve(overflow_req) {
+                    Ok(charge) => charge,
+                    Err(_) if self.has_spare_buffers() => {
+                        self.drop_spare_buffer();
+                        self.account.reserve(overflow_req)?
+                    }
+                    Err(error) => return Err(error),
+                };
+                self.slots[index].extra = Some(try_box(SlotExtra::Overflow(OverflowFields {
+                    data: [0; MAX_FIELDS - INLINE_RECORD_FIELDS],
+                    _charge: charge,
+                }))?);
+                self.overflow_bytes += OVERFLOW_FIELD_BYTES;
+            }
+        }
+        let generation = {
+            let slot = &mut self.slots[index];
+            slot.set_fields(&fields);
+            slot.layout = layout.index;
+            slot.occupied = true;
+            slot.generation
+        };
+        self.mark_slot_occupied(index);
+        self.allocated += 1;
+        if self.free_hint == index {
+            self.free_hint = index + 1;
+        }
+        Ok(Some(HeapRef {
+            heap: self.identity,
+            slot: index as u32,
+            generation,
+        }))
+    }
+
+    pub fn get(&self, reference: HeapRef, field: usize) -> Result<RecordValue, String> {
+        let slot = self.validate(reference)?;
+        if matches!(slot.layout, BYTES_LAYOUT | STRING_LAYOUT) {
+            return Err("byte buffer is not a record".into());
+        }
+        let schema = &self.schemas[usize::from(slot.layout)];
+        if field >= schema.count {
+            return Err("record field index out of bounds".into());
+        }
+        let value = slot.field(field);
+        Ok(match schema.fields[field] {
+            FieldType::Int => RecordValue::Int(value as i64),
+            FieldType::Bool => RecordValue::Bool(value != 0),
+            FieldType::Unit => RecordValue::Unit,
+            FieldType::Ref => RecordValue::Ref(self.decode_reference(value)),
+        })
+    }
+
+    pub(crate) fn has_layout(
+        &self,
+        reference: HeapRef,
+        layout: RecordLayout,
+    ) -> Result<bool, String> {
+        self.schema(layout)?;
+        Ok(self.validate(reference)?.layout == layout.index)
+    }
+
+    #[inline]
+    pub(crate) fn slots_raw(&self) -> (*const u8, u32) {
+        (self.slots.as_ptr().cast::<u8>(), self.slots.len() as u32)
+    }
+
+    pub fn stats(&self) -> HeapStats {
+        let spare_bytes: u64 = self
+            .spare_buffers
+            .iter()
+            .flatten()
+            .map(|extra| match extra.as_ref() {
+                SlotExtra::Buffer(buffer) => buffer._charge.amount().bytes,
+                _ => 0,
+            })
+            .sum();
+        HeapStats {
+            capacity: self.slots.len(),
+            allocated: self.allocated,
+            retired: self.retired,
+            layouts: self.layout_count,
+            collections: self.collections,
+            charged_bytes: self.charge.amount().bytes
+                + self.overflow_bytes
+                + self.buffer_bytes
+                + spare_bytes,
+        }
+    }
+
+    pub(crate) fn has_free_slot(&self) -> bool {
+        self.allocated + self.retired < self.slots.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_expanded(&self) -> bool {
+        self.slots.len() > self.min_capacity
+    }
+
+    #[inline]
+    pub(crate) fn needs_hibernation(&self) -> bool {
+        self.hibernate_needed && self.is_expanded()
+    }
+
+    #[inline]
+    pub(crate) fn clear_hibernate_needed(&mut self) {
+        self.hibernate_needed = false;
+    }
+
+    #[inline]
+    pub(crate) fn has_spare_overflow(&self) -> bool {
+        self.spare_overflow.is_some()
+    }
+
+    pub(super) fn schema(&self, layout: RecordLayout) -> Result<&Schema, String> {
+        if layout.heap != self.identity || usize::from(layout.index) >= self.layout_count {
+            return Err("record layout belongs to a different heap".into());
+        }
+        Ok(&self.schemas[usize::from(layout.index)])
+    }
+
+    pub(super) fn validate(&self, reference: HeapRef) -> Result<&Slot, String> {
+        if reference.heap != self.identity {
+            return Err("record reference belongs to a different heap".into());
+        }
+        self.slots
+            .get(reference.slot as usize)
+            .filter(|slot| slot.occupied && slot.generation == reference.generation)
+            .ok_or_else(|| "stale record reference".into())
+    }
+
+    pub(super) fn decode_reference(&self, encoded: u64) -> HeapRef {
+        HeapRef {
+            heap: self.identity,
+            slot: encoded as u32,
+            generation: (encoded >> 32) as u32,
+        }
+    }
+}

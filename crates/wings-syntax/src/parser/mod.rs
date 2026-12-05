@@ -1,5 +1,6 @@
 mod expr;
 mod item;
+mod primary;
 mod stmt;
 
 use crate::ast::{

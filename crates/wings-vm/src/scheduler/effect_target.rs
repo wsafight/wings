@@ -1,0 +1,308 @@
+use super::*;
+
+impl Shared {
+    pub(super) fn execute_hostcall(
+        &self,
+        pid: SchedulerPid,
+        effect: crate::execution::ProcessEffect,
+    ) -> Result<Box<[u8]>, u32> {
+        let args = effect.arguments.as_slice();
+        if args.len() != 2
+            || effect.timeout_ms < 0
+            || !effect.bytes.valid(args, 0b11)
+            || effect.bytes.string_mask != 0b01
+        {
+            return Err(wings_abi::STATUS_INVALID_CONTROL);
+        }
+        let raw = effect.bytes.as_slice();
+        let (cap_start, cap_len) = ListPayload::segment(args[0]);
+        let (pay_start, pay_len) = ListPayload::segment(args[1]);
+        let capability = std::str::from_utf8(&raw[cap_start..cap_start + cap_len])
+            .map_err(|_| wings_abi::STATUS_INVALID_STRING)?;
+        let payload = &raw[pay_start..pay_start + pay_len];
+        let (account, grant) = {
+            let state = self.lock();
+            if state.closed {
+                return Err(wings_abi::STATUS_CANCELLED);
+            }
+            let Ok(actor) = state.actor(self.identity, pid) else {
+                return Err(wings_abi::STATUS_HOSTCALL_REJECTED);
+            };
+            if actor.stopping {
+                return Err(wings_abi::STATUS_CANCELLED);
+            }
+            (actor.account.clone(), actor.capability_grant.clone())
+        };
+        let cancellation = crate::CancellationToken::default();
+        let timeout = Duration::from_millis(effect.timeout_ms as u64);
+        match self.host_capabilities.call(
+            &grant,
+            &account,
+            &cancellation,
+            timeout,
+            capability,
+            payload,
+        ) {
+            Ok(response) => Ok(response.as_slice().to_vec().into_boxed_slice()),
+            Err(crate::HostcallError::Cancelled) => Err(wings_abi::STATUS_CANCELLED),
+            Err(crate::HostcallError::ResourceExhausted(_)) => {
+                Err(wings_abi::STATUS_HEAP_EXHAUSTED)
+            }
+            Err(_) => Err(wings_abi::STATUS_HOSTCALL_REJECTED),
+        }
+    }
+
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(super) fn fast_slot_contention(&self) -> Option<&locks::ContentionCounters> {
+        self.contention_observation
+            .as_deref()
+            .map(|observation| &observation.fast_slot)
+    }
+
+    pub(super) fn publish_signal(&self, state: &mut State) {
+        let global = state.global_signal_needed();
+        let prev = (state.published_signals & ready::WAKE_GLOBAL_BIT) != 0;
+        if global != prev {
+            if global {
+                state.published_signals |= ready::WAKE_GLOBAL_BIT;
+                self.run_queues
+                    .ready_mask
+                    .fetch_or(ready::WAKE_GLOBAL_BIT, Ordering::SeqCst);
+            } else {
+                state.published_signals &= !ready::WAKE_GLOBAL_BIT;
+                self.run_queues
+                    .ready_mask
+                    .fetch_and(!ready::WAKE_GLOBAL_BIT, Ordering::Release);
+            }
+        }
+        self.run_queues
+            .publish_next_timer(state.timers.peek().map(|head| head.0.deadline));
+    }
+
+    pub(super) fn close(&self) {
+        let mut state = self.lock();
+        state.closed = true;
+        self.run_queues.closed.store(true, Ordering::Release);
+        for index in 0..self.fast_slots.len() {
+            self.fast_slots[index].clear(self.fast_slot_contention());
+        }
+        for actor in state.slots.iter().filter_map(|slot| slot.actor.as_ref()) {
+            actor.mailbox.mark_stopping();
+            actor.mailbox.inner.cancellation.cancel();
+        }
+        let wake = state.wake_all_parked();
+        self.publish_signal(&mut state);
+        drop(state);
+        wake.fire(&self.run_queues.changed);
+    }
+}
+
+/// Lock-free effect context for a claimed actor: `EFFECT_SELF_PID`,
+/// `EFFECT_SEND_SELF`, and `EFFECT_SEND` resolve through the fast slot table
+/// and the target mailbox's atomics instead of suspending to the global
+/// `Mutex<State>` effect path. Every returned status is identical to what
+/// `Shared::effect` would produce; requests for other effects return `None`
+/// and suspend as before.
+#[derive(Clone)]
+pub(crate) struct EffectSendTarget {
+    shared: Arc<Shared>,
+    mailbox: SharedMailbox,
+    capability: i64,
+    worker_index: usize,
+}
+
+impl EffectSendTarget {
+    pub(crate) fn new(
+        shared: &Arc<Shared>,
+        mailbox: &SharedMailbox,
+        capability: i64,
+        worker_index: usize,
+    ) -> Self {
+        Self {
+            shared: shared.clone(),
+            mailbox: mailbox.clone(),
+            capability,
+            worker_index,
+        }
+    }
+
+    /// Returns `Some(status)` when the effect completed inline, or `None` to
+    /// fall back to the suspended scheduler path.
+    pub(crate) unsafe fn try_effect(
+        &self,
+        context: &mut wings_abi::ScalarContext,
+        request: &wings_abi::EffectRequest,
+        output: *mut i64,
+        budget: u64,
+    ) -> Option<u32> {
+        let reject = || {
+            if self.shared.run_queues.closed.load(Ordering::Acquire) || self.mailbox.is_retired() {
+                wings_abi::STATUS_CANCELLED
+            } else {
+                wings_abi::STATUS_SEND_REJECTED
+            }
+        };
+        match request.operation {
+            wings_abi::EFFECT_SELF_PID => {
+                if request.count != 0
+                    || request.list_mask != 0
+                    || request.bytes_mask != 0
+                    || request.string_mask != 0
+                {
+                    // Mirrors the slow path: a `self_pid` carrying arguments is
+                    // not a send, so it reports the generic control status.
+                    return Some(wings_abi::STATUS_INVALID_CONTROL);
+                }
+                if self.mailbox.is_retired()
+                    || self.shared.run_queues.closed.load(Ordering::Acquire)
+                {
+                    return Some(wings_abi::STATUS_CANCELLED);
+                }
+                if self.mailbox.is_stopping() {
+                    return Some(wings_abi::STATUS_INVALID_CONTROL);
+                }
+                unsafe { output.write(self.capability) };
+                Some(wings_abi::STATUS_OK)
+            }
+            wings_abi::EFFECT_SEND_SELF | wings_abi::EFFECT_SEND => {
+                if self.mailbox.is_retired()
+                    || self.mailbox.is_stopping()
+                    || self.shared.run_queues.closed.load(Ordering::Acquire)
+                {
+                    return Some(reject());
+                }
+                let mut deliver = |target: &SharedMailbox| -> (u32, Option<SharedMailbox>) {
+                    let (arguments, lists, mut bytes) =
+                        match unsafe { crate::execution::copy_effect_payload(context, request) } {
+                            Ok(payload) => payload,
+                            Err(status) => return (status, None),
+                        };
+                    let handler = match target
+                        .inner
+                        .module
+                        .handler_by_index(request.handler as usize)
+                    {
+                        Ok(handler) => handler,
+                        Err(_) => return (reject(), None),
+                    };
+                    let schema = handler.schema();
+                    if handler.fast_meta().is_completion()
+                        || schema.reply.is_some()
+                        || crate::message_values::validate_message_payload(
+                            &schema.parameters,
+                            arguments.as_slice(),
+                            false,
+                            true,
+                            &lists,
+                            &bytes,
+                        )
+                        .is_err()
+                        || target.is_stopping()
+                        || target.is_retired()
+                        || !Arc::ptr_eq(
+                            &target.inner.module.inner,
+                            &self.mailbox.inner.module.inner,
+                        )
+                        || target.occupancy_hint() >= target.capacity()
+                    {
+                        return (reject(), None);
+                    }
+                    if bytes.transfer_checked(&target.inner.account).is_err() {
+                        return (reject(), None);
+                    }
+                    let charge = match target.inner.account.reserve_envelope(
+                        std::mem::size_of::<Envelope>() as u64
+                            + MessageArguments::overflow_bytes(arguments.as_slice().len())
+                            + lists.overflow_bytes(),
+                    ) {
+                        Ok(charge) => charge,
+                        Err(_) => return (reject(), None),
+                    };
+                    let fast_eligible = envelope_fast_eligible(&handler, &lists, &bytes);
+                    let message = Envelope {
+                        handler: handler.index as u16,
+                        fast_eligible,
+                        arguments,
+                        max_steps: budget,
+                        payload: box_envelope_payload(lists, bytes),
+                        reply: Reply::None,
+                        _charge: charge,
+                    };
+                    match target.try_push_fast(&self.shared.run_queues.closed, message) {
+                        Ok(already_active) => {
+                            let to_enqueue = (!already_active).then(|| target.clone());
+                            unsafe { output.write(0) };
+                            (wings_abi::STATUS_OK, to_enqueue)
+                        }
+                        Err(FastPushError::MailboxFull) => (reject(), None),
+                        Err(FastPushError::ClosedOrStopped) => {
+                            if self.shared.run_queues.closed.load(Ordering::Acquire) {
+                                (wings_abi::STATUS_CANCELLED, None)
+                            } else {
+                                (reject(), None)
+                            }
+                        }
+                    }
+                };
+                let (status, to_enqueue) = if request.operation == wings_abi::EFFECT_SEND_SELF {
+                    deliver(&self.mailbox)
+                } else {
+                    let Some((slot, generation)) =
+                        wings_abi::decode_capability(self.shared.identity, request.target)
+                    else {
+                        return Some(reject());
+                    };
+                    let Some(outcome) = self.shared.fast_slots.get(slot).and_then(|entry| {
+                        entry.with_mailbox(generation, self.shared.fast_slot_contention(), deliver)
+                    }) else {
+                        return Some(reject());
+                    };
+                    outcome
+                };
+                if let Some(target) = to_enqueue {
+                    self.shared
+                        .run_queues
+                        .enqueue_lifo_pushed(self.worker_index, target);
+                }
+                Some(status)
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn next_identity(counter: &AtomicU64) -> Result<u64, String> {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        if current >= i64::MAX as u64 {
+            return Err("scheduler identity exhausted".into());
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return Ok(current),
+            Err(value) => current = value,
+        }
+    }
+}
+
+pub(super) fn storage<Value>(
+    capacity: usize,
+    mut initialize: impl FnMut() -> Value,
+) -> Result<Box<[Value]>, String> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(capacity)
+        .map_err(|error| error.to_string())?;
+    if values.capacity() != capacity {
+        return Err("allocator changed scheduler fixed capacity".into());
+    }
+    values.resize_with(capacity, &mut initialize);
+    Ok(values.into_boxed_slice())
+}
