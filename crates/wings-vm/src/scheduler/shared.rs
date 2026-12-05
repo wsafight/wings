@@ -62,6 +62,13 @@ impl Shared {
         {
             return self.execute_send_after_fast(pid, effect, budget);
         }
+        let mut maybe_effect = Some(effect);
+        if let Some(fast_res) =
+            self.try_process_request_or_cancel_fast(pid, &mut maybe_effect, budget)
+        {
+            return fast_res;
+        }
+        let effect = maybe_effect.expect("unconsumed slow-path effect");
         let mut drain_timers_after = false;
         let mut state = self.lock();
         if state.closed || state.actor_checked(self.identity, pid).is_err() {
@@ -243,7 +250,7 @@ impl Shared {
                                 return Err(err);
                             }
                         };
-                        let (inserted_at_head, next_deadline) = self.timers.push_admitted(
+                        let (inserted_at_head, _next_deadline) = self.timers.push_admitted(
                             target,
                             deadline,
                             message,
@@ -251,7 +258,7 @@ impl Shared {
                             self.replies.clone(),
                             node_charge,
                         );
-                        self.run_queues.publish_next_timer(next_deadline);
+                        self.publish_next_deadline();
                         if effect.timeout_ms == 0 {
                             drain_timers_after = true;
                         } else if inserted_at_head && effect.timeout_ms <= 1 {
@@ -299,77 +306,93 @@ impl Shared {
                     if !valid_callback {
                         return Err(crate::VmError::InvalidHandler);
                     }
-                    let index = state
+                    let (index, generation) = self
                         .requests
-                        .find_free_slot()
+                        .claim_slot(requests::thread_request_hint())
                         .ok_or(crate::VmError::RequestTableFull)?;
-                    let owner = state.actor_checked(self.identity, pid)?;
-                    let request_charge = owner.account().reserve_checked(Resources {
-                        requests: 1,
-                        ..Resources::default()
-                    })?;
-                    let list_overflow = match callback.schema().completion_reply() {
-                        Some(wings_abi::ValueType::ListRef)
-                        | Some(wings_abi::ValueType::RecordRef(_)) => {
-                            ListPayload::max_overflow_bytes()
-                        }
-                        _ => 0,
-                    };
-                    let completion_charge = owner.account().reserve_checked(Resources {
-                        messages: 1,
-                        bytes: std::mem::size_of::<Envelope>() as u64
-                            + MessageArguments::overflow_bytes(callback.schema().parameters.len())
-                            + list_overflow,
-                        ..Resources::default()
-                    })?;
-                    let generation = state.requests[index].generation;
-                    let capability = wings_abi::encode_request_capability(
-                        self.identity,
-                        index as u32,
-                        generation,
-                    )
-                    .ok_or(crate::VmError::InvalidCapability)?;
-                    let key = RequestKey {
-                        slot: index as u32,
-                        generation,
-                    };
-                    let message = envelope_checked(
-                        target_actor,
-                        &handler,
-                        arguments,
-                        budget,
-                        effect.lists,
-                        effect.bytes,
-                        false,
-                        Reply::language(key),
-                    )?;
-                    let pending = Pending {
-                        owner: pid,
-                        target,
-                        capability,
-                        deadline: Instant::now()
+                    let slow_res: Result<i64, crate::VmError> = (|| {
+                        let owner = state.actor_checked(self.identity, pid)?;
+                        let owner_account = owner.account().clone();
+                        let request_charge = owner_account.reserve_checked(Resources {
+                            requests: 1,
+                            ..Resources::default()
+                        })?;
+                        let list_overflow = match callback.schema().completion_reply() {
+                            Some(wings_abi::ValueType::ListRef)
+                            | Some(wings_abi::ValueType::RecordRef(_)) => {
+                                ListPayload::max_overflow_bytes()
+                            }
+                            _ => 0,
+                        };
+                        let completion_charge = owner_account.reserve_checked(Resources {
+                            messages: 1,
+                            bytes: std::mem::size_of::<Envelope>() as u64
+                                + MessageArguments::overflow_bytes(
+                                    callback.schema().parameters.len(),
+                                )
+                                + list_overflow,
+                            ..Resources::default()
+                        })?;
+                        let capability = wings_abi::encode_request_capability(
+                            self.identity,
+                            index as u32,
+                            generation,
+                        )
+                        .ok_or(crate::VmError::InvalidCapability)?;
+                        let key = RequestKey {
+                            slot: index as u32,
+                            generation,
+                        };
+                        let target_actor = state.actor_checked(self.identity, target)?;
+                        let message = envelope_checked(
+                            target_actor,
+                            &handler,
+                            arguments,
+                            budget,
+                            effect.lists,
+                            effect.bytes,
+                            false,
+                            Reply::language(key),
+                        )?;
+                        let deadline = Instant::now()
                             .checked_add(Duration::from_millis(effect.timeout_ms as u64))
                             .ok_or(crate::VmError::InvalidArguments(
                                 "request deadline overflow",
-                            ))?,
-                        outcome: None,
-                        publisher: true,
-                        completion: Some(Completion {
-                            handler: callback,
-                            max_steps: budget,
-                            charge: completion_charge,
-                        }),
-                        _charge: request_charge,
-                    };
-                    state
-                        .actor_mut_checked(self.identity, target)?
-                        .mailbox
-                        .push_checked(message)?;
-                    state.completions_pending += 1;
-                    state.requests.mark_occupied(index);
-                    state.requests[index].pending = Some(pending);
-                    wake = state.enqueue(target);
-                    Ok(capability)
+                            ))?;
+                        let pending = Pending {
+                            owner: pid,
+                            target,
+                            capability,
+                            deadline,
+                            outcome: None,
+                            publisher: true,
+                            delivering: false,
+                            owner_retired: false,
+                            completion: Some(Completion {
+                                owner_account,
+                                handler: callback,
+                                max_steps: budget,
+                                charge: completion_charge,
+                            }),
+                            _charge: request_charge,
+                        };
+                        state
+                            .actor_mut_checked(self.identity, target)?
+                            .mailbox
+                            .push_checked(message)?;
+                        let _ = self.requests.activate_claim(index, pending);
+                        wake = state.enqueue(target);
+                        if effect.timeout_ms == 0 {
+                            drain_timers_after = true;
+                        } else if effect.timeout_ms < 50 {
+                            wake = wake.combine(state.wake_all_parked());
+                        }
+                        Ok(capability)
+                    })();
+                    if slow_res.is_err() {
+                        self.requests.abort_claim(index);
+                    }
+                    slow_res
                 }
                 _ => Err(crate::VmError::InvalidHandler),
             }
@@ -540,10 +563,10 @@ impl Shared {
                     node_charge,
                 ))
             });
-        let Some(Ok((inserted_at_head, next_deadline))) = pushed else {
+        let Some(Ok((inserted_at_head, _next_deadline))) = pushed else {
             return (wings_abi::STATUS_SEND_REJECTED, 0);
         };
-        self.run_queues.publish_next_timer(next_deadline);
+        self.publish_next_deadline();
         if effect.timeout_ms == 0 {
             self.drain_due_timers(Instant::now());
         } else if inserted_at_head && effect.timeout_ms <= 1 {

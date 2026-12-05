@@ -23,7 +23,7 @@
 - **单发送者 FIFO 与显式背压**：每个 Actor 拥有固定容量邮箱，满槽立即返回显式 `mailbox_full` 错误，不静默丢消息，也不无限扩张内存。
 - **分段无锁邮箱、64B 信封与侵入式就绪链表**：`Scheduler` 维护 `#[repr(C, align(64))]` 缓存行隔离的 `SharedMailboxInner`（通过 `Align64` 屏障与同行 `exec_locked` + `ActorExecState` 压缩至 `<= 448 B`），底层采用按需分配的 8 槽精确尺寸分段无锁环（`seg0` 内联存放，小邮箱免去段指针表分配）、64 字节 `Envelope`（8 字节 `Reply` + 无 `Arc` 扣费句柄）、零堆分配侵入式 `WorkerRunQueue` 就绪链表、按 worker 缓存行隔离的完成/失败计数、TTAS 指数自旋退避（`Backoff`）、按需懒分配并在空闲/退役时弹性回收底层内存的消费者私有预取队列（`stash`）、按 worker 定向唤醒位图（`WorkerWakeHub`）、用于同核 Actor 唤醒的 Go/Tokio 式有界单槽 LIFO（`MAX_LIFO_STREAK = 3`）、优先复用上次 worker 且支持零堆分配最高负载批量窃取（单次窃取拥堵同侪队列一半、上限 16）的亲和路由、回复前置（Reply-Before-Cleanup）外部响应发布，以及无竞争时的有界积压批处理（单轮上限 32 条），并将短路径消息与已挂起长任务按 1:1 切片交错推进。
 - **抢占式公平调度与共享计时器**：
-  - 编译代码在分支/循环/调用点扣减 `slice_remaining` 步数片，同时全调度器共享的单线程抢占计时器（`SharedDeadlineTimer`，每 worker 独立 64B 缓存行槽位）按时间片原子置位 `yield_request`；`send_after` 定时器采用 64 槽位分层时间轮（Hashed Timing Wheel）与 O(1) 已退出 Actor 跳过机制。
+  - 编译代码在分支/循环/调用点扣减 `slice_remaining` 步数片，同时全调度器共享的单线程抢占计时器（`SharedDeadlineTimer`，每 worker 独立 64B 缓存行槽位）按时间片原子置位 `yield_request`；`send_after` 定时器采用分片 64 槽位分层时间轮（`TimerHub`），VM 内部 `ask` 请求、取消、回复完成与超时回收通过分片 `RequestHub` + `FastSlot` 快路径脱离全局调度锁执行。
   - 长计算或死循环 handler 到达安全点后自动挂起活栈并排回就绪队列尾部，同 worker 上的其他健康 Actor 继续获得推进机会。
 - **平台唤醒与定时**：空闲 worker 通过平台原生事件机制（macOS `kqueue`、Linux `epoll` + `eventfd`）阻塞等待新消息或最早到期时间（请求超时与 `send_after` 定时器），避免空转轮询。
 

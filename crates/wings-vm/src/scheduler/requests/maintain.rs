@@ -1,0 +1,134 @@
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use super::super::ready::WakeSignal;
+use super::super::*;
+use super::delivery::build_completion_envelope;
+use crate::RequestOutcome;
+
+impl State {
+    pub(in crate::scheduler) fn maintain_requests(
+        &mut self,
+        identity: u64,
+        now: Instant,
+    ) -> WakeSignal {
+        if !self.requests.has_maintain_work(now) {
+            return WakeSignal::NONE;
+        }
+        let requests = self.requests.clone();
+        let mut wake = WakeSignal::NONE;
+        let shard_count = requests.shards.len();
+        let now_ns = requests.deadline_ns(now);
+        for shard_idx in 0..shard_count {
+            let shard = &requests.shards[shard_idx];
+            if shard.ready_len.load(Ordering::Acquire) == 0
+                && shard.earliest_ns.load(Ordering::Acquire) > now_ns
+            {
+                continue;
+            }
+            let mut inner = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut candidates = Vec::new();
+            for w in 0..inner.words {
+                let mut bits = inner.maybe_active[w];
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let local_idx = (w << 6) + bit;
+                    if local_idx >= inner.slots.len() {
+                        inner.maybe_active[w] &= !(1u64 << bit);
+                        continue;
+                    }
+                    let Some(pending) = inner.slots[local_idx].pending.as_mut() else {
+                        inner.maybe_active[w] &= !(1u64 << bit);
+                        continue;
+                    };
+                    if pending.delivering {
+                        continue;
+                    }
+                    if pending.outcome.is_none() && now >= pending.deadline {
+                        pending.outcome = Some(RequestOutcome::TimedOut);
+                    }
+                    if pending.outcome.is_some() && pending.completion.is_some() {
+                        candidates.push(local_idx);
+                    }
+                    inner.refresh_slot_bits(local_idx);
+                }
+            }
+            for local_idx in candidates {
+                let Some(pending) = inner.slots[local_idx].pending.as_ref() else {
+                    continue;
+                };
+                let owner = pending.owner;
+                let Ok(actor) = self.actor(identity, owner) else {
+                    if inner.slots[local_idx]
+                        .pending
+                        .as_mut()
+                        .expect("pending completion")
+                        .completion
+                        .take()
+                        .is_some()
+                    {
+                        self.requests
+                            .completions_pending
+                            .fetch_sub(1, Ordering::AcqRel);
+                    }
+                    inner.retire_local(local_idx);
+                    continue;
+                };
+                if pending.outcome.is_none()
+                    || actor.stopping
+                    || actor.mailbox.count() >= actor.mailbox.capacity()
+                {
+                    inner.refresh_slot_bits(local_idx);
+                    continue;
+                }
+                let pending_mut = inner.slots[local_idx]
+                    .pending
+                    .as_mut()
+                    .expect("ready completion");
+                let completion = pending_mut.completion.take().expect("completion route");
+                let capability = pending_mut.capability;
+                let outcome = pending_mut.outcome.clone().expect("terminal completion");
+                let owner_account = completion.owner_account.clone();
+                let handler_clone = completion.handler.clone();
+                let max_steps = completion.max_steps;
+                let message = match build_completion_envelope(capability, outcome, completion) {
+                    Ok(msg) => msg,
+                    Err(comp) => {
+                        pending_mut.completion = Some(comp);
+                        inner.refresh_slot_bits(local_idx);
+                        continue;
+                    }
+                };
+                let owner_actor = self.actor_mut(identity, owner).expect("completion owner");
+                match owner_actor.mailbox.push_admitted(message) {
+                    None => {
+                        self.requests
+                            .completions_pending
+                            .fetch_sub(1, Ordering::AcqRel);
+                        inner.retire_local(local_idx);
+                        wake = wake.combine(self.enqueue(owner));
+                    }
+                    Some(mut returned) => {
+                        let restored_charge = returned
+                            .take_charge_handle(&owner_account)
+                            .into_reservation();
+                        inner.slots[local_idx]
+                            .pending
+                            .as_mut()
+                            .expect("ready completion")
+                            .completion = Some(Completion {
+                            owner_account,
+                            handler: handler_clone,
+                            max_steps,
+                            charge: restored_charge,
+                        });
+                        inner.refresh_slot_bits(local_idx);
+                    }
+                }
+            }
+            requests.sync_shard_counts(shard, &inner);
+        }
+        wake
+    }
+}

@@ -150,6 +150,8 @@ pub(crate) struct Shared {
     state: Mutex<State>,
     run_queues: Arc<ready::RunQueues>,
     timers: timing_wheel::TimerHub,
+    requests: Arc<requests::RequestHub>,
+    registered_modules: std::sync::RwLock<Option<Arc<[ScalarModule]>>>,
     fast_slots: Box<[FastSlot]>,
     tenant: ResourceAccount,
     replies: Arc<ReplyTable>,
@@ -168,13 +170,9 @@ pub(crate) struct State {
     closed: bool,
     published_signals: u32,
     last_exit: Option<SchedulerExitSnapshot>,
-    modules: Option<(Box<[ScalarModule]>, Reservation)>,
+    modules: Option<(Arc<[ScalarModule]>, Reservation)>,
     slots: Box<[Slot]>,
-    requests: requests::RequestTable,
-    /// Number of `requests` entries whose `completion` route is set; gates the
-    /// completion-delivery scan in `maintain` so plain in-flight requests do
-    /// not cost a bitmap sweep per lock acquisition.
-    completions_pending: u32,
+    requests: Arc<requests::RequestHub>,
     pending_monitors: Option<Box<MonitorEntry>>,
     monitor_count: usize,
     recent_exits: [(i64, i64); 32],
@@ -369,7 +367,7 @@ impl Scheduler {
         let bytes = std::mem::size_of::<Shared>()
             + std::mem::size_of::<ready::RunQueues>()
             + config.capacity * (std::mem::size_of::<Slot>() + std::mem::size_of::<FastSlot>())
-            + config.requests * std::mem::size_of::<RequestSlot>()
+            + requests::RequestHub::accounting_bytes(config.requests, config.workers)
             + config.workers * std::mem::size_of::<ready::WorkerRunQueue>()
             + if config.yield_samples == 0 {
                 0
@@ -438,6 +436,7 @@ impl Scheduler {
         }
         let run_queues = ready::RunQueues::new(config.workers)?;
         let timers = timing_wheel::TimerHub::new(config.workers)?;
+        let requests = requests::RequestHub::new(config.requests, config.workers)?;
         let shared = Arc::new(Shared {
             state: crate::native_sync::mutex(State {
                 closed: false,
@@ -458,11 +457,7 @@ impl Scheduler {
                         },
                     }
                 })?,
-                requests: requests::RequestTable::new(storage(config.requests, || RequestSlot {
-                    generation: 1,
-                    pending: None,
-                })?)?,
-                completions_pending: 0,
+                requests: requests.clone(),
                 pending_monitors: None,
                 monitor_count: 0,
                 recent_exits: [(0, 0); 32],
@@ -472,6 +467,8 @@ impl Scheduler {
             }),
             run_queues,
             timers,
+            requests,
+            registered_modules: std::sync::RwLock::new(None),
             fast_slots: storage(config.capacity, FastSlot::default)?,
             tenant: tenant.clone(),
             replies: ReplyTable::new(tenant, config.requests)?,
@@ -581,11 +578,16 @@ impl Drop for Scheduler {
         let mut pending_monitors = state.pending_monitors.take();
         state.monitor_count = 0;
         state.requests.clear_all();
-        state.completions_pending = 0;
         drop(state);
         clear_timers(&mut timers);
         clear_monitors(&mut monitors);
         clear_monitors(&mut pending_monitors);
+        *self
+            .handle
+            .shared
+            .registered_modules
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let mut state = self
             .handle
             .shared
