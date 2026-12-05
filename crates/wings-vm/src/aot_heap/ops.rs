@@ -407,9 +407,6 @@ unsafe fn heap_call_inner(
                     .is_ok()
             });
         if let Some(reference) = cached {
-            if let Err(status) = crate::execution::runtime_checkpoint(context, true) {
-                return status;
-            }
             unsafe {
                 *output = reference.encoded();
             }

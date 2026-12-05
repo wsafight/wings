@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicU32;
 
 use serde::{Deserialize, Serialize};
 
-pub const SCALAR_ABI_VERSION: u32 = 26;
+pub const SCALAR_ABI_VERSION: u32 = 27;
 pub const HEAP_SLOT_BYTES: u32 = 32;
 pub const HEAP_SLOT_SHIFT: u32 = 5;
 pub const HEAP_SLOT_INLINE_OFFSET: i32 = 0;
@@ -15,6 +15,8 @@ pub const HEAP_SLOT_MARKED_OFFSET: i32 = 31;
 pub const HEAP_LAYOUT_EMPTY_LIST: u16 = 0;
 pub const HEAP_LAYOUT_CONS_LIST: u16 = 1;
 pub const HEAP_LAYOUT_NAMED_BASE: u16 = 2;
+pub const HEAP_LAYOUT_STRING: u16 = u16::MAX - 1;
+pub const HEAP_LAYOUT_BYTES: u16 = u16::MAX;
 pub const STATUS_OK: u32 = 0;
 pub const STATUS_OVERFLOW: u32 = 1;
 pub const STATUS_DIVISION_BY_ZERO: u32 = 2;
@@ -278,6 +280,7 @@ pub struct ScalarContext {
     pub heap_free_hint: u32,
     pub heap_inline_allocs: u32,
     pub _heap_pad: u32,
+    pub heap_empty_list: u64,
     pub effect_call: Option<EffectCall>,
 }
 

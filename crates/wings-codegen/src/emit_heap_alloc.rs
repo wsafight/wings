@@ -1,22 +1,314 @@
 use super::emit::publish_roots;
+use super::emit_heap::emit_inline_slot_checked;
 use super::*;
 
 pub(super) fn is_inline_alloc_op(function: &Function, operation: &Operation) -> bool {
     match operation {
         Operation::RecordNew { arguments, .. } => {
             arguments.len() <= wings_abi::HEAP_SLOT_INLINE_FIELDS
-                && arguments.iter().all(|&reg| {
-                    matches!(
-                        function.instructions[reg].ty,
-                        wings_abi::ValueType::Int
-                            | wings_abi::ValueType::Bool
-                            | wings_abi::ValueType::Unit
-                    )
-                })
+                && arguments
+                    .iter()
+                    .all(|&reg| function.instructions[reg].ty != wings_abi::ValueType::RequestId)
         }
-        Operation::PrependInt(_, _) => true,
+        Operation::PrependInt(_, _) | Operation::EmptyInts => true,
         _ => false,
     }
+}
+
+/// Emits an inline `RecordNew` fast path for any <= 2 field record (scalars,
+/// `Pid`, or references), validating non-scalar arguments inline before
+/// allocating at `heap_free_hint` and falling back to `slow` on any miss.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_inline_record_new(
+    builder: &mut FunctionBuilder<'_>,
+    pointer_type: types::Type,
+    context: Value,
+    function: &Function,
+    schema: u16,
+    arguments: &[usize],
+    roots: Option<(Value, Value, Value)>,
+    live: &[usize],
+    registers: &[Value],
+    slow: impl Fn(&mut FunctionBuilder<'_>) -> Value,
+) -> Value {
+    let needs_check = arguments.iter().any(|&r| {
+        !matches!(
+            function.instructions[r].ty,
+            wings_abi::ValueType::Int | wings_abi::ValueType::Bool | wings_abi::ValueType::Unit
+        )
+    });
+    let zero = builder.ins().iconst(types::I64, 0);
+    let f0 = arguments.first().map_or(zero, |&r| registers[r]);
+    let f1 = arguments.get(1).map_or(zero, |&r| registers[r]);
+    if needs_check {
+        let slow_arg = builder.create_block();
+        builder.set_cold_block(slow_arg);
+        let done = builder.create_block();
+        builder.append_block_param(done, types::I64);
+        for &reg in arguments {
+            emit_inline_arg_check(
+                builder,
+                pointer_type,
+                context,
+                registers[reg],
+                function.instructions[reg].ty,
+                slow_arg,
+            );
+        }
+        let allocated = emit_inline_slot_alloc(
+            builder,
+            pointer_type,
+            context,
+            wings_abi::HEAP_LAYOUT_NAMED_BASE + schema,
+            f0,
+            f1,
+            roots,
+            live,
+            registers,
+            &slow,
+        );
+        builder.ins().jump(done, &[allocated]);
+        builder.switch_to_block(slow_arg);
+        publish_roots(builder, pointer_type, roots, live, registers);
+        let fallback = slow(builder);
+        builder.ins().jump(done, &[fallback]);
+        builder.switch_to_block(done);
+        builder.block_params(done)[0]
+    } else {
+        emit_inline_slot_alloc(
+            builder,
+            pointer_type,
+            context,
+            wings_abi::HEAP_LAYOUT_NAMED_BASE + schema,
+            f0,
+            f1,
+            roots,
+            live,
+            registers,
+            slow,
+        )
+    }
+}
+
+/// Validates a `RecordNew` argument inline (scalars are statically valid; `Pid`
+/// must be non-negative; references must point to a live slot with matching
+/// layout), branching to `slow_block` on any mismatch.
+pub(super) fn emit_inline_arg_check(
+    builder: &mut FunctionBuilder<'_>,
+    pointer_type: types::Type,
+    context: Value,
+    value: Value,
+    ty: wings_abi::ValueType,
+    slow_block: Block,
+) {
+    match ty {
+        wings_abi::ValueType::Int | wings_abi::ValueType::Bool | wings_abi::ValueType::Unit => {}
+        wings_abi::ValueType::Pid => {
+            let valid = builder
+                .ins()
+                .icmp_imm(IntCC::SignedGreaterThanOrEqual, value, 0);
+            let next = builder.create_block();
+            builder.ins().brif(valid, next, &[], slow_block, &[]);
+            builder.switch_to_block(next);
+        }
+        wings_abi::ValueType::ListRef => {
+            let _ = emit_inline_slot_checked(
+                builder,
+                pointer_type,
+                context,
+                value,
+                slow_block,
+                |builder, slot_layout| {
+                    builder.ins().icmp_imm(
+                        IntCC::UnsignedLessThanOrEqual,
+                        slot_layout,
+                        i64::from(wings_abi::HEAP_LAYOUT_CONS_LIST),
+                    )
+                },
+            );
+        }
+        wings_abi::ValueType::BytesRef => {
+            let _ = emit_inline_slot_checked(
+                builder,
+                pointer_type,
+                context,
+                value,
+                slow_block,
+                |builder, slot_layout| {
+                    builder.ins().icmp_imm(
+                        IntCC::Equal,
+                        slot_layout,
+                        i64::from(wings_abi::HEAP_LAYOUT_BYTES),
+                    )
+                },
+            );
+        }
+        wings_abi::ValueType::StringRef => {
+            let _ = emit_inline_slot_checked(
+                builder,
+                pointer_type,
+                context,
+                value,
+                slow_block,
+                |builder, slot_layout| {
+                    builder.ins().icmp_imm(
+                        IntCC::Equal,
+                        slot_layout,
+                        i64::from(wings_abi::HEAP_LAYOUT_STRING),
+                    )
+                },
+            );
+        }
+        wings_abi::ValueType::RecordRef(schema) => {
+            let expected = i64::from(wings_abi::HEAP_LAYOUT_NAMED_BASE + schema);
+            let _ = emit_inline_slot_checked(
+                builder,
+                pointer_type,
+                context,
+                value,
+                slow_block,
+                |builder, slot_layout| builder.ins().icmp_imm(IntCC::Equal, slot_layout, expected),
+            );
+        }
+        wings_abi::ValueType::RequestId => {
+            builder.ins().jump(slow_block, &[]);
+            let unreachable = builder.create_block();
+            builder.switch_to_block(unreachable);
+        }
+    }
+}
+
+/// Emits a 2-instruction inline fast path for `EmptyInts` (`[]`) using
+/// `ScalarContext::heap_empty_list`, falling back to `slow_fallback` on cold miss.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_inline_empty_ints(
+    builder: &mut FunctionBuilder<'_>,
+    pointer_type: types::Type,
+    context: Value,
+    roots: Option<(Value, Value, Value)>,
+    live: &[usize],
+    registers: &[Value],
+    slow_fallback: impl FnOnce(&mut FunctionBuilder<'_>) -> Value,
+) -> Value {
+    let cached = builder.ins().load(
+        types::I64,
+        MemFlags::new(),
+        context,
+        std::mem::offset_of!(ScalarContext, heap_empty_list) as i32,
+    );
+    let has_cached = builder.ins().icmp_imm(IntCC::NotEqual, cached, 0);
+    let slow_block = builder.create_block();
+    builder.set_cold_block(slow_block);
+    let done_block = builder.create_block();
+    builder.append_block_param(done_block, types::I64);
+    builder
+        .ins()
+        .brif(has_cached, done_block, &[cached], slow_block, &[]);
+
+    builder.switch_to_block(slow_block);
+    publish_roots(builder, pointer_type, roots, live, registers);
+    let slow_val = slow_fallback(builder);
+    builder.ins().jump(done_block, &[slow_val]);
+
+    builder.switch_to_block(done_block);
+    builder.block_params(done_block)[0]
+}
+
+/// Emits zero-call inline fast paths for `BytesLen`, `ByteAt`, and `ReadI64Be`
+/// using `(data_ptr, data_len)` cached in `Slot::inline_fields[0..2]` for
+/// `HEAP_LAYOUT_BYTES` slots.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_inline_bytes_read(
+    builder: &mut FunctionBuilder<'_>,
+    pointer_type: types::Type,
+    context: Value,
+    reference: Value,
+    index: Option<Value>,
+    width: usize,
+    slow_fallback: impl FnOnce(&mut FunctionBuilder<'_>) -> Value,
+) -> Value {
+    let slow_block = builder.create_block();
+    builder.set_cold_block(slow_block);
+    let done_block = builder.create_block();
+    builder.append_block_param(done_block, types::I64);
+
+    let (slot_ptr, _) = emit_inline_slot_checked(
+        builder,
+        pointer_type,
+        context,
+        reference,
+        slow_block,
+        |builder, slot_layout| {
+            builder.ins().icmp_imm(
+                IntCC::Equal,
+                slot_layout,
+                i64::from(wings_abi::HEAP_LAYOUT_BYTES),
+            )
+        },
+    );
+    let data_len = builder.ins().load(
+        types::I64,
+        MemFlags::new(),
+        slot_ptr,
+        wings_abi::HEAP_SLOT_INLINE_OFFSET + 8,
+    );
+    let Some(index_val) = index else {
+        builder.ins().jump(done_block, &[data_len]);
+        builder.switch_to_block(slow_block);
+        let slow_val = slow_fallback(builder);
+        builder.ins().jump(done_block, &[slow_val]);
+        builder.switch_to_block(done_block);
+        return builder.block_params(done_block)[0];
+    };
+    let bounds_ok = if width == 1 {
+        builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, index_val, data_len)
+    } else {
+        let min_len =
+            builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, data_len, width as i64);
+        let max_idx = builder.ins().iadd_imm(data_len, -(width as i64));
+        let in_range = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, index_val, max_idx);
+        builder.ins().band(min_len, in_range)
+    };
+    let fast_load = builder.create_block();
+    builder
+        .ins()
+        .brif(bounds_ok, fast_load, &[], slow_block, &[]);
+
+    builder.switch_to_block(fast_load);
+    let data_ptr = builder.ins().load(
+        pointer_type,
+        MemFlags::new(),
+        slot_ptr,
+        wings_abi::HEAP_SLOT_INLINE_OFFSET,
+    );
+    let offset = if pointer_type == types::I64 {
+        index_val
+    } else {
+        builder.ins().ireduce(pointer_type, index_val)
+    };
+    let elem_ptr = builder.ins().iadd(data_ptr, offset);
+    let result = if width == 1 {
+        builder
+            .ins()
+            .uload8(types::I64, MemFlags::new(), elem_ptr, 0)
+    } else {
+        let raw = builder.ins().load(types::I64, MemFlags::new(), elem_ptr, 0);
+        builder.ins().bswap(raw)
+    };
+    builder.ins().jump(done_block, &[result]);
+
+    builder.switch_to_block(slow_block);
+    let slow_val = slow_fallback(builder);
+    builder.ins().jump(done_block, &[slow_val]);
+
+    builder.switch_to_block(done_block);
+    builder.block_params(done_block)[0]
 }
 
 /// Emits an inline fast-path slot allocation at `ScalarContext::heap_free_hint`

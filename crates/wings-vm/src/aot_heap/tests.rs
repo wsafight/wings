@@ -654,6 +654,7 @@ fn context(heap: &mut AotHeap, flag: &std::sync::atomic::AtomicU32) -> ScalarCon
         heap_free_hint: 0,
         heap_inline_allocs: 0,
         _heap_pad: 0,
+        heap_empty_list: 0,
         effect_call: None,
     }
 }
@@ -1774,6 +1775,7 @@ fn incoming_parameters_survive_gc_before_entry_and_later_parameter_allocation() 
         heap_free_hint: 0,
         heap_inline_allocs: 0,
         _heap_pad: 0,
+        heap_empty_list: 0,
         effect_call: None,
     };
     let mut arguments = [0, 0];

@@ -219,6 +219,7 @@ fn byte_state_diagnostics_reject_other_types_and_zero_pad_short_buffers() {
         heap_free_hint: 0,
         heap_inline_allocs: 0,
         _heap_pad: 0,
+        heap_empty_list: 0,
         effect_call: None,
     };
     for length in [0i64, 3] {

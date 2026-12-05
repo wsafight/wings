@@ -210,6 +210,10 @@ impl AotHeap {
         context.heap_capacity = capacity;
         context.heap_free_hint = free_hint;
         context.heap_inline_allocs = 0;
+        context.heap_empty_list = self
+            .cached_empty_list
+            .filter(|reference| self.heap.import_reference(reference.encoded()).is_ok())
+            .map_or(0, HeapRef::encoded);
     }
 
     #[inline]
