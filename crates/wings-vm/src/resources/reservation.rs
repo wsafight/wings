@@ -66,6 +66,13 @@ impl ResourceAccount {
             .map_err(|level| String::from(crate::VmError::ResourceExhausted(level)))
     }
 
+    #[inline]
+    pub(crate) fn refund_bytes(&self, bytes: u64) {
+        if bytes != 0 {
+            self.refund_dim_all(0, bytes);
+        }
+    }
+
     pub fn reserve(&self, amount: Resources) -> Result<Reservation, String> {
         self.reserve_checked(amount).map_err(String::from)
     }
@@ -491,6 +498,32 @@ impl Drop for EnvelopeCharge {
         if self.messages != 0 || self.bytes != 0 {
             self.account
                 .refund_packed_all(u64::from(self.bytes), u64::from(self.messages), 0);
+        }
+    }
+}
+
+impl Reservation {
+    #[inline]
+    pub(crate) fn into_raw_bytes(self) -> u64 {
+        let me = std::mem::ManuallyDrop::new(self);
+        debug_assert!(
+            me.amount.processes == 0 && me.amount.messages == 0 && me.amount.requests == 0
+        );
+        let bytes = me.amount.bytes;
+        // Safety: `ManuallyDrop` skips `Reservation::drop` (which would refund
+        // the charge); we still drop the owned `ResourceAccount` `Arc`.
+        unsafe { std::ptr::drop_in_place(std::ptr::from_ref(&me.account) as *mut ResourceAccount) };
+        bytes
+    }
+
+    #[inline]
+    pub(crate) fn from_raw_bytes(account: &ResourceAccount, bytes: u64) -> Self {
+        Self {
+            account: account.clone(),
+            amount: Resources {
+                bytes,
+                ..Resources::default()
+            },
         }
     }
 }

@@ -10,7 +10,7 @@ use wings_abi::{
 
 use crate::message_values::{BytePayload, ListPayload, MAX_MESSAGE_BYTES};
 use crate::{
-    FieldType, HeapRef, HeapStats, RecordHeap, RecordLayout, RecordReply, RecordValue, Reservation,
+    FieldType, HeapRef, HeapStats, RecordHeap, RecordLayout, RecordReply, RecordValue,
     ResourceAccount, Resources, ShadowRoots,
 };
 
@@ -118,7 +118,13 @@ pub(crate) struct AotHeap {
     byte_undos: Option<Box<[ByteUndo; MAX_BYTE_UNDOS]>>,
     byte_undo_len: usize,
     named: Arc<[NamedLayout]>,
-    _metadata: Reservation,
+    metadata_bytes: u32,
+}
+
+impl Drop for AotHeap {
+    fn drop(&mut self) {
+        self.account.refund_bytes(u64::from(self.metadata_bytes));
+    }
 }
 
 mod hibernate;
@@ -201,6 +207,8 @@ impl AotHeap {
         if pointer.is_null() {
             return Err("AOT heap control allocation failed".into());
         }
+        let metadata_bytes =
+            u32::try_from(metadata.into_raw_bytes()).expect("AOT heap metadata bytes fits in u32");
         unsafe {
             pointer.write(Self {
                 account: account.clone(),
@@ -215,7 +223,7 @@ impl AotHeap {
                 byte_undos: None,
                 byte_undo_len: 0,
                 named: Arc::clone(&shared.named),
-                _metadata: metadata,
+                metadata_bytes,
             })
         };
         Ok(unsafe { Box::from_raw(pointer) })

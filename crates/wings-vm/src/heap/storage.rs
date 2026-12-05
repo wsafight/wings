@@ -1,6 +1,6 @@
 use std::alloc::{Layout, alloc};
 
-use super::{ByteBuffer, INLINE_RECORD_FIELDS, MAX_FIELDS, Slot, allocate_array};
+use super::{INLINE_RECORD_FIELDS, MAX_FIELDS, Slot, StoredBuffer, allocate_array};
 use crate::{Reservation, ResourceAccount, Resources};
 
 pub(super) const OVERFLOW_FIELD_COUNT: usize = MAX_FIELDS - INLINE_RECORD_FIELDS;
@@ -212,7 +212,7 @@ impl OverflowPool {
 }
 
 pub(super) struct BufferPool {
-    entries: Vec<Option<ByteBuffer>>,
+    entries: Vec<Option<StoredBuffer>>,
     free: Vec<u32>,
 }
 
@@ -268,18 +268,18 @@ impl BufferPool {
     }
 
     #[inline]
-    pub(super) fn get(&self, index: u32) -> Option<&ByteBuffer> {
+    pub(super) fn get(&self, index: u32) -> Option<&StoredBuffer> {
         self.entries.get(index as usize).and_then(Option::as_ref)
     }
 
     #[inline]
-    pub(super) fn get_mut(&mut self, index: u32) -> Option<&mut ByteBuffer> {
+    pub(super) fn get_mut(&mut self, index: u32) -> Option<&mut StoredBuffer> {
         self.entries
             .get_mut(index as usize)
             .and_then(Option::as_mut)
     }
 
-    pub(super) fn insert(&mut self, buffer: ByteBuffer) -> Result<u32, String> {
+    pub(super) fn insert(&mut self, buffer: StoredBuffer) -> Result<u32, String> {
         if let Some(index) = self.free.pop() {
             self.entries[index as usize] = Some(buffer);
             return Ok(index);
@@ -294,7 +294,7 @@ impl BufferPool {
     }
 
     #[inline]
-    pub(super) fn remove(&mut self, index: u32) -> Option<ByteBuffer> {
+    pub(super) fn remove(&mut self, index: u32) -> Option<StoredBuffer> {
         let removed = self.entries.get_mut(index as usize)?.take()?;
         self.free.push(index);
         Some(removed)
