@@ -128,6 +128,7 @@ pub fn build_with_frame_limit(
     let mut procedures = Vec::with_capacity(program.functions.len());
     for (index, procedure) in program.functions.iter().enumerate() {
         let mut proc_sig = module.make_signature();
+        proc_sig.call_conv = cranelift_codegen::isa::CallConv::Tail;
         proc_sig.params = vec![AbiParam::new(types::I64); procedure.parameters.len()];
         proc_sig.returns = vec![AbiParam::new(types::I32), AbiParam::new(types::I64)];
         let func_id = module
@@ -414,6 +415,7 @@ fn compile_procedure(
     )?;
     let mut context = module.make_context();
     let pointer_type = module.target_config().pointer_type();
+    context.func.signature.call_conv = cranelift_codegen::isa::CallConv::Tail;
     context.func.signature.params = vec![AbiParam::new(types::I64); arity];
     context.func.signature.returns = vec![AbiParam::new(types::I32), AbiParam::new(types::I64)];
     let body = module.declare_func_in_func(body, &mut context.func);
@@ -468,9 +470,7 @@ fn compile_procedure(
     builder.ins().return_(&[exhausted, zero]);
 
     builder.switch_to_block(run_body);
-    let call = builder.ins().call(body, &parameters);
-    let results = builder.inst_results(call).to_vec();
-    builder.ins().return_(&results);
+    builder.ins().return_call(body, &parameters);
     builder.seal_all_blocks();
     builder.finalize();
     module
