@@ -110,6 +110,11 @@ pub(super) fn run_fast_claim(
                 ..
             } = message;
             let handler = usize::from(handler);
+            let direct_inline = process.module.direct_uses_inline_effects(handler).then(|| {
+                &*inline.get_or_insert_with(|| {
+                    EffectSendTarget::new(shared, &mailbox, capability, index)
+                })
+            });
             let started_at = shared.slice_observations.get(index).map(|_| Instant::now());
             let (next_process, snapshot, result) = direct.run(
                 process,
@@ -118,6 +123,7 @@ pub(super) fn run_fast_claim(
                 max_steps,
                 shared.config.slice_steps,
                 &mailbox.inner.cancellation,
+                direct_inline,
             );
             let returned_at = started_at.map(|_| Instant::now());
             (

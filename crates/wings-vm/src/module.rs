@@ -24,6 +24,11 @@ pub(crate) struct DirectHandlerMeta {
 }
 
 impl DirectHandlerMeta {
+    #[inline]
+    pub(crate) fn uses_inline_effects(self) -> bool {
+        (self.flags & (1u64 << 33)) != 0
+    }
+
     pub(crate) fn max_steps(self, heap: Option<&crate::aot_heap::AotHeap>) -> Option<u64> {
         if self.base_steps == 0 {
             return None;
@@ -500,6 +505,15 @@ impl ScalarModule {
             .get(index)
             .copied()
             .and_then(|meta| meta.max_steps(heap))
+    }
+
+    #[inline]
+    pub(crate) fn direct_uses_inline_effects(&self, index: usize) -> bool {
+        self.inner
+            .direct_meta
+            .get(index)
+            .copied()
+            .is_some_and(DirectHandlerMeta::uses_inline_effects)
     }
 }
 

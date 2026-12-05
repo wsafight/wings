@@ -32,6 +32,7 @@ mod inline;
 mod sra;
 
 use body::{BodyKind, compile_body};
+use direct::{DirectSummary, summarize_direct_function};
 use emit::fail_if;
 
 pub const MAX_SCALAR_FRAME_BYTES: u32 = 64 * 1024;
@@ -208,7 +209,7 @@ pub fn build_with_frame_limit(
         )?;
         let summary =
             summarize_direct_function(&inlined_handler, entry_frame, &procedure_summaries);
-        if summary.eligible && !summary.uses_heap {
+        if summary.eligible && !summary.uses_heap && !summary.uses_inline_effects {
             direct::try_compile_direct_scalar(
                 &mut module,
                 &direct_handler_symbol(index),
@@ -261,142 +262,6 @@ pub fn build_with_frame_limit(
     fs::write(directory.join("manifest.json"), manifest).map_err(|error| error.to_string())?;
     fs::remove_file(object_path).map_err(|error| error.to_string())?;
     Ok(())
-}
-
-#[derive(Clone, Copy, Default)]
-struct DirectSummary {
-    eligible: bool,
-    uses_heap: bool,
-    base_steps: u64,
-    state_byte_copies: u64,
-    record_allocs: u64,
-    max_stack_bytes: u32,
-}
-
-impl DirectSummary {
-    fn encode(self) -> (u64, u64) {
-        if !self.eligible
-            || self.base_steps == 0
-            || self.max_stack_bytes > 32 * 1024
-            || self.state_byte_copies > u64::from(u16::MAX)
-            || self.record_allocs > u64::from(u16::MAX)
-        {
-            return (0, 0);
-        }
-        let flags =
-            u64::from(self.uses_heap) | (self.state_byte_copies << 1) | (self.record_allocs << 17);
-        (self.base_steps, flags)
-    }
-}
-
-fn summarize_direct_function(
-    function: &Function,
-    own_frame_bytes: u32,
-    callees: &[DirectSummary],
-) -> DirectSummary {
-    let mut base_steps = 1u64;
-    let mut uses_heap = false;
-    let mut state_byte_copies = 0u64;
-    let mut record_allocs = 0u64;
-    let mut max_callee_stack = 0u32;
-    let analysis = sra::RecordAnalysis::analyze(function);
-    for (index, instruction) in function.instructions.iter().enumerate() {
-        if analysis.is_no_op_heap(index) {
-            let Some(next) = base_steps.checked_add(1) else {
-                return DirectSummary::default();
-            };
-            base_steps = next;
-            continue;
-        }
-        match instruction.operation {
-            Operation::Constant(_)
-            | Operation::NullPid
-            | Operation::State
-            | Operation::Argument(_)
-            | Operation::Negate(_)
-            | Operation::Compare(_, _, _)
-            | Operation::Binary(_, _, _)
-            | Operation::If(_)
-            | Operation::Else(_)
-            | Operation::EndIf(_)
-            | Operation::PhiValue(_) => {
-                let Some(next) = base_steps.checked_add(1) else {
-                    return DirectSummary::default();
-                };
-                base_steps = next;
-            }
-            Operation::Call {
-                function: callee_idx,
-                ..
-            } => {
-                let Some(callee) = callees.get(callee_idx).copied() else {
-                    return DirectSummary::default();
-                };
-                if !callee.eligible {
-                    return DirectSummary::default();
-                }
-                let Some(next) = base_steps
-                    .checked_add(1)
-                    .and_then(|steps| steps.checked_add(callee.base_steps))
-                else {
-                    return DirectSummary::default();
-                };
-                base_steps = next;
-                uses_heap |= callee.uses_heap;
-                state_byte_copies = state_byte_copies.saturating_add(callee.state_byte_copies);
-                record_allocs = record_allocs.saturating_add(callee.record_allocs);
-                max_callee_stack = max_callee_stack.max(callee.max_stack_bytes);
-            }
-            Operation::BytesLen(_)
-            | Operation::ByteAt(_, _)
-            | Operation::ReadI64Be(_, _)
-            | Operation::IsEmptyInts(_)
-            | Operation::HeadInt(_)
-            | Operation::TailInts(_)
-            | Operation::RecordField { .. } => {
-                uses_heap = true;
-                let Some(next) = base_steps.checked_add(2) else {
-                    return DirectSummary::default();
-                };
-                base_steps = next;
-            }
-            Operation::EmptyInts | Operation::PrependInt(_, _) | Operation::RecordNew { .. } => {
-                uses_heap = true;
-                let Some(next) = base_steps.checked_add(2) else {
-                    return DirectSummary::default();
-                };
-                base_steps = next;
-                record_allocs = record_allocs.saturating_add(1);
-            }
-            Operation::ReplaceByte([source, _, _]) | Operation::ReplaceI64Be([source, _, _]) => {
-                if !function
-                    .instructions
-                    .get(source)
-                    .is_some_and(|origin| matches!(origin.operation, Operation::State))
-                {
-                    return DirectSummary::default();
-                }
-                uses_heap = true;
-                let Some(next) = base_steps.checked_add(2) else {
-                    return DirectSummary::default();
-                };
-                base_steps = next;
-                state_byte_copies = state_byte_copies.saturating_add(1);
-            }
-            _ => return DirectSummary::default(),
-        }
-    }
-    let Some(max_stack_bytes) = own_frame_bytes.checked_add(max_callee_stack) else {
-        return DirectSummary::default();
-    };
-    DirectSummary {
-        eligible: true,
-        uses_heap,
-        base_steps,
-        state_byte_copies,
-        record_allocs,
-        max_stack_bytes,
-    }
 }
 
 fn compile_procedure(
