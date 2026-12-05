@@ -20,8 +20,8 @@ Wings 的核心目标是**在相同业务负载下同时取得高于 BEAM 的持
 `.github/workflows/benchmark.yml` 在 **Linux x86-64 `cgroup v2` 硬 CPU 配额（`cpu.max = 20000 10000`、`cpu.max.burst = 0`，3s 预热 / 5s 采样 × 3 对交替重复）** 与 **macOS AArch64（`macos-15`，5s 预热 / 5s 采样 × 3 对交替重复）** 上自动化对比 Wings 与 Erlang/OTP 28 的四组工作负载：
 
 - **Linux x86-64（`cgroup v2` 2.0-vCPU 硬配额，OTP 28）**：
-  - **开环吞吐与服务延迟**：三组开环场景均以 3/3 零拒绝、零超时通过：`hot-queue`（`10,000` 准时 RPS，服务 p99 约 `5.7 µs` vs BEAM `11.4 µs`，峰值 PSS 约 `29.8 MB` vs `75.6 MB`）、`sparse-256`（10,000 Actor，`1,000` RPS，服务 p99 约 `7.4 µs` vs `30.2 µs`，PSS 约 `55.0 MB` vs `100.0 MB`）与 `mixed-4k`（1,000 Actor，`1,000` RPS，服务 p99 约 `8.7 µs` vs `10.5 µs`，PSS 约 `31.8 MB` vs `68.0 MB`）。
-  - **Fairness 抢占公平性**：3/3 轮零拒绝、零超时通过，计算完成率约 `1,251.6/s` vs BEAM `82.2/s`（约 15.2 倍），心跳 p99 约 `336 µs` vs `696 µs`，峰值 PSS 约 `21.0 MB` vs `61.8 MB`。
+  - **开环吞吐与服务延迟**：三组开环场景均以 3/3 零拒绝、零超时通过：`hot-queue`（`10,000` 准时 RPS，服务 p99 约 `4.0 µs` vs BEAM `5.7 µs`，峰值 PSS 约 `30.9 MB` vs `72.5 MB`）、`sparse-256`（10,000 Actor，`1,000` RPS，服务 p99 约 `4.2 µs` vs `6.4 µs`，PSS 约 `57.4 MB` vs `95.7 MB`）与 `mixed-4k`（1,000 Actor，`1,000` RPS，服务 p99 约 `3.6 µs` vs `5.4 µs`，PSS 约 `32.1 MB` vs `65.6 MB`）。
+  - **Fairness 抢占公平性**：3/3 轮零拒绝、零超时通过，计算完成率约 `2,299.6/s` vs BEAM `136.0/s`（约 16.9 倍），心跳 p99 约 `152 µs` vs `370 µs`，峰值 PSS 约 `21.5 MB` vs `61.6 MB`。
 - **macOS AArch64（本机 Apple Silicon，OTP 29）**：
   - 同口径（3s 预热 / 5s 采样 × 3 对）四组配对套件均以 3/3 零拒绝、零超时通过：`hot-queue`（约 `27.2 MB` vs `74.0 MB`，服务 p99 约 `5.4 µs` vs `14.5 µs`）、`sparse-256`（约 `59.1 MB` vs `104.4 MB`，服务 p99 约 `7.9 µs` vs `19.0 µs`）、`mixed-4k`（约 `40.5 MB` vs `76.7 MB`，服务 p99 约 `11.8 µs` vs `20.6 µs`）与 `fairness`（约 `22.3 MB` vs `64.1 MB`，计算完成率约 `1,079.6/s` vs `68.2/s`，心跳 p99 约 `218 µs` vs `445 µs`）。
 - **保留边界说明**：

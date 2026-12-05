@@ -15,15 +15,15 @@
 - **有界可复用栈池（`StackPool` / `WorkerFibers`）**：
   - 每个槽位具备固定可用原生栈（256 KiB）与硬件保护页（guard page），按租户预留总容量并在借出执行时净转移至目标进程账户。
   - 正常返回、受管错误或取消均正常回收协程帧供同 worker 后续调用直接复用，避免每次消息触发 `mmap`/`mprotect` 系统调用；超出缓存上限的空闲栈重映射为 `PROT_NONE` 归还物理页。
-- **直接栈快路径与活栈挂起**：纯标量直线及无环分支 DAG handler 导出零上下文 `DirectScalarEntry`，跳过 `ScalarContext` 构造与 shadow frame，以单次取消原子加载和最坏路径一次性步数扣减执行；短同步调用运行在直接快路径，需要跨检查点抢占或 Effect 挂起的调用运行在池化协程栈上，两者共享相同的步数预算、栈界检查与状态提交语义。
-- **弹性分块 GC 与冷休眠（`RecordHeap` / `aot_heap`）**：非移动精确 mark-sweep 每处理 16 个根或堆节点轮询步数预算、取消令牌与调度片让出请求；字节分配及其外层 `Box<SlotExtra>` 载体通过 4 槽内联复用池按尺寸精确命中（FIFO 淘汰、配额承压时先于 GC 释放），不可变大字节载荷（`>= 256 B`）跨消息与记录回复复用零拷贝 `Arc<[u8]>`。弹性堆在三级准入下按需翻倍扩容至声明上限；突发扩容后的 Actor 在邮箱排空转入空闲时自动触发冷休眠（亦支持显式调用 `SchedulerHandle::hibernate(pid)`），清扫突发死对象、释放临时/`incoming` 缓冲并收缩回 `min_capacity` 退还多余配额。
+- **直接快路径、寄存器传参、真尾调用与活栈挂起**：受管 handler 入口将前 3 个短参数直接通过 CPU 寄存器传递，小栈帧叶子 handler 内联省去外层包装调用，受管过程使用 `CallConv::Tail` 实现真尾调用优化。纯标量无环 DAG handler 导出零上下文 `DirectScalarEntry`（单次取消加载 + 最坏路径一次性步数扣减），短堆操作与轻量副作用（`self_pid`、标量 `send`）通过批处理复用的 `DirectBatchContext` 在 worker 线程直跑；需要跨检查点抢占或 Effect 挂起的调用运行在池化协程栈上，两者共享相同的步数预算、栈界检查与原子状态提交语义。
+- **扁平堆池、FBIP 原地字节更新与弹性分块 GC（`RecordHeap` / `aot_heap`）**：非移动精确 mark-sweep 每处理 16 个根或堆节点轮询步数预算、取消令牌与调度片让出请求。`RecordHeap` 将记录、列表与字节元数据存放在 32 字节内联槽与扁平化的 `OverflowPool` / `BufferPool` 中（彻底消除每槽二次堆装箱），结合内联 ABI 分配/读取快路径与基于线性所有权的 FBIP `Bytes` 原地覆写（附带 8 字节故障回滚日志以保证异常时的原子回滚），并通过 4 槽空闲缓冲池复用字节缓冲、对不可变大字节载荷（`>= 256 B`）共享零拷贝 `Arc<[u8]>`。弹性堆在三级准入下按需翻倍扩容至声明上限；突发扩容后的 Actor 在邮箱排空转入空闲时自动触发冷休眠（亦支持显式调用 `SchedulerHandle::hibernate(pid)`），清扫突发死对象、释放临时/`incoming` 缓冲并收缩回 `min_capacity` 退还多余配额。
 
 ## 无锁快速邮箱与 M:N 调度器
 
 - **单发送者 FIFO 与显式背压**：每个 Actor 拥有固定容量邮箱，满槽立即返回显式 `mailbox_full` 错误，不静默丢消息，也不无限扩张内存。
 - **无锁投递、有界 LIFO 槽、批量窃取与弹性预取**：`Scheduler` 维护 `#[repr(C, align(64))]` 热冷缓存行隔离的无锁快速邮箱、按 worker 缓存行隔离的完成/失败计数、TTAS 指数自旋退避（`Backoff`）、按需懒分配并在空闲/退役时弹性回收底层内存的消费者私有预取队列（`stash`）、按 worker 定向唤醒位图（`WorkerWakeHub`）、用于同核 Actor 唤醒的 Go/Tokio 式有界单槽 LIFO（`MAX_LIFO_STREAK = 3`）、优先复用上次 worker 且支持零堆分配最高负载批量窃取（单次窃取拥堵同侪队列一半、上限 16）的亲和路由、回复前置（Reply-Before-Cleanup）外部响应发布，以及无竞争时的有界积压批处理（单轮上限 32 条），并将短路径消息与已挂起长任务按 1:1 切片交错推进。
 - **抢占式公平调度与共享计时器**：
-  - 编译代码在分支/循环/调用点扣减 `slice_remaining` 步数片，同时全调度器共享的单线程抢占计时器（`SharedDeadlineTimer`，每 worker 独立 64B 缓存行槽位）按时间片原子置位 `yield_request`；`send_after` 定时器采用按 `(deadline, seq)` 排序的 `O(log N)` 最小堆优先队列（`O(1)` 最早到期窥视）。
+  - 编译代码在分支/循环/调用点扣减 `slice_remaining` 步数片，同时全调度器共享的单线程抢占计时器（`SharedDeadlineTimer`，每 worker 独立 64B 缓存行槽位）按时间片原子置位 `yield_request`；`send_after` 定时器采用 64 槽位分层时间轮（Hashed Timing Wheel）与 O(1) 已退出 Actor 跳过机制。
   - 长计算或死循环 handler 到达安全点后自动挂起活栈并排回就绪队列尾部，同 worker 上的其他健康 Actor 继续获得推进机会。
 - **平台唤醒与定时**：空闲 worker 通过平台原生事件机制（macOS `kqueue`、Linux `epoll` + `eventfd`）阻塞等待新消息或最早到期时间（请求超时与 `send_after` 定时器），避免空转轮询。
 

@@ -217,8 +217,8 @@ export function getHomeCopy(locale: Locale) {
           okItems: [
             '单模块 build、多 Actor 应用包 build-app 与 wings-vm serve（stdio / --tcp / --http）完整闭环',
             'Linux x86-64（cgroup v2 2-vCPU 硬配额，OTP 28）与本机 Apple Silicon（OTP 29）四组 BEAM 配对基准（hot-queue / sparse-256 / mixed-4k / fairness）全部通过',
-            '三级四维准入账本 + WingsAllocator 全局堆/碎片计量 + OS RSS/PSS/footprint 对账（Linux sparse-256 万级会话内存约 55.0 MB vs BEAM 100.0 MB，Apple Silicon 约 59.1 MB vs 104.4 MB）',
-            '无锁 epoch FastSlot、线程分片配额批次、批量抢占配额复用与 32B 内联堆槽（Linux cgroup v2：hot-queue 约 5.7 µs vs BEAM 11.4 µs，fairness 计算吞吐约 1,251.6/s vs 82.2/s、心跳 p99 约 336 µs vs 696 µs；Apple Silicon：hot-queue 约 5.4 µs vs 14.5 µs，fairness 心跳 p99 约 218 µs vs 445 µs）',
+            '三级四维准入账本 + WingsAllocator 全局堆/碎片计量 + OS RSS/PSS/footprint 对账（Linux sparse-256 万级会话内存约 57.4 MB vs BEAM 95.7 MB，Apple Silicon 约 59.1 MB vs 104.4 MB）',
+            '扁平堆池、FBIP 原地 Bytes 更新、寄存器传参 ABI 与批处理直跑上下文复用（Linux cgroup v2：hot-queue 约 4.0 µs vs BEAM 5.7 µs、mixed-4k 约 3.6 µs vs 5.4 µs，fairness 计算吞吐约 2,299.6/s vs 136.0/s、心跳 p99 约 152 µs vs 370 µs；Apple Silicon：hot-queue 约 5.4 µs vs 14.5 µs，fairness 心跳 p99 约 218 µs vs 445 µs）',
           ],
           pendingBadge: 'KNOWN BOUNDARIES & NEXT',
           pendingTitle: '诚实披露的当前边界与后续演进',
@@ -375,8 +375,8 @@ export function getHomeCopy(locale: Locale) {
           okItems: [
             'Single-actor build, multi-actor build-app bundles, and wings-vm serve over stdio, --tcp, and --http',
             'Passes hot-queue, sparse-256 (10k actors), mixed-4k, and fairness vs. BEAM on Linux x86-64 (cgroup v2 2-vCPU hard quota, OTP 28) and local Apple Silicon (OTP 29)',
-            '3-tier resource ledger + WingsAllocator heap/fragmentation tracking + OS RSS/PSS/footprint audit (10k sparse actors: ~55.0 MB vs. BEAM ~100.0 MB on Linux, ~59.1 MB vs. ~104.4 MB on Apple Silicon)',
-            'Lock-free epoch FastSlot, thread-sharded credit batching, batch quantum reuse & inline 32B heap slots (Linux cgroup v2: hot-queue ~5.7 µs vs. BEAM ~11.4 µs, fairness ~1,251.6/s vs. ~82.2/s & heartbeat p99 ~336 µs vs. ~696 µs; Apple Silicon: hot-queue ~5.4 µs vs. ~14.5 µs, heartbeat p99 ~218 µs vs. ~445 µs)',
+            '3-tier resource ledger + WingsAllocator heap/fragmentation tracking + OS RSS/PSS/footprint audit (10k sparse actors: ~57.4 MB vs. BEAM ~95.7 MB on Linux, ~59.1 MB vs. ~104.4 MB on Apple Silicon)',
+            'Flat heap pools, FBIP in-place Bytes updates, register-passed ABI args & batch DirectBatchContext reuse (Linux cgroup v2: hot-queue ~4.0 µs vs. BEAM ~5.7 µs, mixed-4k ~3.6 µs vs. ~5.4 µs, fairness ~2,299.6/s vs. ~136.0/s & heartbeat p99 ~152 µs vs. ~370 µs; Apple Silicon: hot-queue ~5.4 µs vs. ~14.5 µs, heartbeat p99 ~218 µs vs. ~445 µs)',
           ],
           pendingBadge: 'KNOWN BOUNDARIES & NEXT',
           pendingTitle: 'Honest Caveats & Upcoming Roadmap',
