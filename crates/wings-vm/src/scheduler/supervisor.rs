@@ -441,7 +441,7 @@ mod tests {
                     let handle = supervisor.handle();
                     let mut state = handle.shared.lock();
                     let actor = state.actor_mut(handle.shared.identity, pid).unwrap();
-                    let account = actor.account.clone();
+                    let account = actor.account().clone();
                     let mut bytes = BytePayload::new(&account, 1, 4096).unwrap();
                     bytes.data.resize(4096, 17);
                     let store = module.handler("Store").unwrap();

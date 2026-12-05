@@ -390,7 +390,7 @@ pub(super) fn finish_process(
             0
         };
         diagnostic = if result.is_err() && !actor.stopping && !closed {
-            let name = &actor.module.manifest().handlers[handler].name;
+            let name = &actor.module().manifest().handlers[handler].name;
             let mut handler_name = [0; 256];
             handler_name[..name.len()].copy_from_slice(name.as_bytes());
             let reason_text = result.as_ref().err().cloned().unwrap_or_default();
@@ -410,7 +410,7 @@ pub(super) fn finish_process(
             shared.fault_log.record(crate::FaultReport::new(
                 pid.slot,
                 pid.generation,
-                actor.module.manifest().process.clone(),
+                actor.module().manifest().process.clone(),
                 Some(name.clone()),
                 reason_text,
                 fault,
@@ -429,11 +429,11 @@ pub(super) fn finish_process(
                     .map(SchedulerExitReason::Managed)
                     .unwrap_or(SchedulerExitReason::ExecutionControl),
                 execution: snapshot,
-                state_type: actor.module.manifest().state,
+                state_type: actor.module().manifest().state,
                 committed_state,
                 byte_state,
                 queued: actor.mailbox.count(),
-                resources_before_cleanup: actor.account.used(),
+                resources_before_cleanup: actor.account().used(),
                 handler: handler_name,
                 handler_len: name.len(),
             })

@@ -223,7 +223,8 @@ impl State {
     pub(in crate::scheduler) fn reserve_slot(&mut self) -> Result<usize, String> {
         let index = self.free.ok_or("scheduler process table full")?;
         let slot = &mut self.slots[index];
-        self.free = slot.free_next.take();
+        self.free = (slot.free_next != NO_FREE_SLOT).then_some(slot.free_next as usize);
+        slot.free_next = NO_FREE_SLOT;
         assert!(!slot.creating && slot.actor.is_none() && slot.generation != 0);
         slot.creating = true;
         Ok(index)
@@ -234,7 +235,7 @@ impl State {
         assert!(slot.actor.is_none());
         slot.creating = false;
         if slot.generation != 0 {
-            slot.free_next = self.free;
+            slot.free_next = self.free.map_or(NO_FREE_SLOT, |i| i as u32);
             self.free = Some(index);
         }
     }

@@ -73,6 +73,29 @@ impl ResourceAccount {
         }
     }
 
+    /// Refunds an actor's `{ bytes, processes: 1 }` reservation without holding
+    /// a 40-byte `Reservation` inside `Actor`.
+    pub(crate) fn refund_actor(&self, bytes: u64) {
+        let amount = Resources {
+            bytes,
+            processes: 1,
+            ..Resources::default()
+        };
+        let _guard = amount.is_multi_dimensional().then(|| {
+            self.node
+                .gate
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+        });
+        self.sub_node(amount);
+        if let Some(parent) = self.node.parent.as_ref() {
+            parent.sub_node(amount);
+            if let Some(root) = parent.node.parent.as_ref() {
+                root.sub_node(amount);
+            }
+        }
+    }
+
     pub fn reserve(&self, amount: Resources) -> Result<Reservation, String> {
         self.reserve_checked(amount).map_err(String::from)
     }
@@ -521,6 +544,17 @@ impl Reservation {
         let bytes = me.amount.bytes;
         // Safety: `ManuallyDrop` skips `Reservation::drop` (which would refund
         // the charge); we still drop the owned `ResourceAccount` `Arc`.
+        unsafe { std::ptr::drop_in_place(std::ptr::from_ref(&me.account) as *mut ResourceAccount) };
+        bytes
+    }
+
+    #[inline]
+    pub(crate) fn into_raw_actor_bytes(self) -> u64 {
+        let me = std::mem::ManuallyDrop::new(self);
+        debug_assert!(
+            me.amount.processes == 1 && me.amount.messages == 0 && me.amount.requests == 0
+        );
+        let bytes = me.amount.bytes;
         unsafe { std::ptr::drop_in_place(std::ptr::from_ref(&me.account) as *mut ResourceAccount) };
         bytes
     }

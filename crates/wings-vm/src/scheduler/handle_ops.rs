@@ -302,7 +302,7 @@ impl SchedulerHandle {
             state.open()?;
             let actor = state.actor(self.shared.identity, pid)?;
             if actor.stopping
-                || !Arc::ptr_eq(&actor.module.inner, &handler.module.inner)
+                || !Arc::ptr_eq(&actor.module().inner, &handler.module.inner)
                 || handler.schema().is_completion()
                 || handler.schema().reply.is_some() != request
             {
@@ -312,7 +312,7 @@ impl SchedulerHandle {
             if actor.mailbox.count() >= actor.mailbox.capacity() {
                 return Err(crate::VmError::MailboxFull.into());
             }
-            actor.account.clone()
+            actor.account().clone()
         };
         HostMessage::copy(handler, values, &account)
     }
@@ -349,18 +349,18 @@ impl SchedulerHandle {
         )?;
         let request = if let Some(deadline) = deadline {
             let Some(reply_type) = handler.schema().reply else {
-                envelope.discard(&actor.account, &self.shared.replies);
+                envelope.discard(actor.account(), &self.shared.replies);
                 return Err("request requires a reply handler".into());
             };
             let (request, publisher) =
                 match self
                     .shared
                     .replies
-                    .start(deadline, &actor.account, reply_type)
+                    .start(deadline, actor.account(), reply_type)
                 {
                     Ok(pair) => pair,
                     Err(err) => {
-                        envelope.discard(&actor.account, &self.shared.replies);
+                        envelope.discard(actor.account(), &self.shared.replies);
                         return Err(err);
                     }
                 };
@@ -401,7 +401,7 @@ impl SchedulerHandle {
             stopping: actor.stopping,
             execution,
             committed_state,
-            resources: actor.account.used(),
+            resources: actor.account().used(),
         })
     }
 
@@ -537,7 +537,7 @@ impl SchedulerHandle {
         let mailbox = {
             let state = self.shared.lock();
             state.open()?;
-            state.actor(self.shared.identity, pid)?.mailbox.clone()
+            (*state.actor(self.shared.identity, pid)?.mailbox).clone()
         };
         let mut exec = mailbox.exec_lock();
         if exec.owner.is_some() || exec.retired {
