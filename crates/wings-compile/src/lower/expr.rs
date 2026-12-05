@@ -291,6 +291,21 @@ impl Lowerer<'_> {
                 }
                 match callee.text.as_str() {
                     "gc" => self.push(ValueType::Unit, Operation::Collect),
+                    "fail" => {
+                        if arguments.len() > 1 {
+                            return Err("fail expects 0 or 1 arguments".into());
+                        }
+                        if let Some(arg) = arguments.first() {
+                            let _ = self.expression(arg)?;
+                        }
+                        let one = self.push(ValueType::Int, Operation::Constant(1))?;
+                        let zero = self.push(ValueType::Int, Operation::Constant(0))?;
+                        let _ = self.push(
+                            ValueType::Int,
+                            Operation::Binary(wings_ir::Operator::Divide, one, zero),
+                        )?;
+                        self.push(ValueType::Unit, Operation::Constant(0))
+                    }
                     "hostcall" => {
                         if arguments.len() != 3 {
                             return Err("hostcall expects 3 arguments".into());
@@ -336,10 +351,18 @@ impl Lowerer<'_> {
                     .into_iter()
                     .filter(|k| self.bindings.contains_key(k))
                     .collect();
+                let has_else = else_branch.is_some();
                 self.lower_branch_with(
                     cond,
                     &mutated_keys,
-                    |this| this.block(then_branch),
+                    |this| {
+                        let reg = this.block(then_branch)?;
+                        if has_else {
+                            Ok(reg)
+                        } else {
+                            this.push(ValueType::Unit, Operation::Constant(0))
+                        }
+                    },
                     |this| match else_branch {
                         Some(else_blk) => this.block(else_blk),
                         None => this.push(ValueType::Unit, Operation::Constant(0)),

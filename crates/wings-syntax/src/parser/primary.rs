@@ -533,15 +533,26 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
     }
 
     fn integer(&mut self, text: &str, span: Span) -> ExprKind {
-        let parsed = if text.contains('_') {
-            let cleaned: String = text.chars().filter(|&ch| ch != '_').collect();
+        let (digits, multiplier): (&str, i64) = if let Some(prefix) = text.strip_suffix("ms") {
+            (prefix, 1)
+        } else if let Some(prefix) = text.strip_suffix('s') {
+            (prefix, 1_000)
+        } else if let Some(prefix) = text.strip_suffix('m') {
+            (prefix, 60_000)
+        } else if let Some(prefix) = text.strip_suffix('h') {
+            (prefix, 3_600_000)
+        } else {
+            (text, 1)
+        };
+        let parsed = if digits.contains('_') {
+            let cleaned: String = digits.chars().filter(|&ch| ch != '_').collect();
             cleaned.parse::<i64>()
         } else {
-            text.parse::<i64>()
+            digits.parse::<i64>()
         };
-        match parsed {
-            Ok(value) => ExprKind::Integer(value),
-            Err(_) => {
+        match parsed.ok().and_then(|v| v.checked_mul(multiplier)) {
+            Some(value) => ExprKind::Integer(value),
+            None => {
                 if self.diagnostics.len() < MAX_DIAGNOSTICS {
                     self.diagnostics.push(Diagnostic::error(
                         "S004",
