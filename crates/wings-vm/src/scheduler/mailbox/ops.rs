@@ -167,7 +167,7 @@ impl SharedMailbox {
                 return (message, direct);
             }
         }
-        let n = self.inner.ring_len;
+        let n = usize::from(self.inner.ring_len);
         let pos = unsafe { *self.inner.head.get() };
         let slot = self
             .inner
@@ -199,7 +199,7 @@ impl SharedMailbox {
                 return stashed;
             }
         }
-        let n = self.inner.ring_len;
+        let n = usize::from(self.inner.ring_len);
         let pos = unsafe { *self.inner.head.get() };
         let slot = self
             .inner
@@ -221,18 +221,18 @@ impl SharedMailbox {
     /// only ever over-count during the move, never drop envelopes that still
     /// occupy admission capacity.
     fn prefetch(&self, head: usize) {
-        if self.inner.capacity <= 1 {
+        if self.capacity() <= 1 {
             unsafe {
                 *self.inner.head.get() = head;
             }
             self.inner.head_atomic.store(head, Ordering::Release);
             return;
         }
-        let n = self.inner.ring_len;
+        let n = usize::from(self.inner.ring_len);
         let tail = self.inner.tail.load(Ordering::Acquire);
         let mut moved = 0usize;
         let stash = unsafe { &mut *self.inner.stash.get() };
-        let limit = self.inner.capacity.min(CLAIM_PREFETCH);
+        let limit = self.capacity().min(CLAIM_PREFETCH);
         for pos in head..head.saturating_add(limit).min(tail) {
             let Some(slot) = self.inner.slot_if_allocated(self.inner.slot_index(pos)) else {
                 break;
@@ -335,7 +335,7 @@ impl SharedMailbox {
             return stash.pop_front().map(|message| (message, direct));
         }
         if stash_len == 0 && threshold == 1 {
-            let n = self.inner.ring_len;
+            let n = usize::from(self.inner.ring_len);
             let pos = unsafe { *self.inner.head.get() };
             let slot = self.inner.slot_if_allocated(self.inner.slot_index(pos))?;
             if slot.seq.load(Ordering::Acquire) != pos + 1 {
@@ -373,7 +373,7 @@ impl SharedMailbox {
                 return Some((stashed, true));
             }
         }
-        let n = self.inner.ring_len;
+        let n = usize::from(self.inner.ring_len);
         let pos = unsafe { *self.inner.head.get() };
         let slot = self
             .inner

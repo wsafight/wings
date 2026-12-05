@@ -83,55 +83,42 @@ impl<T> std::ops::DerefMut for CachePadded<T> {
     }
 }
 
+#[repr(align(64))]
+pub(super) struct Align64;
+
 /// Cache-line-partitioned actor mailbox + execution control block.
 ///
-/// `#[repr(C, align(64))]` prevents Rust field reordering from collapsing the
-/// read-mostly header, producer `tail`, consumer `head`/`stash`, and
-/// scheduling/control flags onto the same 64-byte cache line.
+/// `#[repr(C, align(64))]` with `Align64` barriers keeps the read-mostly
+/// header (line 0), producer `tail` (line 1), consumer `head`/`stash` (line 2),
+/// scheduling flags (line 3), and execution/cold tail (lines 4+) on distinct
+/// 64-byte cache lines while avoiding the trailing padding of `CachePadded`.
 #[repr(C, align(64))]
 pub(super) struct SharedMailboxInner {
-    // --- Cache line 0: immutable / read-mostly hot header (MESI Shared) ---
-    // Segment 0 is stored inline so small mailboxes (`ring_len <= 8`) avoid a
-    // separate segment-pointer table allocation and skip one pointer hop on
-    // every push/pop. Larger mailboxes store segments 1.. in `extra_segs`.
+    // --- Cache line 0 (0..64): immutable / read-mostly hot header (58 B) ---
     pub(super) seg0: AtomicPtr<SeqSlot>,
     pub(super) extra_segs: Box<[AtomicPtr<SeqSlot>]>,
-    pub(super) ring_len: usize,
     // Daniel Lemire FastMod reciprocal: `ceil(2^64 / ring_len)` so hot-path
     // ring indexing compiles to two multiplies instead of a 64-bit hardware div.
     pub(super) slot_recip: u64,
-    pub(super) capacity: usize,
     pub(super) pid: SchedulerPid,
-    pub(super) capability: i64,
     pub(super) account: ResourceAccount,
+    pub(super) ring_len: u16,
 
-    // --- Cache line 1: producer-hot CAS counter ---
-    // MPSC bounded ring: producers reserve a position with a `tail` CAS and
-    // publish through the per-slot sequence. Isolated on its own cache line so
-    // producer CAS traffic never invalidates the read-only header or consumer.
-    pub(super) tail: CachePadded<AtomicUsize>,
+    // --- Cache line 1 (64..128): producer-hot CAS counter ---
+    _align_tail: Align64,
+    pub(super) tail: AtomicUsize,
 
-    // --- Cache line 2: consumer-hot fields (owning worker only) ---
+    // --- Cache line 2 (128..192): consumer-hot fields (owning worker only) ---
+    _align_head: Align64,
     pub(super) head: UnsafeCell<usize>,
     pub(super) head_atomic: AtomicUsize,
-    // Owner-side stash for `restore` and prefetch: rolled-back messages are
-    // the next head without occupying ring slots, and `pop_for_claim` drains
-    // a small run of published envelopes into the same deque so later claims
-    // pop local memory instead of touching the shared `head_atomic` line per
-    // message. Only the owner writes; `stash_count` publishes the length for
-    // capacity/emptiness readers.
     pub(super) stash_count: AtomicUsize,
-    // Messages popped into a claim whose handler has not started yet. Counted
-    // toward occupancy so a claim → rollback cycle cannot widen admission
-    // beyond `capacity` (the legacy `in_flight` reservation's role).
     pub(super) claimed: AtomicUsize,
     pub(super) stash: UnsafeCell<VecDeque<Envelope>>,
 
-    // --- Cache line 3: scheduling flags & affinity hint (producer-read / worker-written) ---
-    // Separated from consumer `head`/`stash`/`claimed` and from `exec_locked`
-    // so ring pops and exec-state lock traffic do not invalidate producers
-    // polling `active_or_queued` or `last_worker_hint`.
-    pub(super) active_or_queued: CachePadded<AtomicBool>,
+    // --- Cache line 3 (192..256): scheduling flags & affinity hint ---
+    _align_sched: Align64,
+    pub(super) active_or_queued: AtomicBool,
     pub(super) stopping: AtomicBool,
     pub(super) retired: AtomicBool,
     pub(super) last_worker_hint: AtomicUsize,
@@ -139,18 +126,20 @@ pub(super) struct SharedMailboxInner {
     // this mailbox is queued; guarded by that queue's spin lock.
     pub(in crate::scheduler) next_ready: AtomicPtr<SharedMailboxInner>,
 
-    // --- Cache line 4+: execution state lock & owner state ---
-    pub(super) exec_locked: CachePadded<AtomicBool>,
+    // --- Cache line 4+ (256..448): execution state lock, owner state & cold tail ---
+    _align_exec: Align64,
+    pub(super) exec_locked: AtomicBool,
+    pub(super) live_execution_locked: AtomicBool,
     pub(super) exec: UnsafeCell<ActorExecState>,
-
-    // --- Cold tail: metadata & diagnostic/inspection state ---
+    pub(super) capability: i64,
     pub(super) module: ScalarModule,
     pub(super) replies: Arc<ReplyTable>,
     pub(super) cancellation: CancellationToken,
-    pub(super) live_execution_locked: AtomicBool,
     pub(super) live_execution: UnsafeCell<Option<Box<ExecutionSnapshot>>>,
     pub(super) contention_observation: Option<Arc<locks::LockContentionObservation>>,
 }
+
+const _: () = assert!(std::mem::size_of::<SharedMailboxInner>() <= 448);
 
 unsafe impl Send for SharedMailboxInner {}
 unsafe impl Sync for SharedMailboxInner {}
@@ -158,8 +147,8 @@ unsafe impl Sync for SharedMailboxInner {}
 impl SharedMailboxInner {
     #[inline(always)]
     pub(super) fn slot_index(&self, pos: usize) -> usize {
-        let n = self.ring_len;
-        if pos <= u32::MAX as usize && n <= u32::MAX as usize {
+        let n = usize::from(self.ring_len);
+        if pos <= u32::MAX as usize {
             let lowbits = self.slot_recip.wrapping_mul(pos as u64);
             ((u128::from(lowbits) * u128::from(n as u64)) >> 64) as usize
         } else {
@@ -169,7 +158,7 @@ impl SharedMailboxInner {
 
     #[inline(always)]
     fn segment_len(&self, seg: usize) -> usize {
-        MAILBOX_SEGMENT_SIZE.min(self.ring_len - (seg << MAILBOX_SEGMENT_SHIFT))
+        MAILBOX_SEGMENT_SIZE.min(usize::from(self.ring_len) - (seg << MAILBOX_SEGMENT_SHIFT))
     }
 
     #[inline(always)]
@@ -275,7 +264,7 @@ impl Drop for SharedMailboxInner {
                 }
             }
         }
-        let ring_len = self.ring_len;
+        let ring_len = usize::from(self.ring_len);
         let seg0_ptr = *self.seg0.get_mut();
         if !seg0_ptr.is_null() {
             let layout = std::alloc::Layout::array::<SeqSlot>(MAILBOX_SEGMENT_SIZE.min(ring_len))
@@ -322,8 +311,8 @@ impl SharedMailbox {
         // `count()` derives as `tail - head + stash_len`. The segmented ring
         // logically holds `ring_len` envelopes (allocated lazily in up to
         // 8-slot exact-sized segments) and the stash a small prefetch/restore run.
-        let capacity = ring_len - 1;
         let slot_recip = (u64::MAX / (ring_len as u64)).wrapping_add(1);
+        let ring_len = u16::try_from(ring_len).expect("mailbox ring_len fits in u16");
         Self {
             inner: Arc::new(SharedMailboxInner {
                 pid,
@@ -332,25 +321,28 @@ impl SharedMailbox {
                 account,
                 replies,
                 cancellation,
-                capacity,
                 seg0: AtomicPtr::new(std::ptr::null_mut()),
                 extra_segs,
                 ring_len,
                 slot_recip,
-                tail: CachePadded(AtomicUsize::new(0)),
+                _align_tail: Align64,
+                tail: AtomicUsize::new(0),
+                _align_head: Align64,
                 head: UnsafeCell::new(0),
                 head_atomic: AtomicUsize::new(0),
                 stash: UnsafeCell::new(stash),
                 stash_count: AtomicUsize::new(0),
                 claimed: AtomicUsize::new(0),
-                active_or_queued: CachePadded(AtomicBool::new(false)),
+                _align_sched: Align64,
+                active_or_queued: AtomicBool::new(false),
                 stopping: AtomicBool::new(false),
                 retired: AtomicBool::new(false),
                 last_worker_hint: AtomicUsize::new(usize::MAX),
                 next_ready: AtomicPtr::new(std::ptr::null_mut()),
+                _align_exec: Align64,
+                exec_locked: AtomicBool::new(false),
                 live_execution_locked: AtomicBool::new(false),
                 live_execution: UnsafeCell::new(None),
-                exec_locked: CachePadded(AtomicBool::new(false)),
                 exec: UnsafeCell::new(ActorExecState {
                     image: Some(image),
                     owner: None,
@@ -396,8 +388,9 @@ impl SharedMailbox {
         snapshot
     }
 
+    #[inline]
     pub(super) fn capacity(&self) -> usize {
-        self.inner.capacity
+        usize::from(self.inner.ring_len) - 1
     }
 
     /// Logical occupancy: published queue length, the owner stash, and
@@ -475,7 +468,7 @@ impl SharedMailbox {
             }
             stash.shrink_to_fit();
         }
-        let n = self.inner.ring_len;
+        let n = usize::from(self.inner.ring_len);
         let head = unsafe { *self.inner.head.get() };
         let tail = self.inner.tail.load(Ordering::Acquire);
         let mut drained = Vec::new();
