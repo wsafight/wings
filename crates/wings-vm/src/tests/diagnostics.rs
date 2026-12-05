@@ -2,18 +2,22 @@ use super::*;
 
 unsafe extern "C" fn byte_initialize(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
-    unsafe { byte_candidate(0, [5].as_ptr(), output, context) }
+    unsafe { byte_candidate(0, 5, 0, 0, [5].as_ptr(), context) }
 }
 
 unsafe extern "C" fn byte_candidate(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     let value = unsafe { *arguments };
     let scratch = [40, value, 0];
@@ -36,7 +40,7 @@ unsafe extern "C" fn byte_candidate(
         return STATUS_DIVISION_BY_ZERO;
     }
     unsafe {
-        *output = ScalarOutput {
+        (*context).output = ScalarOutput {
             state: reference as i64,
             reply: value,
         }
@@ -221,6 +225,7 @@ fn byte_state_diagnostics_reject_other_types_and_zero_pad_short_buffers() {
         _heap_pad: 0,
         heap_empty_list: 0,
         effect_call: None,
+        output: wings_abi::ScalarOutput::default(),
     };
     for length in [0i64, 3] {
         let scratch = [length, 255, 0];
@@ -601,9 +606,11 @@ fn worker_retains_one_owned_exit_without_retaining_failed_actor_resources() {
 fn exit_handler_retains_full_manifest_sized_utf8_name_and_unknown_status() {
     unsafe extern "C" fn unknown(
         _state: i64,
+        _a0: i64,
+        _a1: i64,
+        _a2: i64,
         _arguments: *const i64,
-        _output: *mut ScalarOutput,
-        _context: *mut ScalarContext,
+        _context: *mut wings_abi::ScalarContext,
     ) -> u32 {
         u32::MAX
     }

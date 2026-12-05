@@ -167,12 +167,14 @@ mod payload_tests {
 
     unsafe extern "C" fn invalid_scalar_reply(
         _state: i64,
+        _a0: i64,
+        _a1: i64,
+        _a2: i64,
         _arguments: *const i64,
-        output: *mut wings_abi::ScalarOutput,
-        _context: *mut wings_abi::ScalarContext,
+        context: *mut wings_abi::ScalarContext,
     ) -> u32 {
         unsafe {
-            *output = wings_abi::ScalarOutput {
+            (*context).output = wings_abi::ScalarOutput {
                 state: 77,
                 reply: 2,
             };
@@ -182,12 +184,14 @@ mod payload_tests {
 
     unsafe extern "C" fn scalar_completion(
         _state: i64,
+        _a0: i64,
+        _a1: i64,
+        _a2: i64,
         arguments: *const i64,
-        output: *mut wings_abi::ScalarOutput,
-        _context: *mut wings_abi::ScalarContext,
+        context: *mut wings_abi::ScalarContext,
     ) -> u32 {
         unsafe {
-            *output = wings_abi::ScalarOutput {
+            (*context).output = wings_abi::ScalarOutput {
                 state: *arguments.add(1) * 100 + *arguments.add(2),
                 reply: 0,
             };

@@ -3,9 +3,11 @@ use wings_abi::{EFFECT_CANCEL_REQUEST, EFFECT_REQUEST, EFFECT_SELF_PID, EffectRe
 
 unsafe extern "C" fn identity(
     state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     let request = EffectRequest {
         operation: EFFECT_SELF_PID,
@@ -20,16 +22,18 @@ unsafe extern "C" fn identity(
         string_mask: 0,
     };
     unsafe {
-        (*output).state = state;
-        ((*context).effect_call.unwrap())(context, &request, &mut (*output).reply)
+        ((*context).output).state = state;
+        ((*context).effect_call.unwrap())(context, &request, &mut ((*context).output).reply)
     }
 }
 
 unsafe extern "C" fn begin(
     state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     for _ in 0..2 {
         let status = unsafe { checkpoint(context) };
@@ -99,7 +103,7 @@ unsafe extern "C" fn begin(
         }
     }
     unsafe {
-        *output = ScalarOutput {
+        (*context).output = ScalarOutput {
             state: state + 9,
             reply: id,
         };
@@ -109,12 +113,14 @@ unsafe extern "C" fn begin(
 
 unsafe extern "C" fn done(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     arguments: *const i64,
-    output: *mut ScalarOutput,
-    _context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     unsafe {
-        *output = ScalarOutput {
+        (*context).output = ScalarOutput {
             state: *arguments.add(1) * 100 + *arguments.add(2),
             reply: 0,
         };

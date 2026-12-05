@@ -211,9 +211,11 @@ fn observer_admission_at_all_three_levels_rolls_back() {
 
 unsafe extern "C" fn effect_without_checkpoint(
     state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     let request = wings_abi::EffectRequest {
         operation: wings_abi::EFFECT_SELF_PID,
@@ -229,7 +231,7 @@ unsafe extern "C" fn effect_without_checkpoint(
     };
     let mut ignored = 0;
     let status = unsafe { ((*context).effect_call.unwrap())(context, &request, &mut ignored) };
-    unsafe { *output = ScalarOutput { state, reply: 0 } };
+    unsafe { (*context).output = ScalarOutput { state, reply: 0 } };
     status
 }
 

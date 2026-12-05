@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicU32;
 
 use serde::{Deserialize, Serialize};
 
-pub const SCALAR_ABI_VERSION: u32 = 27;
+pub const SCALAR_ABI_VERSION: u32 = 28;
 pub const HEAP_SLOT_BYTES: u32 = 32;
 pub const HEAP_SLOT_SHIFT: u32 = 5;
 pub const HEAP_SLOT_INLINE_OFFSET: i32 = 0;
@@ -267,6 +267,14 @@ pub struct ScalarOutput {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DirectScalarIo {
+    pub output: ScalarOutput,
+    pub budget: u64,
+    pub args_ptr: *const i64,
+}
+
+#[repr(C)]
 pub struct ScalarContext {
     pub cancellation: *const AtomicU32,
     pub remaining_steps: u64,
@@ -286,6 +294,7 @@ pub struct ScalarContext {
     pub _heap_pad: u32,
     pub heap_empty_list: u64,
     pub effect_call: Option<EffectCall>,
+    pub output: ScalarOutput,
 }
 
 #[repr(C)]
@@ -316,10 +325,58 @@ pub type EffectCall =
 
 pub type ScalarSlowPath = unsafe extern "C" fn(*mut ScalarContext) -> u32;
 
+/// Managed handler / initializer entry point (ABI v28).
+///
+/// Arguments 0..3 are passed directly in integer registers (`a0`, `a1`, `a2`)
+/// alongside `state`, `args_ptr` (used when arity > 3), and `context` (which
+/// carries `ScalarContext::output`). All 6 parameters fit in caller-saved
+/// argument registers on both x86-64 System V and AArch64.
 pub type ScalarEntry =
-    unsafe extern "C" fn(i64, *const i64, *mut ScalarOutput, *mut ScalarContext) -> u32;
+    unsafe extern "C" fn(i64, i64, i64, i64, *const i64, *mut ScalarContext) -> u32;
+
+/// Zero-context direct entry for pure-scalar acyclic DAG handlers (ABI v28).
+///
+/// Arguments 0..3 are passed directly in registers (`a0`, `a1`, `a2`); outputs,
+/// step budget, and fallback `args_ptr` (arity > 3) live in `DirectScalarIo`.
 pub type DirectScalarEntry =
-    unsafe extern "C" fn(i64, *const i64, *mut ScalarOutput, *const AtomicU32, *mut u64) -> u32;
+    unsafe extern "C" fn(i64, i64, i64, i64, *const AtomicU32, *mut DirectScalarIo) -> u32;
+
+/// Invokes a `ScalarEntry` with up to 3 leading arguments unpacked into
+/// registers and the full slice pointer passed for arity > 3.
+///
+/// # Safety
+/// Caller must uphold the `ScalarEntry` ABI contract for `entry` and `context`.
+#[inline(always)]
+pub unsafe fn call_scalar_entry(
+    entry: ScalarEntry,
+    state: i64,
+    args: &[i64],
+    context: *mut ScalarContext,
+) -> u32 {
+    let a0 = args.first().copied().unwrap_or(0);
+    let a1 = args.get(1).copied().unwrap_or(0);
+    let a2 = args.get(2).copied().unwrap_or(0);
+    unsafe { entry(state, a0, a1, a2, args.as_ptr(), context) }
+}
+
+/// Invokes a `DirectScalarEntry` with up to 3 leading arguments unpacked into
+/// registers.
+///
+/// # Safety
+/// Caller must uphold the `DirectScalarEntry` ABI contract.
+#[inline(always)]
+pub unsafe fn call_direct_scalar_entry(
+    entry: DirectScalarEntry,
+    state: i64,
+    args: &[i64],
+    cancellation: *const AtomicU32,
+    io: *mut DirectScalarIo,
+) -> u32 {
+    let a0 = args.first().copied().unwrap_or(0);
+    let a1 = args.get(1).copied().unwrap_or(0);
+    let a2 = args.get(2).copied().unwrap_or(0);
+    unsafe { entry(state, a0, a1, a2, cancellation, io) }
+}
 
 pub fn host_target() -> Result<&'static str, String> {
     match (std::env::consts::OS, std::env::consts::ARCH) {

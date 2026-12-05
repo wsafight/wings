@@ -129,7 +129,11 @@ pub(super) fn needs_inline_roots(operation: &Operation) -> bool {
 }
 
 pub(super) enum ScalarParams<'a> {
-    Handler { state: Value, args_ptr: Value },
+    Handler {
+        state: Value,
+        inline_args: [Value; 3],
+        args_ptr: Value,
+    },
     Procedure(&'a [Value]),
 }
 
@@ -149,10 +153,18 @@ pub(super) fn emit_pure_scalar(
             ScalarParams::Procedure(_) => unreachable!("procedures cannot read actor state"),
         },
         Operation::Argument(index) => match parameters {
-            ScalarParams::Handler { args_ptr, .. } => {
-                builder
-                    .ins()
-                    .load(types::I64, MemFlags::new(), args_ptr, (index * 8) as i32)
+            ScalarParams::Handler {
+                inline_args,
+                args_ptr,
+                ..
+            } => {
+                if index < inline_args.len() {
+                    inline_args[index]
+                } else {
+                    builder
+                        .ins()
+                        .load(types::I64, MemFlags::new(), args_ptr, (index * 8) as i32)
+                }
             }
             ScalarParams::Procedure(args) => args[index],
         },

@@ -270,6 +270,7 @@ mod tests {
             _heap_pad: 0,
             heap_empty_list: 0,
             effect_call: None,
+            output: wings_abi::ScalarOutput::default(),
         }
     }
 

@@ -22,7 +22,6 @@ pub(super) fn new_coroutine(
     let mut heap = heap.take();
     let bytes = std::mem::take(bytes);
     let coroutine = Coroutine::with_stack(stack, move |yielder, command| {
-        let mut output = ScalarOutput::default();
         let ResumeCommand::Run(slice_remaining) = command else {
             let checkpoint = Checkpoint {
                 remaining_steps: max_steps,
@@ -30,7 +29,15 @@ pub(super) fn new_coroutine(
                 effect: None,
                 yield_requested: None,
             };
-            return (STATUS_CANCELLED, output, heap, checkpoint, None, None, None);
+            return (
+                STATUS_CANCELLED,
+                ScalarOutput::default(),
+                heap,
+                checkpoint,
+                None,
+                None,
+                None,
+            );
         };
         let mut control = InvocationControl {
             yielder,
@@ -59,6 +66,7 @@ pub(super) fn new_coroutine(
             _heap_pad: 0,
             heap_empty_list: 0,
             effect_call: effects_enabled.then_some(send_self as wings_abi::EffectCall),
+            output: ScalarOutput::default(),
         };
         let imported = unsafe {
             crate::aot_heap::import_arguments(
@@ -72,13 +80,20 @@ pub(super) fn new_coroutine(
         let status = match imported {
             Ok(()) => {
                 unsafe { AotHeap::sync_to_context_ptr(&mut context) };
-                let s =
-                    unsafe { entry(state, owned_arguments.as_ptr(), &mut output, &mut context) };
+                let s = unsafe {
+                    wings_abi::call_scalar_entry(
+                        entry,
+                        state,
+                        owned_arguments.as_mut_slice(),
+                        &mut context,
+                    )
+                };
                 unsafe { AotHeap::sync_from_context_ptr(&mut context) };
                 s
             }
             Err(status) => status,
         };
+        let output = context.output;
         let mut status = if context.roots.is_null() {
             status
         } else {

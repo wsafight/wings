@@ -3,9 +3,11 @@ use wings_abi::{HEAP_COLLECT, HEAP_RECORD_FIELD, HEAP_RECORD_NEW};
 
 pub(super) unsafe extern "C" fn record_initializer(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     let arguments = [0u64, 7];
     let mut reference = 0;
@@ -18,26 +20,30 @@ pub(super) unsafe extern "C" fn record_initializer(
         )
     };
     if status == STATUS_OK {
-        unsafe { (*output).state = reference as i64 };
+        unsafe { ((*context).output).state = reference as i64 };
     }
     status
 }
 
 unsafe extern "C" fn invalid_record_initializer(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _arguments: *const i64,
-    output: *mut ScalarOutput,
-    _context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
-    unsafe { (*output).state = 0 };
+    unsafe { ((*context).output).state = 0 };
     STATUS_OK
 }
 
 unsafe extern "C" fn candidate(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     let values = [0u64, 99];
     let mut reference = 0;
@@ -51,7 +57,7 @@ unsafe extern "C" fn candidate(
     };
     if status == STATUS_OK {
         unsafe {
-            *output = ScalarOutput {
+            (*context).output = ScalarOutput {
                 state: reference as i64,
                 reply: *arguments,
             }
@@ -62,11 +68,13 @@ unsafe extern "C" fn candidate(
 
 unsafe extern "C" fn stale_candidate(
     state: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
     arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
-    let status = unsafe { candidate(state, arguments, output, context) };
+    let status = unsafe { candidate(state, a0, a1, a2, arguments, context) };
     if status != STATUS_OK {
         return status;
     }
@@ -76,11 +84,13 @@ unsafe extern "C" fn stale_candidate(
 
 unsafe extern "C" fn failed_candidate(
     state: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
     arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
-    let status = unsafe { candidate(state, arguments, output, context) };
+    let status = unsafe { candidate(state, a0, a1, a2, arguments, context) };
     if status == STATUS_OK {
         STATUS_DIVISION_BY_ZERO
     } else {
@@ -201,6 +211,7 @@ fn invalid_reply_stale_state_and_managed_failures_never_replace_committed_root()
             roots: std::ptr::null(),
             heap_call: Some(crate::aot_heap::heap_call),
             heap_data: std::ptr::from_mut(&mut **heap).cast(),
+            output: ScalarOutput::default(),
         };
         let arguments = [0u64, committed as u64, 0];
         let mut ignored = 0;
@@ -230,9 +241,11 @@ fn invalid_reply_stale_state_and_managed_failures_never_replace_committed_root()
 
 unsafe extern "C" fn named_initializer(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     let arguments = [0u64, 7];
     let mut reference = 0;
@@ -246,7 +259,7 @@ unsafe extern "C" fn named_initializer(
     };
     if status == STATUS_OK {
         unsafe {
-            *output = ScalarOutput {
+            (*context).output = ScalarOutput {
                 state: reference as i64,
                 reply: 0,
             }
@@ -257,9 +270,11 @@ unsafe extern "C" fn named_initializer(
 
 unsafe extern "C" fn named_candidate(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     let mode = unsafe { *arguments };
     let values = [u64::from(mode == 0), 99];
@@ -276,7 +291,7 @@ unsafe extern "C" fn named_candidate(
         return status;
     }
     unsafe {
-        *output = ScalarOutput {
+        (*context).output = ScalarOutput {
             state: reference as i64,
             reply: i64::from(mode == 2) * 2,
         }
@@ -340,6 +355,7 @@ fn named_state_rejects_nominal_mismatch_and_failed_candidates_without_losing_old
             roots: std::ptr::null(),
             heap_call: Some(crate::aot_heap::heap_call),
             heap_data: std::ptr::from_mut(&mut **heap).cast(),
+            output: ScalarOutput::default(),
         };
         let arguments = [0u64, committed as u64, 0];
         let mut value = 0;

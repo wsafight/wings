@@ -117,12 +117,14 @@ fn supervised_heap_restart_initializer_failure_releases_old_and_partial_new_heap
     static INITIALIZATIONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     unsafe extern "C" fn initializer(
         state: i64,
+        a0: i64,
+        a1: i64,
+        a2: i64,
         arguments: *const i64,
-        output: *mut ScalarOutput,
         context: *mut ScalarContext,
     ) -> u32 {
         let status = unsafe {
-            super::persistent_state::record_initializer(state, arguments, output, context)
+            super::persistent_state::record_initializer(state, a0, a1, a2, arguments, context)
         };
         if status != STATUS_OK {
             return status;
@@ -471,12 +473,14 @@ fn restart_initializer_failure_keeps_original_exit_and_stops_retrying() {
     static INITIALIZATIONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     unsafe extern "C" fn initializer(
         state: i64,
+        a0: i64,
+        a1: i64,
+        a2: i64,
         args: *const i64,
-        output: *mut ScalarOutput,
         context: *mut ScalarContext,
     ) -> u32 {
         if INITIALIZATIONS.fetch_add(1, Ordering::SeqCst) == 0 {
-            unsafe { initialize(state, args, output, context) }
+            unsafe { initialize(state, a0, a1, a2, args, context) }
         } else {
             STATUS_BUDGET_EXHAUSTED
         }

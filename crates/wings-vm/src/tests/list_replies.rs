@@ -2,9 +2,11 @@ use super::*;
 
 unsafe extern "C" fn return_list(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     unsafe {
         let Some(heap_call) = (*context).heap_call else {
@@ -34,7 +36,7 @@ unsafe extern "C" fn return_list(
                 return status;
             }
         }
-        *output = ScalarOutput {
+        (*context).output = ScalarOutput {
             state: 77,
             reply: encoded as i64,
         };

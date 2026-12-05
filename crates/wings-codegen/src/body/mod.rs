@@ -14,6 +14,10 @@ use crate::emit::{
 pub(super) enum BodyKind {
     Handler,
     LeafHandler,
+    InlineLeafHandler {
+        linkage: Linkage,
+        declared_id: Option<FuncId>,
+    },
     Procedure(usize),
 }
 
@@ -31,15 +35,19 @@ pub(super) fn compile_body(
         BodyKind::Handler => {
             context.func.signature.params = vec![
                 AbiParam::new(types::I64),
-                AbiParam::new(pointer_type),
+                AbiParam::new(types::I64),
+                AbiParam::new(types::I64),
+                AbiParam::new(types::I64),
                 AbiParam::new(pointer_type),
             ];
             context.func.signature.returns = vec![AbiParam::new(types::I32)];
         }
-        BodyKind::LeafHandler => {
+        BodyKind::LeafHandler | BodyKind::InlineLeafHandler { .. } => {
             context.func.signature.params = vec![
                 AbiParam::new(types::I64),
-                AbiParam::new(pointer_type),
+                AbiParam::new(types::I64),
+                AbiParam::new(types::I64),
+                AbiParam::new(types::I64),
                 AbiParam::new(pointer_type),
                 AbiParam::new(pointer_type),
             ];
@@ -52,13 +60,25 @@ pub(super) fn compile_body(
                 vec![AbiParam::new(types::I32), AbiParam::new(types::I64)];
         }
     }
-    let identifier = module
-        .declare_function(
-            &format!("{name}_body"),
-            Linkage::Local,
-            &context.func.signature,
-        )
-        .map_err(|error| error.to_string())?;
+    let identifier = match kind {
+        BodyKind::InlineLeafHandler {
+            declared_id: Some(id),
+            ..
+        } => id,
+        BodyKind::InlineLeafHandler {
+            linkage,
+            declared_id: None,
+        } => module
+            .declare_function(name, linkage, &context.func.signature)
+            .map_err(|error| error.to_string())?,
+        _ => module
+            .declare_function(
+                &format!("{name}_body"),
+                Linkage::Local,
+                &context.func.signature,
+            )
+            .map_err(|error| error.to_string())?,
+    };
     let callees: Vec<_> = procedures
         .iter()
         .map(|identifier| module.declare_func_in_func(*identifier, &mut context.func))
@@ -83,9 +103,31 @@ pub(super) fn compile_body(
     builder.switch_to_block(entry);
     let parameters = builder.block_params(entry).to_vec();
     let context_ptr = match kind {
-        BodyKind::LeafHandler => parameters[3],
+        BodyKind::LeafHandler | BodyKind::InlineLeafHandler { .. } => parameters[5],
         BodyKind::Handler | BodyKind::Procedure(_) => builder.ins().get_pinned_reg(pointer_type),
     };
+    if matches!(kind, BodyKind::InlineLeafHandler { .. }) {
+        let limit = builder.ins().load(
+            pointer_type,
+            MemFlags::new(),
+            context_ptr,
+            std::mem::offset_of!(ScalarContext, stack_limit) as i32,
+        );
+        let missing = builder.ins().icmp_imm(IntCC::Equal, limit, 0);
+        fail_if(&mut builder, missing, STATUS_STACK_EXHAUSTED);
+        let stack_pointer = builder.ins().get_stack_pointer(pointer_type);
+        let below_limit = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, stack_pointer, limit);
+        fail_if(&mut builder, below_limit, STATUS_STACK_EXHAUSTED);
+        let available = builder.ins().isub(stack_pointer, limit);
+        let insufficient = builder.ins().icmp_imm(
+            IntCC::UnsignedLessThan,
+            available,
+            i64::from(ENTRY_STACK_MARGIN),
+        );
+        fail_if(&mut builder, insufficient, STATUS_STACK_EXHAUSTED);
+    }
     let readonly = MemFlags::new().with_readonly();
     let cancellation_ptr = builder.ins().load(
         pointer_type,
@@ -392,9 +434,12 @@ pub(super) fn compile_body(
                 &mut builder,
                 &instruction.operation,
                 match kind {
-                    BodyKind::Handler | BodyKind::LeafHandler => ScalarParams::Handler {
+                    BodyKind::Handler
+                    | BodyKind::LeafHandler
+                    | BodyKind::InlineLeafHandler { .. } => ScalarParams::Handler {
                         state: parameters[0],
-                        args_ptr: parameters[1],
+                        inline_args: [parameters[1], parameters[2], parameters[3]],
+                        args_ptr: parameters[4],
                     },
                     BodyKind::Procedure(_) => ScalarParams::Procedure(&parameters),
                 },
@@ -510,7 +555,6 @@ pub(super) fn compile_body(
         builder,
         kind,
         function,
-        &parameters,
         &registers,
         exit,
         roots,

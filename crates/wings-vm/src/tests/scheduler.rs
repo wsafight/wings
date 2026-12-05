@@ -395,9 +395,11 @@ fn wait_until(mut condition: impl FnMut() -> bool) {
 
 unsafe extern "C" fn spin(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _arguments: *const i64,
-    _output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     loop {
         let status = unsafe { checkpoint(context) };
@@ -1608,14 +1610,16 @@ static SUPERVISOR_INIT_FAILS: std::sync::atomic::AtomicBool =
 
 unsafe extern "C" fn supervised_initializer(
     state: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
     arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     if SUPERVISOR_INIT_FAILS.load(Ordering::SeqCst) {
         STATUS_DIVISION_BY_ZERO
     } else {
-        unsafe { initialize(state, arguments, output, context) }
+        unsafe { initialize(state, a0, a1, a2, arguments, context) }
     }
 }
 

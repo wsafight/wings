@@ -2,9 +2,11 @@ use super::*;
 
 unsafe extern "C" fn return_string(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     static TEXT: [u8; 65536] = [97u8; 65536];
     let scratch = [TEXT.as_ptr() as usize as i64, unsafe { *arguments }, 0];
@@ -22,7 +24,7 @@ unsafe extern "C" fn return_string(
     };
     if status == STATUS_OK {
         unsafe {
-            *output = ScalarOutput {
+            (*context).output = ScalarOutput {
                 state: 77,
                 reply: reference as i64,
             }

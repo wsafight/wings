@@ -389,13 +389,6 @@ impl InvocationArgs {
             Self::Heap(values) => values.as_mut_slice(),
         }
     }
-
-    fn as_ptr(&self) -> *const i64 {
-        match self {
-            Self::Inline(values, _) => values.as_ptr(),
-            Self::Heap(values) => values.as_ptr(),
-        }
-    }
 }
 
 impl Invocation {

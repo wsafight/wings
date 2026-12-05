@@ -2,9 +2,11 @@ use super::*;
 
 unsafe extern "C" fn return_bytes(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     let scratch = [unsafe { *arguments }, 255, 0];
     let mut reference = 0;
@@ -21,7 +23,7 @@ unsafe extern "C" fn return_bytes(
     };
     if status == STATUS_OK {
         unsafe {
-            *output = ScalarOutput {
+            (*context).output = ScalarOutput {
                 state: 77,
                 reply: reference as i64,
             }

@@ -50,11 +50,13 @@ fn accounts() -> [ResourceAccount; 3] {
 
 unsafe extern "C" fn initialize(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _args: *const i64,
-    output: *mut ScalarOutput,
-    _context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
-    unsafe { *output = ScalarOutput { state: 0, reply: 0 } };
+    unsafe { (*context).output = ScalarOutput { state: 0, reply: 0 } };
     STATUS_OK
 }
 
@@ -88,9 +90,11 @@ unsafe fn checkpoint(context: *mut ScalarContext) -> u32 {
 
 unsafe extern "C" fn increment(
     state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     args: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     for _ in 0..4 {
         let status = unsafe { checkpoint(context) };
@@ -102,7 +106,7 @@ unsafe extern "C" fn increment(
         return STATUS_OVERFLOW;
     };
     unsafe {
-        *output = ScalarOutput {
+        (*context).output = ScalarOutput {
             state: next,
             reply: next,
         }
@@ -112,27 +116,31 @@ unsafe extern "C" fn increment(
 
 unsafe extern "C" fn add(
     state: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
     args: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
-    let status = unsafe { increment(state, args, output, context) };
+    let status = unsafe { increment(state, a0, a1, a2, args, context) };
     if status == STATUS_OK {
-        unsafe { (*output).reply = 0 };
+        unsafe { ((*context).output).reply = 0 };
     }
     status
 }
 
 unsafe extern "C" fn get(
     state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _args: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     let status = unsafe { checkpoint(context) };
     if status == STATUS_OK {
         unsafe {
-            *output = ScalarOutput {
+            (*context).output = ScalarOutput {
                 state,
                 reply: state,
             }
@@ -143,26 +151,30 @@ unsafe extern "C" fn get(
 
 unsafe extern "C" fn unit(
     state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _args: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     let status = unsafe { checkpoint(context) };
     if status == STATUS_OK {
-        unsafe { *output = ScalarOutput { state, reply: 0 } };
+        unsafe { (*context).output = ScalarOutput { state, reply: 0 } };
     }
     status
 }
 
 unsafe extern "C" fn fail(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _args: *const i64,
-    output: *mut ScalarOutput,
-    _context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     // Even candidate output from a failed trusted entry must not be committed.
     unsafe {
-        *output = ScalarOutput {
+        (*context).output = ScalarOutput {
             state: 99,
             reply: 99,
         }
@@ -172,19 +184,23 @@ unsafe extern "C" fn fail(
 
 unsafe extern "C" fn invalid_output(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _args: *const i64,
-    output: *mut ScalarOutput,
-    _context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
-    unsafe { *output = ScalarOutput { state: 2, reply: 2 } };
+    unsafe { (*context).output = ScalarOutput { state: 2, reply: 2 } };
     STATUS_OK
 }
 
 pub(crate) unsafe extern "C" fn list_reply(
     state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     unsafe {
         let Some(heap_call) = (*context).heap_call else {
@@ -195,7 +211,7 @@ pub(crate) unsafe extern "C" fn list_reply(
         if status != STATUS_OK {
             return status;
         }
-        *output = ScalarOutput {
+        (*context).output = ScalarOutput {
             state,
             reply: encoded as i64,
         };
@@ -205,9 +221,11 @@ pub(crate) unsafe extern "C" fn list_reply(
 
 pub(crate) unsafe extern "C" fn list_completion(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     unsafe {
         let Some(heap_call) = (*context).heap_call else {
@@ -223,7 +241,7 @@ pub(crate) unsafe extern "C" fn list_completion(
         if status != STATUS_OK {
             return status;
         }
-        *output = ScalarOutput {
+        (*context).output = ScalarOutput {
             state: *arguments.add(1) * 100 + 1 - empty as i64,
             reply: 0,
         };
@@ -233,9 +251,11 @@ pub(crate) unsafe extern "C" fn list_completion(
 
 pub(crate) unsafe extern "C" fn bytes_reply(
     state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     let Some(call) = (unsafe { (*context).heap_call }) else {
         return STATUS_INVALID_CONTROL;
@@ -252,7 +272,7 @@ pub(crate) unsafe extern "C" fn bytes_reply(
     };
     if status == STATUS_OK {
         unsafe {
-            *output = ScalarOutput {
+            (*context).output = ScalarOutput {
                 state,
                 reply: reference as i64,
             }
@@ -263,9 +283,11 @@ pub(crate) unsafe extern "C" fn bytes_reply(
 
 pub(crate) unsafe extern "C" fn string_reply(
     state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     _arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     let Some(call) = (unsafe { (*context).heap_call }) else {
         return STATUS_INVALID_CONTROL;
@@ -282,7 +304,7 @@ pub(crate) unsafe extern "C" fn string_reply(
     };
     if status == STATUS_OK {
         unsafe {
-            *output = ScalarOutput {
+            (*context).output = ScalarOutput {
                 state,
                 reply: reference as i64,
             };
@@ -293,9 +315,11 @@ pub(crate) unsafe extern "C" fn string_reply(
 
 pub(crate) unsafe extern "C" fn string_completion(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     let Some(call) = (unsafe { (*context).heap_call }) else {
         return STATUS_INVALID_CONTROL;
@@ -312,7 +336,7 @@ pub(crate) unsafe extern "C" fn string_completion(
     };
     if status == STATUS_OK {
         unsafe {
-            *output = ScalarOutput {
+            (*context).output = ScalarOutput {
                 state: *arguments.add(1) * 100 + length as i64,
                 reply: 0,
             };
@@ -342,6 +366,7 @@ pub(crate) fn copied_string_reply(account: &ResourceAccount, text: &str) -> Stri
         _heap_pad: 0,
         heap_empty_list: 0,
         effect_call: None,
+        output: wings_abi::ScalarOutput::default(),
     };
     let mut payload = crate::message_values::BytePayload::new(account, 1, text.len()).unwrap();
     payload.string_mask = 1;
@@ -351,9 +376,11 @@ pub(crate) fn copied_string_reply(account: &ResourceAccount, text: &str) -> Stri
 
 pub(crate) unsafe extern "C" fn bytes_completion(
     _state: i64,
+    _a0: i64,
+    _a1: i64,
+    _a2: i64,
     arguments: *const i64,
-    output: *mut ScalarOutput,
-    context: *mut ScalarContext,
+    context: *mut wings_abi::ScalarContext,
 ) -> u32 {
     let Some(call) = (unsafe { (*context).heap_call }) else {
         return STATUS_INVALID_CONTROL;
@@ -370,7 +397,7 @@ pub(crate) unsafe extern "C" fn bytes_completion(
     };
     if status == STATUS_OK {
         unsafe {
-            *output = ScalarOutput {
+            (*context).output = ScalarOutput {
                 state: *arguments.add(1) * 100 + length as i64,
                 reply: 0,
             }

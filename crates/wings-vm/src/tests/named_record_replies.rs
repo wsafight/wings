@@ -118,6 +118,7 @@ fn named_reply_schema_copy_obeys_runtime_budget_and_cancellation() {
                 _heap_pad: 0,
                 heap_empty_list: 0,
                 effect_call: None,
+                output: wings_abi::ScalarOutput::default(),
             };
             let before = account.used();
             let copied = RecordReply::reserve(&account, 1, &records, Some(&mut context));
