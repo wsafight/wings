@@ -7,7 +7,7 @@ impl Shared {
         pid: SchedulerPid,
         effect: crate::execution::ProcessEffect,
         budget: u64,
-        pool: &StackPool,
+        _pool: &StackPool,
     ) -> (u32, i64) {
         if matches!(
             effect.operation,
@@ -47,14 +47,7 @@ impl Shared {
             let handle = SchedulerHandle {
                 shared: self.clone(),
             };
-            return match handle.spawn_with_options(
-                &module,
-                limits,
-                capacity,
-                heap,
-                Some(pool),
-                None,
-            ) {
+            return match handle.spawn_with_options(&module, limits, capacity, heap, None, None) {
                 Ok(child) => match self.lock().actor(self.identity, child) {
                     Ok(actor) => (wings_abi::STATUS_OK, actor.capability),
                     Err(_) => (wings_abi::STATUS_SPAWN_REJECTED, 0),

@@ -49,9 +49,10 @@ impl Drop for PreparedDirect {
     }
 }
 
-static DIRECT_NEVER_YIELD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(super) static DIRECT_NEVER_YIELD: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
 
-unsafe extern "C" fn direct_unexpected_slow(context: *mut ScalarContext) -> u32 {
+pub(super) unsafe extern "C" fn direct_unexpected_slow(context: *mut ScalarContext) -> u32 {
     let context = unsafe { &mut *context };
     if unsafe { &*context.cancellation }.load(Ordering::Acquire) != 0 {
         return STATUS_CANCELLED;

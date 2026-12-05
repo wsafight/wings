@@ -187,22 +187,22 @@ impl SchedulerHandle {
             // sparse actors keep 0 bytes of stash heap backing while their
             // worst-case `stash_cap` headroom remains accounted upfront.
             let stash = VecDeque::new();
-            let temporary;
-            let pool = if let Some(pool) = pool {
-                pool
+            let (image, committed_state) = if let Some(pool) = pool {
+                let bound = pool.for_process(&account)?;
+                let process = if let Some(records) = heap_records {
+                    module.instantiate_with_heap(&bound, &account, records)?
+                } else {
+                    module.instantiate_in_pool(&bound)?
+                };
+                let committed_state =
+                    (!module.manifest().state.is_reference()).then_some(process.state);
+                (process.detach(), committed_state)
             } else {
-                temporary = StackPool::new_accounted(&self.shared.tenant, 1, 0)?;
-                &temporary
+                let image = module.instantiate_detached(&account, heap_records)?;
+                let committed_state =
+                    (!module.manifest().state.is_reference()).then_some(image.state());
+                (image, committed_state)
             };
-            let bound = pool.for_process(&account)?;
-            let process = if let Some(records) = heap_records {
-                module.instantiate_with_heap(&bound, &account, records)?
-            } else {
-                module.instantiate_in_pool(&bound)?
-            };
-            let committed_state =
-                (!module.manifest().state.is_reference()).then_some(process.state);
-            let image = process.detach();
             let cancellation = CancellationToken::new_accounted(&account)?;
             let capability =
                 wings_abi::encode_capability(self.shared.identity, pid.slot, pid.generation)

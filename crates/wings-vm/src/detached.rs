@@ -36,6 +36,27 @@ impl ScalarProcess {
 }
 
 impl DetachedProcess {
+    pub(crate) fn from_initialized(
+        module: ScalarModule,
+        account: Option<ResourceAccount>,
+        state: i64,
+        heap: Option<Box<AotHeap>>,
+    ) -> Self {
+        Self {
+            image: Some(ProcessImage {
+                module,
+                account,
+                state,
+                failed: false,
+                heap,
+            }),
+        }
+    }
+
+    pub(crate) fn state(&self) -> i64 {
+        self.image.as_ref().map_or(0, |image| image.state)
+    }
+
     pub(crate) fn is_failed(&self) -> bool {
         self.image.as_ref().is_none_or(|image| image.failed)
     }
