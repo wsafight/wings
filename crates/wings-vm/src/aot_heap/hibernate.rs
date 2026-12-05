@@ -50,6 +50,40 @@ impl AotHeap {
     }
 
     #[inline]
+    pub(super) fn valid_cached_empty_list(&self) -> Option<HeapRef> {
+        self.cached_empty_list.filter(|&reference| {
+            self.heap
+                .has_layout(reference, self.empty_list)
+                .unwrap_or(false)
+        })
+    }
+
+    pub(super) fn refresh_cached_handles(&mut self) {
+        self.cached_empty_list = self.valid_cached_empty_list();
+        if self.byte_undo_len == 0 {
+            return;
+        }
+        let Some(mut undos) = self.byte_undos.take() else {
+            self.byte_undo_len = 0;
+            return;
+        };
+        let mut kept = 0;
+        for idx in 0..self.byte_undo_len {
+            let undo = undos[idx];
+            let live = self
+                .heap
+                .import_reference(undo.encoded)
+                .is_ok_and(|reference| self.heap.bytes(reference).is_ok());
+            if live {
+                undos[kept] = undo;
+                kept += 1;
+            }
+        }
+        self.byte_undo_len = kept;
+        self.byte_undos = Some(undos);
+    }
+
+    #[inline]
     pub(crate) fn has_byte_undos_for(&self, reference: HeapRef) -> bool {
         if self.byte_undo_len == 0 {
             return false;
@@ -96,6 +130,7 @@ impl AotHeap {
             let collect_result = self.heap.collect(&self.roots);
             self.roots.replace(&[]);
             let stats = collect_result?;
+            self.refresh_cached_handles();
             if stats.reclaimed > 0 {
                 reclaimed = true;
             }
@@ -114,6 +149,7 @@ impl AotHeap {
         }
         if let Some(committed) = self.committed {
             self.heap.sweep_except_sole_leaf(committed);
+            self.refresh_cached_handles();
         }
         if self.heap.needs_hibernation() {
             let _ = self.hibernate();

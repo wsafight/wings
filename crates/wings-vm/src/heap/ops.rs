@@ -488,10 +488,11 @@ impl RecordHeap {
                 self.push_spare_buffer(buffer);
             }
         }
+        let wrap = self.wrap_generations;
         let retired = {
             let slot = &mut self.slots[idx];
             slot.occupied = false;
-            slot.generation = slot.generation.checked_add(1).unwrap_or(0);
+            slot.generation = advance_generation(slot.generation, wrap);
             slot.generation == 0
         };
         self.allocated -= 1;

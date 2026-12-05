@@ -137,6 +137,15 @@ impl Slot {
     }
 }
 
+#[inline]
+pub(super) fn advance_generation(generation: u32, wrap: bool) -> u32 {
+    match generation.checked_add(1) {
+        Some(next) => next,
+        None if wrap => 1,
+        None => 0,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeapStats {
     pub capacity: usize,
@@ -243,6 +252,7 @@ pub struct RecordHeap {
     pub(crate) account: ResourceAccount,
     table_charged_bytes: u32,
     hibernate_needed: bool,
+    wrap_generations: bool,
 }
 
 impl Drop for RecordHeap {
@@ -475,6 +485,7 @@ impl RecordHeap {
             table_charged_bytes: u32::try_from(charge.into_raw_bytes())
                 .expect("record heap table bytes fits in u32"),
             hibernate_needed: false,
+            wrap_generations: false,
         })
     }
 
@@ -531,7 +542,13 @@ impl RecordHeap {
             table_charged_bytes: u32::try_from(charge.into_raw_bytes())
                 .expect("record heap table bytes fits in u32"),
             hibernate_needed: false,
+            wrap_generations: true,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_slot_generation(&mut self, index: usize, generation: u32) {
+        self.slots[index].generation = generation;
     }
 
     #[inline]

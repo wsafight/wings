@@ -161,7 +161,8 @@ impl RecordHeap {
                             }
                         }
                         slot.occupied = false;
-                        slot.generation = slot.generation.checked_add(1).unwrap_or(0);
+                        slot.generation =
+                            advance_generation(slot.generation, self.wrap_generations);
                         self.allocated -= 1;
                         if slot.generation == 0 {
                             self.retired += 1;
