@@ -280,7 +280,7 @@ struct Actor {
     account: ResourceAccount,
     stopping: bool,
     capability: i64,
-    capability_grant: crate::CapabilityGrant,
+    capability_grant: Option<Box<crate::CapabilityGrant>>,
     heap_records: Option<usize>,
     owned_monitors: u32,
     mailbox: ActorMailbox,

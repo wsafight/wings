@@ -386,7 +386,7 @@ impl SchedulerHandle {
         let last_worker = exec.last_worker;
         let migrations = exec.migrations;
         let committed_state = exec.committed_state;
-        let exec_snapshot = exec.execution;
+        let exec_snapshot = exec.execution_snapshot();
         drop(exec);
         let execution = if owner.is_some() {
             actor.mailbox.live_execution().or(exec_snapshot)
@@ -504,7 +504,10 @@ impl SchedulerHandle {
         let mut state = self.shared.lock();
         state.open()?;
         let actor = state.actor_mut(self.shared.identity, pid)?;
-        actor.capability_grant = actor.capability_grant.clone().allow(capability);
+        let grant = actor
+            .capability_grant
+            .get_or_insert_with(|| Box::new(crate::CapabilityGrant::default()));
+        **grant = grant.as_ref().clone().allow(capability);
         Ok(())
     }
 

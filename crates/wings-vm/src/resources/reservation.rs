@@ -50,7 +50,7 @@ impl ResourceAccount {
         self.node
             .parent
             .as_ref()
-            .is_some_and(|owner| owner.account.same(parent))
+            .is_some_and(|owner| owner.same(parent))
     }
 
     #[inline]
@@ -172,12 +172,12 @@ impl ResourceAccount {
         if !self.try_add_node(amount) {
             return Err(self.level());
         }
-        if let Some(parent) = self.node.parent.as_ref().map(|parent| &parent.account) {
+        if let Some(parent) = self.node.parent.as_ref() {
             if !parent.try_add_node(amount) {
                 self.sub_node(amount);
                 return Err(parent.level());
             }
-            if let Some(root) = parent.node.parent.as_ref().map(|parent| &parent.account) {
+            if let Some(root) = parent.node.parent.as_ref() {
                 if !root.try_add_node(amount) {
                     parent.sub_node(amount);
                     self.sub_node(amount);
@@ -201,6 +201,15 @@ impl ResourceAccount {
             || Arc::new(crate::native_sync::mutex(())),
             |parent| parent.account.node.gate.clone(),
         );
+        let (parent_account, parent_charged_bytes) = match parent {
+            Some(charge) => {
+                let account = charge.account.clone();
+                let bytes = u32::try_from(charge.into_raw_bytes())
+                    .expect("account node charge fits in u32");
+                (Some(account), bytes)
+            }
+            None => (None, 0),
+        };
         let credits = if level != ResourceLevel::Process {
             Some(Box::new(std::array::from_fn(|_| {
                 CreditShard(AtomicU64::new(0))
@@ -220,7 +229,8 @@ impl ResourceAccount {
                     messages: limit.messages.min(MESSAGES_FIELD_MAX),
                     requests: limit.requests.min(REQUESTS_FIELD_MAX),
                 },
-                parent,
+                parent: parent_account,
+                parent_charged_bytes,
                 credits,
                 used: PaddedCounters([AtomicU64::new(bootstrap), AtomicU64::new(0)]),
                 gate,
@@ -275,9 +285,8 @@ impl ResourceAccount {
     }
 
     pub(super) fn path(&self) -> [Option<&Self>; 3] {
-        let parent = self.node.parent.as_ref().map(|parent| &parent.account);
-        let root =
-            parent.and_then(|parent| parent.node.parent.as_ref().map(|parent| &parent.account));
+        let parent = self.node.parent.as_ref();
+        let root = parent.and_then(|parent| parent.node.parent.as_ref());
         [Some(self), parent, root]
     }
 
@@ -543,15 +552,9 @@ impl Drop for Reservation {
                     .unwrap_or_else(|error| error.into_inner())
             });
             self.account.sub_node(self.amount);
-            if let Some(parent) = self
-                .account
-                .node
-                .parent
-                .as_ref()
-                .map(|parent| &parent.account)
-            {
+            if let Some(parent) = self.account.node.parent.as_ref() {
                 parent.sub_node(self.amount);
-                if let Some(root) = parent.node.parent.as_ref().map(|parent| &parent.account) {
+                if let Some(root) = parent.node.parent.as_ref() {
                     root.sub_node(self.amount);
                 }
             }

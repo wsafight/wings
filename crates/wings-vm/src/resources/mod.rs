@@ -137,20 +137,33 @@ impl std::ops::Deref for PaddedCounters {
 
 #[repr(C, align(64))]
 struct AccountNode {
-    // Read-mostly hierarchy & limit metadata stays in MESI Shared state on
-    // line 0, separated from the hot atomic counters below and from `Arc`'s
-    // refcount word.
+    // Read-mostly hierarchy & limit metadata fits inside a single 64-byte
+    // cache line (62 bytes), separating it from the hot atomic `used` line
+    // while shrinking `AccountNode` from 192 B to 128 B.
     limit: Resources,
-    parent: Option<Reservation>,
+    parent: Option<ResourceAccount>,
     gate: Arc<Mutex<()>>,
     // Per-shard local credit cache for shared `Vm` and `Tenant` accounts so
     // hot message/request reservations avoid cross-core contention on `used[0]`.
     // `Process` accounts keep this `None` (0 extra bytes per actor).
     credits: Option<Box<[CreditShard; CREDIT_SHARDS]>>,
+    parent_charged_bytes: u32,
     level: ResourceLevel,
     accounted_root: bool,
     // `[0]` packs bytes + messages + requests, `[1]` holds processes.
     used: PaddedCounters,
+}
+
+const _: () = assert!(std::mem::size_of::<AccountNode>() == 128);
+
+impl Drop for AccountNode {
+    fn drop(&mut self) {
+        if self.parent_charged_bytes != 0 {
+            if let Some(parent) = &self.parent {
+                parent.refund_bytes(u64::from(self.parent_charged_bytes));
+            }
+        }
+    }
 }
 
 // Bytes, messages, and requests share counter word `used[0]`: bytes take the
@@ -475,12 +488,12 @@ impl ResourceAccount {
         if !self.try_add_dim(index, delta) {
             return Err(self.level());
         }
-        if let Some(parent) = self.node.parent.as_ref().map(|parent| &parent.account) {
+        if let Some(parent) = self.node.parent.as_ref() {
             if !parent.try_add_dim(index, delta) {
                 self.sub_dim(index, delta);
                 return Err(parent.level());
             }
-            if let Some(root) = parent.node.parent.as_ref().map(|parent| &parent.account) {
+            if let Some(root) = parent.node.parent.as_ref() {
                 if !root.try_add_dim(index, delta) {
                     parent.sub_dim(index, delta);
                     self.sub_dim(index, delta);
@@ -496,9 +509,9 @@ impl ResourceAccount {
             return;
         }
         self.sub_dim(index, delta);
-        if let Some(parent) = self.node.parent.as_ref().map(|parent| &parent.account) {
+        if let Some(parent) = self.node.parent.as_ref() {
             parent.sub_dim(index, delta);
-            if let Some(root) = parent.node.parent.as_ref().map(|parent| &parent.account) {
+            if let Some(root) = parent.node.parent.as_ref() {
                 root.sub_dim(index, delta);
             }
         }
@@ -519,12 +532,12 @@ impl ResourceAccount {
         if !self.try_add_packed_delta(bytes, messages, requests, delta) {
             return Err(self.level());
         }
-        if let Some(parent) = self.node.parent.as_ref().map(|parent| &parent.account) {
+        if let Some(parent) = self.node.parent.as_ref() {
             if !parent.try_add_packed_delta(bytes, messages, requests, delta) {
                 self.sub_packed(bytes, messages, requests);
                 return Err(parent.level());
             }
-            if let Some(root) = parent.node.parent.as_ref().map(|parent| &parent.account) {
+            if let Some(root) = parent.node.parent.as_ref() {
                 if !root.try_add_packed_delta(bytes, messages, requests, delta) {
                     parent.sub_packed(bytes, messages, requests);
                     self.sub_packed(bytes, messages, requests);
@@ -537,9 +550,9 @@ impl ResourceAccount {
 
     pub(super) fn refund_packed_all(&self, bytes: u64, messages: u64, requests: u64) {
         self.sub_packed(bytes, messages, requests);
-        if let Some(parent) = self.node.parent.as_ref().map(|parent| &parent.account) {
+        if let Some(parent) = self.node.parent.as_ref() {
             parent.sub_packed(bytes, messages, requests);
-            if let Some(root) = parent.node.parent.as_ref().map(|parent| &parent.account) {
+            if let Some(root) = parent.node.parent.as_ref() {
                 root.sub_packed(bytes, messages, requests);
             }
         }

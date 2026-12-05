@@ -31,7 +31,14 @@ impl Shared {
             if actor.stopping {
                 return Err(wings_abi::STATUS_CANCELLED);
             }
-            (actor.account.clone(), actor.capability_grant.clone())
+            (
+                actor.account.clone(),
+                actor
+                    .capability_grant
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_default(),
+            )
         };
         let cancellation = crate::CancellationToken::default();
         let timeout = Duration::from_millis(effect.timeout_ms as u64);

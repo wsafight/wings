@@ -14,10 +14,26 @@ pub(super) struct ActorExecState {
     pub(super) owner: Option<usize>,
     pub(super) last_worker: Option<usize>,
     pub(super) migrations: u64,
-    pub(super) execution: Option<ExecutionSnapshot>,
+    pub(super) execution: Option<Box<ExecutionSnapshot>>,
     pub(super) committed_state: Option<i64>,
     pub(super) queued: bool,
     pub(super) retired: bool,
+}
+
+impl ActorExecState {
+    #[inline]
+    pub(super) fn set_execution(&mut self, snapshot: Option<ExecutionSnapshot>) {
+        match (&mut self.execution, snapshot) {
+            (Some(boxed), Some(snap)) => **boxed = snap,
+            (slot, Some(snap)) => *slot = Some(Box::new(snap)),
+            (slot, None) => *slot = None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn execution_snapshot(&self) -> Option<ExecutionSnapshot> {
+        self.execution.as_deref().copied()
+    }
 }
 
 pub(super) struct ActorExecGuard<'mailbox> {
@@ -132,7 +148,7 @@ pub(super) struct SharedMailboxInner {
     pub(super) replies: Arc<ReplyTable>,
     pub(super) cancellation: CancellationToken,
     pub(super) live_execution_locked: AtomicBool,
-    pub(super) live_execution: UnsafeCell<Option<ExecutionSnapshot>>,
+    pub(super) live_execution: UnsafeCell<Option<Box<ExecutionSnapshot>>>,
     pub(super) contention_observation: Option<Arc<locks::LockContentionObservation>>,
 }
 
@@ -359,7 +375,12 @@ impl SharedMailbox {
     pub(super) fn set_live_execution(&self, snapshot: Option<ExecutionSnapshot>) {
         locks::spin_lock(&self.inner.live_execution_locked, None);
         unsafe {
-            *self.inner.live_execution.get() = snapshot;
+            let slot = &mut *self.inner.live_execution.get();
+            match (slot, snapshot) {
+                (Some(boxed), Some(snap)) => **boxed = snap,
+                (slot, Some(snap)) => *slot = Some(Box::new(snap)),
+                (slot, None) => *slot = None,
+            }
         }
         self.inner
             .live_execution_locked
@@ -368,7 +389,7 @@ impl SharedMailbox {
 
     pub(super) fn live_execution(&self) -> Option<ExecutionSnapshot> {
         locks::spin_lock(&self.inner.live_execution_locked, None);
-        let snapshot = unsafe { *self.inner.live_execution.get() };
+        let snapshot = unsafe { (*self.inner.live_execution.get()).as_deref().copied() };
         self.inner
             .live_execution_locked
             .store(false, Ordering::Release);

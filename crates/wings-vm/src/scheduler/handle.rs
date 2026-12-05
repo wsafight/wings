@@ -227,7 +227,7 @@ impl SchedulerHandle {
                 account,
                 stopping: false,
                 capability,
-                capability_grant: crate::CapabilityGrant::default(),
+                capability_grant: None,
                 heap_records,
                 owned_monitors: 0,
                 mailbox: ActorMailbox(shared_mailbox),
