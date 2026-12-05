@@ -221,10 +221,8 @@ impl State {
     }
 
     pub(in crate::scheduler) fn next_park_timeout(&self, default: Duration) -> Duration {
-        match self.timers.peek() {
-            Some(head) => head
-                .0
-                .deadline
+        match self.timers.next_deadline() {
+            Some(deadline) => deadline
                 .saturating_duration_since(Instant::now())
                 .min(default),
             None => default,
