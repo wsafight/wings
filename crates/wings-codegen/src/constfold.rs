@@ -1,4 +1,14 @@
-use wings_ir::{Comparison, Function, Operation, Operator};
+use wings_ir::{Comparison, Function, Instruction, Operation, Operator};
+
+/// Runs constant folding and constant-branch pruning to a fixed point so folded
+/// comparisons eliminate unreachable `if`/`else` arms and newly exposed scalar
+/// constants propagate into downstream arithmetic, SRA, and `DirectSummary`.
+pub(crate) fn optimize_function(function: &mut Function) {
+    fold_constants(function);
+    while prune_constant_branches(function) {
+        fold_constants(function);
+    }
+}
 
 /// In-place intraprocedural constant folding for pure scalar arithmetic and
 /// comparisons.
@@ -8,6 +18,7 @@ use wings_ir::{Comparison, Function, Operation, Operator};
 /// Instruction indices and total step counts are preserved identically.
 pub(crate) fn fold_constants(function: &mut Function) {
     let mut known: Vec<Option<i64>> = vec![None; function.instructions.len()];
+    let mut branch_stack: Vec<Option<Vec<usize>>> = Vec::new();
     for index in 0..function.instructions.len() {
         let folded = match function.instructions[index].operation {
             Operation::Constant(value) => {
@@ -70,12 +81,171 @@ pub(crate) fn fold_constants(function: &mut Function) {
                 Operation::PrependInt(_, _) => Some(0),
                 _ => None,
             },
+            Operation::If(_) => {
+                branch_stack.push(None);
+                None
+            }
+            Operation::Else(ref then_values) => {
+                if let Some(slot) = branch_stack.last_mut() {
+                    *slot = Some(then_values.clone());
+                }
+                None
+            }
+            Operation::EndIf(ref else_values) => {
+                if let Some(Some(then_values)) = branch_stack.pop() {
+                    for (offset, (&t_reg, &e_reg)) in
+                        then_values.iter().zip(else_values.iter()).enumerate()
+                    {
+                        if let (Some(tv), Some(ev)) = (known[t_reg], known[e_reg]) {
+                            if tv == ev && index + offset < known.len() {
+                                known[index + offset] = Some(tv);
+                            }
+                        }
+                    }
+                }
+                None
+            }
             _ => None,
         };
         if let Some(value) = folded {
             function.instructions[index].operation = Operation::Constant(value);
             known[index] = Some(value);
         }
+    }
+}
+
+/// Eliminates structured `If`..`Else`..`EndIf` regions whose condition is a
+/// compile-time `Constant` (keeping only the live arm) or whose two empty arms
+/// yield identical register vectors. Returns `true` if any branch was pruned.
+pub(crate) fn prune_constant_branches(function: &mut Function) -> bool {
+    let len = function.instructions.len();
+    let mut has_candidate = false;
+    for index in 0..len {
+        if let Operation::If(cond) = function.instructions[index].operation {
+            if matches!(
+                function.instructions[cond].operation,
+                Operation::Constant(_)
+            ) || is_trivial_identical_branch(function, index)
+            {
+                has_candidate = true;
+                break;
+            }
+        }
+    }
+    if !has_candidate {
+        return false;
+    }
+
+    let mut out = Vec::with_capacity(len);
+    let mut map = vec![0usize; len];
+    let mut pruned = false;
+    let mut index = 0usize;
+
+    while index < len {
+        if let Operation::If(cond) = function.instructions[index].operation {
+            let taken = match function.instructions[cond].operation {
+                Operation::Constant(value) => Some(value != 0),
+                _ if is_trivial_identical_branch(function, index) => Some(true),
+                _ => None,
+            };
+            if let Some(take_then) = taken {
+                if let Some((else_idx, endif_idx)) = find_branch_bounds(function, index) {
+                    let Operation::Else(ref then_values) =
+                        function.instructions[else_idx].operation
+                    else {
+                        unreachable!();
+                    };
+                    let Operation::EndIf(ref else_values) =
+                        function.instructions[endif_idx].operation
+                    else {
+                        unreachable!();
+                    };
+                    let arity = else_values.len();
+                    if take_then {
+                        for cur in (index + 1)..else_idx {
+                            let inst = &function.instructions[cur];
+                            let remapped = crate::inline::remap_operation(&inst.operation, &map);
+                            map[cur] = out.len();
+                            out.push(Instruction {
+                                ty: inst.ty,
+                                operation: remapped,
+                            });
+                        }
+                        for (offset, &src) in then_values.iter().enumerate() {
+                            map[endif_idx + offset] = map[src];
+                        }
+                    } else {
+                        for cur in (else_idx + 1)..endif_idx {
+                            let inst = &function.instructions[cur];
+                            let remapped = crate::inline::remap_operation(&inst.operation, &map);
+                            map[cur] = out.len();
+                            out.push(Instruction {
+                                ty: inst.ty,
+                                operation: remapped,
+                            });
+                        }
+                        for (offset, &src) in else_values.iter().enumerate() {
+                            map[endif_idx + offset] = map[src];
+                        }
+                    }
+                    pruned = true;
+                    index = endif_idx + arity;
+                    continue;
+                }
+            }
+        }
+        let inst = &function.instructions[index];
+        let remapped = crate::inline::remap_operation(&inst.operation, &map);
+        map[index] = out.len();
+        out.push(Instruction {
+            ty: inst.ty,
+            operation: remapped,
+        });
+        index += 1;
+    }
+
+    if pruned {
+        function.state = map[function.state];
+        function.reply = map[function.reply];
+        function.instructions = out;
+    }
+    pruned
+}
+
+fn find_branch_bounds(function: &Function, if_idx: usize) -> Option<(usize, usize)> {
+    let mut depth = 0usize;
+    let mut else_idx = None;
+    for (idx, inst) in function.instructions.iter().enumerate().skip(if_idx + 1) {
+        match inst.operation {
+            Operation::If(_) => depth += 1,
+            Operation::Else(_) if depth == 0 && else_idx.is_none() => {
+                else_idx = Some(idx);
+            }
+            Operation::EndIf(_) => {
+                if depth == 0 {
+                    return else_idx.map(|e| (e, idx));
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_trivial_identical_branch(function: &Function, if_idx: usize) -> bool {
+    let Some((else_idx, endif_idx)) = find_branch_bounds(function, if_idx) else {
+        return false;
+    };
+    if else_idx != if_idx + 1 || endif_idx != else_idx + 1 {
+        return false;
+    }
+    match (
+        &function.instructions[else_idx].operation,
+        &function.instructions[endif_idx].operation,
+    ) {
+        (Operation::Else(then_vals), Operation::EndIf(else_vals)) => then_vals == else_vals,
+        _ => false,
     }
 }
 
@@ -464,6 +634,96 @@ mod tests {
         assert!(matches!(
             function.instructions[8].operation,
             Operation::Constant(0)
+        ));
+    }
+
+    #[test]
+    fn optimize_function_prunes_nested_constant_branches_and_propagates_multi_phi_merges() {
+        // Outer condition is true (Constant(1)); inner condition is false (Constant(0)).
+        // Also merges two outputs (EndIf + PhiValue(1)) and feeds downstream addition.
+        let mut function = Function {
+            instructions: vec![
+                int(Operation::Constant(10)),                                       // 0
+                int(Operation::Constant(10)),                                       // 1
+                inst(ValueType::Bool, Operation::Compare(Comparison::Equal, 0, 1)), // 2 -> true
+                inst(ValueType::Unit, Operation::If(2)),                            // 3
+                inst(ValueType::Bool, Operation::Constant(0)),                      // 4 -> false
+                inst(ValueType::Unit, Operation::If(4)),                            // 5
+                int(Operation::Binary(Operator::Divide, 0, 4)), // 6 (dead 10 / 0!)
+                int(Operation::Constant(999)),                  // 7
+                inst(ValueType::Unit, Operation::Else(vec![6, 7])), // 8
+                int(Operation::Constant(32)),                   // 9
+                int(Operation::Constant(5)),                    // 10
+                int(Operation::EndIf(vec![9, 10])),             // 11 (val0 = 32)
+                int(Operation::PhiValue(1)),                    // 12 (val1 = 5)
+                inst(ValueType::Unit, Operation::Else(vec![11, 12])), // 13
+                int(Operation::Constant(777)),                  // 14
+                int(Operation::Constant(888)),                  // 15
+                int(Operation::EndIf(vec![14, 15])),            // 16
+                int(Operation::PhiValue(1)),                    // 17
+                int(Operation::Binary(Operator::Add, 16, 17)),  // 18 -> 32 + 5 = 37
+            ],
+            state: 17,
+            reply: 18,
+        };
+        super::optimize_function(&mut function);
+        assert!(
+            !function.instructions.iter().any(|inst| matches!(
+                inst.operation,
+                Operation::If(_)
+                    | Operation::Else(_)
+                    | Operation::EndIf(_)
+                    | Operation::PhiValue(_)
+            )),
+            "all constant branches and phi nodes should be eliminated"
+        );
+        assert!(matches!(
+            function.instructions[function.state].operation,
+            Operation::Constant(5)
+        ));
+        assert!(matches!(
+            function.instructions[function.reply].operation,
+            Operation::Constant(37)
+        ));
+    }
+
+    #[test]
+    fn fold_constants_propagates_identical_branch_constants_and_prunes_trivial_merges() {
+        let mut function = Function {
+            instructions: vec![
+                inst(ValueType::Bool, Operation::Argument(0)), // 0 (dynamic cond)
+                inst(ValueType::Unit, Operation::If(0)),       // 1
+                int(Operation::Constant(21)),                  // 2
+                inst(ValueType::Unit, Operation::Else(vec![2])), // 3
+                int(Operation::Constant(21)),                  // 4
+                int(Operation::EndIf(vec![4])),                // 5 -> known 21!
+                int(Operation::Constant(21)),                  // 6
+                inst(ValueType::Bool, Operation::Compare(Comparison::Equal, 5, 6)), // 7 -> true!
+                inst(ValueType::Unit, Operation::If(7)),       // 8
+                int(Operation::Binary(Operator::Add, 5, 6)),   // 9 -> 42!
+                inst(ValueType::Unit, Operation::Else(vec![9])), // 10
+                int(Operation::Constant(0)),                   // 11
+                int(Operation::EndIf(vec![11])),               // 12
+                // Trivial empty identical-arm branch:
+                inst(ValueType::Unit, Operation::If(0)), // 13
+                inst(ValueType::Unit, Operation::Else(vec![12])), // 14
+                int(Operation::EndIf(vec![12])),         // 15
+            ],
+            state: 15,
+            reply: 15,
+        };
+        super::optimize_function(&mut function);
+        // Only the first dynamic `If(0)` remains; the second `If(7)` (folded true)
+        // and third trivial `If(0)` (empty identical arms) are both pruned.
+        let if_count = function
+            .instructions
+            .iter()
+            .filter(|inst| matches!(inst.operation, Operation::If(_)))
+            .count();
+        assert_eq!(if_count, 1);
+        assert!(matches!(
+            function.instructions[function.reply].operation,
+            Operation::Constant(42)
         ));
     }
 }

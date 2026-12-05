@@ -216,6 +216,7 @@ fn compile_actor_into_module(
             module,
             &proc_symbol(index),
             &procedure.function,
+            index,
             procedure.parameters.len(),
             max_frame_bytes,
             procedures[index],
@@ -248,7 +249,7 @@ fn compile_actor_into_module(
     }
     let mut inlined_initializer =
         inline::inline_small_leaf_calls(&program.initializer, &optimized_procedures);
-    constfold::fold_constants(&mut inlined_initializer);
+    constfold::optimize_function(&mut inlined_initializer);
     compile_function(
         module,
         &init_symbol,
@@ -262,7 +263,7 @@ fn compile_actor_into_module(
     for (index, handler) in program.handlers.iter().enumerate() {
         let mut inlined_handler =
             inline::inline_small_leaf_calls(&handler.function, &optimized_procedures);
-        constfold::fold_constants(&mut inlined_handler);
+        constfold::optimize_function(&mut inlined_handler);
         let h_sym = match actor_index {
             Some(a) => bundle_handler_symbol(a, index),
             None => handler_symbol(index),
@@ -305,10 +306,12 @@ fn compile_actor_into_module(
     Ok(manifest)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_procedure(
     module: &mut ObjectModule,
     name: &str,
     function: &Function,
+    proc_index: usize,
     arity: usize,
     max_frame_bytes: u32,
     declared_id: FuncId,
@@ -318,7 +321,10 @@ fn compile_procedure(
         module,
         name,
         function,
-        BodyKind::Procedure(arity),
+        BodyKind::Procedure {
+            index: proc_index,
+            arity,
+        },
         max_frame_bytes,
         procedures,
     )?;

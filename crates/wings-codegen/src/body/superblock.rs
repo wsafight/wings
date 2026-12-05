@@ -82,7 +82,7 @@ pub(super) fn try_emit_superblock(
                         inline_args: [parameters[1], parameters[2], parameters[3]],
                         args_ptr: parameters[4],
                     },
-                    BodyKind::Procedure(_) => ScalarParams::Procedure(parameters),
+                    BodyKind::Procedure { .. } => ScalarParams::Procedure(parameters),
                 },
                 registers,
                 exit,
