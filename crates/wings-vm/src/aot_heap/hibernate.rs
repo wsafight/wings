@@ -112,6 +112,9 @@ impl AotHeap {
         if self.incoming_mask != 0 || !self.roots.is_empty() {
             return;
         }
+        if let Some(committed) = self.committed {
+            self.heap.sweep_except_sole_leaf(committed);
+        }
         if self.heap.needs_hibernation() {
             let _ = self.hibernate();
         } else if self.incoming.is_some()

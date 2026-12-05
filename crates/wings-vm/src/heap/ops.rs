@@ -424,4 +424,77 @@ impl RecordHeap {
             generation: (encoded >> 32) as u32,
         }
     }
+
+    pub(crate) fn try_recycle_sole_leaf(&mut self, old_ref: HeapRef, new_ref: HeapRef) {
+        if self.allocated != 2 || old_ref == new_ref {
+            return;
+        }
+        let (old_idx, new_idx) = (old_ref.slot as usize, new_ref.slot as usize);
+        let ok = self
+            .slots
+            .get(old_idx)
+            .filter(|s| s.occupied && s.generation == old_ref.generation)
+            .is_some_and(|s| self.layout_is_leaf(s.layout))
+            && self
+                .slots
+                .get(new_idx)
+                .filter(|s| s.occupied && s.generation == new_ref.generation)
+                .is_some_and(|s| self.layout_is_leaf(s.layout));
+        if ok {
+            self.reclaim_slot_to_spares(old_idx);
+        }
+    }
+
+    /// Sweeps every occupied slot other than `keep` when `keep` is the sole
+    /// live leaf root (no outgoing `Ref` fields), reclaiming dead temporaries
+    /// in O(slots.len()) without a full GC cycle.
+    pub(crate) fn sweep_except_sole_leaf(&mut self, keep: HeapRef) {
+        if self.allocated <= 1 {
+            return;
+        }
+        let keep_idx = keep.slot as usize;
+        let is_leaf = self
+            .slots
+            .get(keep_idx)
+            .filter(|s| s.occupied && s.generation == keep.generation)
+            .is_some_and(|s| self.layout_is_leaf(s.layout));
+        if !is_leaf {
+            return;
+        }
+        for idx in 0..self.slots.len() {
+            if idx != keep_idx && self.slots[idx].occupied {
+                self.reclaim_slot_to_spares(idx);
+                if self.allocated <= 1 {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn reclaim_slot_to_spares(&mut self, idx: usize) {
+        let extra = std::mem::replace(&mut self.slots[idx].extra, SlotExtraHandle::NONE);
+        if let Some(overflow_idx) = extra.overflow_index() {
+            if let Some(pool) = self.overflow.as_mut() {
+                pool.free_entry(overflow_idx);
+            }
+        } else if let Some(buf_idx) = extra.buffer_index() {
+            if let Some(buffer) = self.buffers.as_mut().and_then(|pool| pool.remove(buf_idx)) {
+                self.buffer_bytes -= buffer._charge.amount().bytes;
+                self.push_spare_buffer(buffer);
+            }
+        }
+        let retired = {
+            let slot = &mut self.slots[idx];
+            slot.occupied = false;
+            slot.generation = slot.generation.checked_add(1).unwrap_or(0);
+            slot.generation == 0
+        };
+        self.allocated -= 1;
+        if retired {
+            self.retired += 1;
+        } else {
+            self.mark_slot_free(idx);
+            self.free_hint = self.free_hint.min(idx);
+        }
+    }
 }

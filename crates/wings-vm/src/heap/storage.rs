@@ -230,6 +230,44 @@ impl BufferPool {
     }
 
     #[inline]
+    pub(super) fn has_spare(&self) -> bool {
+        let live = self.entries.len() - self.free.len();
+        self.entries.capacity() > live || self.free.capacity() > 0
+    }
+
+    /// Compacts live buffer entries down to exact capacity `live`, remapping
+    /// `SlotExtraHandle::buffer` indices. Returns `true` when empty so the
+    /// caller can drop the pool entirely.
+    pub(super) fn compact(&mut self, slots: &mut [Slot]) -> bool {
+        let live = self.entries.len() - self.free.len();
+        if live == 0 {
+            return true;
+        }
+        if !self.has_spare() {
+            return false;
+        }
+        let mut new_entries = Vec::new();
+        if new_entries.try_reserve_exact(live).is_err() {
+            return false;
+        }
+        for slot in slots.iter_mut() {
+            if slot.occupied {
+                if let Some(old_idx) = slot.extra.buffer_index() {
+                    if let Some(buffer) = self.entries[old_idx as usize].take() {
+                        let next_idx = new_entries.len() as u32;
+                        new_entries.push(Some(buffer));
+                        slot.extra = SlotExtraHandle::buffer(next_idx);
+                    }
+                }
+            }
+        }
+        self.entries = new_entries;
+        self.free.clear();
+        self.free.shrink_to_fit();
+        false
+    }
+
+    #[inline]
     pub(super) fn get(&self, index: u32) -> Option<&ByteBuffer> {
         self.entries.get(index as usize).and_then(Option::as_ref)
     }

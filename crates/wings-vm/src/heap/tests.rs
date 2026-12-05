@@ -254,7 +254,7 @@ fn wide_leaf_record_recycling_reuses_overflow_fields_and_refunds_cleanly() {
                 ],
             )
             .unwrap();
-        heap.try_recycle_sole_leaf(current, next);
+        heap.sweep_except_sole_leaf(next);
         current = next;
     }
     assert_eq!(heap.stats().allocated, 1);
@@ -392,11 +392,10 @@ fn multi_slot_spare_buffer_pool_reuses_alternating_sizes_and_reclaims_cleanly() 
     };
 
     // Prime the multi-slot pool with 3 distinct sizes (64, 128, 256) via sole-leaf recycling.
-    let mut current = alloc_bytes(&mut heap, 64, 1);
+    let _ = alloc_bytes(&mut heap, 64, 1);
     for &(len, tag) in &[(128, 2u8), (256, 3u8), (64, 4u8)] {
         let next = alloc_bytes(&mut heap, len, tag);
-        heap.try_recycle_sole_leaf(current, next);
-        current = next;
+        heap.sweep_except_sole_leaf(next);
     }
     // Pool now holds 128 and 256 while 64 is live.
     assert_eq!(heap.stats().allocated, 1);
@@ -428,8 +427,7 @@ fn multi_slot_spare_buffer_pool_reuses_alternating_sizes_and_reclaims_cleanly() 
                 break r;
             }
         };
-        heap.try_recycle_sole_leaf(current, next);
-        current = next;
+        heap.sweep_except_sole_leaf(next);
     }
     assert_eq!(heap.stats().collections, 0);
     assert_eq!(heap.stats().charged_bytes, base_bytes + 64 + 128 + 256);
@@ -437,8 +435,7 @@ fn multi_slot_spare_buffer_pool_reuses_alternating_sizes_and_reclaims_cleanly() 
     // FIFO eviction caps the pool at SPARE_BUFFER_SLOTS (4) entries.
     for size in [32usize, 48, 80, 96, 112] {
         let next = alloc_bytes(&mut heap, size, 0xAA);
-        heap.try_recycle_sole_leaf(current, next);
-        current = next;
+        heap.sweep_except_sole_leaf(next);
     }
     // Live is 112; pool holds the 4 most recently recycled sizes (32, 48, 80, 96).
     assert_eq!(
@@ -541,5 +538,61 @@ fn flat_overflow_pool_traces_overflow_refs_compacts_indices_and_refunds_on_gc() 
     assert!(!heap.has_spare_overflow());
 
     drop((heap, roots));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn sweep_except_sole_leaf_reclaims_multiple_temporaries_and_compacts_buffer_pool() {
+    let limits = Resources {
+        bytes: 1 << 20,
+        processes: 1,
+        messages: 1,
+        requests: 1,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant(limits).unwrap();
+    let process = tenant.process(limits).unwrap();
+    let mut heap = RecordHeap::new(&process, 8, 4).unwrap();
+    let base_bytes = heap.stats().charged_bytes;
+
+    let alloc_bytes = |heap: &mut RecordHeap, len: usize, fill: u8| -> HeapRef {
+        let mut buf = heap.prepare_bytes(len).unwrap();
+        buf.as_mut_vec().resize(len, fill);
+        let mut pending = Some(buf);
+        let mut cursor = 0;
+        loop {
+            if let Some(r) = heap
+                .allocate_bytes_chunk(&mut pending, &mut cursor)
+                .unwrap()
+            {
+                return r;
+            }
+        }
+    };
+
+    let init = alloc_bytes(&mut heap, 256, 0);
+    let tmp1 = alloc_bytes(&mut heap, 4096, 1);
+    let tmp2 = alloc_bytes(&mut heap, 4096, 2);
+    let live = alloc_bytes(&mut heap, 4096, 3);
+    assert_eq!(heap.stats().allocated, 4);
+
+    // Sweeping with `live` as the sole leaf root reclaims all 3 dead temporaries
+    // without running a full GC cycle.
+    heap.sweep_except_sole_leaf(live);
+    assert_eq!(heap.stats().allocated, 1);
+    assert_eq!(heap.stats().collections, 0);
+    assert!(heap.bytes(init).is_err());
+    assert!(heap.bytes(tmp1).is_err());
+    assert!(heap.bytes(tmp2).is_err());
+    assert_eq!(heap.bytes(live).unwrap()[0], 3);
+    assert!(heap.has_spare_buffers());
+
+    // Dropping spares frees spare buffers and compacts BufferPool down to 1 live slot.
+    heap.drop_spare_buffer();
+    assert!(!heap.has_spare_buffers());
+    assert_eq!(heap.stats().charged_bytes, base_bytes + 4096);
+    assert_eq!(heap.bytes(live).unwrap()[0], 3);
+
+    drop(heap);
     assert_eq!(vm.used(), Resources::default());
 }
