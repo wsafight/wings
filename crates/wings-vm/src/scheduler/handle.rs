@@ -163,26 +163,24 @@ impl SchedulerHandle {
             } else {
                 1
             };
+            let ring_len = mailbox + 1;
+            let segment_count = ring_len.div_ceil(MAILBOX_SEGMENT_SIZE);
             let charge = account.reserve(Resources {
                 processes: 1,
                 bytes: (std::mem::size_of::<Actor>()
                     + std::mem::size_of::<SharedMailboxInner>()
                     + 2 * std::mem::size_of::<usize>()
-                    + (mailbox + 1) * std::mem::size_of::<SeqSlot>()
+                    + segment_count * std::mem::size_of::<std::sync::atomic::AtomicPtr<u8>>()
+                    + ring_len * std::mem::size_of::<SeqSlot>()
                     + stash_cap * std::mem::size_of::<Envelope>()) as u64,
                 ..Resources::default()
             })?;
-            // One spare ring slot over the advertised capacity preserves the
-            // headroom the owner stash gives a rolled-back message; each
-            // slot's sequence starts at its index so position `p` is free
-            // iff `seq == p`.
-            let mut slots = storage(mailbox + 1, || SeqSlot {
-                seq: AtomicUsize::new(usize::MAX),
-                data: UnsafeCell::new(std::mem::MaybeUninit::uninit()),
+            // Allocate only the segment pointer table upfront; each 8-slot
+            // segment is allocated lazily on first push so idle and sparse
+            // actors hold zero ring-slot backing memory.
+            let slots = storage(segment_count, || {
+                std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())
             })?;
-            for (index, slot) in slots.iter_mut().enumerate() {
-                slot.seq = AtomicUsize::new(index);
-            }
             // Allocate stash lazily on first prefetch/restore so idle and
             // sparse actors keep 0 bytes of stash heap backing while their
             // worst-case `stash_cap` headroom remains accounted upfront.
@@ -217,6 +215,7 @@ impl SchedulerHandle {
                 image,
                 committed_state,
                 slots,
+                ring_len,
                 stash,
                 self.shared.contention_observation.clone(),
             );

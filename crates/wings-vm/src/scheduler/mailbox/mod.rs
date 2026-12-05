@@ -1,8 +1,17 @@
 use super::*;
+use std::sync::atomic::AtomicPtr;
 
 mod fast_slot;
 mod ops;
 pub(in crate::scheduler) use fast_slot::*;
+
+pub(in crate::scheduler) const MAILBOX_SEGMENT_SHIFT: usize = 3;
+pub(in crate::scheduler) const MAILBOX_SEGMENT_SIZE: usize = 1 << MAILBOX_SEGMENT_SHIFT;
+const MAILBOX_SEGMENT_MASK: usize = MAILBOX_SEGMENT_SIZE - 1;
+
+pub(super) struct MailboxSegment {
+    pub(super) slots: [SeqSlot; MAILBOX_SEGMENT_SIZE],
+}
 
 pub(super) struct ActorExecState {
     pub(super) image: Option<DetachedProcess>,
@@ -70,8 +79,9 @@ impl<T> std::ops::DerefMut for CachePadded<T> {
 #[repr(C, align(64))]
 pub(super) struct SharedMailboxInner {
     // --- Cache line 0: immutable / read-mostly hot header (MESI Shared) ---
-    pub(super) slots: Box<[SeqSlot]>,
-    // Daniel Lemire FastMod reciprocal: `ceil(2^64 / slots.len())` so hot-path
+    pub(super) slots: Box<[AtomicPtr<MailboxSegment>]>,
+    pub(super) ring_len: usize,
+    // Daniel Lemire FastMod reciprocal: `ceil(2^64 / ring_len)` so hot-path
     // ring indexing compiles to two multiplies instead of a 64-bit hardware div.
     pub(super) slot_recip: u64,
     pub(super) capacity: usize,
@@ -128,13 +138,73 @@ unsafe impl Sync for SharedMailboxInner {}
 
 impl SharedMailboxInner {
     #[inline(always)]
-    fn slot_index(&self, pos: usize) -> usize {
-        let n = self.slots.len();
+    pub(super) fn slot_index(&self, pos: usize) -> usize {
+        let n = self.ring_len;
         if pos <= u32::MAX as usize && n <= u32::MAX as usize {
             let lowbits = self.slot_recip.wrapping_mul(pos as u64);
             ((u128::from(lowbits) * u128::from(n as u64)) >> 64) as usize
         } else {
             pos % n
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn slot_if_allocated(&self, idx: usize) -> Option<&SeqSlot> {
+        let ptr = self.slots[idx >> MAILBOX_SEGMENT_SHIFT].load(Ordering::Acquire);
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { &(*ptr).slots[idx & MAILBOX_SEGMENT_MASK] })
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn slot_or_alloc(&self, idx: usize) -> Option<&SeqSlot> {
+        let seg = idx >> MAILBOX_SEGMENT_SHIFT;
+        let ptr = self.slots[seg].load(Ordering::Acquire);
+        let ptr = if ptr.is_null() {
+            self.alloc_segment(seg)
+        } else {
+            ptr
+        };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { &(*ptr).slots[idx & MAILBOX_SEGMENT_MASK] })
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_segment(&self, seg: usize) -> *mut MailboxSegment {
+        let layout = std::alloc::Layout::new::<MailboxSegment>();
+        let raw = unsafe { std::alloc::alloc(layout) }.cast::<MailboxSegment>();
+        if raw.is_null() {
+            return std::ptr::null_mut();
+        }
+        let base = seg << MAILBOX_SEGMENT_SHIFT;
+        unsafe {
+            let slots_ptr = std::ptr::addr_of_mut!((*raw).slots).cast::<SeqSlot>();
+            for off in 0..MAILBOX_SEGMENT_SIZE {
+                slots_ptr.add(off).write(SeqSlot {
+                    seq: AtomicUsize::new(base + off),
+                    data: UnsafeCell::new(std::mem::MaybeUninit::uninit()),
+                });
+            }
+        }
+        match self.slots[seg].compare_exchange(
+            std::ptr::null_mut(),
+            raw,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => raw,
+            Err(existing) => {
+                unsafe {
+                    drop(Box::from_raw(raw));
+                }
+                existing
+            }
         }
     }
 }
@@ -161,10 +231,19 @@ impl Drop for SharedMailboxInner {
         let head = *self.head.get_mut();
         let tail = *self.tail.get_mut();
         for pos in head..tail {
-            let slot = &self.slots[self.slot_index(pos)];
-            if slot.seq.load(Ordering::Relaxed) == pos + 1 {
-                let message = unsafe { (*slot.data.get()).assume_init_read() };
-                message.discard(&self.account, &self.replies);
+            if let Some(slot) = self.slot_if_allocated(self.slot_index(pos)) {
+                if slot.seq.load(Ordering::Relaxed) == pos + 1 {
+                    let message = unsafe { (*slot.data.get()).assume_init_read() };
+                    message.discard(&self.account, &self.replies);
+                }
+            }
+        }
+        for seg in self.slots.iter_mut() {
+            let ptr = *seg.get_mut();
+            if !ptr.is_null() {
+                unsafe {
+                    drop(Box::from_raw(ptr));
+                }
             }
         }
     }
@@ -186,17 +265,16 @@ impl SharedMailbox {
         cancellation: CancellationToken,
         image: DetachedProcess,
         committed_state: Option<i64>,
-        slots: Box<[SeqSlot]>,
+        slots: Box<[AtomicPtr<MailboxSegment>]>,
+        ring_len: usize,
         stash: VecDeque<Envelope>,
         contention_observation: Option<Arc<locks::LockContentionObservation>>,
     ) -> Self {
-        // `count()` derives as `tail - head + stash_len`. The ring physically
-        // holds `slots.len()` envelopes and the stash a small prefetch/restore
-        // run, so the worst case exceeds the advertised capacity only by the
-        // stash bound — the same headroom the legacy `count + in_flight`
-        // reservation reserved for a message between pop and handler start.
-        let capacity = slots.len() - 1;
-        let slot_recip = (u64::MAX / (slots.len() as u64)).wrapping_add(1);
+        // `count()` derives as `tail - head + stash_len`. The segmented ring
+        // logically holds `ring_len` envelopes (allocated lazily in 8-slot
+        // segments) and the stash a small prefetch/restore run.
+        let capacity = ring_len - 1;
+        let slot_recip = (u64::MAX / (ring_len as u64)).wrapping_add(1);
         Self {
             inner: Arc::new(SharedMailboxInner {
                 pid,
@@ -207,6 +285,7 @@ impl SharedMailbox {
                 cancellation,
                 capacity,
                 slots,
+                ring_len,
                 slot_recip,
                 tail: CachePadded(AtomicUsize::new(0)),
                 head: UnsafeCell::new(0),
@@ -340,13 +419,15 @@ impl SharedMailbox {
             }
             stash.shrink_to_fit();
         }
-        let n = self.inner.slots.len();
+        let n = self.inner.ring_len;
         let head = unsafe { *self.inner.head.get() };
         let tail = self.inner.tail.load(Ordering::Acquire);
         let mut drained = Vec::new();
         let _ = drained.try_reserve_exact(tail - head);
         for pos in head..tail {
-            let slot = &self.inner.slots[self.inner.slot_index(pos)];
+            let Some(slot) = self.inner.slot_if_allocated(self.inner.slot_index(pos)) else {
+                continue;
+            };
             // A live producer that reserved `pos` publishes imminently; spin
             // with backoff until the envelope is visible rather than dropping it.
             let mut backoff = locks::Backoff::new();

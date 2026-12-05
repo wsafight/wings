@@ -2404,3 +2404,59 @@ fn reply_wake_fd_notifies_immediately_on_request_completion() {
     drop((req, handle, scheduler, module, tenant));
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn segmented_mailbox_allocates_segments_lazily() {
+    let limits = Resources {
+        bytes: 32 << 20,
+        processes: 4,
+        messages: 512,
+        requests: 32,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 2,
+            requests: 16,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let module = crate::tests::module();
+    let bump = module.handler("Bump").unwrap();
+    let pid = handle.spawn(&module, limits, MAX_MAILBOX).unwrap();
+    {
+        let state = handle.shared.lock();
+        let actor = state.actor(handle.shared.identity, pid).unwrap();
+        assert_eq!(actor.mailbox.allocated_segments(), 0);
+    }
+    let mut req = handle
+        .request(pid, &bump, &[1], 64, Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(
+        req.wait(Duration::from_secs(5)).unwrap(),
+        Some(RequestOutcome::Reply(1))
+    );
+    {
+        let state = handle.shared.lock();
+        let actor = state.actor(handle.shared.identity, pid).unwrap();
+        assert_eq!(actor.mailbox.allocated_segments(), 1);
+    }
+    for _ in 0..8 {
+        let mut r = handle
+            .request(pid, &bump, &[1], 64, Duration::from_secs(5))
+            .unwrap();
+        assert!(r.wait(Duration::from_secs(5)).unwrap().is_some());
+    }
+    {
+        let state = handle.shared.lock();
+        let actor = state.actor(handle.shared.identity, pid).unwrap();
+        assert_eq!(actor.mailbox.allocated_segments(), 2);
+    }
+    drop((req, handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}

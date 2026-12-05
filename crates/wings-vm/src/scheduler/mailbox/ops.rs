@@ -13,7 +13,9 @@ impl SharedMailbox {
         let mut failures = 0u64;
         let mut contended_at = None;
         let result = loop {
-            let slot = &self.inner.slots[self.inner.slot_index(pos)];
+            let Some(slot) = self.inner.slot_or_alloc(self.inner.slot_index(pos)) else {
+                break None;
+            };
             let seq = slot.seq.load(Ordering::Acquire);
             if seq == pos {
                 match self.inner.tail.compare_exchange_weak(
@@ -48,7 +50,10 @@ impl SharedMailbox {
     /// # Safety
     /// `pos` must come from a successful `reserve_position` on this mailbox.
     unsafe fn publish_position(&self, pos: usize, message: Envelope) {
-        let slot = &self.inner.slots[self.inner.slot_index(pos)];
+        let slot = self
+            .inner
+            .slot_if_allocated(self.inner.slot_index(pos))
+            .expect("reserved mailbox segment must be allocated");
         unsafe {
             (*slot.data.get()).write(message);
         }
@@ -162,9 +167,12 @@ impl SharedMailbox {
                 return (message, direct);
             }
         }
-        let n = self.inner.slots.len();
+        let n = self.inner.ring_len;
         let pos = unsafe { *self.inner.head.get() };
-        let slot = &self.inner.slots[self.inner.slot_index(pos)];
+        let slot = self
+            .inner
+            .slot_if_allocated(self.inner.slot_index(pos))
+            .expect("published mailbox segment must be allocated");
         let mut backoff = locks::Backoff::new();
         while slot.seq.load(Ordering::Acquire) != pos + 1 {
             backoff.snooze();
@@ -191,9 +199,12 @@ impl SharedMailbox {
                 return stashed;
             }
         }
-        let n = self.inner.slots.len();
+        let n = self.inner.ring_len;
         let pos = unsafe { *self.inner.head.get() };
-        let slot = &self.inner.slots[self.inner.slot_index(pos)];
+        let slot = self
+            .inner
+            .slot_if_allocated(self.inner.slot_index(pos))
+            .expect("published mailbox segment must be allocated");
         let mut backoff = locks::Backoff::new();
         while slot.seq.load(Ordering::Acquire) != pos + 1 {
             backoff.snooze();
@@ -217,13 +228,15 @@ impl SharedMailbox {
             self.inner.head_atomic.store(head, Ordering::Release);
             return;
         }
-        let n = self.inner.slots.len();
+        let n = self.inner.ring_len;
         let tail = self.inner.tail.load(Ordering::Acquire);
         let mut moved = 0usize;
         let stash = unsafe { &mut *self.inner.stash.get() };
         let limit = self.inner.capacity.min(CLAIM_PREFETCH);
         for pos in head..head.saturating_add(limit).min(tail) {
-            let slot = &self.inner.slots[self.inner.slot_index(pos)];
+            let Some(slot) = self.inner.slot_if_allocated(self.inner.slot_index(pos)) else {
+                break;
+            };
             if slot.seq.load(Ordering::Acquire) != pos + 1 {
                 break;
             }
@@ -280,7 +293,7 @@ impl SharedMailbox {
             }
         }
         let pos = unsafe { *self.inner.head.get() };
-        let slot = &self.inner.slots[self.inner.slot_index(pos)];
+        let slot = self.inner.slot_if_allocated(self.inner.slot_index(pos))?;
         if slot.seq.load(Ordering::Acquire) != pos + 1 {
             return None;
         }
@@ -322,9 +335,9 @@ impl SharedMailbox {
             return stash.pop_front().map(|message| (message, direct));
         }
         if stash_len == 0 && threshold == 1 {
-            let n = self.inner.slots.len();
+            let n = self.inner.ring_len;
             let pos = unsafe { *self.inner.head.get() };
-            let slot = &self.inner.slots[self.inner.slot_index(pos)];
+            let slot = self.inner.slot_if_allocated(self.inner.slot_index(pos))?;
             if slot.seq.load(Ordering::Acquire) != pos + 1 {
                 return None;
             }
@@ -360,9 +373,12 @@ impl SharedMailbox {
                 return Some((stashed, true));
             }
         }
-        let n = self.inner.slots.len();
+        let n = self.inner.ring_len;
         let pos = unsafe { *self.inner.head.get() };
-        let slot = &self.inner.slots[self.inner.slot_index(pos)];
+        let slot = self
+            .inner
+            .slot_if_allocated(self.inner.slot_index(pos))
+            .expect("published mailbox segment must be allocated");
         let mut backoff = locks::Backoff::new();
         while slot.seq.load(Ordering::Acquire) != pos + 1 {
             backoff.snooze();
@@ -395,7 +411,19 @@ impl SharedMailbox {
 
     #[cfg(test)]
     pub(in crate::scheduler) fn with_slot0_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
-        let slot = &self.inner.slots[0];
+        let slot = self
+            .inner
+            .slot_if_allocated(0)
+            .expect("slot 0 segment allocated");
         f(&unsafe { (*slot.data.get()).assume_init_ref() }.bytes().data)
+    }
+
+    #[cfg(test)]
+    pub(in crate::scheduler) fn allocated_segments(&self) -> usize {
+        self.inner
+            .slots
+            .iter()
+            .filter(|seg| !seg.load(Ordering::Acquire).is_null())
+            .count()
     }
 }
