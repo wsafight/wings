@@ -128,6 +128,7 @@ pub(super) fn emit_epilogue(
     roots: Option<(Value, Value, Value)>,
     context_ptr: Value,
     budget: BudgetVars,
+    block_terminated: bool,
 ) {
     match kind {
         BodyKind::Handler => {
@@ -153,17 +154,19 @@ pub(super) fn emit_epilogue(
             builder.ins().return_(&[status]);
         }
         BodyKind::Procedure(_) => {
-            flush_budget(&mut builder, context_ptr, budget);
-            if let Some((_, _, previous)) = roots {
-                builder.ins().store(
-                    MemFlags::new(),
-                    previous,
-                    context_ptr,
-                    std::mem::offset_of!(ScalarContext, roots) as i32,
-                );
+            if !block_terminated {
+                flush_budget(&mut builder, context_ptr, budget);
+                if let Some((_, _, previous)) = roots {
+                    builder.ins().store(
+                        MemFlags::new(),
+                        previous,
+                        context_ptr,
+                        std::mem::offset_of!(ScalarContext, roots) as i32,
+                    );
+                }
+                let ok = builder.ins().iconst(types::I32, 0);
+                builder.ins().return_(&[ok, registers[function.reply]]);
             }
-            let ok = builder.ins().iconst(types::I32, 0);
-            builder.ins().return_(&[ok, registers[function.reply]]);
             builder.switch_to_block(exit);
             let status = builder.block_params(exit)[0];
             flush_budget(&mut builder, context_ptr, budget);

@@ -2,12 +2,12 @@ mod calls;
 mod effects;
 mod frame;
 mod literals;
+mod superblock;
 
 use super::*;
 use crate::emit::{
     ScalarParams, emit_heap_op, emit_pure_scalar, init_budget, is_deferrable_op,
-    is_inline_alloc_op, is_pure_scalar, needs_inline_roots, poll_control,
-    publish_roots_incremental,
+    is_inline_alloc_op, needs_inline_roots, poll_control, publish_roots_incremental,
 };
 
 #[derive(Clone, Copy)]
@@ -36,6 +36,7 @@ pub(super) fn compile_body(
             context.func.signature.returns = vec![AbiParam::new(types::I32)];
         }
         BodyKind::Procedure(arity) => {
+            context.func.signature.call_conv = cranelift_codegen::isa::CallConv::Tail;
             context.func.signature.params = vec![AbiParam::new(types::I64); arity];
             context.func.signature.returns =
                 vec![AbiParam::new(types::I32), AbiParam::new(types::I64)];
@@ -123,8 +124,9 @@ pub(super) fn compile_body(
             builder.ins().stack_addr(pointer_type, slot, 0)
         });
     let mut registers = Vec::new();
-    let mut branches = Vec::new();
+    let mut branches: Vec<(Block, Block, bool)> = Vec::new();
     let mut loops = Vec::new();
+    let mut block_terminated = false;
     // Straight-line operations that own no internal branch or suspension do
     // not need a safepoint of their own: their step charge folds forward into
     // the next poll-carrying instruction, which charges `deferred + 1` once.
@@ -135,156 +137,29 @@ pub(super) fn compile_body(
     let mut published_roots: Option<&[usize]> = Some(&[]);
     let mut index = 0;
     let mut tail_polled = false;
-    let is_superblock_op = |idx: usize| -> bool {
-        is_pure_scalar(&function.instructions[idx].operation) || analysis.is_no_op_heap(idx)
-    };
     while index < function.instructions.len() {
-        if is_superblock_op(index) {
-            if deferred_steps > 0 {
-                poll_control(
-                    &mut builder,
-                    pointer_type,
-                    context_ptr,
-                    control_flags,
-                    budget,
-                    slow_signature,
-                    exit,
-                    roots,
-                    &plan.at[index],
-                    &registers,
-                    deferred_steps as i64,
-                );
-                if published_roots != Some(plan.at[index].as_slice()) {
-                    published_roots = None;
-                }
-                deferred_steps = 0;
-            }
-            let max_end = (index + 32).min(function.instructions.len());
-            let mut end = index + 1;
-            while end < max_end && is_superblock_op(end) {
-                end += 1;
-            }
-            let is_tail = end == function.instructions.len() && (end - index) < 32;
-            let total_steps = (end - index) + usize::from(is_tail);
-            if total_steps >= 2 {
-                let cancelled =
-                    builder
-                        .ins()
-                        .load(types::I32, MemFlags::new(), cancellation_ptr, 0);
-                let yielded = builder
-                    .ins()
-                    .load(types::I32, MemFlags::new(), yield_request_ptr, 0);
-                let any_flag = builder.ins().bor(cancelled, yielded);
-                let clean_flags = builder.ins().icmp_imm(IntCC::Equal, any_flag, 0);
-                let effective = builder.use_var(budget.current);
-                let enough_budget = builder.ins().icmp_imm(
-                    IntCC::UnsignedGreaterThanOrEqual,
-                    effective,
-                    total_steps as i64,
-                );
-                let can_fast = builder.ins().band(clean_flags, enough_budget);
-                let fast_block = builder.create_block();
-                let slow_block = builder.create_block();
-                builder.set_cold_block(slow_block);
-                let join_block = builder.create_block();
-                for _ in index..end {
-                    builder.append_block_param(join_block, types::I64);
-                }
-                builder
-                    .ins()
-                    .brif(can_fast, fast_block, &[], slow_block, &[]);
-
-                builder.switch_to_block(fast_block);
-                registers.truncate(index);
-                for offset in 0..(end - index) {
-                    let current = index + offset;
-                    let value = if let Some(target) = analysis.forwarded[current] {
-                        registers[target]
-                    } else if analysis.elided[current] {
-                        builder.ins().iconst(types::I64, 0)
-                    } else {
-                        emit_pure_scalar(
-                            &mut builder,
-                            &function.instructions[current].operation,
-                            match kind {
-                                BodyKind::Handler => ScalarParams::Handler {
-                                    state: parameters[0],
-                                    args_ptr: parameters[1],
-                                },
-                                BodyKind::Procedure(_) => ScalarParams::Procedure(&parameters),
-                            },
-                            &registers,
-                            exit,
-                            Some((budget, effective, (offset + 1) as i64)),
-                        )
-                    };
-                    registers.push(value);
-                }
-                let next_effective = builder.ins().iadd_imm(effective, -(total_steps as i64));
-                builder.def_var(budget.current, next_effective);
-                builder.ins().jump(join_block, &registers[index..end]);
-
-                builder.switch_to_block(slow_block);
-                registers.truncate(index);
-                for current in index..end {
-                    poll_control(
-                        &mut builder,
-                        pointer_type,
-                        context_ptr,
-                        control_flags,
-                        budget,
-                        slow_signature,
-                        exit,
-                        roots,
-                        &plan.at[current],
-                        &registers,
-                        1,
-                    );
-                    let value = if let Some(target) = analysis.forwarded[current] {
-                        registers[target]
-                    } else if analysis.elided[current] {
-                        builder.ins().iconst(types::I64, 0)
-                    } else {
-                        emit_pure_scalar(
-                            &mut builder,
-                            &function.instructions[current].operation,
-                            match kind {
-                                BodyKind::Handler => ScalarParams::Handler {
-                                    state: parameters[0],
-                                    args_ptr: parameters[1],
-                                },
-                                BodyKind::Procedure(_) => ScalarParams::Procedure(&parameters),
-                            },
-                            &registers,
-                            exit,
-                            None,
-                        )
-                    };
-                    registers.push(value);
-                }
-                if is_tail {
-                    poll_control(
-                        &mut builder,
-                        pointer_type,
-                        context_ptr,
-                        control_flags,
-                        budget,
-                        slow_signature,
-                        exit,
-                        roots,
-                        &plan.at[function.instructions.len()],
-                        &registers,
-                        1,
-                    );
-                }
-                builder.ins().jump(join_block, &registers[index..end]);
-
-                builder.switch_to_block(join_block);
-                published_roots = None;
-                registers.truncate(index);
-                registers.extend_from_slice(builder.block_params(join_block));
-                index = end;
-                if is_tail {
+        if !block_terminated {
+            if let Some(sb) = superblock::try_emit_superblock(
+                &mut builder,
+                pointer_type,
+                context_ptr,
+                control_flags,
+                budget,
+                slow_signature,
+                exit,
+                roots,
+                function,
+                kind,
+                &parameters,
+                &analysis,
+                &plan,
+                &mut registers,
+                &mut published_roots,
+                &mut deferred_steps,
+                index,
+            ) {
+                index = sb.next_index;
+                if sb.tail_polled {
                     tail_polled = true;
                 }
                 continue;
@@ -309,10 +184,15 @@ pub(super) fn compile_body(
                 arity
             }
             Operation::EndIf(ref values) => {
-                let (_, merge_block) = branches.pop().ok_or("missing validated branch")?;
-                let args: Vec<Value> = values.iter().map(|&reg| registers[reg]).collect();
-                builder.ins().jump(merge_block, &args);
+                let (_, merge_block, mut merge_reachable) =
+                    branches.pop().ok_or("missing validated branch")?;
+                if !block_terminated {
+                    let args: Vec<Value> = values.iter().map(|&reg| registers[reg]).collect();
+                    builder.ins().jump(merge_block, &args);
+                    merge_reachable = true;
+                }
                 builder.switch_to_block(merge_block);
+                block_terminated = !merge_reachable;
                 published_roots = None;
                 registers.extend_from_slice(builder.block_params(merge_block));
                 values.len()
@@ -320,11 +200,16 @@ pub(super) fn compile_body(
             _ => 0usize,
         };
         let no_op_heap = analysis.is_no_op_heap(index);
-        if (is_deferrable_op(&instruction.operation) || no_op_heap)
+        let tail_call = matches!(instruction.operation, Operation::Call { .. })
+            && calls::is_tail_call(function, kind, index);
+        if block_terminated {
+            deferred_steps = 0;
+        } else if (is_deferrable_op(&instruction.operation) || no_op_heap)
             && deferred_steps < DEFER_POLL_MAX
         {
             deferred_steps += 1;
         } else {
+            let step_charge = (deferred_steps + 1 + usize::from(tail_call)) as i64;
             poll_control(
                 &mut builder,
                 pointer_type,
@@ -336,7 +221,7 @@ pub(super) fn compile_body(
                 roots,
                 &plan.at[index],
                 &registers,
-                (deferred_steps + 1) as i64,
+                step_charge,
             );
             if published_roots != Some(plan.at[index].as_slice()) {
                 published_roots = None;
@@ -372,15 +257,31 @@ pub(super) fn compile_body(
             Operation::Call {
                 function,
                 ref arguments,
-            } => calls::emit_managed_call(
-                &mut builder,
-                context_ptr,
-                budget,
-                callees[function],
-                arguments,
-                &registers,
-                exit,
-            ),
+            } => {
+                if tail_call {
+                    calls::emit_tail_call(
+                        &mut builder,
+                        context_ptr,
+                        budget,
+                        roots,
+                        callees[function],
+                        arguments,
+                        &registers,
+                    );
+                    block_terminated = true;
+                    context_ptr
+                } else {
+                    calls::emit_managed_call(
+                        &mut builder,
+                        context_ptr,
+                        budget,
+                        callees[function],
+                        arguments,
+                        &registers,
+                        exit,
+                    )
+                }
+            }
             Operation::SendSelf { .. }
             | Operation::SendAfterSelf { .. }
             | Operation::Send { .. }
@@ -439,22 +340,34 @@ pub(super) fn compile_body(
                     .ins()
                     .brif(registers[condition], then_block, &[], else_block, &[]);
                 builder.switch_to_block(then_block);
-                branches.push((else_block, merge_block));
+                branches.push((else_block, merge_block, false));
                 builder.ins().iconst(types::I64, 0)
             }
             Operation::Else(ref values) => {
-                let (else_block, merge_block) =
-                    *branches.last().ok_or("missing validated branch")?;
+                let (else_block, merge_block, merge_reachable) =
+                    branches.last_mut().ok_or("missing validated branch")?;
+                let else_block = *else_block;
+                let merge_block = *merge_block;
                 for _ in 0..values.len() {
                     builder.append_block_param(merge_block, types::I64);
                 }
-                let args: Vec<Value> = values.iter().map(|&reg| registers[reg]).collect();
-                builder.ins().jump(merge_block, &args);
+                if !block_terminated {
+                    let args: Vec<Value> = values.iter().map(|&reg| registers[reg]).collect();
+                    builder.ins().jump(merge_block, &args);
+                    *merge_reachable = true;
+                }
                 builder.switch_to_block(else_block);
+                block_terminated = false;
                 published_roots = None;
                 builder.ins().iconst(types::I64, 0)
             }
-            Operation::EndIf(_) => builder.ins().iconst(types::I64, 0),
+            Operation::EndIf(_) => {
+                if block_terminated {
+                    context_ptr
+                } else {
+                    builder.ins().iconst(types::I64, 0)
+                }
+            }
             Operation::PhiValue(_) => unreachable!("phi values are consumed with owner op"),
             Operation::Constant(_)
             | Operation::NullPid
@@ -564,7 +477,7 @@ pub(super) fn compile_body(
             index += early_count;
         }
     }
-    if !tail_polled {
+    if !tail_polled && !block_terminated {
         poll_control(
             &mut builder,
             pointer_type,
@@ -589,6 +502,7 @@ pub(super) fn compile_body(
         roots,
         context_ptr,
         budget,
+        block_terminated,
     );
     frame::finalize_function(module, identifier, &mut context, name, max_frame_bytes)
 }
