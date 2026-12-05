@@ -143,9 +143,7 @@ impl RecordHeap {
                                 pool.free_entry(overflow_idx);
                             }
                         } else if let Some(buf_idx) = extra.buffer_index() {
-                            if let Some(mut buffer) =
-                                self.buffers.as_mut().and_then(|pool| pool.remove(buf_idx))
-                            {
+                            if let Some(mut buffer) = self.buffers.remove(buf_idx) {
                                 let buf_bytes = u64::from(buffer.charged_bytes);
                                 self.buffer_bytes -= buf_bytes;
                                 if recycled.is_none()
@@ -182,8 +180,8 @@ impl RecordHeap {
                             self.overflow = None;
                         }
                     }
-                    if self.buffers.as_deref().is_some_and(BufferPool::is_empty) {
-                        self.buffers = None;
+                    if self.buffers.is_empty() {
+                        self.buffers = BufferStorage::Empty;
                     }
                     self.collections = self.collections.saturating_add(1);
                     return Some(CollectionStats {
@@ -228,7 +226,7 @@ impl RecordHeap {
 
     #[inline]
     pub(crate) fn has_spare_buffers(&self) -> bool {
-        !self.spare_buffers.is_empty() || self.buffers.as_deref().is_some_and(BufferPool::has_spare)
+        !self.spare_buffers.is_empty() || self.buffers.has_spare()
     }
 
     pub(crate) fn drop_spare_buffer(&mut self) {
@@ -243,11 +241,7 @@ impl RecordHeap {
                 self.overflow = None;
             }
         }
-        if let Some(pool) = self.buffers.as_mut() {
-            if pool.compact(&mut self.slots) {
-                self.buffers = None;
-            }
-        }
+        self.buffers.compact(&mut self.slots);
     }
 
     pub(super) fn push_spare_buffer(&mut self, mut buffer: StoredBuffer) {
@@ -347,8 +341,7 @@ impl RecordHeap {
         let shared = {
             let buffer = self
                 .buffers
-                .as_mut()
-                .and_then(|pool| pool.get_mut(buf_idx))
+                .get_mut(buf_idx)
                 .ok_or_else(|| "missing occupied byte buffer".to_string())?;
             if buffer.len() < SHARED_BYTES_THRESHOLD {
                 return Ok(None);
@@ -372,7 +365,7 @@ impl RecordHeap {
             return None;
         }
         let buf_idx = slot.extra.buffer_index()?;
-        let buffer = self.buffers.as_mut()?.get_mut(buf_idx)?;
+        let buffer = self.buffers.get_mut(buf_idx)?;
         let ByteStorage::Owned(vec) = &mut buffer.storage else {
             return None;
         };
@@ -406,7 +399,7 @@ impl RecordHeap {
         let Some(buf_idx) = slot.extra.buffer_index() else {
             return;
         };
-        let Some(buffer) = self.buffers.as_mut().and_then(|pool| pool.get_mut(buf_idx)) else {
+        let Some(buffer) = self.buffers.get_mut(buf_idx) else {
             return;
         };
         if let ByteStorage::Owned(vec) = &mut buffer.storage {
@@ -427,8 +420,7 @@ impl RecordHeap {
             .ok_or_else(|| "missing occupied byte buffer".to_string())?;
         Ok(self
             .buffers
-            .as_ref()
-            .and_then(|pool| pool.get(buf_idx))
+            .get(buf_idx)
             .ok_or_else(|| "missing occupied byte buffer".to_string())?
             .as_slice())
     }
@@ -469,14 +461,7 @@ impl RecordHeap {
             let slice = buf.as_slice();
             (slice.as_ptr() as usize as u64, slice.len() as u64)
         };
-        let pool = match self.buffers.as_mut() {
-            Some(pool) => pool,
-            None => {
-                self.buffers = Some(BufferPool::new()?);
-                self.buffers.as_mut().expect("buffer pool initialized")
-            }
-        };
-        let buf_index = pool.insert(buf.into_stored())?;
+        let buf_index = self.buffers.insert(buf.into_stored())?;
         let generation = {
             let slot = &mut self.slots[index];
             slot.inline_fields = [data_ptr, data_len];
@@ -509,8 +494,7 @@ impl RecordHeap {
             .ok_or_else(|| "missing occupied string buffer".to_string())?;
         Ok(self
             .buffers
-            .as_ref()
-            .and_then(|pool| pool.get(buf_idx))
+            .get(buf_idx)
             .ok_or_else(|| "missing occupied string buffer".to_string())?
             .as_slice())
     }

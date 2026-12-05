@@ -44,7 +44,8 @@ impl RecordHeap {
         self.slots = new_slots.into_boxed_slice();
         self.worklist = None;
         self.free_bits = new_free_bits;
-        self.charge.merge(delta_charge);
+        self.table_charged_bytes +=
+            u32::try_from(delta_charge.into_raw_bytes()).expect("record heap table delta fits");
         self.free_hint = self.free_hint.min(old_cap);
         self.hibernate_needed = true;
         Ok(new_cap)
@@ -92,7 +93,10 @@ impl RecordHeap {
         self.drop_spare_buffer();
 
         // Refund excess capacity atomically without releasing-and-reacquiring quota.
-        self.charge.shrink_bytes(new_bytes);
+        let refund = u64::from(self.table_charged_bytes).saturating_sub(new_bytes);
+        self.account.refund_bytes(refund);
+        self.table_charged_bytes =
+            u32::try_from(new_bytes).expect("record heap table bytes fits in u32");
         Ok(true)
     }
 
@@ -331,7 +335,7 @@ impl RecordHeap {
             retired: self.retired,
             layouts: self.layout_count,
             collections: self.collections,
-            charged_bytes: self.charge.amount().bytes
+            charged_bytes: u64::from(self.table_charged_bytes)
                 + overflow_bytes
                 + self.buffer_bytes
                 + spare_bytes,
@@ -479,7 +483,7 @@ impl RecordHeap {
                 pool.free_entry(overflow_idx);
             }
         } else if let Some(buf_idx) = extra.buffer_index() {
-            if let Some(buffer) = self.buffers.as_mut().and_then(|pool| pool.remove(buf_idx)) {
+            if let Some(buffer) = self.buffers.remove(buf_idx) {
                 self.buffer_bytes -= u64::from(buffer.charged_bytes);
                 self.push_spare_buffer(buffer);
             }

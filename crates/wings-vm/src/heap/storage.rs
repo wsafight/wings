@@ -211,6 +211,118 @@ impl OverflowPool {
     }
 }
 
+pub(super) enum BufferStorage {
+    Empty,
+    /// Inline single-buffer fast path (index 0): avoids both `Box<BufferPool>`
+    /// and its `Vec` backing allocation for single-buffer actors.
+    One(StoredBuffer),
+    Pool(Box<BufferPool>),
+}
+
+impl BufferStorage {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::One(_) => false,
+            Self::Pool(pool) => pool.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_spare(&self) -> bool {
+        match self {
+            Self::Empty | Self::One(_) => false,
+            Self::Pool(pool) => pool.live_count() <= 1 || pool.has_spare(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, index: u32) -> Option<&StoredBuffer> {
+        match self {
+            Self::Empty => None,
+            Self::One(buf) => (index == 0).then_some(buf),
+            Self::Pool(pool) => pool.get(index),
+        }
+    }
+
+    #[inline]
+    pub(super) fn get_mut(&mut self, index: u32) -> Option<&mut StoredBuffer> {
+        match self {
+            Self::Empty => None,
+            Self::One(buf) => (index == 0).then_some(buf),
+            Self::Pool(pool) => pool.get_mut(index),
+        }
+    }
+
+    pub(super) fn insert(&mut self, buffer: StoredBuffer) -> Result<u32, String> {
+        match self {
+            Self::Empty => {
+                *self = Self::One(buffer);
+                Ok(0)
+            }
+            Self::One(_) => {
+                let mut pool = BufferPool::new()?;
+                pool.entries
+                    .try_reserve(2)
+                    .map_err(|error| error.to_string())?;
+                let Self::One(first) = std::mem::replace(self, Self::Empty) else {
+                    unreachable!()
+                };
+                pool.entries.push(Some(first));
+                pool.entries.push(Some(buffer));
+                *self = Self::Pool(pool);
+                Ok(1)
+            }
+            Self::Pool(pool) => pool.insert(buffer),
+        }
+    }
+
+    #[inline]
+    pub(super) fn remove(&mut self, index: u32) -> Option<StoredBuffer> {
+        match self {
+            Self::Empty => None,
+            Self::One(_) if index == 0 => {
+                let Self::One(buf) = std::mem::replace(self, Self::Empty) else {
+                    unreachable!()
+                };
+                Some(buf)
+            }
+            Self::One(_) => None,
+            Self::Pool(pool) => pool.remove(index),
+        }
+    }
+
+    pub(super) fn compact(&mut self, slots: &mut [Slot]) {
+        let Self::Pool(pool) = self else {
+            return;
+        };
+        let live = pool.live_count();
+        if live == 0 {
+            *self = Self::Empty;
+            return;
+        }
+        if live == 1 {
+            for slot in slots.iter_mut() {
+                if slot.occupied {
+                    if let Some(old_idx) = slot.extra.buffer_index() {
+                        if let Some(buf) = pool.entries[old_idx as usize].take() {
+                            slot.extra = SlotExtraHandle::buffer(0);
+                            *self = Self::One(buf);
+                            return;
+                        }
+                    }
+                }
+            }
+            *self = Self::Empty;
+            return;
+        }
+        if pool.compact(slots) {
+            *self = Self::Empty;
+        }
+    }
+}
+
 pub(super) struct BufferPool {
     entries: Vec<Option<StoredBuffer>>,
     free: Vec<u32>,
@@ -222,6 +334,11 @@ impl BufferPool {
             entries: Vec::new(),
             free: Vec::new(),
         })
+    }
+
+    #[inline]
+    pub(super) fn live_count(&self) -> usize {
+        self.entries.len() - self.free.len()
     }
 
     #[inline]
