@@ -91,7 +91,7 @@ impl State {
         pid: SchedulerPid,
         exit_reason: i64,
     ) -> Option<RetiredActor> {
-        let dead_capability = self.actor(identity, pid).ok()?.capability;
+        let dead_capability = self.actor(identity, pid).ok()?.capability();
         self.record_exit(dead_capability, exit_reason);
         let slot = &mut self.slots[pid.slot as usize];
         let actor = slot.actor.take()?;
@@ -310,7 +310,7 @@ impl State {
                         wake = wake.combine(self.enqueue(owner));
                     }
                     Some(mut message) => {
-                        entry.envelope_charge = message.take_charge_handle(&owner_actor.account);
+                        entry.envelope_charge = message.take_charge_handle(owner_actor.account());
                         let slot = kept_tail.insert(entry);
                         kept_tail = &mut slot.next;
                     }
@@ -483,7 +483,7 @@ impl State {
                 }
                 Some(mut returned) => {
                     let restored_charge = returned
-                        .take_charge_handle(&owner_actor.account)
+                        .take_charge_handle(owner_actor.account())
                         .into_reservation();
                     self.requests.slots[index]
                         .pending

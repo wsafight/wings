@@ -4,7 +4,6 @@ mod handle_ops;
 mod requests;
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
-use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -267,39 +266,60 @@ fn clear_monitors(head: &mut Option<Box<MonitorEntry>>) {
     }
 }
 
+const NO_FREE_SLOT: u32 = u32::MAX;
+
 struct Slot {
     generation: u32,
+    free_next: u32,
     creating: bool,
     actor: Option<Actor>,
     monitors: Option<Box<MonitorEntry>>,
-    free_next: Option<usize>,
 }
 
 struct Actor {
-    module: ScalarModule,
-    account: ResourceAccount,
-    stopping: bool,
-    capability: i64,
+    mailbox: SharedMailbox,
     capability_grant: Option<Box<crate::CapabilityGrant>>,
-    heap_records: Option<usize>,
-    owned_monitors: u32,
-    mailbox: ActorMailbox,
-    _charge: Reservation,
     termination: Option<supervisor::ExitPublisher>,
+    charge_bytes: u32,
+    owned_monitors: u32,
+    heap_records: Option<std::num::NonZeroU16>,
+    stopping: bool,
 }
 
-struct ActorMailbox(SharedMailbox);
+const _: () = assert!(std::mem::size_of::<Slot>() <= 64);
 
-impl Deref for ActorMailbox {
-    type Target = SharedMailbox;
-    fn deref(&self) -> &SharedMailbox {
-        &self.0
+impl Actor {
+    #[inline]
+    fn module(&self) -> &ScalarModule {
+        &self.mailbox.inner.module
+    }
+
+    #[inline]
+    fn account(&self) -> &ResourceAccount {
+        &self.mailbox.inner.account
+    }
+
+    #[inline]
+    fn capability(&self) -> i64 {
+        self.mailbox.inner.capability
+    }
+
+    #[inline]
+    fn heap_records(&self) -> Option<usize> {
+        self.heap_records.map(|n| usize::from(n.get()))
     }
 }
 
-impl Drop for ActorMailbox {
+impl Drop for Actor {
     fn drop(&mut self) {
-        self.0.retire_clear();
+        // Retire mailbox/heap and release grants before refunding the actor
+        // process charge, and before `termination` drops to publish exit.
+        self.mailbox.retire_clear();
+        self.capability_grant = None;
+        self.mailbox
+            .inner
+            .account
+            .refund_actor(u64::from(self.charge_bytes));
     }
 }
 
@@ -410,7 +430,11 @@ impl Scheduler {
                         creating: false,
                         actor: None,
                         monitors: None,
-                        free_next: (next_slot < config.capacity).then_some(next_slot),
+                        free_next: if next_slot < config.capacity {
+                            next_slot as u32
+                        } else {
+                            NO_FREE_SLOT
+                        },
                     }
                 })?,
                 requests: requests::RequestTable::new(storage(config.requests, || RequestSlot {

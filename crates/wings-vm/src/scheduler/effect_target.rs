@@ -32,7 +32,7 @@ impl Shared {
                 return Err(wings_abi::STATUS_CANCELLED);
             }
             (
-                actor.account.clone(),
+                actor.account().clone(),
                 actor
                     .capability_grant
                     .as_deref()

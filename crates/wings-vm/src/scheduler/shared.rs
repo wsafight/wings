@@ -20,7 +20,7 @@ impl Shared {
                     state
                         .actor(self.identity, pid)
                         .ok()
-                        .map(|actor| actor.module.clone())
+                        .map(|actor| actor.module().clone())
                 } else {
                     state
                         .modules
@@ -35,9 +35,9 @@ impl Shared {
                     .map(|(actor, target_mod)| {
                         (
                             target_mod,
-                            actor.account.limit(),
+                            actor.account().limit(),
                             actor.mailbox.capacity(),
-                            actor.heap_records,
+                            actor.heap_records(),
                         )
                     })
             };
@@ -49,7 +49,7 @@ impl Shared {
             };
             return match handle.spawn_with_options(&module, limits, capacity, heap, None, None) {
                 Ok(child) => match self.lock().actor(self.identity, child) {
-                    Ok(actor) => (wings_abi::STATUS_OK, actor.capability),
+                    Ok(actor) => (wings_abi::STATUS_OK, actor.capability()),
                     Err(_) => (wings_abi::STATUS_SPAWN_REJECTED, 0),
                 },
                 Err(_) => (wings_abi::STATUS_SPAWN_REJECTED, 0),
@@ -73,9 +73,9 @@ impl Shared {
             if actor.stopping {
                 return Err(crate::VmError::StalePid);
             }
-            let module = actor.module.clone();
+            let module = actor.module().clone();
             match effect.operation {
-                wings_abi::EFFECT_SELF_PID if effect.arguments.is_empty() => Ok(actor.capability),
+                wings_abi::EFFECT_SELF_PID if effect.arguments.is_empty() => Ok(actor.capability()),
                 wings_abi::EFFECT_CANCEL_REQUEST => {
                     state.cancel(pid, effect.target)?;
                     wake = state.wake_all_parked();
@@ -102,9 +102,9 @@ impl Shared {
                     }
                     let owner = state.actor_checked(self.identity, pid)?;
                     let envelope_charge = owner
-                        .account
+                        .account()
                         .reserve_envelope(std::mem::size_of::<Envelope>() as u64)?;
-                    let node_charge = owner.account.reserve_checked(Resources {
+                    let node_charge = owner.account().reserve_checked(Resources {
                         bytes: std::mem::size_of::<MonitorEntry>() as u64,
                         ..Resources::default()
                     })?;
@@ -218,7 +218,7 @@ impl Shared {
                         };
                         let node_bytes = std::mem::size_of::<ScheduledTimer>()
                             .saturating_sub(std::mem::size_of::<Envelope>());
-                        let node_charge = match target_actor.account.reserve_checked(Resources {
+                        let node_charge = match target_actor.account().reserve_checked(Resources {
                             bytes: node_bytes as u64,
                             ..Resources::default()
                         }) {
@@ -247,7 +247,7 @@ impl Shared {
                             target,
                             deadline,
                             message,
-                            target_actor.account.clone(),
+                            target_actor.account().clone(),
                             self.replies.clone(),
                             node_charge,
                         );
@@ -304,7 +304,7 @@ impl Shared {
                         .find_free_slot()
                         .ok_or(crate::VmError::RequestTableFull)?;
                     let owner = state.actor_checked(self.identity, pid)?;
-                    let request_charge = owner.account.reserve_checked(Resources {
+                    let request_charge = owner.account().reserve_checked(Resources {
                         requests: 1,
                         ..Resources::default()
                     })?;
@@ -315,7 +315,7 @@ impl Shared {
                         }
                         _ => 0,
                     };
-                    let completion_charge = owner.account.reserve_checked(Resources {
+                    let completion_charge = owner.account().reserve_checked(Resources {
                         messages: 1,
                         bytes: std::mem::size_of::<Envelope>() as u64
                             + MessageArguments::overflow_bytes(callback.schema().parameters.len())

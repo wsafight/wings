@@ -345,7 +345,7 @@ pub(super) fn validate_scalar(
     handler: &HandlerId,
     arguments: &[i64],
 ) -> Result<(), String> {
-    validate_scalar_module(&actor.module, actor.stopping, handler, arguments)
+    validate_scalar_module(actor.module(), actor.stopping, handler, arguments)
 }
 
 pub(super) fn validate(
@@ -372,7 +372,7 @@ pub(super) fn validate_checked(
 ) -> Result<(), crate::VmError> {
     let schema = handler.schema();
     if actor.stopping
-        || !Arc::ptr_eq(&actor.module.inner, &handler.module.inner)
+        || !Arc::ptr_eq(&actor.module().inner, &handler.module.inner)
         || schema.is_completion() != system
     {
         return Err(crate::VmError::Other(
@@ -400,7 +400,7 @@ pub(super) fn envelope_precopied(
     if actor.mailbox.count() >= actor.mailbox.capacity() {
         return Err(crate::VmError::MailboxFull.into());
     }
-    let charge_bytes = actor.account.reserve_envelope_raw(
+    let charge_bytes = actor.account().reserve_envelope_raw(
         std::mem::size_of::<Envelope>() as u64 + MessageArguments::overflow_bytes(arguments.len()),
     )?;
     let fast_eligible = handler.fast_meta().fast_scalar();
@@ -418,7 +418,7 @@ pub(super) fn envelope_precopied(
         Ok(env) => Ok(env),
         Err(err) => {
             actor
-                .account
+                .account()
                 .release_envelope_raw(u64::from(charge_bytes), 1, false);
             Err(err.into())
         }
@@ -468,8 +468,8 @@ pub(super) fn delayed_envelope_checked(
     mut bytes: BytePayload,
     reply: Reply,
 ) -> Result<Envelope, crate::VmError> {
-    bytes.transfer_checked(&actor.account)?;
-    let charge_bytes = actor.account.reserve_envelope_raw(
+    bytes.transfer_checked(actor.account())?;
+    let charge_bytes = actor.account().reserve_envelope_raw(
         std::mem::size_of::<Envelope>() as u64
             + MessageArguments::overflow_bytes(arguments.len())
             + lists.overflow_bytes(),
@@ -489,7 +489,7 @@ pub(super) fn delayed_envelope_checked(
         Ok(env) => Ok(env),
         Err(err) => {
             actor
-                .account
+                .account()
                 .release_envelope_raw(u64::from(charge_bytes), 1, false);
             Err(crate::VmError::Other(err))
         }

@@ -109,7 +109,7 @@ fn actor_cancellation_charge_survives_stop_until_last_control_owner_exits() {
             let state = handle.shared.lock();
             let actor = state.actor(handle.shared.identity, pid).unwrap();
             (
-                actor.account.clone(),
+                actor.account().clone(),
                 actor.mailbox.inner.cancellation.clone(),
             )
         };
@@ -170,7 +170,7 @@ fn reference_completion_keeps_full_mailbox_route_until_delivery_or_owner_retirem
                 let target = handle.spawn_with_heap(&module, limits, 1, 4).unwrap();
                 let mut state = handle.shared.lock();
                 let actor = state.actor_mut(handle.shared.identity, owner).unwrap();
-                let account = actor.account.clone();
+                let account = actor.account().clone();
                 let message = envelope(
                     actor,
                     &module.handler("Drop").unwrap(),
@@ -186,7 +186,7 @@ fn reference_completion_keeps_full_mailbox_route_until_delivery_or_owner_retirem
                 let target_account = state
                     .actor(handle.shared.identity, target)
                     .unwrap()
-                    .account
+                    .account()
                     .clone();
                 let target_baseline = target_account.used();
                 let retained = if reply_type == ValueType::ListRef {
@@ -480,7 +480,7 @@ fn copy_request_protocol_checks_callback_before_publication_and_preserves_failed
                         .lock()
                         .actor(handle.shared.identity, target)
                         .unwrap()
-                        .capability;
+                        .capability();
                     let baseline = vm.used();
                     let effect = crate::execution::ProcessEffect {
                         operation: wings_abi::EFFECT_REQUEST,
@@ -612,7 +612,7 @@ fn typed_host_preparation_cannot_publish_to_stopped_reused_or_closed_targets() {
             .lock()
             .actor(handle.shared.identity, pid)
             .unwrap()
-            .account
+            .account()
             .clone();
         let (request, publisher) = handle
             .shared
@@ -697,7 +697,7 @@ fn typed_host_preparation_cannot_publish_to_stopped_reused_or_closed_targets() {
             .lock()
             .actor(handle.shared.identity, pid)
             .unwrap()
-            .account
+            .account()
             .clone();
         source.fill(99);
         assert_eq!(prepared.bytes.data, [17; 4096]);
@@ -819,7 +819,7 @@ fn large_mailboxes_preserve_fifo_wraparound_and_reserved_starting_position() {
         let pid = handle.spawn(&module, limits, capacity).unwrap();
         let mut state = handle.shared.lock();
         let actor = state.actor_mut(handle.shared.identity, pid).unwrap();
-        let baseline = actor.account.used();
+        let baseline = actor.account().used();
         for sequence in 1..=capacity {
             let message = envelope(
                 actor,
@@ -837,7 +837,7 @@ fn large_mailboxes_preserve_fifo_wraparound_and_reserved_starting_position() {
         let first = actor.mailbox.pop_for_claim();
         // The claim holds admission capacity until its handler starts, so the
         // mailbox still reports full while the popped message is in flight.
-        let baseline_full = actor.account.used();
+        let baseline_full = actor.account().used();
         assert!(
             envelope(
                 actor,
@@ -851,7 +851,7 @@ fn large_mailboxes_preserve_fifo_wraparound_and_reserved_starting_position() {
             )
             .is_err()
         );
-        assert_eq!(actor.account.used(), baseline_full);
+        assert_eq!(actor.account().used(), baseline_full);
         actor.mailbox.restore(first);
         for sequence in 1..=capacity / 2 {
             assert_eq!(actor.mailbox.pop().max_steps, sequence as u64);
@@ -907,7 +907,7 @@ fn large_mailboxes_preserve_fifo_wraparound_and_reserved_starting_position() {
             assert_eq!(actor.mailbox.pop().max_steps, sequence as u64);
         }
         assert_eq!(actor.mailbox.count(), 0);
-        assert_eq!(actor.account.used(), baseline);
+        assert_eq!(actor.account().used(), baseline);
         drop(state);
         handle.stop(pid).unwrap();
     }
@@ -950,7 +950,7 @@ fn running_workers_keep_delivered_timeout_ticket_while_target_cannot_start() {
                 let (account, target_capability) = {
                     let state = handle.shared.lock();
                     let actor = state.actor(handle.shared.identity, target).unwrap();
-                    (actor.account.clone(), actor.capability)
+                    (actor.account().clone(), actor.capability())
                 };
                 let guard = account
                     .reserve(Resources {
@@ -1058,7 +1058,7 @@ fn requester_exit_and_completion_delivery_retain_target_ticket_until_publication
                 let account = state
                     .actor(handle.shared.identity, owner)
                     .unwrap()
-                    .account
+                    .account()
                     .clone();
                 let request_charge = account
                     .reserve(Resources {
@@ -1165,14 +1165,14 @@ fn completion_waits_for_mailbox_space_and_late_reply_cannot_reuse_exhausted_gene
     let mut state = handle.shared.lock();
     let actor = state.actor(handle.shared.identity, pid).unwrap();
     let charge = actor
-        .account
+        .account()
         .reserve(Resources {
             requests: 1,
             ..Resources::default()
         })
         .unwrap();
     let completion = actor
-        .account
+        .account()
         .reserve(Resources {
             messages: 1,
             bytes: std::mem::size_of::<Envelope>() as u64,
@@ -1240,7 +1240,7 @@ fn completion_waits_for_mailbox_space_and_late_reply_cannot_reuse_exhausted_gene
         state
             .actor(handle.shared.identity, pid)
             .unwrap()
-            .account
+            .account()
             .used()
             .requests,
         1
@@ -1250,7 +1250,7 @@ fn completion_waits_for_mailbox_space_and_late_reply_cannot_reuse_exhausted_gene
     let completion = actor.mailbox.pop();
     assert_eq!(completion.arguments(), &[17, 2, 0]);
     drop(completion);
-    assert_eq!(actor.account.used().messages, 0);
+    assert_eq!(actor.account().used().messages, 0);
     state.finish(key, RequestOutcome::Reply(99));
     assert!(state.requests[0].pending.is_none());
     assert_eq!(state.requests[0].generation, 0);
@@ -1259,7 +1259,7 @@ fn completion_waits_for_mailbox_space_and_late_reply_cannot_reuse_exhausted_gene
         state
             .actor(handle.shared.identity, pid)
             .unwrap()
-            .account
+            .account()
             .used()
             .requests,
         0
@@ -1420,7 +1420,7 @@ fn cold_stack_process_denial_preserves_fifo_until_quota_is_released() {
         .lock()
         .actor(handle.shared.identity, blocked)
         .unwrap()
-        .account
+        .account()
         .clone();
     let guard = account
         .reserve(Resources {
@@ -1641,9 +1641,9 @@ fn scheduler_byte_envelopes_validate_mixed_masks_transfer_and_rollback_before_pu
         assert!(validate(actor, &store, &arguments, false, &invalid, &bytes).is_err());
     }
     let filler = actor
-        .account
+        .account()
         .reserve(Resources {
-            bytes: quota.bytes - actor.account.used().bytes,
+            bytes: quota.bytes - actor.account().used().bytes,
             ..Resources::default()
         })
         .unwrap();
@@ -1665,7 +1665,7 @@ fn scheduler_byte_envelopes_validate_mixed_masks_transfer_and_rollback_before_pu
     assert_eq!(actor.mailbox.count(), 0);
     assert_eq!(source.used(), Resources::default());
     drop(filler);
-    let actor_baseline = actor.account.used();
+    let actor_baseline = actor.account().used();
     let mut bytes = BytePayload::new(&source, 17, 8).unwrap();
     bytes.data.extend_from_slice(b"abcdefgh");
     let message = envelope(
@@ -1682,7 +1682,7 @@ fn scheduler_byte_envelopes_validate_mixed_masks_transfer_and_rollback_before_pu
     actor.mailbox.push(message).unwrap();
     assert_eq!(source.used(), Resources::default());
     assert_eq!(
-        actor.account.used().bytes,
+        actor.account().used().bytes,
         actor_baseline.bytes
             + 8
             + std::mem::size_of::<Envelope>() as u64
@@ -1746,7 +1746,7 @@ fn batched_fast_messages_refund_merged_envelope_charges() {
                 .lock()
                 .actor(handle.shared.identity, pid)
                 .unwrap()
-                .account
+                .account()
                 .clone();
             let baseline = account.used();
             let add = module.handler("Add").unwrap();

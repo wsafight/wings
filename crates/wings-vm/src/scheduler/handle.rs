@@ -222,17 +222,19 @@ impl SchedulerHandle {
                 stash,
                 self.shared.contention_observation.clone(),
             );
+            let charge_bytes =
+                u32::try_from(charge.into_raw_actor_bytes()).expect("actor charge bytes fits");
+            let heap_records = heap_records
+                .and_then(|n| u16::try_from(n).ok())
+                .and_then(std::num::NonZeroU16::new);
             Ok::<_, String>(Actor {
-                module: module.clone(),
-                account,
-                stopping: false,
-                capability,
+                mailbox: shared_mailbox,
                 capability_grant: None,
-                heap_records,
-                owned_monitors: 0,
-                mailbox: ActorMailbox(shared_mailbox),
-                _charge: charge,
                 termination,
+                charge_bytes,
+                owned_monitors: 0,
+                heap_records,
+                stopping: false,
             })
         })();
         let mut state = self.shared.lock();
@@ -490,11 +492,11 @@ impl SchedulerHandle {
             );
         };
         let mut message = envelope_precopied(actor, handler, arguments, max_steps, Reply::NONE)?;
-        let (request, publisher) = match self.shared.replies.start(deadline, &actor.account, reply)
+        let (request, publisher) = match self.shared.replies.start(deadline, actor.account(), reply)
         {
             Ok(pair) => pair,
             Err(error) => {
-                message.discard(&actor.account, &self.shared.replies);
+                message.discard(actor.account(), &self.shared.replies);
                 return Err(error);
             }
         };
