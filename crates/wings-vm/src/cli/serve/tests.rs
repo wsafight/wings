@@ -218,3 +218,91 @@ fn reactor_handles_64_concurrent_keepalive_http_connections_without_blocking() {
     drop((handle, scheduler, tenant));
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[cfg(unix)]
+#[test]
+fn native_reactor_reuses_slab_slots_and_handles_half_closed_and_pipelined_http() {
+    use wings_vm::{Scheduler, SchedulerConfig};
+
+    let limits = Resources {
+        bytes: 128 << 20,
+        processes: 128,
+        messages: 256,
+        requests: 256,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 2,
+            capacity: 8,
+            requests: 64,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_reactor = Arc::clone(&stop);
+    let tenant_reactor = tenant.clone();
+    let handle_reactor = handle.clone();
+    let server = thread::spawn(move || {
+        reactor::serve_reactor_on_listener(
+            ServeProtocol::Http,
+            listener,
+            &stop_reactor,
+            None,
+            &tenant_reactor,
+            None,
+            &handle_reactor,
+            1024,
+        )
+        .unwrap();
+    });
+
+    // 1. Churn connect/disconnect cycles to exercise slab slot generation reuse & fd reuse.
+    let mut buf = [0u8; 4096];
+    for _ in 0..16 {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
+    }
+
+    // 2. Send two pipelined Keep-Alive HTTP requests in a single write_all call.
+    let mut pipe_client = TcpStream::connect(addr).unwrap();
+    pipe_client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    pipe_client
+        .write_all(
+            b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n\
+              GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+    let mut combined = Vec::new();
+    loop {
+        let n = pipe_client.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        combined.extend_from_slice(&buf[..n]);
+    }
+    let text = std::str::from_utf8(&combined).unwrap();
+    assert_eq!(text.matches("HTTP/1.1 200 OK").count(), 2, "got: {text}");
+    drop(pipe_client);
+
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
+    drop((handle, scheduler, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}

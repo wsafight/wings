@@ -1,11 +1,16 @@
 use super::http::append_http_response;
-use super::reactor_frames::{dispatch_http_frame, dispatch_tcp_frame};
+use super::poller::{
+    ConnSlab, PollerEvent, ReactorPoller, SlabEntry, TOKEN_LISTENER, TOKEN_REPLY_WAKE,
+    TOKEN_SIGNAL_WAKE,
+};
+use super::reactor_frames::{drain_buffered_frames, handle_readable};
 use super::rpc::finish_rpc_outcome;
 use super::*;
 
 pub(super) const MAX_REACTOR_CONNECTIONS: usize = 1024;
-const REACTOR_READ_CHUNK: usize = 4096;
-const REACTOR_BUFFER_SHRINK_THRESHOLD: usize = 8192;
+pub(super) const REACTOR_READ_CHUNK: usize = 4096;
+pub(super) const REACTOR_BUFFER_SHRINK_THRESHOLD: usize = 8192;
+const IDLE_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 
 struct ReplyWakePipe<'a> {
     read_fd: libc::c_int,
@@ -68,14 +73,19 @@ pub(super) struct PendingResponse {
 }
 
 pub(super) struct ReactorConn {
-    stream: TcpStream,
+    pub(super) stream: TcpStream,
     pub(super) account: ResourceAccount,
     pub(super) read_buf: Vec<u8>,
     pub(super) write_buf: Vec<u8>,
     write_pos: usize,
     pub(super) pending: Option<PendingResponse>,
-    close_after_write: bool,
-    last_activity: Instant,
+    pub(super) close_after_write: bool,
+    pub(super) eof_seen: bool,
+    in_pending_list: bool,
+    mute_read_while_pending: bool,
+    reg_read: bool,
+    reg_write: bool,
+    pub(super) last_activity: Instant,
 }
 
 impl ReactorConn {
@@ -88,15 +98,52 @@ impl ReactorConn {
             write_pos: 0,
             pending: None,
             close_after_write: false,
+            eof_seen: false,
+            in_pending_list: false,
+            mute_read_while_pending: false,
+            reg_read: true,
+            reg_write: false,
             last_activity: Instant::now(),
         }
     }
 
-    fn has_write_pending(&self) -> bool {
+    #[inline]
+    pub(super) fn raw_fd(&self) -> std::os::fd::RawFd {
+        self.stream.as_raw_fd()
+    }
+
+    #[inline]
+    pub(super) fn has_write_pending(&self) -> bool {
         self.write_pos < self.write_buf.len()
     }
 
-    fn flush_write(&mut self) -> bool {
+    #[inline]
+    fn desired_interest(&self) -> (bool, bool) {
+        let want_write = self.has_write_pending();
+        let want_read = !self.close_after_write
+            && !want_write
+            && !self.eof_seen
+            && (self.pending.is_none() || !self.mute_read_while_pending);
+        (want_read, want_write)
+    }
+
+    fn sync_poller(&mut self, token: usize, poller: &mut ReactorPoller) {
+        let (want_read, want_write) = self.desired_interest();
+        if self.reg_read != want_read || self.reg_write != want_write {
+            poller.update_conn(
+                self.stream.as_raw_fd(),
+                token,
+                self.reg_read,
+                self.reg_write,
+                want_read,
+                want_write,
+            );
+            self.reg_read = want_read;
+            self.reg_write = want_write;
+        }
+    }
+
+    pub(super) fn flush_write(&mut self) -> bool {
         while self.write_pos < self.write_buf.len() {
             match self.stream.write(&self.write_buf[self.write_pos..]) {
                 Ok(0) => return false,
@@ -202,139 +249,175 @@ pub(super) fn serve_reactor_on_listener(
         ..Resources::default()
     })?;
     let adapter = cli::Adapter::new(&adapter_account)?;
+    let mut poller = ReactorPoller::new()?;
+    poller.register_fixed(listener.as_raw_fd(), TOKEN_LISTENER);
     let reply_wake = ReplyWakePipe::install(handle);
-    let mut conns: Vec<ReactorConn> = Vec::new();
+    if let Some(ref pipe) = reply_wake {
+        poller.register_fixed(pipe.read_fd, TOKEN_REPLY_WAKE);
+    }
+    if let Some(fd) = wake_fd.filter(|&fd| fd >= 0) {
+        poller.register_fixed(fd, TOKEN_SIGNAL_WAKE);
+    }
+
+    let mut slab = ConnSlab::new();
+    let mut pending_slots: Vec<usize> = Vec::new();
+    let mut events: Vec<PollerEvent> = Vec::with_capacity(128);
     let mut scratch_out = Vec::new();
-    let mut pfds: Vec<libc::pollfd> = Vec::new();
     let mut read_tmp = [0u8; REACTOR_READ_CHUNK];
+    let mut last_idle_sweep = Instant::now();
 
     loop {
         if stop_flag.load(Ordering::Acquire) || handle.is_draining() {
             break;
         }
-        // Dekker order: drain pipe + clear pending flag BEFORE scanning replies
-        // so any completion published concurrently writes a fresh wake byte.
+        // Dekker order: drain pipe + clear pending flag BEFORE polling in-flight
+        // requests so any completion published concurrently writes a fresh wake byte.
         if let Some(ref pipe) = reply_wake {
             pipe.drain_and_ack();
         }
-        let has_pending = poll_pending_requests(protocol, &adapter, &mut conns, &mut scratch_out);
-        let has_writes = conns.iter().any(ReactorConn::has_write_pending);
+        poll_pending_requests(
+            protocol,
+            &adapter,
+            entry,
+            handle,
+            max_steps,
+            &mut slab,
+            &mut pending_slots,
+            &mut poller,
+            &mut scratch_out,
+        );
 
-        pfds.clear();
-        pfds.push(libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        if let Some(ref pipe) = reply_wake {
-            pfds.push(libc::pollfd {
-                fd: pipe.read_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            });
-        }
-        if let Some(fd) = wake_fd.filter(|&fd| fd >= 0) {
-            pfds.push(libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            });
-        }
-        let conn_base = pfds.len();
-        for conn in &conns {
-            let mut events: libc::c_short = 0;
-            if conn.has_write_pending() {
-                events |= libc::POLLOUT;
-            }
-            if conn.pending.is_none() && !conn.close_after_write && !conn.has_write_pending() {
-                events |= libc::POLLIN;
-            }
-            pfds.push(libc::pollfd {
-                fd: conn.stream.as_raw_fd(),
-                events,
-                revents: 0,
-            });
-        }
-        let timeout_ms = if has_writes || (has_pending && reply_wake.is_none()) {
-            1
+        let wait_timeout = if !pending_slots.is_empty() && reply_wake.is_none() {
+            Duration::from_millis(1)
         } else {
-            ACCEPT_POLL_TIMEOUT_MS
+            Duration::from_millis(ACCEPT_POLL_TIMEOUT_MS as u64)
         };
-        // SAFETY: `pfds` contains valid raw descriptors for the duration of `poll`.
-        let ready =
-            unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
-        if ready < 0 {
-            continue;
+        poller.wait(wait_timeout, &mut events);
+
+        let mut accept_ready = false;
+        for ev in events.iter().copied() {
+            match ev.token {
+                TOKEN_LISTENER => accept_ready = true,
+                TOKEN_REPLY_WAKE | TOKEN_SIGNAL_WAKE => {}
+                token => {
+                    let Some((slot, conn)) = slab.get_mut_by_token(token) else {
+                        continue;
+                    };
+                    let mut alive = !ev.error;
+                    if alive && ev.writable {
+                        alive = conn.flush_write();
+                        if alive
+                            && !conn.has_write_pending()
+                            && !conn.close_after_write
+                            && !conn.read_buf.is_empty()
+                        {
+                            alive = drain_buffered_frames(
+                                protocol,
+                                conn,
+                                &adapter,
+                                entry,
+                                handle,
+                                max_steps,
+                                &mut scratch_out,
+                            );
+                        }
+                        if alive
+                            && conn.eof_seen
+                            && conn.pending.is_none()
+                            && !conn.has_write_pending()
+                        {
+                            alive = false;
+                        }
+                    }
+                    if alive && ev.readable {
+                        if conn.pending.is_some() {
+                            conn.mute_read_while_pending = true;
+                        } else if !conn.close_after_write && !conn.has_write_pending() {
+                            alive = handle_readable(
+                                protocol,
+                                conn,
+                                &mut read_tmp,
+                                &adapter,
+                                entry,
+                                handle,
+                                max_steps,
+                                &mut scratch_out,
+                            );
+                        }
+                    }
+                    if alive {
+                        if conn.pending.is_some() && !conn.in_pending_list {
+                            conn.in_pending_list = true;
+                            pending_slots.push(slot);
+                        }
+                        conn.sync_poller(token, &mut poller);
+                    } else {
+                        slab.close_slot(slot, &mut poller);
+                    }
+                }
+            }
         }
 
-        // 1. Handle existing connections (writes first, then reads & parsing).
+        if accept_ready {
+            accept_connections(protocol, &listener, app_tenant, &mut slab, &mut poller);
+        }
+
         let now = Instant::now();
-        let mut idx = 0;
-        while idx < conns.len() {
-            let revents = pfds[conn_base + idx].revents;
-            let mut alive = true;
-            if (revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-                alive = false;
+        if !slab.is_empty() && now.saturating_duration_since(last_idle_sweep) >= IDLE_SWEEP_INTERVAL
+        {
+            last_idle_sweep = now;
+            for slot in 0..slab.slots.len() {
+                let expired = match slab.slots.get(slot) {
+                    Some(SlabEntry::Occupied { conn, .. }) => {
+                        conn.pending.is_none()
+                            && !conn.has_write_pending()
+                            && now.saturating_duration_since(conn.last_activity)
+                                >= SOCKET_IO_TIMEOUT
+                    }
+                    _ => false,
+                };
+                if expired {
+                    slab.close_slot(slot, &mut poller);
+                }
             }
-            if alive && (revents & libc::POLLOUT) != 0 {
-                alive = conns[idx].flush_write();
-            }
-            if alive && (revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
-                alive = handle_readable(
-                    protocol,
-                    &mut conns[idx],
-                    &mut read_tmp,
-                    &adapter,
-                    entry,
-                    handle,
-                    max_steps,
-                    &mut scratch_out,
-                );
-            }
-            if alive
-                && conns[idx].pending.is_none()
-                && !conns[idx].has_write_pending()
-                && now.saturating_duration_since(conns[idx].last_activity) >= SOCKET_IO_TIMEOUT
-            {
-                alive = false;
-            }
-            if alive {
-                idx += 1;
-            } else {
-                conns.swap_remove(idx);
-                pfds.swap_remove(conn_base + idx);
-            }
-        }
-
-        // 2. Accept newly arrived connections (non-blocking burst).
-        if (pfds[0].revents & libc::POLLIN) != 0 {
-            accept_connections(protocol, &listener, app_tenant, &mut conns);
         }
     }
 
     // Graceful drain: wait briefly for in-flight requests and flush responses.
     handle.begin_drain();
     let deadline = Instant::now() + GRACEFUL_DRAIN_TIMEOUT;
-    while !conns.is_empty() && Instant::now() < deadline {
-        let _ = poll_pending_requests(protocol, &adapter, &mut conns, &mut scratch_out);
-        let mut idx = 0;
-        while idx < conns.len() {
-            let alive = if conns[idx].has_write_pending() {
-                conns[idx].flush_write()
-            } else {
-                conns[idx].pending.is_some()
+    while !slab.is_empty() && Instant::now() < deadline {
+        poll_pending_requests(
+            protocol,
+            &adapter,
+            entry,
+            handle,
+            max_steps,
+            &mut slab,
+            &mut pending_slots,
+            &mut poller,
+            &mut scratch_out,
+        );
+        for slot in 0..slab.slots.len() {
+            let keep = match slab.slots.get_mut(slot) {
+                Some(SlabEntry::Occupied { conn, .. }) => {
+                    if conn.has_write_pending() {
+                        conn.flush_write()
+                    } else {
+                        conn.pending.is_some()
+                    }
+                }
+                _ => continue,
             };
-            if alive {
-                idx += 1;
-            } else {
-                conns.swap_remove(idx);
+            if !keep {
+                slab.close_slot(slot, &mut poller);
             }
         }
-        if !conns.is_empty() {
+        if !slab.is_empty() {
             thread::sleep(Duration::from_millis(1));
         }
     }
-    conns.clear();
+    drop(slab);
     let remaining = deadline.saturating_duration_since(Instant::now());
     let _ = handle.drain(remaining.max(Duration::from_millis(50)));
     Ok(())
@@ -344,7 +427,8 @@ fn accept_connections(
     protocol: ServeProtocol,
     listener: &TcpListener,
     app_tenant: &ResourceAccount,
-    conns: &mut Vec<ReactorConn>,
+    slab: &mut ConnSlab,
+    poller: &mut ReactorPoller,
 ) {
     loop {
         let mut stream = match listener.accept() {
@@ -353,7 +437,7 @@ fn accept_connections(
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        if conns.len() >= MAX_REACTOR_CONNECTIONS {
+        if slab.len() >= MAX_REACTOR_CONNECTIONS {
             let _ = stream.set_nonblocking(false);
             protocol.write_rejection(&mut stream, b"{\"error\":\"server_busy\"}\n");
             continue;
@@ -373,118 +457,90 @@ fn accept_connections(
         if stream.set_nonblocking(true).is_err() {
             continue;
         }
-        conns.push(ReactorConn::new(stream, conn_account));
+        let fd = stream.as_raw_fd();
+        let (_slot, token) = slab.insert(ReactorConn::new(stream, conn_account));
+        poller.register_conn(fd, token);
     }
-}
-
-fn poll_pending_requests(
-    protocol: ServeProtocol,
-    adapter: &cli::Adapter,
-    conns: &mut Vec<ReactorConn>,
-    scratch_out: &mut Vec<u8>,
-) -> bool {
-    let mut any_pending = false;
-    let mut idx = 0;
-    while idx < conns.len() {
-        let conn = &mut conns[idx];
-        let mut alive = true;
-        if let Some(mut pending) = conn.pending.take() {
-            match pending.request.wait(Duration::ZERO) {
-                Ok(Some(outcome)) => {
-                    scratch_out.clear();
-                    match finish_rpc_outcome(adapter, pending.reply_type, outcome, scratch_out) {
-                        Ok(()) => match protocol {
-                            ServeProtocol::Tcp => conn.write_buf.extend_from_slice(scratch_out),
-                            ServeProtocol::Http => {
-                                conn.queue_http_json(200, "OK", scratch_out, pending.http_close);
-                            }
-                        },
-                        Err(err) => conn.queue_rpc_error(protocol, &err, pending.http_close),
-                    }
-                    alive = conn.flush_write();
-                }
-                Ok(None) => {
-                    conn.pending = Some(pending);
-                    any_pending = true;
-                }
-                Err(err) => {
-                    let rpc_err = RpcError::Backpressure(err);
-                    conn.queue_rpc_error(protocol, &rpc_err, pending.http_close);
-                    alive = conn.flush_write();
-                }
-            }
-        }
-        if alive {
-            idx += 1;
-        } else {
-            conns.swap_remove(idx);
-        }
-    }
-    any_pending
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_readable(
+fn poll_pending_requests(
     protocol: ServeProtocol,
-    conn: &mut ReactorConn,
-    read_tmp: &mut [u8; REACTOR_READ_CHUNK],
     adapter: &cli::Adapter,
     entry: Option<(&ScalarModule, SchedulerPid)>,
     handle: &SchedulerHandle,
     max_steps: u64,
+    slab: &mut ConnSlab,
+    pending_slots: &mut Vec<usize>,
+    poller: &mut ReactorPoller,
     scratch_out: &mut Vec<u8>,
-) -> bool {
-    let max_read = match protocol {
-        ServeProtocol::Tcp => MAX_LINE_BYTES,
-        ServeProtocol::Http => MAX_HTTP_HEADERS_BYTES + MAX_HTTP_BODY_BYTES,
-    };
-    let mut eof = false;
-    loop {
-        match conn.stream.read(read_tmp) {
-            Ok(0) => {
-                eof = true;
-                break;
+) {
+    let mut i = 0;
+    while i < pending_slots.len() {
+        let slot = pending_slots[i];
+        let Some((conn, token)) = slab.get_mut(slot) else {
+            pending_slots.swap_remove(i);
+            continue;
+        };
+        let Some(mut pending) = conn.pending.take() else {
+            conn.in_pending_list = false;
+            pending_slots.swap_remove(i);
+            continue;
+        };
+        match pending.request.wait(Duration::ZERO) {
+            Ok(None) => {
+                conn.pending = Some(pending);
+                i += 1;
+                continue;
             }
-            Ok(n) => {
-                conn.last_activity = Instant::now();
-                if conn.read_buf.len() + n > max_read {
-                    if matches!(protocol, ServeProtocol::Http) {
-                        conn.queue_http_json(
-                            400,
-                            "Bad Request",
-                            b"{\"error\":\"request exceeds size limit\"}\n",
-                            true,
-                        );
-                        return conn.flush_write();
-                    }
-                    return false;
+            Ok(Some(outcome)) => {
+                scratch_out.clear();
+                match finish_rpc_outcome(adapter, pending.reply_type, outcome, scratch_out) {
+                    Ok(()) => match protocol {
+                        ServeProtocol::Tcp => conn.write_buf.extend_from_slice(scratch_out),
+                        ServeProtocol::Http => {
+                            conn.queue_http_json(200, "OK", scratch_out, pending.http_close);
+                        }
+                    },
+                    Err(err) => conn.queue_rpc_error(protocol, &err, pending.http_close),
                 }
-                conn.read_buf.extend_from_slice(&read_tmp[..n]);
             }
-            Err(err) if err.kind() == ErrorKind::WouldBlock => break,
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return false,
+            Err(err) => {
+                let rpc_err = RpcError::Backpressure(err);
+                conn.queue_rpc_error(protocol, &rpc_err, pending.http_close);
+            }
+        }
+        conn.mute_read_while_pending = false;
+        let mut alive = conn.flush_write();
+        if alive
+            && !conn.has_write_pending()
+            && !conn.close_after_write
+            && !conn.read_buf.is_empty()
+        {
+            alive = drain_buffered_frames(
+                protocol,
+                conn,
+                adapter,
+                entry,
+                handle,
+                max_steps,
+                scratch_out,
+            );
+        }
+        if alive && conn.eof_seen && conn.pending.is_none() && !conn.has_write_pending() {
+            alive = false;
+        }
+        if !alive {
+            conn.in_pending_list = false;
+            pending_slots.swap_remove(i);
+            slab.close_slot(slot, poller);
+        } else if conn.pending.is_some() {
+            conn.sync_poller(token, poller);
+            i += 1;
+        } else {
+            conn.in_pending_list = false;
+            pending_slots.swap_remove(i);
+            conn.sync_poller(token, poller);
         }
     }
-    let ok = match protocol {
-        ServeProtocol::Tcp => {
-            dispatch_tcp_frame(conn, adapter, entry, handle, max_steps, scratch_out)
-        }
-        ServeProtocol::Http => {
-            dispatch_http_frame(conn, adapter, entry, handle, max_steps, scratch_out)
-        }
-    };
-    if !ok {
-        return false;
-    }
-    if conn.has_write_pending() && !conn.flush_write() {
-        return false;
-    }
-    if eof && conn.pending.is_none() && !conn.has_write_pending() {
-        return false;
-    }
-    if conn.read_buf.is_empty() && conn.read_buf.capacity() > REACTOR_BUFFER_SHRINK_THRESHOLD {
-        conn.read_buf.shrink_to(REACTOR_BUFFER_SHRINK_THRESHOLD);
-    }
-    true
 }

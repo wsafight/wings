@@ -1,5 +1,7 @@
 use super::http::parse_http_rpc_route;
-use super::reactor::{PendingResponse, ReactorConn};
+use super::reactor::{
+    PendingResponse, REACTOR_BUFFER_SHRINK_THRESHOLD, REACTOR_READ_CHUNK, ReactorConn,
+};
 use super::rpc::{RpcSubmission, submit_rpc};
 use super::*;
 
@@ -253,6 +255,104 @@ pub(super) fn dispatch_http_frame(
                 Err(err) => conn.queue_rpc_error(ServeProtocol::Http, &err, close_conn),
             }
         }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn drain_buffered_frames(
+    protocol: ServeProtocol,
+    conn: &mut ReactorConn,
+    adapter: &cli::Adapter,
+    entry: Option<(&ScalarModule, SchedulerPid)>,
+    handle: &SchedulerHandle,
+    max_steps: u64,
+    scratch_out: &mut Vec<u8>,
+) -> bool {
+    while conn.pending.is_none() && !conn.close_after_write && !conn.has_write_pending() {
+        let before = conn.read_buf.len();
+        if before == 0 {
+            break;
+        }
+        let ok = match protocol {
+            ServeProtocol::Tcp => {
+                dispatch_tcp_frame(conn, adapter, entry, handle, max_steps, scratch_out)
+            }
+            ServeProtocol::Http => {
+                dispatch_http_frame(conn, adapter, entry, handle, max_steps, scratch_out)
+            }
+        };
+        if !ok {
+            return false;
+        }
+        if conn.has_write_pending() && !conn.flush_write() {
+            return false;
+        }
+        if conn.read_buf.len() == before {
+            break;
+        }
+    }
+    if conn.read_buf.is_empty() && conn.read_buf.capacity() > REACTOR_BUFFER_SHRINK_THRESHOLD {
+        conn.read_buf.shrink_to(REACTOR_BUFFER_SHRINK_THRESHOLD);
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_readable(
+    protocol: ServeProtocol,
+    conn: &mut ReactorConn,
+    read_tmp: &mut [u8; REACTOR_READ_CHUNK],
+    adapter: &cli::Adapter,
+    entry: Option<(&ScalarModule, SchedulerPid)>,
+    handle: &SchedulerHandle,
+    max_steps: u64,
+    scratch_out: &mut Vec<u8>,
+) -> bool {
+    let max_read = match protocol {
+        ServeProtocol::Tcp => MAX_LINE_BYTES,
+        ServeProtocol::Http => MAX_HTTP_HEADERS_BYTES + MAX_HTTP_BODY_BYTES,
+    };
+    loop {
+        match conn.stream.read(read_tmp) {
+            Ok(0) => {
+                conn.eof_seen = true;
+                break;
+            }
+            Ok(n) => {
+                conn.last_activity = Instant::now();
+                if conn.read_buf.len() + n > max_read {
+                    if matches!(protocol, ServeProtocol::Http) {
+                        conn.queue_http_json(
+                            400,
+                            "Bad Request",
+                            b"{\"error\":\"request exceeds size limit\"}\n",
+                            true,
+                        );
+                        return conn.flush_write();
+                    }
+                    return false;
+                }
+                conn.read_buf.extend_from_slice(&read_tmp[..n]);
+            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    if !drain_buffered_frames(
+        protocol,
+        conn,
+        adapter,
+        entry,
+        handle,
+        max_steps,
+        scratch_out,
+    ) {
+        return false;
+    }
+    if conn.eof_seen && conn.pending.is_none() && !conn.has_write_pending() {
+        return false;
     }
     true
 }

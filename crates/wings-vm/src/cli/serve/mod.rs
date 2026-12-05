@@ -28,6 +28,8 @@ use super::io as cli_io;
 use crate::cli;
 
 mod http;
+#[cfg(unix)]
+mod poller;
 mod pool;
 #[cfg(unix)]
 mod reactor;

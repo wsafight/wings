@@ -452,6 +452,7 @@ impl ReplyTable {
         if let Some(thread) = thread {
             thread.unpark();
         }
+        self.notify_reactor_wake();
     }
 }
 
