@@ -93,16 +93,8 @@ impl RecordHeap {
         self.free_hint = self.free_hint.min(target_cap);
         self.drop_spare_buffer();
 
-        // Replace charge with exact smaller reservation, refunding the delta.
-        let old_charge = std::mem::replace(
-            &mut self.charge,
-            self.account.reserve(Resources::default())?,
-        );
-        drop(old_charge);
-        self.charge = self.account.reserve(Resources {
-            bytes: new_bytes,
-            ..Resources::default()
-        })?;
+        // Refund excess capacity atomically without releasing-and-reacquiring quota.
+        self.charge.shrink_bytes(new_bytes);
         Ok(true)
     }
 
@@ -243,32 +235,25 @@ impl RecordHeap {
                 }
             }
         };
-        if schema.count > INLINE_RECORD_FIELDS && !self.slots[index].has_overflow() {
-            if let Some(overflow) = self.spare_overflow.take() {
-                self.slots[index].extra = Some(overflow);
-            } else {
-                let overflow_req = Resources {
-                    bytes: OVERFLOW_FIELD_BYTES,
-                    ..Resources::default()
-                };
-                let charge = match self.account.reserve(overflow_req) {
-                    Ok(charge) => charge,
-                    Err(_) if self.has_spare_buffers() => {
-                        self.drop_spare_buffer();
-                        self.account.reserve(overflow_req)?
-                    }
-                    Err(error) => return Err(error),
-                };
-                self.slots[index].extra = Some(try_box(SlotExtra::Overflow(OverflowFields {
-                    data: [0; MAX_FIELDS - INLINE_RECORD_FIELDS],
-                    _charge: charge,
-                }))?);
-                self.overflow_bytes += OVERFLOW_FIELD_BYTES;
-            }
-        }
+        let overflow_index = if schema.count > INLINE_RECORD_FIELDS {
+            Some(self.allocate_overflow_entry()?)
+        } else {
+            None
+        };
         let generation = {
             let slot = &mut self.slots[index];
-            slot.set_fields(&fields);
+            slot.inline_fields
+                .copy_from_slice(&fields[..INLINE_RECORD_FIELDS]);
+            if let Some(overflow_idx) = overflow_index {
+                self.overflow
+                    .as_mut()
+                    .expect("overflow pool initialized")
+                    .get_mut(overflow_idx)
+                    .copy_from_slice(&fields[INLINE_RECORD_FIELDS..]);
+                slot.extra = SlotExtraHandle::overflow(overflow_idx);
+            } else {
+                slot.extra = SlotExtraHandle::NONE;
+            }
             slot.layout = layout.index;
             slot.occupied = true;
             slot.generation
@@ -294,7 +279,7 @@ impl RecordHeap {
         if field >= schema.count {
             return Err("record field index out of bounds".into());
         }
-        let value = slot.field(field);
+        let value = self.slot_field(slot, field);
         Ok(match schema.fields[field] {
             FieldType::Int => RecordValue::Int(value as i64),
             FieldType::Bool => RecordValue::Bool(value != 0),
@@ -335,12 +320,12 @@ impl RecordHeap {
         let spare_bytes: u64 = self
             .spare_buffers
             .iter()
-            .flatten()
-            .map(|extra| match extra.as_ref() {
-                SlotExtra::Buffer(buffer) => buffer._charge.amount().bytes,
-                _ => 0,
-            })
+            .map(|buffer| buffer._charge.amount().bytes)
             .sum();
+        let overflow_bytes = self
+            .overflow
+            .as_deref()
+            .map_or(0, OverflowPool::charged_bytes);
         HeapStats {
             capacity: self.slots.len(),
             allocated: self.allocated,
@@ -348,7 +333,7 @@ impl RecordHeap {
             layouts: self.layout_count,
             collections: self.collections,
             charged_bytes: self.charge.amount().bytes
-                + self.overflow_bytes
+                + overflow_bytes
                 + self.buffer_bytes
                 + spare_bytes,
         }
@@ -375,7 +360,46 @@ impl RecordHeap {
 
     #[inline]
     pub(crate) fn has_spare_overflow(&self) -> bool {
-        self.spare_overflow.is_some()
+        self.overflow
+            .as_deref()
+            .is_some_and(OverflowPool::has_spare)
+    }
+
+    #[inline]
+    pub(super) fn slot_field(&self, slot: &Slot, index: usize) -> u64 {
+        if index < INLINE_RECORD_FIELDS {
+            slot.inline_fields[index]
+        } else {
+            let overflow_idx = slot
+                .extra
+                .overflow_index()
+                .expect("wide record overflow handle");
+            self.overflow
+                .as_ref()
+                .expect("overflow pool initialized")
+                .get(overflow_idx)[index - INLINE_RECORD_FIELDS]
+        }
+    }
+
+    fn allocate_overflow_entry(&mut self) -> Result<u32, String> {
+        let attempt = |heap: &mut Self| -> Result<u32, String> {
+            match heap.overflow.as_mut() {
+                Some(pool) => pool.allocate(&heap.account, heap.max_capacity),
+                None => {
+                    let (pool, index) = OverflowPool::new_with_first(&heap.account)?;
+                    heap.overflow = Some(pool);
+                    Ok(index)
+                }
+            }
+        };
+        match attempt(self) {
+            Ok(index) => Ok(index),
+            Err(_) if self.has_spare_buffers() => {
+                self.drop_spare_buffer();
+                attempt(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn schema(&self, layout: RecordLayout) -> Result<&Schema, String> {
