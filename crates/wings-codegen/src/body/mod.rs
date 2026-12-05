@@ -445,7 +445,6 @@ pub(super) fn compile_body(
                 },
                 &registers,
                 exit,
-                None,
             ),
             Operation::StringLiteral(ref value) => literals::emit_literal_op(
                 &mut builder,

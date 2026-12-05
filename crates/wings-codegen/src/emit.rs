@@ -143,7 +143,6 @@ pub(super) fn emit_pure_scalar(
     parameters: ScalarParams<'_>,
     registers: &[Value],
     exit: Block,
-    fast_step: Option<(BudgetVars, Value, i64)>,
 ) -> Value {
     match *operation {
         Operation::Constant(value) => builder.ins().iconst(types::I64, value),
@@ -171,7 +170,7 @@ pub(super) fn emit_pure_scalar(
         Operation::Negate(value) => {
             let zero = builder.ins().iconst(types::I64, 0);
             let (result, overflow) = builder.ins().ssub_overflow(zero, registers[value]);
-            fail_scalar_if(builder, overflow, STATUS_OVERFLOW, exit, fast_step);
+            fail_if_to(builder, overflow, STATUS_OVERFLOW, exit);
             result
         }
         Operation::Compare(comparison, left, right) => {
@@ -194,11 +193,11 @@ pub(super) fn emit_pure_scalar(
             match operator {
                 Operator::Divide | Operator::Remainder => {
                     let zero = builder.ins().icmp_imm(IntCC::Equal, right, 0);
-                    fail_scalar_if(builder, zero, STATUS_DIVISION_BY_ZERO, exit, fast_step);
+                    fail_if_to(builder, zero, STATUS_DIVISION_BY_ZERO, exit);
                     let minimum = builder.ins().icmp_imm(IntCC::Equal, left, i64::MIN);
                     let negative_one = builder.ins().icmp_imm(IntCC::Equal, right, -1);
                     let overflow = builder.ins().band(minimum, negative_one);
-                    fail_scalar_if(builder, overflow, STATUS_OVERFLOW, exit, fast_step);
+                    fail_if_to(builder, overflow, STATUS_OVERFLOW, exit);
                     if matches!(operator, Operator::Divide) {
                         builder.ins().sdiv(left, right)
                     } else {
@@ -212,37 +211,12 @@ pub(super) fn emit_pure_scalar(
                         Operator::Multiply => builder.ins().smul_overflow(left, right),
                         Operator::Divide | Operator::Remainder => unreachable!(),
                     };
-                    fail_scalar_if(builder, overflow, STATUS_OVERFLOW, exit, fast_step);
+                    fail_if_to(builder, overflow, STATUS_OVERFLOW, exit);
                     result
                 }
             }
         }
         _ => unreachable!("expected pure scalar operation"),
-    }
-}
-
-pub(super) fn fail_scalar_if(
-    builder: &mut FunctionBuilder<'_>,
-    condition: Value,
-    status: u32,
-    exit: Block,
-    fast_step: Option<(BudgetVars, Value, i64)>,
-) {
-    if let Some((budget, effective, consumed)) = fast_step {
-        let failure = builder.create_block();
-        builder.set_cold_block(failure);
-        let continuation = builder.create_block();
-        builder
-            .ins()
-            .brif(condition, failure, &[], continuation, &[]);
-        builder.switch_to_block(failure);
-        let next_effective = builder.ins().iadd_imm(effective, -consumed);
-        builder.def_var(budget.current, next_effective);
-        let status = builder.ins().iconst(types::I32, i64::from(status));
-        builder.ins().jump(exit, &[status]);
-        builder.switch_to_block(continuation);
-    } else {
-        fail_if_to(builder, condition, status, exit);
     }
 }
 

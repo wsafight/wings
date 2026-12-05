@@ -386,7 +386,6 @@ pub(super) fn try_compile_direct_scalar(
                     },
                     &registers,
                     fault_exit,
-                    None,
                 );
                 let next_block = builder.create_block();
                 builder.ins().jump(next_block, &[]);
