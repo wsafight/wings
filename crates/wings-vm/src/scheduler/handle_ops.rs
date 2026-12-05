@@ -8,7 +8,7 @@ impl SchedulerHandle {
         actor.stopping = true;
         actor.mailbox.mark_stopping();
         actor.mailbox.inner.cancellation.cancel();
-        self.shared.fast_slots[pid.slot as usize].clear(self.shared.fast_slot_contention());
+        let detached = self.shared.fast_slots[pid.slot as usize].detach();
         let unowned = {
             let mut exec = actor.mailbox.exec_lock();
             if exec.owner.is_none() {
@@ -23,17 +23,20 @@ impl SchedulerHandle {
         } else {
             None
         };
+        let wake = state
+            .maintain(self.shared.identity)
+            .combine(state.wake_all_parked());
+        self.shared.publish_signal(&mut state);
+        drop(state);
+        if let Some(detached) = detached {
+            detached.reclaim(self.shared.fast_slot_contention());
+        }
         if let Some(mut retired) = retired {
             retired.actor.mailbox.retire_clear();
             clear_timers(&mut retired.timers);
             clear_monitors(&mut retired.monitors);
             drop(retired.actor);
         }
-        let wake = state
-            .maintain(self.shared.identity)
-            .combine(state.wake_all_parked());
-        self.shared.publish_signal(&mut state);
-        drop(state);
         wake.fire(&self.shared.run_queues.changed);
         Ok(())
     }
