@@ -1,4 +1,5 @@
 use super::*;
+use crate::emit::{BudgetVars, flush_budget};
 
 pub(super) fn import_runtime_signatures(
     module: &ObjectModule,
@@ -126,6 +127,7 @@ pub(super) fn emit_epilogue(
     exit: Block,
     roots: Option<(Value, Value, Value)>,
     context_ptr: Value,
+    budget: BudgetVars,
 ) {
     match kind {
         BodyKind::Handler => {
@@ -139,6 +141,7 @@ pub(super) fn emit_epilogue(
             builder.ins().jump(exit, &[status]);
             builder.switch_to_block(exit);
             let status = builder.block_params(exit)[0];
+            flush_budget(&mut builder, context_ptr, budget);
             if let Some((_, _, previous)) = roots {
                 builder.ins().store(
                     MemFlags::new(),
@@ -150,6 +153,7 @@ pub(super) fn emit_epilogue(
             builder.ins().return_(&[status]);
         }
         BodyKind::Procedure(_) => {
+            flush_budget(&mut builder, context_ptr, budget);
             if let Some((_, _, previous)) = roots {
                 builder.ins().store(
                     MemFlags::new(),
@@ -162,6 +166,7 @@ pub(super) fn emit_epilogue(
             builder.ins().return_(&[ok, registers[function.reply]]);
             builder.switch_to_block(exit);
             let status = builder.block_params(exit)[0];
+            flush_budget(&mut builder, context_ptr, budget);
             if let Some((_, _, previous)) = roots {
                 builder.ins().store(
                     MemFlags::new(),

@@ -1,4 +1,5 @@
 use super::*;
+use crate::emit::{BudgetVars, flush_budget, reload_budget};
 use cranelift_codegen::ir::FuncRef;
 
 /// Calls an internal managed procedure using direct register arguments and a
@@ -7,11 +8,14 @@ use cranelift_codegen::ir::FuncRef;
 /// resident in Cranelift's pinned register across the call.
 pub(super) fn emit_managed_call(
     builder: &mut FunctionBuilder<'_>,
+    context_ptr: Value,
+    budget: BudgetVars,
     callee: FuncRef,
     arguments: &[usize],
     registers: &[Value],
     exit: Block,
 ) -> Value {
+    flush_budget(builder, context_ptr, budget);
     let args: Vec<Value> = arguments
         .iter()
         .map(|&register| registers[register])
@@ -28,5 +32,6 @@ pub(super) fn emit_managed_call(
     builder.switch_to_block(failure);
     builder.ins().jump(exit, &[status]);
     builder.switch_to_block(continuation);
+    reload_budget(builder, context_ptr, budget);
     value
 }
