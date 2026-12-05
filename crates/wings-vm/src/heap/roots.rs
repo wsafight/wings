@@ -6,6 +6,21 @@ impl ShadowRoots {
         self.count == 0
     }
 
+    #[inline]
+    pub(crate) fn is_expanded(&self) -> bool {
+        self.slots.len() > 4
+    }
+
+    pub(crate) fn shrink_to_min(&mut self) -> bool {
+        if self.count == 0 && self.slots.len() > 4 {
+            if let Ok(compact) = allocate_array(4, None) {
+                self.slots = compact;
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn replace(&mut self, values: &[Option<HeapRef>]) {
         self.slots[..values.len()].copy_from_slice(values);
         self.slots[values.len()..self.count.max(values.len())].fill(None);

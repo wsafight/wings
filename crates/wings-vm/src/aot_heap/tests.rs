@@ -2087,3 +2087,51 @@ fn cold_actor_hibernation_sweeps_burst_garbage_and_shrinks_elastic_heap() {
     drop(heap);
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn idle_compaction_releases_caches_and_lazy_worklist_without_gc() {
+    let limits = Resources {
+        bytes: 4 << 20,
+        processes: 4,
+        messages: 32,
+        requests: 8,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant(limits).unwrap();
+    let process = tenant.process(limits).unwrap();
+    let mut heap = AotHeap::new(&process, 64).unwrap();
+    assert!(!heap.heap.has_worklist());
+    assert!(heap.byte_undos.is_none());
+
+    // Populate transient incoming, byte_undos, and expanded shadow roots without growing slots.
+    heap.incoming = Some(Box::new([None; 64]));
+    let live_ref = heap
+        .heap
+        .allocate(heap.empty_list, &[RecordValue::Unit])
+        .unwrap();
+    heap.record_byte_undo(live_ref, 0, 1, [1, 0, 0, 0, 0, 0, 0, 0]);
+    heap.commit_byte_undos();
+    let expanded_roots = [Some(live_ref); 12];
+    heap.roots.try_replace(&expanded_roots).unwrap();
+    heap.roots.replace(&[]);
+    assert!(heap.roots.is_expanded());
+    assert!(heap.byte_undos.is_some());
+
+    // Idle compaction drops all transient buffers in O(1) without triggering a GC cycle.
+    heap.hibernate_if_expanded();
+    assert_eq!(heap.stats().collections, 0);
+    assert!(heap.incoming.is_none());
+    assert!(heap.byte_undos.is_none());
+    assert!(!heap.roots.is_expanded());
+
+    // GC lazily allocates worklist, and subsequent idle compaction releases it.
+    heap.roots.replace(&[Some(live_ref)]);
+    heap.heap.collect(&heap.roots).unwrap();
+    heap.roots.replace(&[]);
+    assert!(heap.heap.has_worklist());
+    heap.hibernate_if_expanded();
+    assert!(!heap.heap.has_worklist());
+
+    drop(heap);
+    assert_eq!(vm.used(), Resources::default());
+}

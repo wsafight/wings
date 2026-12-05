@@ -19,7 +19,6 @@ impl RecordHeap {
         new_slots
             .try_reserve_exact(new_cap)
             .map_err(|error| error.to_string())?;
-        let new_worklist = allocate_array(new_cap, 0u16)?;
         let new_bitmap_words = new_cap.div_ceil(64);
         let mut new_free_bits = allocate_array(new_bitmap_words, u64::MAX)?;
         let tail_bits = new_cap & 63;
@@ -46,7 +45,7 @@ impl RecordHeap {
         new_slots.resize_with(new_cap, Slot::empty);
 
         self.slots = new_slots.into_boxed_slice();
-        self.worklist = new_worklist;
+        self.worklist = None;
         self.free_bits = new_free_bits;
         self.charge.merge(delta_charge);
         self.free_hint = self.free_hint.min(old_cap);
@@ -75,7 +74,6 @@ impl RecordHeap {
         new_slots
             .try_reserve_exact(target_cap)
             .map_err(|error| error.to_string())?;
-        let new_worklist = allocate_array(target_cap, 0u16)?;
         let new_bitmap_words = target_cap.div_ceil(64);
         let mut new_free_bits = allocate_array(new_bitmap_words, 0)?;
         new_free_bits.copy_from_slice(&self.free_bits[..new_bitmap_words]);
@@ -88,7 +86,7 @@ impl RecordHeap {
         new_slots.extend(old_slots.into_vec().into_iter().take(target_cap));
 
         self.slots = new_slots.into_boxed_slice();
-        self.worklist = new_worklist;
+        self.worklist = None;
         self.free_bits = new_free_bits;
         self.free_hint = self.free_hint.min(target_cap);
         self.drop_spare_buffer();

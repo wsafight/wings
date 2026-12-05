@@ -166,7 +166,7 @@ pub struct RecordHeap {
     slots: Box<[Slot]>,
     free_bits: Box<[u64]>,
     schemas: SchemaTable,
-    worklist: Box<[u16]>,
+    worklist: Option<Box<[u16]>>,
     overflow: Option<Box<OverflowPool>>,
     buffers: Option<Box<BufferPool>>,
     spare_buffers: Vec<ByteBuffer>,
@@ -334,13 +334,12 @@ impl RecordHeap {
                 count: 0,
             },
         )?;
-        let worklist = allocate_array(capacity, 0u16)?;
         Ok(Self {
             identity,
             slots: slots.into_boxed_slice(),
             free_bits,
             schemas: SchemaTable::Owned(schemas),
-            worklist,
+            worklist: None,
             overflow: None,
             buffers: None,
             spare_buffers: Vec::new(),
@@ -394,14 +393,13 @@ impl RecordHeap {
         if tail_bits != 0 {
             free_bits[bitmap_words - 1] = (1u64 << tail_bits) - 1;
         }
-        let worklist = allocate_array(capacity, 0u16)?;
         let layout_count = schemas.len();
         Ok(Self {
             identity,
             slots: slots.into_boxed_slice(),
             free_bits,
             schemas: SchemaTable::Shared(schemas),
-            worklist,
+            worklist: None,
             overflow: None,
             buffers: None,
             spare_buffers: Vec::new(),
