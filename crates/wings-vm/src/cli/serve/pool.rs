@@ -55,7 +55,7 @@ impl ShutdownSignalGuard {
         Self { read_fd, write_fd }
     }
 
-    fn wake_fd(&self) -> libc::c_int {
+    pub(super) fn wake_fd(&self) -> libc::c_int {
         self.read_fd
     }
 }
@@ -84,11 +84,13 @@ impl ShutdownSignalGuard {
     }
 }
 
+#[cfg(any(not(unix), test))]
 pub(super) struct ConnectionTracker {
     active: Mutex<usize>,
     idle: Condvar,
 }
 
+#[cfg(any(not(unix), test))]
 impl ConnectionTracker {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -129,8 +131,10 @@ impl ConnectionTracker {
     }
 }
 
+#[cfg(any(not(unix), test))]
 pub(super) struct ConnectionGuard(Arc<ConnectionTracker>);
 
+#[cfg(any(not(unix), test))]
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         let mut count = self
@@ -145,8 +149,10 @@ impl Drop for ConnectionGuard {
     }
 }
 
+#[cfg(any(not(unix), test))]
 type ConnectionJob = Box<dyn FnOnce() + Send + 'static>;
 
+#[cfg(any(not(unix), test))]
 struct PoolQueue {
     jobs: VecDeque<ConnectionJob>,
     idle_workers: usize,
@@ -154,6 +160,7 @@ struct PoolQueue {
     closed: bool,
 }
 
+#[cfg(any(not(unix), test))]
 pub(super) struct ServeWorkerPool {
     state: Arc<(Mutex<PoolQueue>, Condvar)>,
     handles: Mutex<Vec<thread::JoinHandle<()>>>,
@@ -162,6 +169,7 @@ pub(super) struct ServeWorkerPool {
     stack_size: usize,
 }
 
+#[cfg(any(not(unix), test))]
 impl ServeWorkerPool {
     pub(super) fn new(max_workers: usize, thread_name: &'static str, stack_size: usize) -> Self {
         Self {
@@ -272,6 +280,7 @@ impl ServeWorkerPool {
     }
 }
 
+#[cfg(not(unix))]
 pub(super) fn finish_graceful_drain(
     handle: &SchedulerHandle,
     tracker: &ConnectionTracker,
@@ -285,7 +294,7 @@ pub(super) fn finish_graceful_drain(
     let _ = handle.drain(remaining.max(Duration::from_millis(50)));
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 pub(super) fn wait_for_listener_ready(listener: &TcpListener, signal_guard: &ShutdownSignalGuard) {
     let mut pfds = [
         libc::pollfd {

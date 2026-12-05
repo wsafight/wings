@@ -2,12 +2,16 @@ mod marshal;
 use marshal::{
     expand_json_param, extract_bytes_array, is_struct_object_for_flat_leaf, match_flattened_args,
 };
+#[cfg(any(not(unix), test))]
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+#[cfg(any(not(unix), test))]
+use std::io::BufReader;
+use std::io::{BufRead, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+#[cfg(any(not(unix), test))]
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,19 +29,28 @@ use crate::cli;
 
 mod http;
 mod pool;
+#[cfg(unix)]
+mod reactor;
+#[cfg(unix)]
+mod reactor_frames;
 mod rpc;
-use http::{handle_http_connection, trim_ascii, write_http_response};
-use pool::{
-    ConnectionTracker, SHUTDOWN_REQUESTED, ServeWorkerPool, ShutdownSignalGuard,
-    finish_graceful_drain, wait_for_listener_ready,
-};
+#[cfg(not(unix))]
+use http::handle_http_connection;
+use http::{trim_ascii, write_http_response};
+#[cfg(not(unix))]
+use pool::finish_graceful_drain;
+#[cfg(any(not(unix), test))]
+use pool::{ConnectionTracker, ServeWorkerPool, wait_for_listener_ready};
+use pool::{SHUTDOWN_REQUESTED, ShutdownSignalGuard};
 use rpc::{ErrorResponse, RouteError, RpcEnvelope, RpcError, execute_rpc};
 
 const MAX_LINE_BYTES: usize = 64 << 10;
 const MAX_HTTP_HEADERS_BYTES: usize = 8 << 10;
 const MAX_HTTP_BODY_BYTES: usize = 64 << 10;
 const MAX_RESPONSE_BYTES: usize = 128 << 10;
+#[cfg(not(unix))]
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
+#[cfg(any(not(unix), test))]
 const CONNECTION_THREAD_STACK: usize = 512 << 10;
 const CONNECTION_QUOTA_BYTES: u64 = 2 << 20;
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -103,6 +116,7 @@ impl ServeProtocol {
         }
     }
 
+    #[cfg(any(not(unix), test))]
     fn thread_name(self) -> &'static str {
         match self {
             Self::Tcp => "wings-tcp-conn",
@@ -161,6 +175,42 @@ pub fn serve_http(
 }
 
 fn serve_listener(
+    protocol: ServeProtocol,
+    addr: SocketAddr,
+    app_tenant: &ResourceAccount,
+    entry_module: &ScalarModule,
+    entry_pid: SchedulerPid,
+    handle: &SchedulerHandle,
+    max_steps: u64,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        reactor::serve_reactor(
+            protocol,
+            addr,
+            app_tenant,
+            entry_module,
+            entry_pid,
+            handle,
+            max_steps,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        serve_listener_blocking(
+            protocol,
+            addr,
+            app_tenant,
+            entry_module,
+            entry_pid,
+            handle,
+            max_steps,
+        )
+    }
+}
+
+#[cfg(not(unix))]
+fn serve_listener_blocking(
     protocol: ServeProtocol,
     addr: SocketAddr,
     app_tenant: &ResourceAccount,
@@ -261,6 +311,7 @@ fn announce_listening(scheme: &str, addr: SocketAddr) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[cfg(not(unix))]
 fn configure_stream(stream: &TcpStream) -> Result<(), String> {
     let _ = stream.set_nodelay(true);
     stream
@@ -271,6 +322,7 @@ fn configure_stream(stream: &TcpStream) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[cfg(not(unix))]
 fn handle_tcp_connection(
     stream: TcpStream,
     account: &ResourceAccount,

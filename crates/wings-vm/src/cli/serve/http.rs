@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(not(unix))]
 pub(super) fn handle_http_connection(
     stream: TcpStream,
     account: &ResourceAccount,
@@ -257,6 +258,65 @@ pub(super) fn handle_http_connection(
     Ok(())
 }
 
+pub(super) fn parse_http_rpc_route(
+    path: &str,
+    body: &[u8],
+) -> Result<(String, Vec<Value>), RouteError> {
+    if path == "/" {
+        return serde_json::from_slice::<RpcEnvelope>(body)
+            .map(|rpc| (rpc.message, rpc.args))
+            .map_err(|e| RouteError::BadRequest(e.to_string()));
+    }
+    let handler_name = path.trim_start_matches('/');
+    if handler_name.is_empty() || handler_name.contains('/') {
+        return Err(RouteError::NotFound);
+    }
+    let trimmed = trim_ascii(body);
+    if trimmed.is_empty() {
+        Ok((handler_name.to_string(), Vec::new()))
+    } else if trimmed.first() == Some(&b'[') {
+        serde_json::from_slice::<Vec<Value>>(trimmed)
+            .map(|args| (handler_name.to_string(), args))
+            .map_err(|e| RouteError::BadRequest(e.to_string()))
+    } else {
+        serde_json::from_slice::<Value>(trimmed)
+            .map_err(|e| RouteError::BadRequest(e.to_string()))
+            .and_then(|val| match val {
+                Value::Object(mut map)
+                    if map.len() == 1 && map.get("args").is_some_and(Value::is_array) =>
+                {
+                    let arr = match map.remove("args") {
+                        Some(Value::Array(items)) => items,
+                        _ => unreachable!(),
+                    };
+                    Ok((handler_name.to_string(), arr))
+                }
+                Value::Object(map) if map.is_empty() => Ok((handler_name.to_string(), Vec::new())),
+                Value::Object(map) => Ok((handler_name.to_string(), vec![Value::Object(map)])),
+                _ => Err(RouteError::BadRequest(
+                    "expected JSON array or object body".into(),
+                )),
+            })
+    }
+}
+
+pub(super) fn append_http_response(
+    out: &mut Vec<u8>,
+    status: u16,
+    status_text: &str,
+    content_type: &str,
+    body: &[u8],
+    close: bool,
+) {
+    let conn = if close { "close" } else { "keep-alive" };
+    let _ = write!(
+        out,
+        "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
+        body.len()
+    );
+    out.extend_from_slice(body);
+}
+
 pub(super) fn write_http_response(
     writer: &mut impl Write,
     status: u16,
@@ -267,6 +327,7 @@ pub(super) fn write_http_response(
     write_http_typed_response(writer, status, reason, "application/json", body, close)
 }
 
+#[cfg(any(not(unix), test))]
 fn write_http_text_response(
     writer: &mut impl Write,
     status: u16,
@@ -303,6 +364,7 @@ fn write_http_typed_response(
     .map_err(|e| e.to_string())
 }
 
+#[cfg(any(not(unix), test))]
 fn read_http_headers(reader: &mut impl BufRead, out: &mut Vec<u8>) -> Result<bool, String> {
     loop {
         let available = reader.fill_buf().map_err(|e| e.to_string())?;
