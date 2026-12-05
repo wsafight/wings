@@ -3,12 +3,16 @@ use std::sync::atomic::AtomicU32;
 
 use serde::{Deserialize, Serialize};
 
-pub const SCALAR_ABI_VERSION: u32 = 28;
+pub const SCALAR_ABI_VERSION: u32 = 29;
 pub const HEAP_SLOT_BYTES: u32 = 32;
 pub const HEAP_SLOT_SHIFT: u32 = 5;
 pub const HEAP_SLOT_INLINE_OFFSET: i32 = 0;
 pub const HEAP_SLOT_INLINE_FIELDS: usize = 2;
+pub const HEAP_SLOT_STRING_BYTE_LEN_OFFSET: i32 = 8;
+pub const HEAP_SLOT_STRING_CHAR_LEN_OFFSET: i32 = 12;
 pub const HEAP_SLOT_GENERATION_OFFSET: i32 = 24;
+
+const _: () = assert!(cfg!(target_endian = "little"));
 pub const HEAP_SLOT_LAYOUT_OFFSET: i32 = 28;
 pub const HEAP_SLOT_OCCUPIED_OFFSET: i32 = 30;
 pub const HEAP_LAYOUT_EMPTY_LIST: u16 = 0;

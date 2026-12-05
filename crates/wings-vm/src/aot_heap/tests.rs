@@ -495,13 +495,10 @@ fn string_concatenation_keeps_both_roots_at_gc_checkpoints_and_enforces_limit() 
 
 #[test]
 fn string_copy_budget_and_cancellation_release_unpublished_reservations() {
-    use wings_abi::{
-        HEAP_CONCAT_STRINGS, HEAP_STRING_BYTES, HEAP_STRING_FROM_BYTES, HEAP_STRING_LEN,
-    };
+    use wings_abi::{HEAP_CONCAT_STRINGS, HEAP_STRING_BYTES, HEAP_STRING_FROM_BYTES};
     for operation in [
         HEAP_STRING_FROM_BYTES,
         HEAP_STRING_BYTES,
-        HEAP_STRING_LEN,
         HEAP_CONCAT_STRINGS,
     ] {
         let budgets: &[u64] = if operation == HEAP_STRING_FROM_BYTES {
@@ -788,19 +785,70 @@ fn string_index_and_slice_reject_bounds_budget_cancel_and_stale_types_without_ou
         );
         assert_eq!(vm.used(), baseline);
     }
-    for (operation, start, length, budgets) in [
-        (wings_abi::HEAP_STRING_AT, 65535, 0, &[0, 1, 128, 255][..]),
+    let utf8_text = "é".repeat(32768);
+    let (utf8_status, utf8_source) = unsafe {
+        bytes(
+            &mut context,
+            wings_abi::HEAP_STRING_LITERAL,
+            [
+                utf8_text.as_ptr() as usize as i64,
+                utf8_text.len() as i64,
+                0,
+            ],
+        )
+    };
+    assert_eq!(utf8_status, STATUS_OK);
+    let baseline = vm.used();
+    // ASCII HEAP_STRING_AT completes in O(1) (1 step); multi-byte UTF-8 scans 256B chunks.
+    context.remaining_steps = 0;
+    assert_eq!(
+        unsafe {
+            bytes(
+                &mut context,
+                wings_abi::HEAP_STRING_AT,
+                [source as i64, 65535, 0],
+            )
+        },
+        (wings_abi::STATUS_BUDGET_EXHAUSTED, 79)
+    );
+    context.remaining_steps = 1;
+    assert_eq!(
+        unsafe {
+            bytes(
+                &mut context,
+                wings_abi::HEAP_STRING_AT,
+                [source as i64, 65535, 0],
+            )
+        },
+        (STATUS_OK, u64::from(b'a'))
+    );
+    for (target, operation, start, length, budgets) in [
         (
+            utf8_source,
+            wings_abi::HEAP_STRING_AT,
+            32767,
+            0,
+            &[0, 1, 128, 255][..],
+        ),
+        (
+            source,
             wings_abi::HEAP_STRING_SLICE,
             0,
             65536,
+            &[0, 1, 256][..],
+        ),
+        (
+            utf8_source,
+            wings_abi::HEAP_STRING_SLICE,
+            0,
+            32768,
             &[0, 1, 256, 300][..],
         ),
     ] {
         for steps in budgets {
             context.remaining_steps = *steps;
             assert_eq!(
-                unsafe { bytes(&mut context, operation, [source as i64, start, length]) },
+                unsafe { bytes(&mut context, operation, [target as i64, start, length]) },
                 (wings_abi::STATUS_BUDGET_EXHAUSTED, 79)
             );
             assert_eq!(vm.used(), baseline);
@@ -808,7 +856,7 @@ fn string_index_and_slice_reject_bounds_budget_cancel_and_stale_types_without_ou
         context.remaining_steps = 4096;
         flag.store(1, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
-            unsafe { bytes(&mut context, operation, [source as i64, start, length]) },
+            unsafe { bytes(&mut context, operation, [target as i64, start, length]) },
             (wings_abi::STATUS_CANCELLED, 79)
         );
         flag.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -906,7 +954,27 @@ fn string_equality_checks_budget_cancel_invalid_types_and_stale_roots_without_ou
         )
     };
     assert_eq!(status, STATUS_OK);
+    let (status, peer) = unsafe {
+        bytes(
+            &mut context,
+            wings_abi::HEAP_STRING_LITERAL,
+            [value.as_ptr() as usize as i64, value.len() as i64, 0],
+        )
+    };
+    assert_eq!(status, STATUS_OK);
     let before = vm.used();
+    // Identical handle short-circuits in 1 step after the upfront checkpoint.
+    context.remaining_steps = 1;
+    assert_eq!(
+        unsafe {
+            bytes(
+                &mut context,
+                wings_abi::HEAP_EQUAL_STRINGS,
+                [source as i64, source as i64, 0],
+            )
+        },
+        (STATUS_OK, 1)
+    );
     for steps in [0, 1, 128, 256] {
         context.remaining_steps = steps;
         assert_eq!(
@@ -914,7 +982,7 @@ fn string_equality_checks_budget_cancel_invalid_types_and_stale_roots_without_ou
                 bytes(
                     &mut context,
                     wings_abi::HEAP_EQUAL_STRINGS,
-                    [source as i64, source as i64, 0],
+                    [source as i64, peer as i64, 0],
                 )
             },
             (wings_abi::STATUS_BUDGET_EXHAUSTED, 79)
@@ -2270,5 +2338,120 @@ fn aot_heap_purges_cached_empty_list_and_dead_byte_undos_across_generation_wrap(
     assert_eq!(heap.heap.bytes(fresh_ref).unwrap(), b"new!");
 
     drop(heap);
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn string_metadata_preserves_char_len_across_shared_transfers_and_o1_fast_paths() {
+    let limits = Resources {
+        bytes: 1 << 20,
+        ..Resources::default()
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant(limits).unwrap();
+    let s_acc = tenant.process(limits).unwrap();
+    let r_acc = tenant.process(limits).unwrap();
+    let mut sender = AotHeap::new(&s_acc, 8).unwrap();
+    let mut receiver = AotHeap::new(&r_acc, 8).unwrap();
+    let flag = std::sync::atomic::AtomicU32::new(0);
+    let mut s_ctx = context(&mut sender, &flag);
+    s_ctx.slow_path = Some(resume_one_step);
+    let mut r_ctx = context(&mut receiver, &flag);
+    r_ctx.slow_path = Some(resume_one_step);
+
+    // Multi-byte UTF-8 >= SHARED_BYTES_THRESHOLD promotes to Shared(Arc<[u8]>) on export.
+    let emoji = "😀".repeat(256); // 1024 bytes, 256 Unicode scalar values
+    let (status, s_str) = unsafe {
+        bytes(
+            &mut s_ctx,
+            wings_abi::HEAP_STRING_LITERAL,
+            [emoji.as_ptr() as usize as i64, emoji.len() as i64, 0],
+        )
+    };
+    assert_eq!(status, STATUS_OK);
+    let s_roots = [s_str];
+    let s_frame = ShadowFrame {
+        previous: std::ptr::null(),
+        slots: s_roots.as_ptr(),
+        count: 1,
+    };
+    s_ctx.roots = &s_frame;
+    s_ctx.slow_path = Some(collect_on_resume);
+    let mut args = [s_str as i64];
+    let payload = unsafe { export_buffers(&mut s_ctx, &mut args, 0, 1) }.unwrap();
+    assert!(payload.shared.is_some());
+
+    // Sender's promoted slot still reports exact O(1) char_len (256) with 0 budget steps.
+    s_ctx.remaining_steps = 0;
+    assert_eq!(
+        unsafe { bytes(&mut s_ctx, wings_abi::HEAP_STRING_LEN, [s_str as i64, 0, 0]) },
+        (STATUS_OK, 256)
+    );
+
+    // Receiver imports shared Arc<[u8]> and also reports O(1) char_len = 256.
+    unsafe { import_arguments(&mut r_ctx, &mut args, &ListPayload::default(), &payload) }.unwrap();
+    let r_str = args[0] as u64;
+    r_ctx.remaining_steps = 0;
+    assert_eq!(
+        unsafe { bytes(&mut r_ctx, wings_abi::HEAP_STRING_LEN, [r_str as i64, 0, 0]) },
+        (STATUS_OK, 256)
+    );
+
+    // Metadata fast-rejects same-byte-length / different-char-length ("é" vs "ab") in 1 step,
+    // and distinguishes same-lead-byte UTF-8 ("é" vs "à") accurately.
+    r_ctx.remaining_steps = 4096;
+    let (_, e_acute) = unsafe {
+        bytes(
+            &mut r_ctx,
+            wings_abi::HEAP_STRING_LITERAL,
+            ["é".as_ptr() as usize as i64, 2, 0],
+        )
+    };
+    let (_, ab) = unsafe {
+        bytes(
+            &mut r_ctx,
+            wings_abi::HEAP_STRING_LITERAL,
+            ["ab".as_ptr() as usize as i64, 2, 0],
+        )
+    };
+    let (_, a_grave) = unsafe {
+        bytes(
+            &mut r_ctx,
+            wings_abi::HEAP_STRING_LITERAL,
+            ["à".as_ptr() as usize as i64, 2, 0],
+        )
+    };
+    let r_roots = [r_str, e_acute, ab, a_grave];
+    let r_frame = ShadowFrame {
+        previous: std::ptr::null(),
+        slots: r_roots.as_ptr(),
+        count: 4,
+    };
+    r_ctx.roots = &r_frame;
+    r_ctx.slow_path = Some(collect_on_resume);
+    r_ctx.remaining_steps = 1;
+    assert_eq!(
+        unsafe {
+            bytes(
+                &mut r_ctx,
+                wings_abi::HEAP_EQUAL_STRINGS,
+                [e_acute as i64, ab as i64, 0],
+            )
+        },
+        (STATUS_OK, 0)
+    );
+    r_ctx.remaining_steps = 4;
+    assert_eq!(
+        unsafe {
+            bytes(
+                &mut r_ctx,
+                wings_abi::HEAP_EQUAL_STRINGS,
+                [e_acute as i64, a_grave as i64, 0],
+            )
+        },
+        (STATUS_OK, 0)
+    );
+
+    drop((payload, sender, receiver, s_acc, r_acc, tenant));
     assert_eq!(vm.used(), Resources::default());
 }

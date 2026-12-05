@@ -1,37 +1,53 @@
 use super::ops::{acquire_managed_buffer, heap_mut, heap_ref};
 use super::*;
 
-unsafe fn string_count(
+#[inline]
+pub(super) fn utf8_chunk_chars(chunk: &[u8], has_more: bool) -> Result<(&str, usize), u32> {
+    if chunk.is_ascii() {
+        // SAFETY: ASCII bytes (< 0x80) are always valid UTF-8 and 1 char per byte.
+        let text = unsafe { std::str::from_utf8_unchecked(chunk) };
+        return Ok((text, chunk.len()));
+    }
+    let valid = match std::str::from_utf8(chunk) {
+        Ok(text) => text,
+        Err(error) if error.error_len().is_none() && has_more => {
+            std::str::from_utf8(&chunk[..error.valid_up_to()])
+                .map_err(|_| wings_abi::STATUS_INVALID_STRING)?
+        }
+        Err(_) => return Err(wings_abi::STATUS_INVALID_STRING),
+    };
+    Ok((valid, valid.chars().count()))
+}
+
+#[inline]
+pub(super) fn count_utf8_slice(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_ascii() {
+        Some(bytes.len())
+    } else {
+        std::str::from_utf8(bytes).ok().map(|s| s.chars().count())
+    }
+}
+
+unsafe fn validate_utf8_bytes_count(
     context: &mut ScalarContext,
     reference: HeapRef,
-    from_bytes: bool,
-) -> Result<u64, u32> {
+) -> Result<usize, u32> {
     let pointer = context.heap_data.cast::<AotHeap>();
     let mut offset = 0;
-    let mut count = 0;
+    let mut count = 0usize;
     loop {
         crate::execution::runtime_checkpoint(context, true)?;
         let heap = unsafe { heap_ref(pointer) };
-        let data = if from_bytes {
-            heap.heap.bytes(reference)
-        } else {
-            heap.heap.string_bytes(reference)
-        }
-        .map_err(|_| STATUS_INVALID_ROOT)?;
+        let data = heap
+            .heap
+            .bytes(reference)
+            .map_err(|_| STATUS_INVALID_ROOT)?;
         if offset == data.len() {
             return Ok(count);
         }
         let end = (offset + 256).min(data.len());
-        let chunk = &data[offset..end];
-        let valid = match std::str::from_utf8(chunk) {
-            Ok(text) => text,
-            Err(error) if error.error_len().is_none() && end < data.len() => {
-                std::str::from_utf8(&chunk[..error.valid_up_to()])
-                    .map_err(|_| wings_abi::STATUS_INVALID_STRING)?
-            }
-            Err(_) => return Err(wings_abi::STATUS_INVALID_STRING),
-        };
-        count += valid.chars().count() as u64;
+        let (valid, chars) = utf8_chunk_chars(&data[offset..end], end < data.len())?;
+        count += chars;
         offset += valid.len();
     }
 }
@@ -43,6 +59,20 @@ unsafe fn string_byte_range(
     end: usize,
 ) -> Result<(usize, usize), u32> {
     let pointer = context.heap_data.cast::<AotHeap>();
+    {
+        let heap = unsafe { heap_ref(pointer) };
+        let (data, total_chars) = heap
+            .heap
+            .string_view(reference)
+            .map_err(|_| STATUS_INVALID_ROOT)?;
+        if start > end || end > total_chars {
+            return Err(wings_abi::STATUS_INVALID_STRING_INDEX);
+        }
+        if total_chars == data.len() {
+            crate::execution::runtime_checkpoint(context, true)?;
+            return Ok((start, end));
+        }
+    }
     let mut byte_offset = 0;
     let mut scalar_index = 0;
     let mut start_offset = (start == 0).then_some(0);
@@ -60,33 +90,36 @@ unsafe fn string_byte_range(
             } else {
                 let chunk_end = (byte_offset + 256).min(data.len());
                 let chunk = &data[byte_offset..chunk_end];
-                let text = match std::str::from_utf8(chunk) {
-                    Ok(text) => text,
-                    Err(error) if error.error_len().is_none() && chunk_end < data.len() => {
-                        std::str::from_utf8(&chunk[..error.valid_up_to()])
-                            .map_err(|_| wings_abi::STATUS_INVALID_STRING)?
+                if chunk.is_ascii() {
+                    let next_scalar = scalar_index + chunk.len();
+                    let fs = (start >= scalar_index && start <= next_scalar)
+                        .then(|| byte_offset + (start - scalar_index));
+                    let fe = (end >= scalar_index && end <= next_scalar)
+                        .then(|| byte_offset + (end - scalar_index));
+                    scalar_index = next_scalar;
+                    (chunk.len(), fs, fe, data.len())
+                } else {
+                    let (text, _) = utf8_chunk_chars(chunk, chunk_end < data.len())?;
+                    let mut found_start = None;
+                    let mut found_end = None;
+                    for (offset, character) in text.char_indices() {
+                        if scalar_index == start {
+                            found_start = Some(byte_offset + offset);
+                        }
+                        if scalar_index == end {
+                            found_end = Some(byte_offset + offset);
+                        }
+                        scalar_index += 1;
+                        let next_offset = byte_offset + offset + character.len_utf8();
+                        if scalar_index == start {
+                            found_start = Some(next_offset);
+                        }
+                        if scalar_index == end {
+                            found_end = Some(next_offset);
+                        }
                     }
-                    Err(_) => return Err(wings_abi::STATUS_INVALID_STRING),
-                };
-                let mut found_start = None;
-                let mut found_end = None;
-                for (offset, character) in text.char_indices() {
-                    if scalar_index == start {
-                        found_start = Some(byte_offset + offset);
-                    }
-                    if scalar_index == end {
-                        found_end = Some(byte_offset + offset);
-                    }
-                    scalar_index += 1;
-                    let next_offset = byte_offset + offset + character.len_utf8();
-                    if scalar_index == start {
-                        found_start = Some(next_offset);
-                    }
-                    if scalar_index == end {
-                        found_end = Some(next_offset);
-                    }
+                    (text.len(), found_start, found_end, data.len())
                 }
-                (text.len(), found_start, found_end, data.len())
             }
         };
         if let Some(offset) = found_start {
@@ -119,11 +152,32 @@ unsafe fn string_at(
     reference: HeapRef,
     index: usize,
 ) -> Result<u64, u32> {
+    let pointer = context.heap_data.cast::<AotHeap>();
+    let is_ascii = {
+        let heap = unsafe { heap_ref(pointer) };
+        let (data, total_chars) = heap
+            .heap
+            .string_view(reference)
+            .map_err(|_| STATUS_INVALID_ROOT)?;
+        if index >= total_chars {
+            return Err(wings_abi::STATUS_INVALID_STRING_INDEX);
+        }
+        total_chars == data.len()
+    };
+    if is_ascii {
+        crate::execution::runtime_checkpoint(context, true)?;
+        let heap = unsafe { heap_ref(pointer) };
+        let data = heap
+            .heap
+            .string_bytes(reference)
+            .map_err(|_| STATUS_INVALID_ROOT)?;
+        return Ok(u64::from(data[index]));
+    }
     let end = index
         .checked_add(1)
         .ok_or(wings_abi::STATUS_INVALID_STRING_INDEX)?;
     let (start, end) = unsafe { string_byte_range(context, reference, index, end) }?;
-    let heap = unsafe { &*context.heap_data.cast::<AotHeap>() };
+    let heap = unsafe { heap_ref(pointer) };
     let data = heap
         .heap
         .string_bytes(reference)
@@ -148,17 +202,22 @@ pub(super) unsafe fn string_call(
         .heap
         .import_reference(arguments[0] as u64)
         .map_err(|_| STATUS_INVALID_ROOT)?;
+    if operation == HEAP_STRING_LEN {
+        let char_len = unsafe { heap_ref(pointer) }
+            .heap
+            .string_char_len(source)
+            .map_err(|_| STATUS_INVALID_ROOT)?;
+        return Ok(char_len as u64);
+    }
     if operation == HEAP_STRING_AT {
         let index = usize::try_from(arguments[1]).map_err(|_| STATUS_INVALID_STRING_INDEX)?;
         return unsafe { string_at(context, source, index) };
     }
     let mut sources = [Some(source), None];
     let mut ranges = [(0, 0); 2];
-    if operation == HEAP_STRING_LEN || from_bytes {
-        let count = unsafe { string_count(context, source, from_bytes) }?;
-        if operation == HEAP_STRING_LEN {
-            return Ok(count);
-        }
+    let mut char_counts = [0usize; 2];
+    if from_bytes {
+        char_counts[0] = unsafe { validate_utf8_bytes_count(context, source) }?;
     }
     if operation == HEAP_CONCAT_STRINGS {
         sources[1] = Some(
@@ -172,25 +231,34 @@ pub(super) unsafe fn string_call(
     for (index, reference) in sources.iter().enumerate() {
         if let Some(reference) = reference {
             let heap = unsafe { heap_ref(pointer) };
-            lengths[index] = if from_bytes {
-                heap.heap.bytes(*reference)
+            if from_bytes {
+                lengths[index] = heap
+                    .heap
+                    .bytes(*reference)
+                    .map_err(|_| STATUS_INVALID_ROOT)?
+                    .len();
             } else {
-                heap.heap.string_bytes(*reference)
+                let (bytes, chars) = heap
+                    .heap
+                    .string_view(*reference)
+                    .map_err(|_| STATUS_INVALID_ROOT)?;
+                lengths[index] = bytes.len();
+                char_counts[index] = chars;
             }
-            .map_err(|_| STATUS_INVALID_ROOT)?
-            .len();
             ranges[index] = (0, lengths[index]);
         }
     }
+    let mut result_chars = char_counts[0].saturating_add(char_counts[1]);
     if operation == HEAP_STRING_SLICE {
         let start = usize::try_from(arguments[1]).map_err(|_| STATUS_INVALID_STRING_INDEX)?;
-        let length = usize::try_from(arguments[2]).map_err(|_| STATUS_INVALID_STRING_INDEX)?;
+        let slice_chars = usize::try_from(arguments[2]).map_err(|_| STATUS_INVALID_STRING_INDEX)?;
         let end = start
-            .checked_add(length)
+            .checked_add(slice_chars)
             .ok_or(STATUS_INVALID_STRING_INDEX)?;
         let (byte_start, byte_end) = unsafe { string_byte_range(context, source, start, end) }?;
         ranges[0] = (byte_start, byte_end - byte_start);
         lengths[0] = ranges[0].1;
+        result_chars = slice_chars;
     }
     let length = lengths[0]
         .checked_add(lengths[1])
@@ -231,7 +299,8 @@ pub(super) unsafe fn string_call(
             let result = if operation == wings_abi::HEAP_STRING_BYTES {
                 heap.heap.allocate_bytes_chunk(&mut buffer, &mut cursor)
             } else {
-                heap.heap.allocate_string_chunk(&mut buffer, &mut cursor)
+                heap.heap
+                    .allocate_string_chunk(&mut buffer, result_chars, &mut cursor)
             };
             match result {
                 Ok(Some(reference)) => return Ok(reference.encoded()),
@@ -260,6 +329,7 @@ pub(super) unsafe fn string_literal(
     let pointer = context.heap_data.cast::<AotHeap>();
     let mut buffer = unsafe { acquire_managed_buffer(context, length) }?;
     let mut offset = 0;
+    let mut char_len = 0usize;
     while offset < length {
         let batch_chunks =
             crate::execution::runtime_checkpoint_batch(context, (length - offset).div_ceil(256))?;
@@ -268,16 +338,9 @@ pub(super) unsafe fn string_literal(
         let end = offset
             .saturating_add(batch_chunks.saturating_mul(256))
             .min(length);
-        let chunk = &data[offset..end];
-        let valid = match std::str::from_utf8(chunk) {
-            Ok(text) => text,
-            Err(error) if error.error_len().is_none() && end < length => {
-                std::str::from_utf8(&chunk[..error.valid_up_to()])
-                    .map_err(|_| wings_abi::STATUS_INVALID_STRING)?
-            }
-            Err(_) => return Err(wings_abi::STATUS_INVALID_STRING),
-        };
+        let (valid, chars) = utf8_chunk_chars(&data[offset..end], end < length)?;
         buffer.as_mut_vec().extend_from_slice(valid.as_bytes());
+        char_len += chars;
         offset += valid.len();
     }
     let mut buffer = Some(buffer);
@@ -285,10 +348,11 @@ pub(super) unsafe fn string_literal(
         let mut cursor = 0;
         loop {
             crate::execution::runtime_checkpoint(context, true)?;
-            match unsafe { heap_mut(pointer) }
-                .heap
-                .allocate_string_chunk(&mut buffer, &mut cursor)
-            {
+            match unsafe { heap_mut(pointer) }.heap.allocate_string_chunk(
+                &mut buffer,
+                char_len,
+                &mut cursor,
+            ) {
                 Ok(Some(reference)) => return Ok(reference.encoded()),
                 Ok(None) => {}
                 Err(_) => break,
@@ -334,10 +398,11 @@ pub(super) unsafe fn allocate_short_string(
         let mut cursor = 0;
         loop {
             crate::execution::runtime_checkpoint(context, true)?;
-            match unsafe { heap_mut(pointer) }
-                .heap
-                .allocate_string_chunk(&mut buffer, &mut cursor)
-            {
+            match unsafe { heap_mut(pointer) }.heap.allocate_string_chunk(
+                &mut buffer,
+                length,
+                &mut cursor,
+            ) {
                 Ok(Some(reference)) => return Ok(reference.encoded()),
                 Ok(None) => {}
                 Err(_) => break,
@@ -401,31 +466,39 @@ pub(super) unsafe fn equal_strings(
     arguments: [i64; 3],
 ) -> Result<u64, u32> {
     let pointer = context.heap_data.cast::<AotHeap>();
-    let references = {
+    let (left, right, left_meta, right_meta, same_ptr) = {
         let heap = unsafe { heap_ref(pointer) };
-        [arguments[0], arguments[1]].map(|encoded| {
-            heap.heap
-                .import_reference(encoded as u64)
-                .map_err(|_| STATUS_INVALID_ROOT)
-        })
+        let left = heap
+            .heap
+            .import_reference(arguments[0] as u64)
+            .map_err(|_| STATUS_INVALID_ROOT)?;
+        let right = heap
+            .heap
+            .import_reference(arguments[1] as u64)
+            .map_err(|_| STATUS_INVALID_ROOT)?;
+        let (left_bytes, left_chars) = heap
+            .heap
+            .string_view(left)
+            .map_err(|_| STATUS_INVALID_ROOT)?;
+        let (right_bytes, right_chars) = heap
+            .heap
+            .string_view(right)
+            .map_err(|_| STATUS_INVALID_ROOT)?;
+        (
+            left,
+            right,
+            (left_bytes.len(), left_chars),
+            (right_bytes.len(), right_chars),
+            std::ptr::eq(left_bytes.as_ptr(), right_bytes.as_ptr()),
+        )
     };
-    let [left, right] = references;
-    let left = left?;
-    let right = right?;
     crate::execution::runtime_checkpoint(context, true)?;
-    let lengths = {
-        let heap = unsafe { heap_ref(pointer) };
-        [left, right].map(|reference| {
-            heap.heap
-                .string_bytes(reference)
-                .map(<[u8]>::len)
-                .map_err(|_| STATUS_INVALID_ROOT)
-        })
-    };
-    let [left_length, right_length] = lengths;
-    let length = left_length?;
-    if length != right_length? {
+    if left_meta != right_meta {
         return Ok(0);
+    }
+    let length = left_meta.0;
+    if left == right || length == 0 || same_ptr {
+        return Ok(1);
     }
     let mut start = 0;
     while start < length {
