@@ -537,7 +537,7 @@ impl SchedulerHandle {
         let mailbox = {
             let state = self.shared.lock();
             state.open()?;
-            state.actor(self.shared.identity, pid)?.mailbox.clone()
+            (*state.actor(self.shared.identity, pid)?.mailbox).clone()
         };
         let mut exec = mailbox.exec_lock();
         if exec.owner.is_some() || exec.retired {

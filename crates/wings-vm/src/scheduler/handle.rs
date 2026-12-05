@@ -228,7 +228,7 @@ impl SchedulerHandle {
                 .and_then(|n| u16::try_from(n).ok())
                 .and_then(std::num::NonZeroU16::new);
             Ok::<_, String>(Actor {
-                mailbox: shared_mailbox,
+                mailbox: ActorMailbox::new(shared_mailbox),
                 capability_grant: None,
                 termination,
                 charge_bytes,

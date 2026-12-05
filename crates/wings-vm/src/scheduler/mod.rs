@@ -276,8 +276,29 @@ struct Slot {
     monitors: Option<Box<MonitorEntry>>,
 }
 
+/// Non-`Clone` wrapper around `ManuallyDrop<SharedMailbox>` so `actor.mailbox.clone()`
+/// always derefs to `SharedMailbox::clone` (never cloning a `ManuallyDrop`) while
+/// letting `Actor::drop` release the `SharedMailbox` before refunding actor quota.
+struct ActorMailbox(std::mem::ManuallyDrop<SharedMailbox>);
+
+impl ActorMailbox {
+    #[inline]
+    fn new(mailbox: SharedMailbox) -> Self {
+        Self(std::mem::ManuallyDrop::new(mailbox))
+    }
+}
+
+impl std::ops::Deref for ActorMailbox {
+    type Target = SharedMailbox;
+
+    #[inline]
+    fn deref(&self) -> &SharedMailbox {
+        &self.0
+    }
+}
+
 struct Actor {
-    mailbox: SharedMailbox,
+    mailbox: ActorMailbox,
     capability_grant: Option<Box<crate::CapabilityGrant>>,
     termination: Option<supervisor::ExitPublisher>,
     charge_bytes: u32,
@@ -312,14 +333,14 @@ impl Actor {
 
 impl Drop for Actor {
     fn drop(&mut self) {
-        // Retire mailbox/heap and release grants before refunding the actor
-        // process charge, and before `termination` drops to publish exit.
+        // Retire mailbox/heap, release grants, and drop the `SharedMailbox`
+        // (releasing `exec`/`cancellation` reservations) BEFORE refunding the
+        // actor's process charge and BEFORE `termination` drops to publish exit.
         self.mailbox.retire_clear();
         self.capability_grant = None;
-        self.mailbox
-            .inner
-            .account
-            .refund_actor(u64::from(self.charge_bytes));
+        let account = self.mailbox.inner.account.clone();
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.mailbox.0) };
+        account.refund_actor(u64::from(self.charge_bytes));
     }
 }
 

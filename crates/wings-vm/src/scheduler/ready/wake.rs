@@ -252,7 +252,7 @@ impl State {
         if actor.stopping {
             return WakeSignal::NONE;
         }
-        self.run_queues.enqueue_mailbox(actor.mailbox.clone())
+        self.run_queues.enqueue_mailbox((*actor.mailbox).clone())
     }
 
     pub(in crate::scheduler) fn finish_enqueue(
@@ -269,7 +269,7 @@ impl State {
             return WakeSignal::NONE;
         };
         self.run_queues.finish_enqueue_mailbox(
-            actor.mailbox.clone(),
+            (*actor.mailbox).clone(),
             failed || self.closed || actor.stopping,
         )
     }

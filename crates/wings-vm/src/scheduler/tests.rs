@@ -1829,16 +1829,8 @@ fn work_stealing_claims_congested_peer_without_stealing_uncontested_single_actor
             .push(message)
             .unwrap();
     }
-    let mb0 = state
-        .actor(handle.shared.identity, pid0)
-        .unwrap()
-        .mailbox
-        .clone();
-    let mb2 = state
-        .actor(handle.shared.identity, pid2)
-        .unwrap()
-        .mailbox
-        .clone();
+    let mb0 = (*state.actor(handle.shared.identity, pid0).unwrap().mailbox).clone();
+    let mb2 = (*state.actor(handle.shared.identity, pid2).unwrap().mailbox).clone();
     let queues = ready::RunQueues::new(2).unwrap();
 
     // Enqueue one actor on worker 0 while worker 0 is idle (active == 0):
@@ -2157,13 +2149,7 @@ fn lifo_slot_prioritizes_woken_peer_and_bounds_fifo_starvation() {
     let mailboxes: Vec<_> = {
         let state = handle.shared.lock();
         pids.iter()
-            .map(|&pid| {
-                state
-                    .actor(handle.shared.identity, pid)
-                    .unwrap()
-                    .mailbox
-                    .clone()
-            })
+            .map(|&pid| (*state.actor(handle.shared.identity, pid).unwrap().mailbox).clone())
             .collect()
     };
     let queues = ready::RunQueues::new(1).unwrap();
