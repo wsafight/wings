@@ -212,7 +212,7 @@ impl FastSlot {
         _observation: Option<&locks::ContentionCounters>,
         f: impl FnOnce(&SharedMailbox) -> R,
     ) -> Option<R> {
-        if self.generation.load(Ordering::Acquire) != generation {
+        if self.generation.load(Ordering::Relaxed) != generation {
             return None;
         }
         let _guard = EpochGuard::pin();

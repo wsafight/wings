@@ -101,14 +101,17 @@ pub(super) struct SharedMailboxInner {
     pub(super) claimed: AtomicUsize,
     pub(super) stash: UnsafeCell<VecDeque<Envelope>>,
 
-    // --- Cache line 3+: scheduling control & execution state ---
-    // Separated from consumer `head`/`stash`/`claimed` so ring pops do not
-    // invalidate producers polling `active_or_queued` or `last_worker_hint`.
+    // --- Cache line 3: scheduling flags & affinity hint (producer-read / worker-written) ---
+    // Separated from consumer `head`/`stash`/`claimed` and from `exec_locked`
+    // so ring pops and exec-state lock traffic do not invalidate producers
+    // polling `active_or_queued` or `last_worker_hint`.
     pub(super) active_or_queued: CachePadded<AtomicBool>,
     pub(super) stopping: AtomicBool,
     pub(super) retired: AtomicBool,
-    pub(super) exec_locked: AtomicBool,
     pub(super) last_worker_hint: AtomicUsize,
+
+    // --- Cache line 4+: execution state lock & owner state ---
+    pub(super) exec_locked: CachePadded<AtomicBool>,
     pub(super) exec: UnsafeCell<ActorExecState>,
 
     // --- Cold tail: metadata & diagnostic/inspection state ---
@@ -216,7 +219,7 @@ impl SharedMailbox {
                 last_worker_hint: AtomicUsize::new(usize::MAX),
                 live_execution_locked: AtomicBool::new(false),
                 live_execution: UnsafeCell::new(None),
-                exec_locked: AtomicBool::new(false),
+                exec_locked: CachePadded(AtomicBool::new(false)),
                 exec: UnsafeCell::new(ActorExecState {
                     image: Some(image),
                     owner: None,
