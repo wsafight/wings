@@ -1,6 +1,16 @@
 use super::*;
 
 impl SchedulerHandle {
+    #[cfg(unix)]
+    pub fn set_reply_wake_fd(&self, fd: i32) {
+        self.shared.replies.set_reactor_wake_fd(fd);
+    }
+
+    #[cfg(unix)]
+    pub fn ack_reply_wake(&self) {
+        self.shared.replies.ack_reactor_wake();
+    }
+
     pub fn register_modules(&self, modules: &[ScalarModule]) -> Result<(), String> {
         if modules.is_empty() || modules.len() > wings_artifact::MAX_BUNDLE_ACTORS {
             return Err("scheduler module registry requires 1..=32 modules".into());
