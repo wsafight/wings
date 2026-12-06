@@ -1,5 +1,5 @@
 actor LocalProcesses {
-  fn identity(pid: pid) -> pid { pid }
+  fn identity(pid: pid<LocalProcesses>) -> pid<LocalProcesses> { pid }
   state count = 0
   on start(value: int, fail: bool) -> int {
     let child = identity(spawn());

@@ -129,7 +129,7 @@ actor SessionManager {
 | `bytes` | Immutable byte buffer | `0..=64 KiB` per value; supports `bytes.fill(len, byte)`, `.len()`, `.get(i)`, `.set(i, b)`, 64-bit endian reads/writes, slicing, and concatenation |
 | `[int]` | Immutable persistent `i64` list | Supports `[a, b, ..tail]`, `.is_empty()`, `.head()`, `.tail()`, `.prepend(v)`; up to 64 elements across message/reply boundaries |
 | `struct` | Top-level shared or actor-local record | Nominal typing; up to 32 schemas per actor and 8 fields per schema; supports named literals and `Struct { field: v, ..base }` functional updates |
-| `pid` / `pid<Actor>` | Untyped / statically typed process handle (nullable) | Accepts `null`, supports `.is_null()` and `==` / `!=` comparison |
+| `pid` / `pid<Actor>` | Untyped / statically typed process handle (nullable) | Accepts `null`, supports `.is_null()` and `==` / `!=` comparison; a bare `pid` can be stored, compared and monitored but never messaged |
 | `req` | Async request correlation token | Returned by `.ask` and matched inside `on reply` completion handlers |
 
 ## State, Functions & Control Flow
@@ -144,9 +144,10 @@ actor SessionManager {
   - `on msg(args...) { ... }` (without `->`) accepts asynchronous one-way casts;
   - `on msg(args...) -> ReplyType { ... }` (including `-> ()`) handles request-reply calls, with `on msg -> T => expr` shorthand for single-expression handlers.
 - **Cross-Actor Operations**:
-  - `spawn(TargetActor)` creates a child actor and returns `pid<TargetActor>` (`self` refers to the current actor).
-  - `target ! msg(args...)` or `target.tell(msg(args...))` enqueues a non-blocking one-way message.
+  - `spawn(TargetActor)` creates a child actor and returns `pid<TargetActor>`; bare `spawn()` spawns the current actor type and `self` refers to the current actor, both typed `pid<SelfActor>` so they can always be messaged directly.
+  - `target ! msg(args...)` or `target.tell(msg(args...))` enqueues a non-blocking one-way message. The target must be a statically typed `pid<Actor>`: a bare `pid` carries no actor evidence, so `!`, `.ask` and `send_after` on it are rejected at compile time rather than silently resolved against the current actor's handler table. Typed pids widen implicitly into bare `pid` bindings, but bare pids never narrow back into `pid<Actor>`.
   - `target.ask(msg(args...), timeout: ms, then: on_done)` issues a non-blocking request and delivers `on reply on_done(id: req, status: int, value: ReplyType)` upon completion, failure, or timeout.
+  - `==` / `!=` on pid values is symmetric: operands must overlap in either direction (identical types, `null` against any pid, or a typed pid against bare `pid`); pids of two different actors never compare.
 - **Timers, Monitors & Hostcalls**:
   - `send_after(delay_ms, msg(args...))` schedules a delayed one-way message to `self`.
   - `target.monitor(on_down_handler)` (or `monitor(target_pid, on_down_handler)`) returns `()`, watches a target actor, and delivers `on_down_handler(dead: pid<TargetActor>, reason: int)` once if the target has already exited or terminates later.

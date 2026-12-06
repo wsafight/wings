@@ -68,10 +68,22 @@ fn equality_requires_matching_scalar_types() {
         "if true == false || true != false { 1 } else { 0 }",
     ));
     checked(&handler("if \"a\" == \"b\" { 1 } else { 0 }"));
-    assert_error(&handler("1 == true"), "T005", "expected int");
-    assert_error(&handler("true == 1"), "T005", "expected bool");
-    assert_error(&handler("\"a\" != 1"), "T005", "expected str");
-    assert_error(&handler("() == ()"), "T005", "expected");
+    assert_error(
+        &handler("1 == true"),
+        "T005",
+        "cannot compare int with bool",
+    );
+    assert_error(
+        &handler("true == 1"),
+        "T005",
+        "cannot compare bool with int",
+    );
+    assert_error(
+        &handler("\"a\" != 1"),
+        "T005",
+        "cannot compare str with int",
+    );
+    assert_error(&handler("() == ()"), "T005", "expected int, found bool");
 }
 
 #[test]
@@ -1517,7 +1529,7 @@ fn ask_validates_message_and_completion_shapes() {
     assert_error(
         "actor P { on start { let id = self.ask(read, timeout: 10, then: done) } on read -> int => 1 on reply done(id: req, status: int, value: str) {} }",
         "T005",
-        "expected int",
+        "expected str, found int",
     );
     checked(
         r#"
@@ -1651,12 +1663,12 @@ fn pid_comparisons_allow_null_and_matching_types() {
     assert_error(
         "actor P { state g: pid = null; on f -> bool => g == 1 }",
         "T005",
-        "expected pid",
+        "cannot compare pid with int",
     );
     assert_error(
         "actor P { state g: pid = null; on f -> bool => 1 == g }",
         "T005",
-        "expected int",
+        "cannot compare int with pid",
     );
 }
 
@@ -1728,6 +1740,147 @@ fn typed_pids_route_messages_to_their_actor() {
         "#,
         "T005",
         "expected int",
+    );
+}
+
+#[test]
+fn bare_pids_cannot_be_messaged_or_narrowed() {
+    // self and spawn() carry the current actor's typed pid, so sending to
+    // them or storing them in `pid<Self>` bindings is accepted
+    checked(
+        r#"
+        actor P {
+          state me: pid<P> = null
+          on start {
+            me = self
+            let child = spawn()
+            child ! ping
+            self ! ping
+          }
+          on ping {}
+        }
+        "#,
+    );
+    // a bare pid cannot be narrowed into a typed binding, not even the
+    // current actor's: it carries no actor evidence
+    assert_error(
+        r#"
+        actor W { on ping {} }
+        actor P {
+          state mine: pid<P> = null
+          on attach(owner: pid) {
+            mine = owner
+          }
+        }
+        "#,
+        "T005",
+        "expected pid<P>, found pid",
+    );
+    // messaging a bare pid is rejected for send, send_after and ask alike
+    assert_error(
+        r#"
+        actor W { on ping {} }
+        actor P {
+          on forward(target: pid) {
+            target ! ping
+          }
+          on ping {}
+        }
+        "#,
+        "T018",
+        "cannot send to a bare 'pid'",
+    );
+    assert_error(
+        r#"
+        actor P {
+          on forward(target: pid) {
+            target.send_after(10, ping)
+          }
+          on ping {}
+        }
+        "#,
+        "T018",
+        "cannot schedule a message to a bare 'pid'",
+    );
+    assert_error(
+        r#"
+        actor P {
+          on forward(target: pid) {
+            let id = target.ask(read, timeout: 10, then: done)
+          }
+          on read -> int => 1
+          on reply done(id: req, status: int, value: int) {}
+        }
+        "#,
+        "T018",
+        "cannot send a request to a bare 'pid'",
+    );
+    // ...but storing, comparing and monitoring a bare pid stays legal
+    checked(
+        r#"
+        actor P {
+          state saved: pid = null
+          on track(target: pid) {
+            saved = target
+            monitor(target, down)
+            if saved == target {}
+          }
+          on down(dead: pid, reason: int) {}
+        }
+        "#,
+    );
+}
+
+#[test]
+fn pid_equality_is_symmetric_across_directions() {
+    // a typed pid and a bare pid compare in either order
+    checked(
+        r#"
+        actor W { on ping {} }
+        actor P {
+          state w: pid<W> = null
+          state g: pid = null
+          on probe -> bool => w == g || g == w || w != g || g != w
+        }
+        "#,
+    );
+    // mismatched scalar operands error identically in both directions
+    assert_error(
+        "actor P { state g: pid = null; on f -> bool => g == 1 }",
+        "T005",
+        "cannot compare pid with int",
+    );
+    assert_error(
+        "actor P { state g: pid = null; on f -> bool => 1 == g }",
+        "T005",
+        "cannot compare int with pid",
+    );
+    // pids of different actors never overlap and are rejected either way
+    assert_error(
+        r#"
+        actor W { on ping {} }
+        actor X { on ping {} }
+        actor P {
+          state w: pid<W> = null
+          state x: pid<X> = null
+          on probe -> bool => w == x
+        }
+        "#,
+        "T005",
+        "cannot compare pid<W> with pid<X>",
+    );
+    assert_error(
+        r#"
+        actor W { on ping {} }
+        actor X { on ping {} }
+        actor P {
+          state w: pid<W> = null
+          state x: pid<X> = null
+          on probe -> bool => x == w
+        }
+        "#,
+        "T005",
+        "cannot compare pid<X> with pid<W>",
     );
 }
 

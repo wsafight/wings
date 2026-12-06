@@ -129,7 +129,7 @@ actor SessionManager {
 | `bytes` | 不可变字节序列 | 单值 `0..=64 KiB`，支持 `bytes.fill(len, byte)`、`.len()`、`.get(i)`、`.set(i, b)`、64 位大小端读写、切片与拼接 |
 | `[int]` | 不可变持久化整数链表 | 支持 `[a, b, ..tail]`、`.is_empty()`、`.head()`、`.tail()`、`.prepend(v)`；跨消息/回复最多 64 个元素 |
 | `struct` | 顶层共享或 Actor 内具名不可变记录 | 名义类型等价；每 Actor 最多 32 种 schema、每种最多 8 个字段；支持具名构造与 `Struct { field: v, ..base }` 更新 |
-| `pid` / `pid<Actor>` | 无类型 / 静态类型化进程引用（可空） | 接受 `null`，支持 `.is_null()` 与 `==` / `!=` 比较 |
+| `pid` / `pid<Actor>` | 无类型 / 静态类型化进程引用（可空） | 接受 `null`，支持 `.is_null()` 与 `==` / `!=` 比较；裸 `pid` 可存储、比较与监控，但不可作为消息目标 |
 | `req` | 异步请求关联句柄 | 用于 `.ask` 返回值与 `on reply` 完成回调匹配 |
 
 ## 状态、函数与控制流
@@ -144,9 +144,10 @@ actor SessionManager {
   - `on msg(args...) { ... }`（无 `->`）仅接收单向投递；
   - `on msg(args...) -> ReplyType { ... }`（含 `-> ()`）接收请求并返回回复，也可通过 `on msg -> T => expr` 简写。
 - **跨 Actor 交互**：
-  - `spawn(TargetActor)` 创建子进程并返回 `pid<TargetActor>`（Actor 内置 `self` 为当前进程引用）。
-  - `target ! msg(args...)` 或 `target.tell(msg(args...))` 发送异步单向消息。
+  - `spawn(TargetActor)` 创建子进程并返回 `pid<TargetActor>`；无参 `spawn()` 派生当前 Actor 类型，`self` 指向当前进程，两者均为 `pid<SelfActor>` 类型化引用，可直接收发消息。
+  - `target ! msg(args...)` 或 `target.tell(msg(args...))` 发送异步单向消息。消息目标必须是静态类型化的 `pid<Actor>`：裸 `pid` 不携带 Actor 证据，对其直接使用 `!`、`.ask` 或 `send_after` 会在编译期拒绝，而非隐式按当前 Actor 的 handler 表解析。类型化 pid 可隐式放宽存入裸 `pid` 绑定，但裸 `pid` 不可反向收窄为 `pid<Actor>`。
   - `target.ask(msg(args...), timeout: ms, then: on_done)` 发起非阻塞请求，目标完成、失败或超时后向当前 Actor 投递 `on reply on_done(id: req, status: int, value: ReplyType)` 事件。
+  - pid 的 `==` / `!=` 判等对称：两个操作数类型须在任一方向上兼容（类型相同、`null` 对任意 pid、类型化 pid 对裸 `pid`）；分属不同 Actor 的 pid 不可比较。
 - **延时消息、监控与 Hostcall**：
   - `send_after(delay_ms, msg(args...))` 在指定毫秒后向 `self` 投递单向消息。
   - `target.monitor(on_down_handler)`（或 `monitor(target_pid, on_down_handler)`）返回 `()`，监控目标 Actor 生命周期；若目标已退出或后续异常/正常终止，向当前 Actor 投递一次 `on_down_handler(dead: pid<TargetActor>, reason: int)` 通知。
