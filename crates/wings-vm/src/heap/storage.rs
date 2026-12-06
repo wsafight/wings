@@ -568,7 +568,9 @@ impl RecordHeap {
             // exact allocation it pays for.
             let capacity = u32::try_from(vec.capacity()).expect("string capacity fits in u32");
             let excess = u64::from(stored.charged_bytes).saturating_sub(u64::from(capacity));
-            stored.charged_bytes = capacity;
+            if capacity < stored.charged_bytes {
+                stored.charged_bytes = capacity;
+            }
             (vec.as_ptr() as usize as u64, excess)
         };
         self.slots[reference.slot as usize].inline_fields[0] = new_ptr;

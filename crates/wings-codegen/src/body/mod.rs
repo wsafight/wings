@@ -24,15 +24,21 @@ pub(super) enum BodyKind {
     },
 }
 
+pub(super) struct BodyContext<'a> {
+    pub(super) procedures: &'a [FuncId],
+    pub(super) literal_pool: &'a mut std::collections::HashMap<Vec<u8>, cranelift_module::DataId>,
+    pub(super) analysis: &'a mut crate::sra::RecordAnalysis,
+}
+
 pub(super) fn compile_body(
     module: &mut ObjectModule,
     name: &str,
     function: &Function,
     kind: BodyKind,
     max_frame_bytes: u32,
-    procedures: &[FuncId],
+    ctx: &mut BodyContext<'_>,
 ) -> Result<(FuncId, u32), String> {
-    compile_body_inner(module, name, function, kind, max_frame_bytes, procedures)?
+    try_compile_inline_body(module, name, function, kind, max_frame_bytes, ctx)?
         .ok_or_else(|| format!("scalar stack frame for {name} exceeded limit {max_frame_bytes}"))
 }
 
@@ -42,19 +48,13 @@ pub(super) fn try_compile_inline_body(
     function: &Function,
     kind: BodyKind,
     max_frame_bytes: u32,
-    procedures: &[FuncId],
+    ctx: &mut BodyContext<'_>,
 ) -> Result<Option<(FuncId, u32)>, String> {
-    compile_body_inner(module, name, function, kind, max_frame_bytes, procedures)
-}
-
-fn compile_body_inner(
-    module: &mut ObjectModule,
-    name: &str,
-    function: &Function,
-    kind: BodyKind,
-    max_frame_bytes: u32,
-    procedures: &[FuncId],
-) -> Result<Option<(FuncId, u32)>, String> {
+    let BodyContext {
+        procedures,
+        literal_pool,
+        analysis,
+    } = ctx;
     let mut context = module.make_context();
     let pointer_type = module.target_config().pointer_type();
     frame::configure_body_signature(&mut context.func.signature, kind, pointer_type);
@@ -81,9 +81,8 @@ fn compile_body_inner(
         .iter()
         .map(|identifier| module.declare_func_in_func(*identifier, &mut context.func))
         .collect();
-    let literals = literals::declare_literals(module, &mut context.func, function)?;
+    let literals = literals::declare_literals(module, &mut context.func, function, literal_pool)?;
     let mut builder_context = FunctionBuilderContext::new();
-    let mut analysis = crate::sra::RecordAnalysis::analyze(function);
     let plan = analysis.plan_for_body(function, matches!(kind, BodyKind::Procedure { .. }));
     let reuse_donors = analysis.compute_reuse_donors(function, &plan);
     let uses_heap = function
@@ -192,7 +191,7 @@ fn compile_body_inner(
                 function,
                 kind,
                 &parameters,
-                &analysis,
+                analysis,
                 &plan,
                 &mut registers,
                 &mut published_roots,
@@ -473,7 +472,7 @@ fn compile_body_inner(
                 pieces,
                 arguments,
                 index,
-                &analysis,
+                analysis,
                 &plan.at[index + 1],
                 &registers,
                 exit,
@@ -542,7 +541,7 @@ fn compile_body_inner(
                 function,
                 &instruction.operation,
                 index,
-                &analysis,
+                analysis,
                 reuse_donors[index].map(|reg| registers[reg]),
                 roots,
                 &plan.at[index],

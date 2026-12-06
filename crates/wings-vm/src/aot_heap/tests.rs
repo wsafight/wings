@@ -2881,8 +2881,10 @@ fn multi_buffer_messages_and_record_replies_share_arcs_zero_copy_and_preserve_ch
     s_frame.count = 5;
     s_frame.slots = s_roots.as_ptr();
     s_ctx.roots = &s_frame;
-    let rec_reply =
-        unsafe { export_record_reply(&mut s_ctx, rec_handle as i64, 0, &schemas) }.unwrap();
+    let rec_reply = unsafe {
+        export_record_reply(&mut s_ctx, rec_handle as i64, 0, Arc::from(schemas.clone()))
+    }
+    .unwrap();
     assert_eq!(rec_reply.shared_mask(), 0b1101);
     let vals: Vec<_> = rec_reply.values().collect();
     assert_eq!(

@@ -20,22 +20,30 @@ impl ShadowRoots {
     }
 
     pub(crate) fn replace(&mut self, values: &[Option<HeapRef>]) {
+        self.try_replace(values).expect("shadow root growth");
+    }
+
+    pub(crate) fn try_replace(&mut self, values: &[Option<HeapRef>]) -> Result<(), String> {
         if values.is_empty() {
             if self.count != 0 {
                 self.slots[..self.count].fill(0);
                 self.count = 0;
             }
-            return;
+            return Ok(());
+        }
+        if values.len() > self.max_capacity {
+            return Err("shadow roots exceed maximum capacity".into());
         }
         if values.len() > self.slots.len() {
             let next_cap = values.len().next_power_of_two().min(self.max_capacity);
-            self.slots = allocate_array(next_cap, 0u64).expect("shadow root growth");
+            self.slots = allocate_array(next_cap, 0u64)?;
         }
         for (dst, src) in self.slots.iter_mut().zip(values.iter()) {
             *dst = src.map_or(0, HeapRef::encoded);
         }
         self.slots[values.len()..self.count.max(values.len())].fill(0);
         self.count = values.len();
+        Ok(())
     }
 
     pub(crate) fn try_replace_encoded(&mut self, values: &[u64]) -> Result<(), ()> {

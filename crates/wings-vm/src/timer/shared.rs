@@ -193,6 +193,11 @@ impl SharedTimerHandle {
         self.arm_after(quantum)
     }
 
+    #[inline]
+    pub(crate) fn preemption_triggered(&self) -> bool {
+        self.preemption.flag.load(Ordering::Relaxed) != 0
+    }
+
     pub(crate) fn disarm(&self) {
         if self.armed.replace(false) {
             disarm_slot(&self.control.slots[self.index].packed);

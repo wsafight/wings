@@ -19,6 +19,7 @@ pub(super) fn decode_conn_token(token: usize) -> Option<(usize, u32)> {
     (token < TOKEN_SIGNAL_WAKE).then_some((token & 0xFFFF, (token >> 16) as u32))
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum SlabEntry {
     Occupied { generation: u32, conn: ReactorConn },
     Vacant { generation: u32, next_free: usize },

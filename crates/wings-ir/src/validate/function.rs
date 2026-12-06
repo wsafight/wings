@@ -17,6 +17,7 @@ impl Function {
         let mut branches = Vec::new();
         let mut expected_phis: std::collections::VecDeque<(usize, ValueType)> =
             std::collections::VecDeque::new();
+        let mut seen_proc_gc_point = false;
         for instruction in &self.instructions {
             if let Some((expected_index, expected_ty)) = expected_phis.pop_front() {
                 if !matches!(instruction.operation, Operation::PhiValue(actual) if actual == expected_index)
@@ -90,9 +91,12 @@ impl Function {
                 }
                 Operation::RecordNew { .. } | Operation::RecordField { .. } => true,
                 Operation::State => allow_state && instruction.ty == state,
-                Operation::Argument(index) => parameters
-                    .get(index)
-                    .is_some_and(|parameter| parameter.1 == instruction.ty),
+                Operation::Argument(index) => {
+                    (!instruction.ty.is_reference() || allow_state || !seen_proc_gc_point)
+                        && parameters
+                            .get(index)
+                            .is_some_and(|parameter| parameter.1 == instruction.ty)
+                }
                 Operation::Negate(value) => {
                     instruction.ty == ValueType::Int && types.get(value) == Some(&ValueType::Int)
                 }
@@ -435,6 +439,28 @@ impl Function {
             };
             if !valid {
                 return Err("invalid scalar IR operand, type or forward reference".into());
+            }
+            if !allow_state
+                && !matches!(
+                    instruction.operation,
+                    Operation::Constant(_)
+                        | Operation::NullPid
+                        | Operation::Argument(_)
+                        | Operation::Negate(_)
+                        | Operation::Binary(_, _, _)
+                        | Operation::Compare(_, _, _)
+                        | Operation::PhiValue(_)
+                        | Operation::RecordField { .. }
+                        | Operation::HeadInt(_)
+                        | Operation::TailInts(_)
+                        | Operation::IsEmptyInts(_)
+                        | Operation::BytesLen(_)
+                        | Operation::StringLen(_)
+                        | Operation::ByteAt(_, _)
+                        | Operation::ReadI64Be(_, _)
+                )
+            {
+                seen_proc_gc_point = true;
             }
             types.push(instruction.ty);
             available.push(!matches!(

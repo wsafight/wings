@@ -324,6 +324,9 @@ pub(super) fn handle_readable(
                     conn.frame_started_at = Some(now);
                 }
                 conn.read_buf.extend_from_slice(&read_tmp[..n]);
+                if !conn.sync_buf_quota() {
+                    return false;
+                }
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => break,
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
@@ -339,4 +342,31 @@ pub(super) fn handle_readable(
         return false;
     }
     true
+}
+
+impl ReactorConn {
+    #[inline]
+    pub(super) fn sync_buf_quota(&mut self) -> bool {
+        let target = (self.read_buf.capacity() + self.write_buf.capacity()) as u64;
+        if let Some(charge) = self.buf_charge.as_mut() {
+            if target == 0 {
+                self.buf_charge = None;
+                return true;
+            }
+            charge.resize_bytes(target).is_ok()
+        } else if target > 0 {
+            match self.account.reserve(Resources {
+                bytes: target,
+                ..Resources::default()
+            }) {
+                Ok(charge) => {
+                    self.buf_charge = Some(charge);
+                    true
+                }
+                Err(_) => false,
+            }
+        } else {
+            true
+        }
+    }
 }

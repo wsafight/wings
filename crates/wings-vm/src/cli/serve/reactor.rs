@@ -53,6 +53,7 @@ pub(super) struct ReactorConn {
     pub(super) stream: TcpStream,
     pub(super) account: ResourceAccount,
     _ticket: ActiveConnTicket,
+    pub(super) buf_charge: Option<wings_vm::Reservation>,
     pub(super) read_buf: Vec<u8>,
     pub(super) read_pos: usize,
     pub(super) write_buf: Vec<u8>,
@@ -85,6 +86,7 @@ impl ReactorConn {
             stream,
             account,
             _ticket: ticket,
+            buf_charge: None,
             read_buf: Vec::new(),
             read_pos: 0,
             write_buf: Vec::new(),
@@ -136,6 +138,7 @@ impl ReactorConn {
             self.read_pos = 0;
             if self.read_buf.capacity() > REACTOR_BUFFER_SHRINK_THRESHOLD {
                 self.read_buf.shrink_to(REACTOR_BUFFER_SHRINK_THRESHOLD);
+                let _ = self.sync_buf_quota();
             }
         } else if self.read_pos >= REACTOR_READ_CHUNK {
             let rem = self.read_buf.len() - self.read_pos;
@@ -183,6 +186,9 @@ impl ReactorConn {
         if self.write_buf.len() - self.write_pos > MAX_REACTOR_WRITE_BUF_BYTES {
             return false;
         }
+        if !self.sync_buf_quota() {
+            return false;
+        }
         if self.write_pos == 0 && self.write_pos < self.write_buf.len() {
             self.write_progress_at.get_or_insert_with(Instant::now);
         }
@@ -204,6 +210,7 @@ impl ReactorConn {
         self.write_progress_at = None;
         if self.write_buf.capacity() > REACTOR_BUFFER_SHRINK_THRESHOLD {
             self.write_buf.shrink_to(REACTOR_BUFFER_SHRINK_THRESHOLD);
+            let _ = self.sync_buf_quota();
         }
         !self.close_after_write
     }

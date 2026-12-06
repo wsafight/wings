@@ -136,6 +136,7 @@ impl RunQueues {
         let next = self.encode_deadline(deadline);
         let cur = self.next_timer_ns.load(Ordering::Acquire);
         if next < cur {
+            self.timer_epoch.fetch_add(1, Ordering::SeqCst);
             self.next_timer_ns.fetch_min(next, Ordering::SeqCst);
             return true;
         }
@@ -553,5 +554,22 @@ impl RunQueues {
         drop(exec);
         self.inc_active(worker);
         Some(run::AcquiredActor { image, mailbox })
+    }
+}
+
+#[cfg(test)]
+mod timer_epoch_tests {
+    use super::*;
+
+    #[test]
+    fn publish_next_timer_checked_bumps_epoch_on_earlier_deadline() {
+        let queues = RunQueues::new(1).unwrap();
+        let stale_epoch = queues.timer_epoch();
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        assert!(queues.publish_next_timer_checked(stale_epoch, Some(deadline)));
+        // A concurrent scanner that observed `None` before the earlier deadline
+        // was published must see the bumped epoch and refuse to overwrite it.
+        assert!(!queues.publish_next_timer_checked(stale_epoch, None));
+        assert_ne!(queues.next_timer_ns.load(Ordering::Acquire), u64::MAX);
     }
 }

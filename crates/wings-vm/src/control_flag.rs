@@ -39,10 +39,11 @@ impl FlagWord {
     #[inline]
     fn lock_guard(&self) -> FlagLockGuard<'_> {
         let mut spins = 0u32;
-        while self
-            .lock
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
+        while self.lock.load(Ordering::Relaxed)
+            || self
+                .lock
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
         {
             if spins < 32 {
                 spins += 1;

@@ -152,7 +152,7 @@ pub(super) fn new_coroutine(
                             &mut context,
                             output.reply,
                             schema,
-                            &module.manifest().records,
+                            module.shared_record_schemas(),
                         )
                     });
                 match exported {

@@ -18,11 +18,11 @@ pub use model::{
     ActorTables, Analysis, FunctionSignature, HandlerSignature, Reference, StructSchema, Symbol,
     SymbolKind, Type,
 };
-fn is_pascal_case(text: &str) -> bool {
+pub fn is_pascal_case(text: &str) -> bool {
     text.as_bytes().first().is_some_and(u8::is_ascii_uppercase) && !text.contains('_')
 }
 
-fn is_snake_case(text: &str) -> bool {
+pub fn is_snake_case(text: &str) -> bool {
     !text.chars().any(|ch| ch.is_ascii_uppercase())
 }
 
@@ -91,7 +91,7 @@ pub fn analyze(text: &str) -> Analysis {
     let global_structs = checker.structs.clone();
 
     // Pre-pass: resolve per-actor structs and handler signatures across all actors
-    let mut precomputed_handlers: Vec<(HashMap<String, usize>, Vec<HandlerTriple>)> =
+    let mut precomputed_handlers: Vec<(HashMap<String, usize>, Vec<HandlerTriple>, StructMap)> =
         Vec::with_capacity(parsed.program.actors.len());
     let mut actor_tables: Vec<ActorTables> = Vec::with_capacity(parsed.program.actors.len());
 
@@ -304,12 +304,12 @@ pub fn analyze(text: &str) -> Analysis {
             handlers,
             functions: Vec::new(),
         });
-        precomputed_handlers.push((handler_map, handler_types));
+        precomputed_handlers.push((handler_map, handler_types, checker.structs.clone()));
     }
 
     let mut actor_states = Vec::with_capacity(parsed.program.actors.len());
 
-    for (actor_index, (actor, (handler_map, handler_types))) in parsed
+    for (actor_index, (actor, (handler_map, handler_types, actor_own_structs))) in parsed
         .program
         .actors
         .iter()
@@ -318,13 +318,10 @@ pub fn analyze(text: &str) -> Analysis {
     {
         checker.current_actor = actor.name.text.clone();
         checker.functions.clear();
+        checker.current_call_targets.clear();
         checker.handlers = handler_map;
         checker.effects_allowed = false;
-        checker.structs = checker
-            .actor_structs
-            .get(&actor.name.text)
-            .cloned()
-            .unwrap_or_else(|| global_structs.clone());
+        checker.structs = actor_own_structs;
 
         // Pass 1: register all function signatures up-front (supporting forward & recursive calls)
         let mut fn_entries = Vec::new();

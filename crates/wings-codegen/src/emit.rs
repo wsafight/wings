@@ -117,7 +117,8 @@ pub(super) fn is_deferrable_op(operation: &Operation) -> bool {
     !is_pure_scalar(operation)
         && !matches!(
             operation,
-            Operation::EndLoop(_)
+            Operation::Call { .. }
+                | Operation::EndLoop(_)
                 | Operation::If(_)
                 | Operation::Else(_)
                 | Operation::EndIf(_)
@@ -130,7 +131,7 @@ pub(super) fn is_deferrable_op(operation: &Operation) -> bool {
 /// published into the `ShadowFrame` before execution. Pure O(1) read-only heap
 /// operations never allocate or checkpoint and skip `publish_roots`.
 pub(super) fn needs_inline_roots(operation: &Operation) -> bool {
-    is_deferrable_op(operation)
+    (is_deferrable_op(operation) || matches!(operation, Operation::Call { .. }))
         && !matches!(
             operation,
             Operation::Loop(_)

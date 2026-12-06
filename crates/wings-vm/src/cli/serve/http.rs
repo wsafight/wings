@@ -41,6 +41,7 @@ pub(super) fn scan_http_request_headers<'a>(
     initial_close: bool,
 ) -> Result<(usize, bool), &'static str> {
     let mut content_length: Option<usize> = None;
+    let mut saw_close = false;
     let mut close_conn = initial_close;
     for line in lines {
         if line.is_empty() {
@@ -65,8 +66,9 @@ pub(super) fn scan_http_request_headers<'a>(
             for token in val.split(',') {
                 let token = token.trim();
                 if token.eq_ignore_ascii_case("close") {
+                    saw_close = true;
                     close_conn = true;
-                } else if token.eq_ignore_ascii_case("keep-alive") {
+                } else if token.eq_ignore_ascii_case("keep-alive") && !saw_close {
                     close_conn = false;
                 }
             }
@@ -125,6 +127,11 @@ mod tests {
         assert_eq!(scan(&[]), Ok((0, false)));
         assert_eq!(scan(&["Host: example", "X-Foo: bar"]), Ok((0, false)));
         assert_eq!(scan(&["Connection: close"]), Ok((0, true)));
+        assert_eq!(scan(&["Connection: close, keep-alive"]), Ok((0, true)));
+        assert_eq!(
+            scan(&["Connection: close", "Connection: keep-alive"]),
+            Ok((0, true))
+        );
         assert_eq!(
             scan_http_request_headers(["Connection: keep-alive"].iter().copied(), true),
             Ok((0, false))

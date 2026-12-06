@@ -1,9 +1,10 @@
 use std::fmt;
 use std::sync::Arc;
 
+#[cfg(test)]
+use wings_abi::ScalarContext;
 use wings_abi::{
-    RecordExpansion, RecordSchema, STATUS_HEAP_EXHAUSTED, STATUS_REPLY_REJECTED, ScalarContext,
-    ValueType,
+    RecordExpansion, RecordSchema, STATUS_HEAP_EXHAUSTED, STATUS_REPLY_REJECTED, ValueType,
 };
 
 use crate::host_values::HostMessage;
@@ -17,7 +18,7 @@ pub struct RecordReply {
 
 struct Contents {
     root: u16,
-    records: Box<[RecordSchema]>,
+    records: Arc<[RecordSchema]>,
     expansion: RecordExpansion,
     payload: HostMessage,
     _charge: Reservation,
@@ -30,7 +31,7 @@ pub struct RecordReplyValues<'reply> {
 
 pub(crate) struct RecordReplyLease {
     root: u16,
-    records: Box<[RecordSchema]>,
+    records: Arc<[RecordSchema]>,
     expansion: RecordExpansion,
     charge: Reservation,
 }
@@ -43,6 +44,7 @@ pub(crate) struct RecordCompletion {
 }
 
 impl RecordReply {
+    #[cfg(test)]
     pub(crate) fn reserve(
         account: &ResourceAccount,
         root: u16,
@@ -84,7 +86,31 @@ impl RecordReply {
                 ..Resources::default()
             })
             .map_err(|_| STATUS_HEAP_EXHAUSTED)?;
-        let records = copy_schemas(records, context)?;
+        let records = Arc::from(copy_schemas(records, context)?);
+        Ok(RecordReplyLease {
+            root,
+            records,
+            expansion,
+            charge,
+        })
+    }
+
+    pub(crate) fn reserve_shared(
+        account: &ResourceAccount,
+        root: u16,
+        records: Arc<[RecordSchema]>,
+    ) -> Result<RecordReplyLease, u32> {
+        let expansion =
+            wings_abi::expand_record_schema(&records, root).map_err(|_| STATUS_REPLY_REJECTED)?;
+        let bytes = std::mem::size_of::<Contents>()
+            .checked_add(128)
+            .ok_or(STATUS_REPLY_REJECTED)?;
+        let charge = account
+            .reserve_status(Resources {
+                bytes: bytes as u64,
+                ..Resources::default()
+            })
+            .map_err(|_| STATUS_HEAP_EXHAUSTED)?;
         Ok(RecordReplyLease {
             root,
             records,
@@ -348,6 +374,7 @@ fn validate_payload(expansion: &RecordExpansion, payload: &HostMessage) -> Resul
     Ok(())
 }
 
+#[cfg(test)]
 fn copy_schemas(
     records: &[RecordSchema],
     mut context: Option<&mut ScalarContext>,

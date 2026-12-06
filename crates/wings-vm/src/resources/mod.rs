@@ -559,5 +559,23 @@ impl ResourceAccount {
     }
 }
 
+impl Reservation {
+    pub fn resize_bytes(&mut self, target_bytes: u64) -> Result<(), String> {
+        debug_assert!(
+            self.amount.processes == 0 && self.amount.messages == 0 && self.amount.requests == 0
+        );
+        if target_bytes > self.amount.bytes {
+            let extra = self.account.reserve(Resources {
+                bytes: target_bytes - self.amount.bytes,
+                ..Resources::default()
+            })?;
+            self.merge(extra);
+        } else if target_bytes < self.amount.bytes {
+            self.shrink_bytes(target_bytes);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests;

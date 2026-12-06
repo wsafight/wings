@@ -136,6 +136,7 @@ pub(crate) struct ModuleData {
     pub direct_entries: Box<[Option<DirectScalarEntry>]>,
     pub direct_meta: Box<[DirectHandlerMeta]>,
     pub aot_layouts: std::sync::OnceLock<Arc<crate::aot_heap::SharedAotLayouts>>,
+    pub record_schemas: std::sync::OnceLock<Arc<[wings_abi::RecordSchema]>>,
     pub _library: Option<Arc<Library>>,
     pub lease: Option<Arc<ModuleLease>>,
 }
@@ -373,6 +374,7 @@ impl ScalarModule {
                 direct_entries: direct_entries.into_boxed_slice(),
                 direct_meta: direct_meta.into_boxed_slice(),
                 aot_layouts: std::sync::OnceLock::new(),
+                record_schemas: std::sync::OnceLock::new(),
                 _library: Some(library),
                 lease,
             }),
@@ -410,6 +412,14 @@ impl ScalarModule {
 
     pub fn manifest(&self) -> &Manifest {
         &self.inner.manifest
+    }
+
+    pub(crate) fn shared_record_schemas(&self) -> Arc<[wings_abi::RecordSchema]> {
+        Arc::clone(
+            self.inner
+                .record_schemas
+                .get_or_init(|| Arc::from(self.inner.manifest.records.clone())),
+        )
     }
 
     pub fn handler(&self, name: &str) -> Result<HandlerId, String> {
@@ -697,6 +707,7 @@ mod tests {
                 direct_entries: Box::new([]),
                 direct_meta: Box::new([]),
                 aot_layouts: std::sync::OnceLock::new(),
+                record_schemas: std::sync::OnceLock::new(),
                 _library: None,
                 lease: None,
             }),
@@ -801,6 +812,7 @@ mod tests {
                 direct_entries: Box::new([]),
                 direct_meta: Box::new([]),
                 aot_layouts: std::sync::OnceLock::new(),
+                record_schemas: std::sync::OnceLock::new(),
                 _library: None,
                 lease: Some(Arc::new(ModuleLease {
                     vm: vm.clone(),
@@ -920,6 +932,7 @@ mod tests {
                 direct_entries: Box::new([]),
                 direct_meta: Box::new([]),
                 aot_layouts: std::sync::OnceLock::new(),
+                record_schemas: std::sync::OnceLock::new(),
                 _library: None,
                 lease: Some(Arc::new(ModuleLease {
                     vm: vm.clone(),

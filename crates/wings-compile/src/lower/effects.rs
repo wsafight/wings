@@ -187,11 +187,11 @@ impl Lowerer<'_> {
                     .handlers
                     .get(then.text.as_str())
                     .ok_or("unknown completion handler")?;
-                let timeout_reg = self.expression(timeout)?;
                 let arg_regs: Vec<Register> = arguments
                     .iter()
                     .map(|a| self.expression(a))
                     .collect::<Result<_, _>>()?;
+                let timeout_reg = self.expression(timeout)?;
                 let flattened = self.message_arguments(arg_regs)?;
                 if target_actor == self.actor_name {
                     let handler = *self
