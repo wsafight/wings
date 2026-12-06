@@ -63,7 +63,7 @@ actor SessionManager {
       let w = spawn(SessionWorker)
       worker = w
       w.monitor(on_worker_down)
-      w.ask(attach(self), timeout: 500ms, then: on_attached)
+      w.ask(attach(self), timeout: 500ms, then: on_attached);
       send_after(10ms, heartbeat)
     }
     true
@@ -86,7 +86,7 @@ actor SessionManager {
       let next = spawn(SessionWorker)
       worker = next
       next.monitor(on_worker_down)
-      next.ask(attach(self), timeout: 500ms, then: on_attached)
+      next.ask(attach(self), timeout: 500ms, then: on_attached);
     }
   }
 
@@ -94,7 +94,7 @@ actor SessionManager {
     if worker.is_null() {
       false
     } else {
-      worker.ask(step(cmd), timeout: 500ms, then: on_step_done)
+      worker.ask(step(cmd), timeout: 500ms, then: on_step_done);
       true
     }
   }
@@ -142,12 +142,12 @@ actor SessionManager {
 ## State, Functions & Control Flow
 
 - **Multiple `state` Bindings**: Each `actor` may declare up to 8 state fields (with type inference from initializers). Assignments during a handler mutate candidate state only; **state updates and replies commit atomically only on normal handler return**, preserving prior committed state on arithmetic faults, quota exhaustion, or budget cancellation.
-- **Statements & Expressions**: Newlines or `;` separate statements. A final expression without `;` supplies the block's value. Supports `let`, nested struct field updates, `if / else if / else`, `while`, pipe expressions `x |> fn_call(arg)` (pass `x` as the first argument), and compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`).
+- **Statements & Expressions**: Newlines or `;` separate statements. A final expression without `;` supplies the block's value. End it with `;` to discard the result in a `()` block, including a one-way handler, a loop body, or a branch of `if` without a final `else`. Supports `let`, nested struct field updates, `if / else if / else`, `while`, pipe expressions `x |> fn_call(arg)` (pass `x` as the first argument), and compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`).
 - **Managed Functions & Bounded Recursion**: Actor-local `fn` items operate on parameters, local bindings, and sibling `fn` calls (without implicitly mutating actor `state`), supporting both direct and mutual recursion. Every call validates remaining native stack space and execution step budgets while maintaining exact cross-frame GC roots.
 - **Field Shorthand**: `Point { x, y, ..base }` reads the in-scope `x` and `y` bindings and takes other fields from `base`.
 - **Duration Literals**: `10ms`, `2s`, `1m`, and `1h` are checked `int` constants in milliseconds. They can be used wherever an `int` is expected, including timer and request timeouts.
 - **Iteration**: `for item in items { ... }` traverses an immutable `[int]` without allocating an iterator. Integer ranges `start..end` and `start..=end` exclude and include `end`, respectively. Both forms keep loop safepoints.
-- **Pattern Matching**: `match value { pattern => expr, ... }` supports integer, boolean and string literals, nullable PID `null`, list patterns `[]` and `[head, ..tail]`, and `_` as a fallback. A match must cover every input; boolean and list matches can do so without `_`.
+- **Pattern Matching**: `match value { pattern => expr, ... }` supports integer, boolean and string literals, nullable PID `null`, list patterns `[]` and `[head, ..tail]`, and `_` as a fallback. A match must cover every input; boolean and list matches can do so without `_`. A case already covered by earlier arms is rejected.
 - **Managed Failure**: `fail()` and `fail("message")` have type `()`. They currently raise a managed divide-by-zero fault, leaving committed state and already-dispatched effects intact. The optional message is evaluated but not included in diagnostics.
 - **Editor Rename**: `wings-lsp` requires a diagnostic-free file and rejects edits that introduce errors or change which declaration a reference resolves to. Renaming a value used in field shorthand expands it to `field: new_name`.
 

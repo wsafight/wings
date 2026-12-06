@@ -454,6 +454,26 @@ fn match_exhaustiveness_and_reachability() {
     );
 }
 
+#[test]
+fn match_rejects_repeated_cases_and_arms_after_full_coverage() {
+    for (ty, arms) in [
+        ("int", "1_000 => 1, 1s => 2, _ => 0"),
+        ("str", r#""hi" => 1, "hi" => 2, _ => 0"#),
+        ("pid", "null => 1, null => 2, _ => 0"),
+        ("bool", "true => 1, true => 2, false => 0"),
+        ("bool", "false => 0, true => 1, _ => 2"),
+        ("[int]", "[] => 0, [] => 1, [_, .._] => 2"),
+        ("[int]", "[head, ..tail] => head, [_, .._] => 0, [] => 0"),
+        ("[int]", "[] => 0, [_, .._] => 1, _ => 2"),
+    ] {
+        assert_error(
+            &format!("actor P {{ on f(value: {ty}) -> int => match value {{ {arms} }} }}"),
+            "T005",
+            "unreachable match arm",
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Let bindings and scoping
 // ---------------------------------------------------------------------------
@@ -2614,28 +2634,28 @@ fn interpolated_bytes_literal_parses_cleanly() {
 }
 
 #[test]
-fn else_less_if_chain_checks_request_id_symmetrically() {
+fn unit_blocks_require_explicit_discard_of_request_results() {
     for source in [
         r#"actor P {
             on read -> int => 1
             on reply done(id: req, status: int, value: int) {}
             on go(a: bool, b: bool) {
-                if a { self.ask(read, timeout: 10, then: done) } else if b { () }
+                if a { self.ask(read, timeout: 10, then: done); } else if b { () }
             }
         }"#,
         r#"actor P {
             on read -> int => 1
             on reply done(id: req, status: int, value: int) {}
             on go(a: bool, b: bool) {
-                if a { self.ask(read, timeout: 10, then: done) } else if b { self.ask(read, timeout: 10, then: done) }
+                if a { () } else if b { self.ask(read, timeout: 10, then: done); }
             }
         }"#,
     ] {
-        let analysis = wings_sema::analyze(source);
-        assert!(
-            analysis.diagnostics.is_empty(),
-            "{source}: {:?}",
-            analysis.diagnostics
+        checked(source);
+        assert_error(
+            &source.replace("then: done);", "then: done)"),
+            "T005",
+            "expected (), found req",
         );
     }
     assert_error(

@@ -63,7 +63,7 @@ actor SessionManager {
       let w = spawn(SessionWorker)
       worker = w
       w.monitor(on_worker_down)
-      w.ask(attach(self), timeout: 500ms, then: on_attached)
+      w.ask(attach(self), timeout: 500ms, then: on_attached);
       send_after(10ms, heartbeat)
     }
     true
@@ -86,7 +86,7 @@ actor SessionManager {
       let next = spawn(SessionWorker)
       worker = next
       next.monitor(on_worker_down)
-      next.ask(attach(self), timeout: 500ms, then: on_attached)
+      next.ask(attach(self), timeout: 500ms, then: on_attached);
     }
   }
 
@@ -94,7 +94,7 @@ actor SessionManager {
     if worker.is_null() {
       false
     } else {
-      worker.ask(step(cmd), timeout: 500ms, then: on_step_done)
+      worker.ask(step(cmd), timeout: 500ms, then: on_step_done);
       true
     }
   }
@@ -142,12 +142,12 @@ actor SessionManager {
 ## 状态、函数与控制流
 
 - **多 `state` 声明**：每个 `actor` 最多声明 8 个状态字段（支持从初始表达式推导类型）。handler 执行期间对状态变量的赋值只更新候选状态；**只有 handler 正常返回时才原子提交状态与回复**，算术错误、配额耗尽或预算超时均保留旧状态。
-- **表达式与语句**：换行或 `;` 分隔语句；不带 `;` 的末尾表达式提供块的结果。支持 `let` 绑定、结构体字段路径更新、`if / else if / else`、`while`、管道 `x |> fn_call(arg)`（将 `x` 作为第一个参数）与复合赋值（`+=`、`-=`、`*=`、`/=`、`%=`）。
+- **表达式与语句**：换行或 `;` 分隔语句；不带 `;` 的末尾表达式提供块的结果。单向 handler、循环体和没有最终 `else` 的 `if` 分支都要求结果为 `()`；要丢弃末尾表达式的值，在末尾写 `;`。支持 `let` 绑定、结构体字段路径更新、`if / else if / else`、`while`、管道 `x |> fn_call(arg)`（将 `x` 作为第一个参数）与复合赋值（`+=`、`-=`、`*=`、`/=`、`%=`）。
 - **受管函数与有界递归**：Actor 内 `fn` 只访问参数、局部绑定与其他 `fn`（不直接读写 `state`），支持直接递归与互递归。每次调用前校验剩余原生栈空间与执行步数预算，并维护跨帧精确 GC 根链。
 - **同名字段简写**：`Point { x, y, ..base }` 读取当前作用域的 `x`、`y` 绑定，其余字段沿用 `base`。
 - **时间字面量**：`10ms`、`2s`、`1m` 和 `1h` 在编译期转换为带溢出检查的毫秒 `int` 常量，可用于定时器、请求超时及其他接受 `int` 的位置。
 - **遍历**：`for item in items { ... }` 遍历不可变的 `[int]`，不分配迭代器。整数区间 `start..end` 不含终点，`start..=end` 包含终点。这两类循环都保留 safepoint。
-- **模式匹配**：`match value { pattern => expr, ... }` 支持整数、布尔、字符串字面量、可空 PID 的 `null`、列表模式 `[]` 与 `[head, ..tail]`，以及兜底模式 `_`。匹配必须覆盖所有输入；布尔和列表可以不靠 `_` 实现穷尽。
+- **模式匹配**：`match value { pattern => expr, ... }` 支持整数、布尔、字符串字面量、可空 PID 的 `null`、列表模式 `[]` 与 `[head, ..tail]`，以及兜底模式 `_`。匹配必须覆盖所有输入；布尔和列表可以不靠 `_` 实现穷尽。已被前面分支覆盖的模式会报错。
 - **受管失败**：`fail()` 和 `fail("消息")` 的类型为 `()`，当前触发受管除零错误，保留已提交状态和已发出的副作用。可选消息会被求值，但不会写入故障诊断。
 - **编辑器重命名**：`wings-lsp` 要求当前文件无诊断；如果修改会引入错误或使引用指向其他声明，则拒绝重命名。重命名字段简写引用的变量时，自动展开为 `field: new_name`。
 

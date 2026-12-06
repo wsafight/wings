@@ -50,7 +50,7 @@ actor SessionManager {
       let w = spawn(SessionWorker)
       worker = w
       w.monitor(on_worker_down)
-      w.ask(attach(self), timeout: 500ms, then: on_attached)
+      w.ask(attach(self), timeout: 500ms, then: on_attached);
       send_after(10ms, heartbeat)
     }
     true
@@ -73,7 +73,7 @@ actor SessionManager {
       let next = spawn(SessionWorker)
       worker = next
       next.monitor(on_worker_down)
-      next.ask(attach(self), timeout: 500ms, then: on_attached)
+      next.ask(attach(self), timeout: 500ms, then: on_attached);
     }
   }
 
@@ -81,7 +81,7 @@ actor SessionManager {
     if worker.is_null() {
       false
     } else {
-      worker.ask(step(cmd), timeout: 500ms, then: on_step_done)
+      worker.ask(step(cmd), timeout: 500ms, then: on_step_done);
       true
     }
   }

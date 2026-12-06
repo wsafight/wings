@@ -434,9 +434,7 @@ impl Checker {
                     branch_types.push((then_type, cur_then.span));
                     let Some(else_block) = cur_else else {
                         for (ty, span) in branch_types {
-                            if ty != Type::RequestId {
-                                self.require(&ty, &Type::Unit, span);
-                            }
+                            self.require(&ty, &Type::Unit, span);
                         }
                         break Type::Unit;
                     };
