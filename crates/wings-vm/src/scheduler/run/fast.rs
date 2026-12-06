@@ -58,6 +58,25 @@ pub(super) fn run_fast_claim(
         // first, which may carry a `fused_direct` lease from the claim —
         // unless `try_pop_batch_fast_with` already verified `can_run_direct`
         // with an active `cached_direct` lease and skipped the `claimed` RMW.
+        let flush_batch = |batch_bytes: &mut u64,
+                           batch_msgs: &mut u64,
+                           batch_gated: &mut bool,
+                           batch_completed: &mut u64| {
+            if *batch_completed > 0 {
+                shared.run_queues.add_completed(index, *batch_completed);
+                *batch_completed = 0;
+            }
+            if *batch_bytes != 0 || *batch_msgs != 0 {
+                mailbox.inner.account.release_envelope_raw(
+                    *batch_bytes,
+                    *batch_msgs,
+                    *batch_gated,
+                );
+                *batch_bytes = 0;
+                *batch_msgs = 0;
+                *batch_gated = false;
+            }
+        };
         let run_direct = if prechecked_direct {
             true
         } else if fibers.can_run_direct(
@@ -71,6 +90,12 @@ pub(super) fn run_fast_claim(
                 match fibers.prepare_direct(&process, &mailbox.inner.account) {
                     Ok(prepared) => cached_direct = Some(prepared),
                     Err(_) => {
+                        flush_batch(
+                            &mut batch_bytes,
+                            &mut batch_msgs,
+                            &mut batch_gated,
+                            &mut batch_completed,
+                        );
                         rollback_failed_start(
                             shared,
                             index,
@@ -138,6 +163,12 @@ pub(super) fn run_fast_claim(
             let prepared = match fibers.prepare(&process, &mailbox.inner.account) {
                 Ok(prepared) => prepared,
                 Err(_) => {
+                    flush_batch(
+                        &mut batch_bytes,
+                        &mut batch_msgs,
+                        &mut batch_gated,
+                        &mut batch_completed,
+                    );
                     rollback_failed_start(
                         shared,
                         index,
@@ -166,6 +197,12 @@ pub(super) fn run_fast_claim(
             };
             if arm_result.is_err() {
                 drop(prepared);
+                flush_batch(
+                    &mut batch_bytes,
+                    &mut batch_msgs,
+                    &mut batch_gated,
+                    &mut batch_completed,
+                );
                 finish_process(
                     shared,
                     index,
