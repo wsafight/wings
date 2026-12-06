@@ -234,8 +234,11 @@ mod imp {
                     &ts,
                 )
             };
+            if ready < 0 {
+                return;
+            }
             self.changes.clear();
-            if ready <= 0 {
+            if ready == 0 {
                 return;
             }
             for ev in &self.raw_events[..ready as usize] {

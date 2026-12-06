@@ -2687,3 +2687,351 @@ fn slot_pool_concurrent_spawn_retire_and_lockfree_metrics_stay_exact() {
     drop((handle, scheduler, module, tenant));
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn mid_delivery_owner_retire_balances_completions_pending_across_all_paths() {
+    let limits = Resources {
+        bytes: 64 << 20,
+        processes: 32,
+        messages: 64,
+        requests: 16,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+
+    // Case 1 & 2: owner retires while ReadyDelivery is in-flight, followed by
+    // either finish_fast_delivery (true) or defer_fast_delivery (false).
+    for finish_delivery in [true, false] {
+        let scheduler = Scheduler::new(
+            &tenant,
+            SchedulerConfig {
+                workers: 1,
+                capacity: 8,
+                requests: 8,
+                ..SchedulerConfig::default()
+            },
+        )
+        .unwrap();
+        let handle = scheduler.handle();
+        let module = module();
+        let owner = handle.spawn(&module, limits, 4).unwrap();
+        let target = handle.spawn(&module, limits, 4).unwrap();
+
+        let (item, owner_account) = {
+            let state = handle.shared.lock();
+            let account = state
+                .actor(handle.shared.identity, owner)
+                .unwrap()
+                .account()
+                .clone();
+            let request_charge = account
+                .reserve(Resources {
+                    requests: 1,
+                    ..Resources::default()
+                })
+                .unwrap();
+            let completion_charge = account
+                .reserve(Resources {
+                    messages: 1,
+                    bytes: std::mem::size_of::<Envelope>() as u64,
+                    ..Resources::default()
+                })
+                .unwrap();
+            let slot_gen = state.requests.test_with_slot(0, |s| s.generation);
+            state.requests.test_with_slot_mut(0, |slot| {
+                slot.pending = Some(Pending {
+                    owner,
+                    target,
+                    capability: 41,
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    outcome: None,
+                    publisher: true,
+                    delivering: false,
+                    owner_retired: false,
+                    completion: Some(Completion {
+                        owner_account: account.clone(),
+                        handler: module.handler("Done").unwrap(),
+                        max_steps: 32,
+                        charge: completion_charge,
+                    }),
+                    _charge: request_charge,
+                });
+            });
+            assert_eq!(state.requests.test_completions_pending(), 1);
+            let key = RequestKey {
+                slot: 0,
+                generation: slot_gen,
+            };
+            let item = state
+                .requests
+                .take_for_fast_delivery(key, RequestOutcome::Reply(123))
+                .expect("in-flight fast delivery");
+            assert_eq!(state.requests.test_completions_pending(), 1);
+            (item, account)
+        };
+
+        {
+            let mut state = handle.shared.lock();
+            let retired_owner = state.retire(handle.shared.identity, owner).unwrap();
+            let retired_target = state.retire(handle.shared.identity, target).unwrap();
+            drop((retired_owner, retired_target));
+            // Completion is still held by `item`, so count stays 1 until item resolves.
+            assert_eq!(state.requests.test_completions_pending(), 1);
+        }
+
+        if finish_delivery {
+            let super::requests::ReadyDelivery {
+                global_index,
+                generation,
+                completion,
+                ..
+            } = item;
+            drop(completion);
+            handle
+                .shared
+                .requests
+                .finish_fast_delivery(global_index, generation);
+        } else {
+            let res = handle.shared.requests.defer_fast_delivery(
+                item.global_index,
+                item.generation,
+                item.completion,
+            );
+            assert!(res.is_err());
+        }
+
+        assert_eq!(handle.shared.requests.test_completions_pending(), 0);
+        assert_eq!(handle.shared.requests.test_ready_total(), 0);
+        assert!(!handle.shared.requests.has_maintain_work(Instant::now()));
+        assert!(handle.shared.requests.test_all_empty());
+        assert_eq!(owner_account.used().messages, 0);
+        assert_eq!(owner_account.used().requests, 0);
+        drop((owner_account, handle, scheduler));
+    }
+
+    // Case 3: deliver_ready_completion against a stopping owner abandons immediately
+    // without leaking completions_pending or underflowing on subsequent retire.
+    {
+        let scheduler = Scheduler::new(
+            &tenant,
+            SchedulerConfig {
+                workers: 1,
+                capacity: 8,
+                requests: 8,
+                ..SchedulerConfig::default()
+            },
+        )
+        .unwrap();
+        let handle = scheduler.handle();
+        let module = module();
+        let owner = handle.spawn(&module, limits, 4).unwrap();
+        let target = handle.spawn(&module, limits, 4).unwrap();
+
+        let item = {
+            let mut state = handle.shared.lock();
+            let account = state
+                .actor(handle.shared.identity, owner)
+                .unwrap()
+                .account()
+                .clone();
+            let request_charge = account
+                .reserve(Resources {
+                    requests: 1,
+                    ..Resources::default()
+                })
+                .unwrap();
+            let completion_charge = account
+                .reserve(Resources {
+                    messages: 1,
+                    bytes: std::mem::size_of::<Envelope>() as u64,
+                    ..Resources::default()
+                })
+                .unwrap();
+            let slot_gen = state.requests.test_with_slot(0, |s| s.generation);
+            state.requests.test_with_slot_mut(0, |slot| {
+                slot.pending = Some(Pending {
+                    owner,
+                    target,
+                    capability: 55,
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    outcome: None,
+                    publisher: true,
+                    delivering: false,
+                    owner_retired: false,
+                    completion: Some(Completion {
+                        owner_account: account,
+                        handler: module.handler("Done").unwrap(),
+                        max_steps: 32,
+                        charge: completion_charge,
+                    }),
+                    _charge: request_charge,
+                });
+            });
+            let actor = state.actor_mut(handle.shared.identity, owner).unwrap();
+            actor.stopping = true;
+            actor.mailbox.mark_stopping();
+            state
+                .requests
+                .take_for_fast_delivery(
+                    RequestKey {
+                        slot: 0,
+                        generation: slot_gen,
+                    },
+                    RequestOutcome::Reply(9),
+                )
+                .expect("ready delivery")
+        };
+
+        handle.shared.deliver_ready_completion(None, item);
+        assert_eq!(handle.shared.requests.test_completions_pending(), 0);
+        assert_eq!(handle.shared.requests.test_ready_total(), 0);
+        assert!(!handle.shared.requests.has_maintain_work(Instant::now()));
+        assert!(handle.shared.requests.test_all_empty());
+
+        {
+            let mut state = handle.shared.lock();
+            let r1 = state.retire(handle.shared.identity, owner).unwrap();
+            let r2 = state.retire(handle.shared.identity, target).unwrap();
+            drop((r1, r2));
+        }
+        assert_eq!(handle.shared.requests.test_completions_pending(), 0);
+        drop((handle, scheduler));
+    }
+
+    drop(tenant);
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn stale_ready_delivery_generation_does_not_clobber_reused_slot_and_stopping_owner_clears_ready_bits()
+ {
+    let limits = Resources {
+        bytes: 64 << 20,
+        processes: 32,
+        messages: 64,
+        requests: 16,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 8,
+            requests: 8,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let module = module();
+    let owner = handle.spawn(&module, limits, 4).unwrap();
+    let target = handle.spawn(&module, limits, 4).unwrap();
+
+    // Part 1: stale generation passed to defer_fast_delivery / finish_fast_delivery
+    // does not mutate a live slot at a different generation, while still balancing
+    // completions_pending for the consumed/dropped in-flight Completion.
+    let stale_item = {
+        let state = handle.shared.lock();
+        let account = state
+            .actor(handle.shared.identity, owner)
+            .unwrap()
+            .account()
+            .clone();
+        for idx in [0usize, 1usize] {
+            let req_charge = account
+                .reserve(Resources {
+                    requests: 1,
+                    ..Resources::default()
+                })
+                .unwrap();
+            let comp_charge = account
+                .reserve(Resources {
+                    messages: 1,
+                    bytes: std::mem::size_of::<Envelope>() as u64,
+                    ..Resources::default()
+                })
+                .unwrap();
+            state.requests.test_with_slot_mut(idx, |slot| {
+                slot.pending = Some(Pending {
+                    owner,
+                    target,
+                    capability: 70 + idx as i64,
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    outcome: Some(RequestOutcome::Reply(7)),
+                    publisher: false,
+                    delivering: false,
+                    owner_retired: false,
+                    completion: Some(Completion {
+                        owner_account: account.clone(),
+                        handler: module.handler("Done").unwrap(),
+                        max_steps: 32,
+                        charge: comp_charge,
+                    }),
+                    _charge: req_charge,
+                });
+            });
+        }
+        assert_eq!(state.requests.test_completions_pending(), 2);
+        let gen0 = state.requests.test_with_slot(0, |s| s.generation);
+        state
+            .requests
+            .take_for_fast_delivery(
+                RequestKey {
+                    slot: 0,
+                    generation: gen0,
+                },
+                RequestOutcome::Reply(7),
+            )
+            .expect("slot 0 delivery")
+    };
+
+    // Pass slot 1's index with a mismatched generation (999): slot 1 must stay untouched!
+    let defer_res = handle
+        .shared
+        .requests
+        .defer_fast_delivery(1, 999, stale_item.completion);
+    assert!(defer_res.is_err());
+    drop(defer_res);
+    assert_eq!(handle.shared.requests.test_completions_pending(), 1);
+    assert!(handle.shared.requests.test_with_slot(1, |slot| {
+        slot.generation == 1
+            && slot
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.completion.is_some() && !p.delivering)
+    }));
+    // Clean up slot 0's delivering flag at its real generation without double-decrementing:
+    handle.shared.requests.test_with_slot_mut(0, |slot| {
+        if let Some(p) = &mut slot.pending {
+            p.delivering = false;
+        }
+        super::requests::retire_request(slot);
+    });
+
+    // Part 2: slot 1 has a ready completion targeting `owner`, and `owner` enters `stopping`.
+    // `maintain` must immediately retire slot 1, dropping ready_total and completions_pending to 0.
+    assert_eq!(handle.shared.requests.test_ready_total(), 1);
+    {
+        let mut state = handle.shared.lock();
+        let actor = state.actor_mut(handle.shared.identity, owner).unwrap();
+        actor.stopping = true;
+        actor.mailbox.mark_stopping();
+        state.maintain(handle.shared.identity);
+        assert_eq!(state.requests.test_ready_total(), 0);
+        assert_eq!(state.requests.test_completions_pending(), 0);
+        assert!(!state.requests.has_maintain_work(Instant::now()));
+        assert!(
+            state
+                .requests
+                .test_with_slot(1, |s| s.pending.is_none() && s.generation == 2)
+        );
+
+        let r1 = state.retire(handle.shared.identity, owner).unwrap();
+        let r2 = state.retire(handle.shared.identity, target).unwrap();
+        drop((r1, r2));
+    }
+
+    drop((handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
