@@ -408,6 +408,9 @@ impl WorkerFibers {
             });
             return;
         }
+        if self.limit == 0 {
+            pool.drop_active_fiber();
+        }
         if coroutine.started()
             && !coroutine.done()
             && !matches!(

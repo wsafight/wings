@@ -308,14 +308,22 @@ impl WingsAllocator {
 
     #[inline]
     fn release(&self, req_delta: u64, usable_delta: u64) {
+        self.adjust_active(-(req_delta as i64), -(usable_delta as i64));
+    }
+
+    #[inline]
+    fn adjust_active(&self, req_delta: i64, usable_delta: i64) {
+        if req_delta == 0 && usable_delta == 0 {
+            return;
+        }
         if ACTIVE_LIMIT.0.load(Ordering::Relaxed) != 0 {
             flush_active(ActivePending {
-                requested: -(req_delta as i64),
-                usable: -(usable_delta as i64),
+                requested: req_delta,
+                usable: usable_delta,
             });
             return;
         }
-        active_add(-(req_delta as i64), -(usable_delta as i64));
+        active_add(req_delta, usable_delta);
     }
 }
 
@@ -341,7 +349,7 @@ unsafe impl GlobalAlloc for WingsAllocator {
         if MEASURED {
             let actual = unsafe { usable_size_of(ptr, layout) };
             if actual != estimate {
-                active_add(0, actual as i64 - estimate as i64);
+                self.adjust_active(0, actual as i64 - estimate as i64);
             }
         }
         ptr
@@ -362,7 +370,7 @@ unsafe impl GlobalAlloc for WingsAllocator {
         if MEASURED {
             let actual = unsafe { usable_size_of(ptr, layout) };
             if actual != estimate {
-                active_add(0, actual as i64 - estimate as i64);
+                self.adjust_active(0, actual as i64 - estimate as i64);
             }
         }
         ptr
@@ -407,9 +415,9 @@ unsafe impl GlobalAlloc for WingsAllocator {
         let usable_delta = new_usable as i64 - old_usable as i64;
         if admitted {
             let req_correction = req_delta - new_req.saturating_sub(old_req) as i64;
-            active_add(req_correction, usable_delta - growth as i64);
+            self.adjust_active(req_correction, usable_delta - growth as i64);
         } else {
-            active_add(req_delta, usable_delta);
+            self.adjust_active(req_delta, usable_delta);
         }
         resized
     }

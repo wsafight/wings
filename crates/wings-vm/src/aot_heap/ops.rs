@@ -294,6 +294,9 @@ unsafe fn heap_call_inner(
 ) -> u32 {
     let pointer = context.heap_data.cast::<AotHeap>();
     if operation == wings_abi::HEAP_EQUAL_STRINGS {
+        if argument == 0 {
+            return STATUS_INVALID_ROOT;
+        }
         let arguments = unsafe { *(argument as usize as *const [i64; 3]) };
         return match unsafe { equal_strings(context, arguments) } {
             Ok(value) => {
@@ -307,6 +310,9 @@ unsafe fn heap_call_inner(
         operation,
         wings_abi::HEAP_RECORD_NEW | wings_abi::HEAP_RECORD_FIELD
     ) {
+        if argument == 0 {
+            return STATUS_INVALID_ROOT;
+        }
         let arguments = argument as usize as *const u64;
         let schema = unsafe { *arguments };
         let Some(named) = usize::try_from(schema)
@@ -393,6 +399,9 @@ unsafe fn heap_call_inner(
             wings_abi::HEAP_STRING_AT | wings_abi::HEAP_STRING_SLICE
         )
     {
+        if argument == 0 {
+            return STATUS_INVALID_ROOT;
+        }
         let arguments = unsafe { *(argument as usize as *const [i64; 3]) };
         if inplace && base_op == wings_abi::HEAP_CONCAT_STRINGS {
             match unsafe { super::format::try_concat_in_place(context, arguments) } {
@@ -418,6 +427,9 @@ unsafe fn heap_call_inner(
         };
     }
     if operation == wings_abi::HEAP_BYTES_LITERAL {
+        if argument == 0 {
+            return STATUS_INVALID_ROOT;
+        }
         let arguments = unsafe { *(argument as usize as *const [i64; 3]) };
         return match unsafe { bytes_literal(context, arguments) } {
             Ok(value) => {
@@ -450,6 +462,9 @@ unsafe fn heap_call_inner(
         };
     }
     if (wings_abi::HEAP_FILL_BYTES..=wings_abi::HEAP_REPLACE_I64_BE).contains(&base_op) {
+        if argument == 0 {
+            return STATUS_INVALID_ROOT;
+        }
         let arguments = unsafe { *(argument as usize as *const [i64; 3]) };
         return match unsafe { byte_call(context, base_op, inplace, arguments) } {
             Ok(value) => {

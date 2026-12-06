@@ -62,10 +62,13 @@ pub(super) fn scan_http_request_headers<'a>(
                 _ => return Err("invalid or oversized Content-Length"),
             }
         } else if name.eq_ignore_ascii_case("connection") {
-            if val.eq_ignore_ascii_case("close") {
-                close_conn = true;
-            } else if val.eq_ignore_ascii_case("keep-alive") {
-                close_conn = false;
+            for token in val.split(',') {
+                let token = token.trim();
+                if token.eq_ignore_ascii_case("close") {
+                    close_conn = true;
+                } else if token.eq_ignore_ascii_case("keep-alive") {
+                    close_conn = false;
+                }
             }
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err("chunked Transfer-Encoding is not supported; use Content-Length");
@@ -128,7 +131,11 @@ pub(super) fn handle_http_connection(
         let method = parts.next().unwrap_or("");
         let raw_target = parts.next().unwrap_or("");
         let version = parts.next().unwrap_or("");
-        if method.is_empty() || raw_target.is_empty() || !version.starts_with("HTTP/1.") {
+        if method.is_empty()
+            || raw_target.is_empty()
+            || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+            || parts.next().is_some()
+        {
             let _ = write_http_response(
                 &mut writer,
                 400,

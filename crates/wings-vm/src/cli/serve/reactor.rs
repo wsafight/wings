@@ -461,6 +461,9 @@ pub(super) fn run_reactor_shard(
 
     let deadline = Instant::now() + GRACEFUL_DRAIN_TIMEOUT;
     while !slab.is_empty() && Instant::now() < deadline {
+        if let Some(pipe) = reply_wake {
+            pipe.drain_and_ack();
+        }
         poll_pending_requests(
             shard,
             protocol,
@@ -490,7 +493,15 @@ pub(super) fn run_reactor_shard(
             }
         }
         if !slab.is_empty() {
-            thread::sleep(Duration::from_millis(1));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                let wait_timeout = if !pending_slots.is_empty() && reply_wake.is_none() {
+                    remaining.min(Duration::from_millis(1))
+                } else {
+                    remaining.min(Duration::from_millis(10))
+                };
+                poller.wait(wait_timeout, &mut events);
+            }
         }
     }
     Ok(())

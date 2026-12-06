@@ -14,9 +14,26 @@ pub(super) fn dispatch_tcp_frame(
 ) -> bool {
     let unconsumed = &conn.read_buf[conn.read_pos..];
     let Some(newline_rel) = unconsumed.iter().position(|&b| b == b'\n') else {
+        if unconsumed.len() > MAX_LINE_BYTES {
+            conn.queue_rpc_error(
+                ServeProtocol::Tcp,
+                &RpcError::BadRequest("request exceeds size limit".into()),
+                true,
+                &mut bufs.out,
+            );
+        }
         return true;
     };
     let frame_len = newline_rel + 1;
+    if frame_len > MAX_LINE_BYTES {
+        conn.queue_rpc_error(
+            ServeProtocol::Tcp,
+            &RpcError::BadRequest("request exceeds size limit".into()),
+            true,
+            &mut bufs.out,
+        );
+        return true;
+    }
     let trimmed = trim_ascii(&unconsumed[..frame_len]);
     if trimmed.is_empty() {
         conn.advance_read(frame_len);
@@ -103,7 +120,11 @@ pub(super) fn dispatch_http_frame(
     let method = parts.next().unwrap_or("");
     let raw_target = parts.next().unwrap_or("");
     let version = parts.next().unwrap_or("");
-    if method.is_empty() || raw_target.is_empty() || !version.starts_with("HTTP/1.") {
+    if method.is_empty()
+        || raw_target.is_empty()
+        || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+        || parts.next().is_some()
+    {
         conn.queue_http_json(
             400,
             "Bad Request",
@@ -283,11 +304,14 @@ pub(super) fn handle_readable(
     max_steps: u64,
     bufs: &mut ReactorBuffers,
 ) -> bool {
-    let max_read = match protocol {
-        ServeProtocol::Tcp => MAX_LINE_BYTES,
-        ServeProtocol::Http => MAX_HTTP_HEADERS_BYTES + MAX_HTTP_BODY_BYTES,
+    let max_read_buffer = match protocol {
+        ServeProtocol::Tcp => MAX_LINE_BYTES * 2,
+        ServeProtocol::Http => (MAX_HTTP_HEADERS_BYTES + MAX_HTTP_BODY_BYTES) * 2,
     };
     loop {
+        if conn.unconsumed_len() >= max_read_buffer {
+            break;
+        }
         match conn.stream.read(read_tmp) {
             Ok(0) => {
                 conn.eof_seen = true;
@@ -298,20 +322,6 @@ pub(super) fn handle_readable(
                 conn.last_activity = now;
                 if conn.frame_started_at.is_none() {
                     conn.frame_started_at = Some(now);
-                }
-                if conn.unconsumed_len() + n > max_read {
-                    // Both protocols answer the oversized frame with an error
-                    // queued behind any already-pipelined replies and close
-                    // only after the output drains; silently dropping the
-                    // connection here would discard those replies (and leave
-                    // TCP clients without any diagnostic at all).
-                    conn.queue_rpc_error(
-                        protocol,
-                        &RpcError::BadRequest("request exceeds size limit".into()),
-                        true,
-                        &mut bufs.out,
-                    );
-                    return conn.flush_write();
                 }
                 conn.read_buf.extend_from_slice(&read_tmp[..n]);
             }
