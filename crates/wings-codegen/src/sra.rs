@@ -1407,13 +1407,13 @@ mod tests {
         // must refuse in-place mutation on `x_exit`.
         let function = Function {
             instructions: vec![
-                inst(ValueType::Bool, Operation::Argument(0)),          // 0: cond
-                inst(ValueType::BytesRef, Operation::Argument(1)),      // 1: x
-                inst(ValueType::BytesRef, Operation::Loop(vec![1])),    // 2: header phi
-                inst(ValueType::Unit, Operation::While(0)),             // 3: exit check
+                inst(ValueType::Bool, Operation::Argument(0)), // 0: cond
+                inst(ValueType::BytesRef, Operation::Argument(1)), // 1: x
+                inst(ValueType::BytesRef, Operation::Loop(vec![1])), // 2: header phi
+                inst(ValueType::Unit, Operation::While(0)),    // 3: exit check
                 inst(ValueType::BytesRef, Operation::EndLoop(vec![2])), // 4: x_exit
-                inst(ValueType::Int, Operation::Constant(0)),           // 5: offset
-                inst(ValueType::Int, Operation::Constant(42)),          // 6: byte
+                inst(ValueType::Int, Operation::Constant(0)),  // 5: offset
+                inst(ValueType::Int, Operation::Constant(42)), // 6: byte
                 inst(ValueType::BytesRef, Operation::ReplaceByte([4, 5, 6])), // 7: mutating x_exit while x (reg 1) is still live as state
             ],
             state: 1,
@@ -1452,8 +1452,8 @@ mod tests {
                         arguments: vec![3, 2],
                     },
                 ), // 4: r2
-                inst(ValueType::Int, Operation::Constant(0)), // 5: zero
-                inst(ValueType::ListRef, Operation::EmptyInts), // 6: d (live: r2)
+                inst(ValueType::Int, Operation::Constant(0)),      // 5: zero
+                inst(ValueType::ListRef, Operation::EmptyInts),    // 6: d (live: r2)
                 inst(ValueType::Bool, Operation::IsEmptyInts(6)), // 7: live: r2, d -> expands to a,b,c,d (4 > 3)
                 inst(
                     ValueType::RecordRef(0),
@@ -1463,7 +1463,7 @@ mod tests {
                     ValueType::BytesRef,
                     Operation::RecordField { value: 8, field: 0 },
                 ), // 9: forwards to a
-                inst(ValueType::Int, Operation::BytesLen(9)), // 10
+                inst(ValueType::Int, Operation::BytesLen(9)),     // 10
             ],
             state: 6,
             reply: 10,

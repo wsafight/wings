@@ -67,11 +67,10 @@ pub(super) fn run_fast_claim(
                 *batch_completed = 0;
             }
             if *batch_bytes != 0 || *batch_msgs != 0 {
-                mailbox.inner.account.release_envelope_raw(
-                    *batch_bytes,
-                    *batch_msgs,
-                    *batch_gated,
-                );
+                mailbox
+                    .inner
+                    .account
+                    .release_envelope_raw(*batch_bytes, *batch_msgs, *batch_gated);
                 *batch_bytes = 0;
                 *batch_msgs = 0;
                 *batch_gated = false;

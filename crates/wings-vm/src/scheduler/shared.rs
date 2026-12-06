@@ -437,14 +437,15 @@ impl Shared {
                     .inner
                     .has_scheduled_timer
                     .store(true, Ordering::Release);
-                Ok(self.timers.push_admitted(
+                self.timers.push_admitted(
                     target,
                     deadline,
                     envelope,
                     mailbox.inner.account.clone(),
                     self.replies.clone(),
                     node_charge,
-                ))
+                );
+                Ok(())
             });
         let Some(Ok(())) = pushed else {
             return (wings_abi::STATUS_SEND_REJECTED, 0);

@@ -1,5 +1,5 @@
 use super::ops::{acquire_managed_buffer, heap_mut, heap_ref};
-use super::strings::{format_i64_decimal, utf8_chunk_chars};
+use super::strings::format_i64_decimal;
 use super::*;
 
 #[derive(Clone, Copy)]

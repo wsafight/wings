@@ -549,10 +549,7 @@ impl Shared {
         loop {
             let epoch = self.run_queues.timer_epoch();
             let deadline = self.earliest_deadline();
-            if self
-                .run_queues
-                .publish_next_timer_checked(epoch, deadline)
-            {
+            if self.run_queues.publish_next_timer_checked(epoch, deadline) {
                 break;
             }
         }
