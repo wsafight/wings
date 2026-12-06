@@ -1,6 +1,54 @@
 use super::*;
 
 impl<'source, 'tokens> Parser<'source, 'tokens> {
+    pub(super) fn import_decl(&mut self) -> ImportDecl {
+        let start = self.bump().start; // 'import'
+        let (path, path_span) = if self.at(TokenKind::String) {
+            let span = self.bump();
+            match crate::string::decode(&self.text[span.start..span.end]) {
+                Ok(decoded) => (decoded, span),
+                Err(msg) => {
+                    self.error_at(msg, span);
+                    (String::new(), span)
+                }
+            }
+        } else {
+            let span = self.current().span;
+            self.error("expected module path string after 'import'");
+            (String::new(), span)
+        };
+        self.expect(TokenKind::LeftBrace, "expected '{' after import path");
+        let mut items = Vec::new();
+        while !self.at(TokenKind::RightBrace) && !self.boundary() {
+            if self.at(TokenKind::Comma) {
+                self.bump();
+                continue;
+            }
+            let prev = self.cursor;
+            items.push(self.name());
+            if self.at(TokenKind::Comma) {
+                self.bump();
+            } else if !self.at(TokenKind::RightBrace) && !self.line_break() {
+                self.error("expected ',' or '}' in import list");
+                if self.cursor == prev {
+                    self.bump();
+                }
+            }
+        }
+        let end = self
+            .expect(TokenKind::RightBrace, "expected '}' after import list")
+            .end;
+        if items.is_empty() {
+            self.error_at("import list cannot be empty", Span::new(start, end));
+        }
+        ImportDecl {
+            path,
+            path_span,
+            items,
+            span: Span::new(start, end),
+        }
+    }
+
     pub(super) fn actor(&mut self) -> Actor {
         let start = self.bump().start;
         let name = self.name();
@@ -40,6 +88,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
             .expect(TokenKind::RightBrace, "expected '}' after actor")
             .end;
         Actor {
+            is_pub: false,
             name,
             structs,
             enums,
@@ -209,9 +258,9 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                             name: field_name,
                             ty,
                         });
-                        if self.at(TokenKind::Comma) {
-                            self.bump();
-                        } else if !self.at(TokenKind::RightParen) && self.cursor == prev_f {
+                        if self.at(TokenKind::Comma)
+                            || (!self.at(TokenKind::RightParen) && self.cursor == prev_f)
+                        {
                             self.bump();
                         } else if !self.at(TokenKind::RightParen) {
                             self.error("expected ',' or ')' after variant field");
@@ -227,9 +276,9 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                     while !self.at(TokenKind::RightParen) && !self.boundary() {
                         let prev_f = self.cursor;
                         tuple.push(self.parse_type());
-                        if self.at(TokenKind::Comma) {
-                            self.bump();
-                        } else if !self.at(TokenKind::RightParen) && self.cursor == prev_f {
+                        if self.at(TokenKind::Comma)
+                            || (!self.at(TokenKind::RightParen) && self.cursor == prev_f)
+                        {
                             self.bump();
                         } else if !self.at(TokenKind::RightParen) {
                             self.error("expected ',' or ')' after variant type");
@@ -262,6 +311,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
             .expect(TokenKind::RightBrace, "expected '}' after enum body")
             .end;
         EnumDecl {
+            is_pub: false,
             name,
             variants,
             span: Span::new(start, end),
@@ -296,6 +346,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
             .expect(TokenKind::RightBrace, "expected '}' after struct fields")
             .end;
         StructDecl {
+            is_pub: false,
             name,
             fields,
             span: Span::new(start, end),

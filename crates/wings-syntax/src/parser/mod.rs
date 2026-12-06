@@ -6,8 +6,8 @@ mod stmt;
 
 use crate::ast::{
     Actor, AssignTarget, BinaryOperator, Block, EnumDecl, EnumPatternArgs, EnumVariant,
-    EnumVariantFields, Expr, ExprKind, Function, Handler, InterpolatedPart, MatchArm, MatchPattern,
-    Name, Parameter, Program, State, Statement, StructDecl, TypeExpr, TypeKind,
+    EnumVariantFields, Expr, ExprKind, Function, Handler, ImportDecl, InterpolatedPart, MatchArm,
+    MatchPattern, Name, Parameter, Program, State, Statement, StructDecl, TypeExpr, TypeKind,
 };
 use crate::string::RawSegment;
 use crate::{Token, TokenKind};
@@ -35,7 +35,29 @@ pub fn parse(
     };
     let mut program = Program::default();
     while !parser.at(TokenKind::Eof) {
-        if parser.at(TokenKind::Actor) {
+        if parser.at(TokenKind::Import) {
+            program.imports.push(parser.import_decl());
+        } else if parser.at(TokenKind::Pub) {
+            let pub_start = parser.bump().start;
+            if parser.at(TokenKind::Actor) {
+                let mut actor = parser.actor();
+                actor.is_pub = true;
+                actor.span = Span::new(pub_start, actor.span.end);
+                program.actors.push(actor);
+            } else if parser.at(TokenKind::Struct) {
+                let mut decl = parser.struct_decl();
+                decl.is_pub = true;
+                decl.span = Span::new(pub_start, decl.span.end);
+                program.structs.push(decl);
+            } else if parser.at(TokenKind::Enum) {
+                let mut decl = parser.enum_decl();
+                decl.is_pub = true;
+                decl.span = Span::new(pub_start, decl.span.end);
+                program.enums.push(decl);
+            } else {
+                parser.error("expected 'actor', 'struct' or 'enum' after 'pub'");
+            }
+        } else if parser.at(TokenKind::Actor) {
             program.actors.push(parser.actor());
         } else if parser.at(TokenKind::Struct) {
             program.structs.push(parser.struct_decl());
@@ -141,6 +163,8 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
             self.current().kind,
             TokenKind::Struct
                 | TokenKind::Enum
+                | TokenKind::Pub
+                | TokenKind::Import
                 | TokenKind::On
                 | TokenKind::Fn
                 | TokenKind::State

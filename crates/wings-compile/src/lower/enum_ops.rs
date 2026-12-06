@@ -283,10 +283,7 @@ impl Lowerer<'_> {
         if then_diverged && !else_diverged {
             let ty = self.instructions[else_val].ty;
             self.retype_diverging(then_val, ty);
-        } else if !then_diverged && else_diverged {
-            let ty = self.instructions[then_val].ty;
-            self.retype_diverging(else_val, ty);
-        } else if then_diverged && else_diverged {
+        } else if else_diverged {
             let ty = self.instructions[then_val].ty;
             self.retype_diverging(else_val, ty);
         }

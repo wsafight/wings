@@ -276,6 +276,7 @@ impl Checker {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn check_builtin_enum_pattern(
         &mut self,
         enum_name: &Name,

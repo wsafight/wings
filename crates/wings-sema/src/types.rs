@@ -240,13 +240,13 @@ impl Checker {
                         return false;
                     }
                 }
-                Type::Optional(inner) => {
-                    if !matches!(inner.as_ref(), Type::Pid | Type::ActorPid(_)) {
-                        // 2-field tagged record: (present: bool, value: T)
-                        *nodes += 1;
-                        if !visit(structs, enums, inner, nodes) {
-                            return false;
-                        }
+                Type::Optional(inner)
+                    if !matches!(inner.as_ref(), Type::Pid | Type::ActorPid(_)) =>
+                {
+                    // 2-field tagged record: (present: bool, value: T)
+                    *nodes += 1;
+                    if !visit(structs, enums, inner, nodes) {
+                        return false;
                     }
                 }
                 _ => {}

@@ -375,9 +375,9 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                                     }
                                 };
                                 fields.push((field_name, value));
-                                if self.at(TokenKind::Comma) {
-                                    self.bump();
-                                } else if !self.at(TokenKind::RightParen) && self.cursor == prev {
+                                if self.at(TokenKind::Comma)
+                                    || (!self.at(TokenKind::RightParen) && self.cursor == prev)
+                                {
                                     self.bump();
                                 } else if !self.at(TokenKind::RightParen) {
                                     self.error("expected ',' or ')' after named argument");

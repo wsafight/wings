@@ -12,9 +12,12 @@ mod decl;
 mod expr;
 mod expr_effects;
 mod expr_enum;
+pub mod module;
+mod module_support;
 mod stmt;
 mod types;
 
+pub use module::{ModuleAnalysis, ModuleDiagnostic, analyze_file, analyze_file_with};
 pub use types::BUILTIN_TYPES;
 
 mod model;
@@ -41,7 +44,16 @@ fn check_static_function_depths(edges: &[Vec<usize>]) -> Vec<usize> {
 
 pub fn analyze(text: &str) -> Analysis {
     let parsed = parse(text);
-    let file_span = Span::new(0, text.len());
+    let actor_count = parsed.program.actors.len();
+    analyze_parsed(parsed, text.len(), actor_count)
+}
+
+pub(crate) fn analyze_parsed(
+    parsed: wings_syntax::Parse,
+    file_len: usize,
+    local_actor_count: usize,
+) -> Analysis {
+    let file_span = Span::new(0, file_len);
     let mut checker = Checker {
         diagnostics: parsed.diagnostics.clone(),
         symbols: Vec::new(),
@@ -89,15 +101,18 @@ pub fn analyze(text: &str) -> Analysis {
     let global_enums = checker.enums.clone();
 
     // Pre-pass: resolve per-actor structs/enums and handler signatures across all actors
-    let mut precomputed_handlers: Vec<(
+    type PrecomputedActor = (
         HashMap<String, usize>,
         Vec<HandlerTriple>,
         StructMap,
         EnumMap,
-    )> = Vec::with_capacity(parsed.program.actors.len());
+    );
+    let mut precomputed_handlers: Vec<PrecomputedActor> =
+        Vec::with_capacity(parsed.program.actors.len());
     let mut actor_tables: Vec<ActorTables> = Vec::with_capacity(parsed.program.actors.len());
 
-    for actor in &parsed.program.actors {
+    for (actor_index, actor) in parsed.program.actors.iter().enumerate() {
+        let diag_checkpoint = checker.diagnostics.len();
         checker.current_actor = actor.name.text.clone();
         let local_order =
             checker.register_actor_types(&parsed.program, actor, &global_structs, &global_enums);
@@ -269,6 +284,9 @@ pub fn analyze(text: &str) -> Analysis {
             handlers,
             functions: Vec::new(),
         });
+        if actor_index >= local_actor_count {
+            checker.diagnostics.truncate(diag_checkpoint);
+        }
         precomputed_handlers.push((
             handler_map,
             handler_types,
@@ -287,6 +305,10 @@ pub fn analyze(text: &str) -> Analysis {
             .zip(precomputed_handlers)
             .enumerate()
     {
+        if actor_index >= local_actor_count {
+            actor_states.push(Vec::new());
+            continue;
+        }
         checker.current_actor = actor.name.text.clone();
         checker.functions.clear();
         checker.current_call_targets.clear();

@@ -30,9 +30,9 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                                 field.clone()
                             };
                             named.push((field, binding));
-                            if self.at(TokenKind::Comma) {
-                                self.bump();
-                            } else if !self.at(TokenKind::RightParen) && self.cursor == prev {
+                            if self.at(TokenKind::Comma)
+                                || (!self.at(TokenKind::RightParen) && self.cursor == prev)
+                            {
                                 self.bump();
                             } else if !self.at(TokenKind::RightParen) {
                                 self.error("expected ',' or ')' after enum pattern field");
@@ -48,9 +48,9 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                         while !self.at(TokenKind::RightParen) && !self.boundary() {
                             let prev = self.cursor;
                             bindings.push(self.name());
-                            if self.at(TokenKind::Comma) {
-                                self.bump();
-                            } else if !self.at(TokenKind::RightParen) && self.cursor == prev {
+                            if self.at(TokenKind::Comma)
+                                || (!self.at(TokenKind::RightParen) && self.cursor == prev)
+                            {
                                 self.bump();
                             } else if !self.at(TokenKind::RightParen) {
                                 self.error("expected ',' or ')' after enum pattern binding");

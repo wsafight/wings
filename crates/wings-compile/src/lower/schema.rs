@@ -88,16 +88,15 @@ pub(super) fn ensure_opt_record(
     Ok(ValueType::RecordRef(schema))
 }
 
+pub(super) type CollectedActorTypes = (
+    Vec<wings_abi::RecordSchema>,
+    HashMap<String, EnumLayout>,
+    Vec<(ValueType, u16)>,
+);
+
 pub(super) fn collect_actor_types(
     tables: &wings_sema::ActorTables,
-) -> Result<
-    (
-        Vec<wings_abi::RecordSchema>,
-        HashMap<String, EnumLayout>,
-        Vec<(ValueType, u16)>,
-    ),
-    String,
-> {
+) -> Result<CollectedActorTypes, String> {
     let mut records = Vec::new();
     let mut enums = HashMap::new();
     let mut opt_schemas = Vec::new();

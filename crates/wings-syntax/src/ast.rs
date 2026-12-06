@@ -23,8 +23,17 @@ pub enum TypeKind {
     Error,
 }
 
+#[derive(Clone, Debug)]
+pub struct ImportDecl {
+    pub path: String,
+    pub path_span: Span,
+    pub items: Vec<Name>,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Program {
+    pub imports: Vec<ImportDecl>,
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
     pub actors: Vec<Actor>,
@@ -32,6 +41,7 @@ pub struct Program {
 
 #[derive(Clone, Debug)]
 pub struct Actor {
+    pub is_pub: bool,
     pub name: Name,
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
@@ -43,6 +53,7 @@ pub struct Actor {
 
 #[derive(Clone, Debug)]
 pub struct StructDecl {
+    pub is_pub: bool,
     pub name: Name,
     pub fields: Vec<Parameter>,
     pub span: Span,
@@ -50,6 +61,7 @@ pub struct StructDecl {
 
 #[derive(Clone, Debug)]
 pub struct EnumDecl {
+    pub is_pub: bool,
     pub name: Name,
     pub variants: Vec<EnumVariant>,
     pub span: Span,

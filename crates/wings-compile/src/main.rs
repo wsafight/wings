@@ -1,6 +1,4 @@
 use std::env;
-use std::fs;
-use std::io::Read;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -22,23 +20,28 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let path = &arguments[1];
-    let text = match read_source(path) {
-        Ok(text) => text,
-        Err(error) => {
-            eprintln!("{path}: {error}");
-            return ExitCode::from(2);
+    let result = wings_compile::check_file(Path::new(path));
+    if !result.sources.contains_key(&result.entry) {
+        if let Some(diag) = result.diagnostics.first() {
+            eprintln!("{path}: {}", diag.diagnostic.message);
+        } else {
+            eprintln!("{path}: failed to read source");
         }
-    };
-    let analysis = wings_compile::check(&text);
-    if analysis.diagnostics.is_empty() {
+        return ExitCode::from(2);
+    }
+    if let Some(analysis) = result
+        .analysis
+        .as_ref()
+        .filter(|_| result.diagnostics.is_empty())
+    {
         if is_build {
-            if let Err(error) = wings_compile::build(&analysis, Path::new(&arguments[3])) {
+            if let Err(error) = wings_compile::build(analysis, Path::new(&arguments[3])) {
                 eprintln!("{path}: build failed: {error}");
                 return ExitCode::FAILURE;
             }
             println!("{}: scalar AOT artifact built", arguments[3]);
         } else if is_build_app {
-            if let Err(error) = wings_compile::build_app(&analysis, Path::new(&arguments[3])) {
+            if let Err(error) = wings_compile::build_app(analysis, Path::new(&arguments[3])) {
                 eprintln!("{path}: build-app failed: {error}");
                 return ExitCode::FAILURE;
             }
@@ -48,42 +51,7 @@ fn main() -> ExitCode {
         }
         ExitCode::SUCCESS
     } else {
-        eprint!(
-            "{}",
-            wings_compile::render_diagnostics(path, &text, &analysis)
-        );
+        eprint!("{}", wings_compile::render_module_diagnostics(&result));
         ExitCode::FAILURE
-    }
-}
-
-fn read_source(path: &str) -> std::io::Result<String> {
-    use wings_syntax::MAX_SOURCE_BYTES;
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take((MAX_SOURCE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    match String::from_utf8(bytes) {
-        Ok(text) => Ok(text),
-        Err(error) => {
-            let utf8 = error.utf8_error();
-            let mut bytes = error.into_bytes();
-            // When a valid UTF-8 file exceeds 1 MiB and our bounded read splits
-            // a multibyte code point at byte 1 MiB + 1, preserve a valid >1 MiB
-            // string so the frontend reports the standard size-limit diagnostic
-            // instead of a spurious invalid-UTF-8 I/O error.
-            if bytes.len() > MAX_SOURCE_BYTES && utf8.error_len().is_none() {
-                bytes.truncate(utf8.valid_up_to());
-                while bytes.len() <= MAX_SOURCE_BYTES {
-                    bytes.push(b' ');
-                }
-                return String::from_utf8(bytes).map_err(|err| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string())
-                });
-            }
-            Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                utf8.to_string(),
-            ))
-        }
     }
 }
