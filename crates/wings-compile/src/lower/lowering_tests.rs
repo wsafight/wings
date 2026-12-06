@@ -878,6 +878,23 @@ fn deep_field_assignment_rebuilds_one_record_per_nesting_level() {
 }
 
 #[test]
+fn wildcard_parameters_lower_to_unique_positional_names() {
+    let program = lower_ok(
+        r#"
+        actor P {
+            on m(_: int, _: bool) {}
+        }
+        "#,
+    );
+    let names: Vec<&str> = handler(&program, "m")
+        .parameters
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(names, ["$arg_0", "$arg_1"]);
+}
+
+#[test]
 fn assignment_evaluates_rhs_before_rereading_the_base_binding() {
     let program = lower_ok(
         r#"

@@ -393,6 +393,16 @@ pub fn analyze(text: &str) -> Analysis {
             if !state.name.text.is_empty() && !is_snake_case(&state.name.text) {
                 checker.error("T020", "state names must use snake_case", state.name.span);
             }
+            // The wildcard discards its initializer value but nothing can
+            // ever read the binding back, and several `state _` entries
+            // produce duplicate "_" fields in the synthesized $State record.
+            if state.name.text == "_" {
+                checker.error(
+                    "T004",
+                    "state bindings cannot use the wildcard '_'",
+                    state.name.span,
+                );
+            }
             // State initializers may read earlier states, but assigning any
             // state inside one would be silently dropped: the lowering pushes
             // each initializer's value register into the `$State` record once,

@@ -56,6 +56,19 @@ pub fn lower_app(text: &str) -> Result<Vec<Program>, String> {
     Ok(programs)
 }
 
+/// Parameters named `_` never enter scope, but their declared names still
+/// land in handler parameter metadata where duplicates are rejected: several
+/// `_` parameters in one signature would otherwise collide. Source
+/// identifiers cannot start with `$`, so the positional replacement is
+/// collision-proof.
+fn positional_parameter_name(name: &str, index: usize) -> String {
+    if name == "_" {
+        format!("$arg_{index}")
+    } else {
+        name.to_string()
+    }
+}
+
 fn lower_actor(
     analysis: &Analysis,
     actor_idx: usize,
@@ -107,9 +120,10 @@ fn lower_actor(
         let parameters = function
             .parameters
             .iter()
-            .map(|parameter| {
+            .enumerate()
+            .map(|(index, parameter)| {
                 Ok((
-                    parameter.name.text.clone(),
+                    positional_parameter_name(&parameter.name.text, index),
                     resolve_value_type(&parameter.ty, &records)?,
                 ))
             })
@@ -221,9 +235,10 @@ fn lower_actor(
         let source_parameters = handler
             .parameters
             .iter()
-            .map(|parameter| {
+            .enumerate()
+            .map(|(index, parameter)| {
                 Ok((
-                    parameter.name.text.clone(),
+                    positional_parameter_name(&parameter.name.text, index),
                     resolve_value_type(&parameter.ty, &records)?,
                 ))
             })

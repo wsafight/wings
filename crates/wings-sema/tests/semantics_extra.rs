@@ -1790,6 +1790,41 @@ fn typed_pids_route_messages_to_their_actor() {
 }
 
 #[test]
+fn wildcard_state_bindings_are_rejected() {
+    assert_error(
+        r#"
+        actor P {
+          state _ = 0
+          on ping {}
+        }
+        "#,
+        "T004",
+        "state bindings cannot use the wildcard '_'",
+    );
+    assert_error(
+        r#"
+        actor P {
+          state a = 1
+          state _ = a + 1
+          on ping {}
+        }
+        "#,
+        "T004",
+        "state bindings cannot use the wildcard '_'",
+    );
+    // wildcard parameters stay legal: they simply discard their argument
+    checked(
+        r#"
+        actor P {
+          fn take(_: int, x: int) -> int => x
+          on ping(_: int, _: bool) { let _ = take(1, 2) }
+          on reply done(_: req, _: int, value: int) {}
+        }
+        "#,
+    );
+}
+
+#[test]
 fn state_initializers_may_read_but_never_assign_state() {
     // reading earlier states is legal
     checked(
