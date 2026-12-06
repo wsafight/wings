@@ -72,6 +72,58 @@ impl TokenKind {
     }
 }
 
+/// Keywords the lexer scans into dedicated token kinds, paired with their
+/// `TokenKind` so the lexer and tooling share one table.
+pub const KEYWORDS: &[(&str, TokenKind)] = &[
+    ("actor", TokenKind::Actor),
+    ("struct", TokenKind::Struct),
+    ("state", TokenKind::State),
+    ("on", TokenKind::On),
+    ("fn", TokenKind::Fn),
+    ("let", TokenKind::Let),
+    ("if", TokenKind::If),
+    ("else", TokenKind::Else),
+    ("while", TokenKind::While),
+    ("for", TokenKind::For),
+    ("in", TokenKind::In),
+    ("match", TokenKind::Match),
+    ("self", TokenKind::SelfKw),
+    ("spawn", TokenKind::Spawn),
+    ("null", TokenKind::Null),
+    ("true", TokenKind::True),
+    ("false", TokenKind::False),
+];
+
+/// Words that lex as plain identifiers but carry keyword meaning in specific
+/// grammar positions (`on reply <name>` declares completion handlers). They
+/// are still legal binding names elsewhere, but renaming a symbol to one of
+/// them is rejected because the completion-handler position cannot
+/// distinguish the spelling anymore.
+pub const CONTEXTUAL_KEYWORDS: &[&str] = &["reply"];
+
+/// Whether `name` scans as one identifier token under the lexer's Unicode
+/// rules and neither is a keyword nor collides with a contextual keyword.
+pub fn is_valid_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first != '_' && !first.is_alphabetic() {
+        return false;
+    }
+    if !chars.all(|ch| ch == '_' || ch.is_alphanumeric()) {
+        return false;
+    }
+    !KEYWORDS.iter().any(|&(word, _)| word == name) && !CONTEXTUAL_KEYWORDS.contains(&name)
+}
+
+fn keyword_kind(text: &str) -> TokenKind {
+    KEYWORDS
+        .iter()
+        .find_map(|&(word, kind)| (word == text).then_some(kind))
+        .unwrap_or(TokenKind::Identifier)
+}
+
 #[derive(Clone, Debug)]
 pub struct Token {
     pub kind: TokenKind,
@@ -238,26 +290,7 @@ pub fn lex(text: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                 }
                 offset += next.len_utf8();
             }
-            match &text[start..offset] {
-                "actor" => TokenKind::Actor,
-                "struct" => TokenKind::Struct,
-                "state" => TokenKind::State,
-                "on" => TokenKind::On,
-                "fn" => TokenKind::Fn,
-                "let" => TokenKind::Let,
-                "if" => TokenKind::If,
-                "else" => TokenKind::Else,
-                "while" => TokenKind::While,
-                "for" => TokenKind::For,
-                "in" => TokenKind::In,
-                "match" => TokenKind::Match,
-                "self" => TokenKind::SelfKw,
-                "spawn" => TokenKind::Spawn,
-                "null" => TokenKind::Null,
-                "true" => TokenKind::True,
-                "false" => TokenKind::False,
-                _ => TokenKind::Identifier,
-            }
+            keyword_kind(&text[start..offset])
         } else {
             match character {
                 ':' if bytes.get(offset) == Some(&b':') => {

@@ -129,7 +129,7 @@ impl Program {
                 .function
                 .instructions
                 .iter()
-                .any(|instruction| is_effect(&instruction.operation))
+                .any(|instruction| instruction.operation.is_effect())
             {
                 return Err("effects are not supported in managed functions".into());
             }
@@ -166,7 +166,7 @@ impl Program {
             .initializer
             .instructions
             .iter()
-            .any(|instruction| is_effect(&instruction.operation))
+            .any(|instruction| instruction.operation.is_effect())
         {
             return Err("self-send is not supported in initializers".into());
         }
@@ -456,24 +456,4 @@ fn compute_static_call_paths(edges: &[Vec<usize>], own_roots: &[usize]) -> Vec<(
     let depths = wings_analysis::calls::acyclic_chain_costs(edges, &unit_weights);
     let roots = wings_analysis::calls::acyclic_chain_costs(edges, own_roots);
     depths.into_iter().zip(roots).collect()
-}
-
-fn is_effect(operation: &Operation) -> bool {
-    matches!(
-        operation,
-        Operation::SendSelf { .. }
-            | Operation::SendAfterSelf { .. }
-            | Operation::Send { .. }
-            | Operation::SendActor { .. }
-            | Operation::SendAfter { .. }
-            | Operation::SendAfterActor { .. }
-            | Operation::Monitor { .. }
-            | Operation::Hostcall { .. }
-            | Operation::SelfPid
-            | Operation::SpawnSelf
-            | Operation::SpawnActor(_)
-            | Operation::Request { .. }
-            | Operation::RequestActor { .. }
-            | Operation::CancelRequest(_)
-    )
 }

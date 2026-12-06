@@ -138,6 +138,36 @@ impl ValueType {
     }
 }
 
+/// Resolves the reply type a completion event carries: explicit record
+/// completion metadata wins, otherwise the canonical `(req, int, value)`
+/// parameter shape without a reply value marks a completion handler.
+pub fn completion_reply(
+    completion: Option<ValueType>,
+    reply: Option<ValueType>,
+    parameters: &[(String, ValueType)],
+) -> Option<ValueType> {
+    completion.or(match (reply, parameters) {
+        (
+            None,
+            [
+                (_, ValueType::RequestId),
+                (_, ValueType::Int),
+                (
+                    _,
+                    ty @ (ValueType::Int
+                    | ValueType::Bool
+                    | ValueType::Unit
+                    | ValueType::ListRef
+                    | ValueType::BytesRef
+                    | ValueType::StringRef
+                    | ValueType::Pid),
+                ),
+            ],
+        ) => Some(*ty),
+        _ => None,
+    })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordSchema {

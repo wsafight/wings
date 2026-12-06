@@ -99,27 +99,7 @@ impl Handler {
     }
 
     pub fn completion_reply(&self) -> Option<ValueType> {
-        self.completion
-            .or(match (self.reply, self.parameters.as_slice()) {
-                (
-                    None,
-                    [
-                        (_, ValueType::RequestId),
-                        (_, ValueType::Int),
-                        (
-                            _,
-                            ty @ (ValueType::Int
-                            | ValueType::Bool
-                            | ValueType::Unit
-                            | ValueType::ListRef
-                            | ValueType::BytesRef
-                            | ValueType::StringRef
-                            | ValueType::Pid),
-                        ),
-                    ],
-                ) => Some(*ty),
-                _ => None,
-            })
+        wings_abi::completion_reply(self.completion, self.reply, &self.parameters)
     }
 }
 

@@ -161,7 +161,7 @@ pub(super) fn setup_call_scratches(
     let effect_arguments = function
         .instructions
         .iter()
-        .any(|instruction| super::effects::is_effect_op(&instruction.operation))
+        .any(|instruction| instruction.operation.is_effect())
         .then(|| {
             let slot = builder.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,

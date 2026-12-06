@@ -1,26 +1,6 @@
 use super::*;
 use crate::emit::{BudgetVars, fail_if_to, flush_budget, reload_budget};
 
-pub(super) fn is_effect_op(operation: &Operation) -> bool {
-    matches!(
-        operation,
-        Operation::SendSelf { .. }
-            | Operation::SendAfterSelf { .. }
-            | Operation::Send { .. }
-            | Operation::SendActor { .. }
-            | Operation::SendAfter { .. }
-            | Operation::SendAfterActor { .. }
-            | Operation::Monitor { .. }
-            | Operation::Hostcall { .. }
-            | Operation::SelfPid
-            | Operation::SpawnSelf
-            | Operation::SpawnActor(_)
-            | Operation::Request { .. }
-            | Operation::RequestActor { .. }
-            | Operation::CancelRequest(_)
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_effect_op(
     builder: &mut FunctionBuilder<'_>,

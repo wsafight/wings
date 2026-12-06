@@ -1,23 +1,17 @@
 use super::*;
 
 pub(super) fn collect_actor_records(
-    global_structs: &[StructDecl],
-    actor_structs: &[StructDecl],
+    schemas: &[wings_sema::StructSchema],
 ) -> Result<Vec<wings_abi::RecordSchema>, String> {
     let mut records = Vec::new();
-    for decl in global_structs.iter().chain(actor_structs.iter()) {
+    for decl in schemas {
         let fields = decl
             .fields
             .iter()
-            .map(|field| {
-                Ok((
-                    field.name.text.clone(),
-                    resolve_value_type(&field.ty, &records)?,
-                ))
-            })
+            .map(|(name, ty)| Ok((name.clone(), sema_type_to_value_type(ty, &records)?)))
             .collect::<Result<Vec<_>, String>>()?;
         records.push(wings_abi::RecordSchema {
-            name: decl.name.text.clone(),
+            name: decl.name.clone(),
             fields,
         });
     }
@@ -56,21 +50,26 @@ fn expand_external_param(
 }
 
 pub(super) fn build_external_actors(analysis: &Analysis) -> Result<Vec<ExternalActor>, String> {
-    let global_structs = &analysis.parsed.program.structs;
     let mut out = Vec::with_capacity(analysis.parsed.program.actors.len());
-    for actor in &analysis.parsed.program.actors {
-        let records = collect_actor_records(global_structs, &actor.structs)?;
-        let mut handlers = Vec::with_capacity(actor.handlers.len());
-        for handler in &actor.handlers {
-            let source_params: Vec<(String, ValueType)> = handler
+    for (actor, tables) in analysis
+        .parsed
+        .program
+        .actors
+        .iter()
+        .zip(&analysis.actor_tables)
+    {
+        let records = collect_actor_records(&tables.structs)?;
+        let mut handlers = Vec::with_capacity(tables.handlers.len());
+        for (handler, signature) in actor.handlers.iter().zip(&tables.handlers) {
+            let source_params: Vec<(String, ValueType)> = signature
                 .parameters
                 .iter()
-                .map(|p| Ok((p.name.text.clone(), resolve_value_type(&p.ty, &records)?)))
+                .map(|(name, ty)| Ok((name.clone(), sema_type_to_value_type(ty, &records)?)))
                 .collect::<Result<_, String>>()?;
             let expanded = source_params
                 .iter()
                 .any(|(_, ty)| matches!(ty, ValueType::RecordRef(_)));
-            let is_record_completion = handler.is_reply
+            let is_record_completion = signature.is_reply
                 && source_params.len() == 3
                 && source_params[0].1 == ValueType::RequestId
                 && source_params[1].1 == ValueType::Int
@@ -83,10 +82,10 @@ pub(super) fn build_external_actors(analysis: &Analysis) -> Result<Vec<ExternalA
                 }
                 expand_external_param(*ty, name, expanded, &records, &mut parameters, &mut nodes)?;
             }
-            let reply = handler
-                .reply_type
+            let reply = signature
+                .reply
                 .as_ref()
-                .map(|ty| resolve_value_type(ty, &records))
+                .map(|ty| sema_type_to_value_type(ty, &records))
                 .transpose()?;
             handlers.push(ExternalHandler {
                 name: handler.name.text.clone(),
@@ -122,31 +121,5 @@ pub(super) fn sema_type_to_value_type(
             .map(|idx| ValueType::RecordRef(idx as u16))
             .ok_or_else(|| format!("unknown struct schema '{name}'")),
         _ => Err(format!("unsupported value type {ty}")),
-    }
-}
-
-pub(super) fn resolve_value_type(
-    ty_expr: &TypeExpr,
-    records: &[wings_abi::RecordSchema],
-) -> Result<ValueType, String> {
-    match &ty_expr.kind {
-        TypeKind::Unit => Ok(ValueType::Unit),
-        TypeKind::List(_) => Ok(ValueType::ListRef),
-        TypeKind::ActorPid(_) => Ok(ValueType::Pid),
-        TypeKind::Named(name) => match name.text.as_str() {
-            "int" => Ok(ValueType::Int),
-            "bool" => Ok(ValueType::Bool),
-            "str" => Ok(ValueType::StringRef),
-            "bytes" => Ok(ValueType::BytesRef),
-            "pid" => Ok(ValueType::Pid),
-            "req" => Ok(ValueType::RequestId),
-            "unit" => Ok(ValueType::Unit),
-            other => records
-                .iter()
-                .position(|r| r.name == other)
-                .map(|idx| ValueType::RecordRef(idx as u16))
-                .ok_or_else(|| format!("unsupported scalar type {other}")),
-        },
-        TypeKind::Error => Err("cannot lower invalid type".into()),
     }
 }

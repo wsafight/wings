@@ -8,7 +8,7 @@ use wings_ir::{
 use wings_sema::{Analysis, Type};
 use wings_syntax::ast::{
     BinaryOperator, Block, Expr, ExprKind, InterpolatedPart, MatchArm, MatchPattern, Name,
-    Statement, StructDecl, TypeExpr, TypeKind,
+    Statement,
 };
 
 mod assigned;
@@ -22,9 +22,7 @@ mod lowering_tests;
 
 use assigned::{collect_assigned_arm, collect_assigned_block, collect_assigned_expr};
 
-use schema::{
-    build_external_actors, collect_actor_records, resolve_value_type, sema_type_to_value_type,
-};
+use schema::{build_external_actors, collect_actor_records, sema_type_to_value_type};
 
 pub fn lower(analysis: &Analysis) -> Result<Program, String> {
     if !analysis.diagnostics.is_empty() {
@@ -72,7 +70,8 @@ fn lower_actor(
 ) -> Result<Program, String> {
     let actor = &analysis.parsed.program.actors[actor_idx];
     let resolved_states = &analysis.actor_states[actor_idx];
-    let mut records = collect_actor_records(&analysis.parsed.program.structs, &actor.structs)?;
+    let tables = &analysis.actor_tables[actor_idx];
+    let mut records = collect_actor_records(&tables.structs)?;
 
     let state_fields: Vec<(String, ValueType)> = resolved_states
         .iter()
@@ -95,32 +94,30 @@ fn lower_actor(
     let functions: HashMap<&str, (usize, ValueType)> = actor
         .functions
         .iter()
+        .zip(&tables.functions)
         .enumerate()
-        .map(|(index, function)| {
-            let ret = match &function.result {
-                Some(ty) => resolve_value_type(ty, &records)?,
-                None => ValueType::Unit,
-            };
+        .map(|(index, (function, signature))| {
+            let ret = sema_type_to_value_type(&signature.result, &records)?;
             Ok((function.name.text.as_str(), (index, ret)))
         })
         .collect::<Result<_, String>>()?;
 
     let mut procedures = Vec::new();
-    for function in &actor.functions {
+    for (function, signature) in actor.functions.iter().zip(&tables.functions) {
         let mut lowerer = Lowerer {
             functions: functions.clone(),
             records: &records,
             ..Lowerer::default()
         };
         let state = lowerer.push(ValueType::Unit, Operation::Constant(0))?;
-        let parameters = function
+        let parameters = signature
             .parameters
             .iter()
             .enumerate()
-            .map(|(index, parameter)| {
+            .map(|(index, (name, ty))| {
                 Ok((
-                    positional_parameter_name(&parameter.name.text, index),
-                    resolve_value_type(&parameter.ty, &records)?,
+                    positional_parameter_name(name, index),
+                    sema_type_to_value_type(ty, &records)?,
                 ))
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -131,10 +128,7 @@ fn lower_actor(
             }
         }
         let reply = lowerer.block(&function.body)?;
-        let result_ty = match &function.result {
-            Some(ty) => resolve_value_type(ty, &records)?,
-            None => ValueType::Unit,
-        };
+        let result_ty = sema_type_to_value_type(&signature.result, &records)?;
         procedures.push(Procedure {
             name: function.name.text.clone(),
             parameters,
@@ -192,8 +186,8 @@ fn lower_actor(
     };
 
     let mut handlers = Vec::new();
-    for handler in &actor.handlers {
-        if handler.parameters.len() > 64 {
+    for (handler, signature) in actor.handlers.iter().zip(&tables.handlers) {
+        if signature.parameters.len() > 64 {
             return Err("too many parameters: message exceeds 64 source parameters".into());
         }
         let mut lowerer = Lowerer {
@@ -228,21 +222,21 @@ fn lower_actor(
             _ => unreachable!(),
         }
 
-        let source_parameters = handler
+        let source_parameters = signature
             .parameters
             .iter()
             .enumerate()
-            .map(|(index, parameter)| {
+            .map(|(index, (name, ty))| {
                 Ok((
-                    positional_parameter_name(&parameter.name.text, index),
-                    resolve_value_type(&parameter.ty, &records)?,
+                    positional_parameter_name(name, index),
+                    sema_type_to_value_type(ty, &records)?,
                 ))
             })
             .collect::<Result<Vec<_>, String>>()?;
         let expanded = source_parameters
             .iter()
             .any(|(_, ty)| matches!(ty, ValueType::RecordRef(_)));
-        let completion = if handler.is_reply && source_parameters.len() == 3 {
+        let completion = if signature.is_reply && source_parameters.len() == 3 {
             match source_parameters[2].1 {
                 ValueType::RecordRef(index)
                     if source_parameters[0].1 == ValueType::RequestId
@@ -297,10 +291,10 @@ fn lower_actor(
         handlers.push(Handler {
             name: handler.name.text.clone(),
             parameters,
-            reply: handler
-                .reply_type
+            reply: signature
+                .reply
                 .as_ref()
-                .map(|ty| resolve_value_type(ty, &records))
+                .map(|ty| sema_type_to_value_type(ty, &records))
                 .transpose()?,
             completion,
             function: Function {

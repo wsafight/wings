@@ -14,7 +14,10 @@ mod types;
 
 mod model;
 
-pub use model::{Analysis, Reference, Symbol, SymbolKind, Type};
+pub use model::{
+    ActorTables, Analysis, FunctionSignature, HandlerSignature, Reference, StructSchema, Symbol,
+    SymbolKind, Type,
+};
 fn is_pascal_case(text: &str) -> bool {
     text.as_bytes().first().is_some_and(u8::is_ascii_uppercase) && !text.contains('_')
 }
@@ -89,6 +92,7 @@ pub fn analyze(text: &str) -> Analysis {
     // Pre-pass: resolve per-actor structs and handler signatures across all actors
     let mut precomputed_handlers: Vec<(HashMap<String, usize>, Vec<HandlerTriple>)> =
         Vec::with_capacity(parsed.program.actors.len());
+    let mut actor_tables: Vec<ActorTables> = Vec::with_capacity(parsed.program.actors.len());
 
     for actor in &parsed.program.actors {
         checker.current_actor = actor.name.text.clone();
@@ -265,13 +269,49 @@ pub fn analyze(text: &str) -> Analysis {
                 .actor_handlers
                 .insert(actor.name.text.clone(), handler_map.clone());
         }
+        let structs = parsed
+            .program
+            .structs
+            .iter()
+            .chain(actor.structs.iter())
+            .map(|decl| StructSchema {
+                name: decl.name.text.clone(),
+                fields: checker
+                    .structs
+                    .get(&decl.name.text)
+                    .map(|(_, fields)| fields.clone())
+                    .unwrap_or_default(),
+            })
+            .collect();
+        let handlers = actor
+            .handlers
+            .iter()
+            .zip(&handler_types)
+            .map(|(handler, (parameters, reply))| HandlerSignature {
+                parameters: parameters
+                    .iter()
+                    .map(|(name, ty, _)| (name.clone(), ty.clone()))
+                    .collect(),
+                reply: reply.clone(),
+                is_reply: handler.is_reply,
+            })
+            .collect();
+        actor_tables.push(ActorTables {
+            structs,
+            handlers,
+            functions: Vec::new(),
+        });
         precomputed_handlers.push((handler_map, handler_types));
     }
 
     let mut actor_states = Vec::with_capacity(parsed.program.actors.len());
 
-    for (actor, (handler_map, handler_types)) in
-        parsed.program.actors.iter().zip(precomputed_handlers)
+    for (actor_index, (actor, (handler_map, handler_types))) in parsed
+        .program
+        .actors
+        .iter()
+        .zip(precomputed_handlers)
+        .enumerate()
     {
         checker.current_actor = actor.name.text.clone();
         checker.functions.clear();
@@ -346,6 +386,13 @@ pub fn analyze(text: &str) -> Analysis {
                 .insert(function.name.text.clone(), (symbol, fn_idx));
             fn_entries.push((function, parameters, result));
         }
+        actor_tables[actor_index].functions = fn_entries
+            .iter()
+            .map(|(_, parameters, result)| FunctionSignature {
+                parameters: parameters.clone(),
+                result: result.clone(),
+            })
+            .collect();
 
         // Pass 2: check all function bodies and collect call-graph edges
         let mut call_edges = vec![Vec::new(); fn_entries.len()];
@@ -475,10 +522,14 @@ pub fn analyze(text: &str) -> Analysis {
         symbols: checker.symbols,
         references: checker.references,
         actor_states,
+        actor_tables,
         target_actors: checker.target_actors,
     }
 }
 
+// Lexer keywords (`wings_syntax::KEYWORDS`) never scan as identifiers, so
+// only the semantic reservations live here: built-in type spellings and
+// effect builtin names.
 fn is_reserved_name(name: &str) -> bool {
     matches!(
         name,
@@ -491,9 +542,6 @@ fn is_reserved_name(name: &str) -> bool {
             | "unit"
             | "box"
             | "gc"
-            | "self"
-            | "spawn"
-            | "null"
             | "send_after"
             | "monitor"
             | "hostcall"
