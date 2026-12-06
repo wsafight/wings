@@ -56,7 +56,10 @@ def main():
             '{"message":"probe","args":[true,0]}\n'
             '{"message":"probe","args":[false,6]}\n'
         )
-        shrink_res = aot.command([vm, "run", "--trusted", shrink_out, "--heap-records", "4"], shrink_msgs)
+        # Correctly pinned state strings copy once when mutated through the
+        # record, so the tightest fitting capacity is 5 slots (state record,
+        # pinned memo copy, in-place chain slot, Pair, and one envelope slot).
+        shrink_res = aot.command([vm, "run", "--trusted", shrink_out, "--heap-records", "5"], shrink_msgs)
         expected_shrink = [
             {"reply": {"head": {"string": "seed"}, "count": 1}},
             {"reply": {"head": {"string": "seed.6.5.4.3.2.1!0!1!2!3!4!5"}, "count": 7}},

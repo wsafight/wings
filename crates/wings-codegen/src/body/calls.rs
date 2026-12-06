@@ -219,10 +219,7 @@ pub(super) fn emit_call_op(
         context_ptr
     } else {
         for &arg_reg in arguments {
-            if matches!(
-                function.instructions[arg_reg].ty,
-                wings_abi::ValueType::RecordRef(_) | wings_abi::ValueType::ListRef
-            ) {
+            if function.instructions[arg_reg].ty.is_reference() {
                 crate::emit_heap_reuse::emit_pin_shared_ref(
                     builder,
                     pointer_type,

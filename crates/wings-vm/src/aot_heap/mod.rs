@@ -323,7 +323,6 @@ impl AotHeap {
         } else if ty == wings_abi::ValueType::BytesRef {
             let reference = self.heap.import_reference(encoded as u64)?;
             self.heap.bytes(reference)?;
-            self.heap.pin_shared(reference);
             let previous = self.committed.replace(reference);
             if let Some(old_ref) = previous {
                 if old_ref != reference && self.incoming_mask == 0 && self.roots.is_empty() {
@@ -520,6 +519,19 @@ pub(super) unsafe fn collect_managed_recycling(
     recycle_len: usize,
 ) -> Result<Option<crate::heap::ByteBuffer>, u32> {
     let pointer = context.heap_data.cast::<AotHeap>();
+    let result = unsafe { collect_managed_recycling_inner(context, recycle_len, pointer) };
+    // The imported root snapshot is only valid input for this one collection;
+    // leaving it populated would permanently disqualify hibernation and
+    // sole-leaf recycling (both guard on `roots.is_empty()`) after the first GC.
+    unsafe { &mut *pointer }.roots.replace(&[]);
+    result
+}
+
+unsafe fn collect_managed_recycling_inner(
+    context: &mut ScalarContext,
+    recycle_len: usize,
+    pointer: *mut AotHeap,
+) -> Result<Option<crate::heap::ByteBuffer>, u32> {
     let mut collection = {
         let heap = unsafe { &mut *pointer };
         unsafe { heap.prepare_roots_checked(context.roots) }.map_err(|err| match err {

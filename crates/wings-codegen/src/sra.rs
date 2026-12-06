@@ -14,6 +14,13 @@ use wings_ir::{Function, Operation, RootPlan, operands};
 pub(crate) struct RecordAnalysis {
     pub(crate) forwarded: Vec<Option<usize>>,
     pub(crate) elided: Vec<bool>,
+    /// Fully compressed union-find representative per register, merging every
+    /// phi-merge copy edge (`Loop`/`EndLoop` and `Else`/`EndIf` merge inputs
+    /// with their result registers). Two registers in the same class may hold
+    /// the same heap object at runtime even when they are distinct SSA names,
+    /// so in-place mutation or donor reuse of one is only sound when no other
+    /// class member remains observable.
+    alias: Vec<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -177,7 +184,45 @@ impl RecordAnalysis {
             }
         }
 
-        Self { forwarded, elided }
+        let alias = compute_alias_classes(function, &forwarded);
+
+        Self {
+            forwarded,
+            elided,
+            alias,
+        }
+    }
+
+    /// Union-find representative of `register`'s phi-copy alias class,
+    /// canonicalized through forwarding first.
+    pub(crate) fn alias_class(&self, register: usize) -> usize {
+        self.alias
+            .get(resolve(&self.forwarded, register))
+            .copied()
+            .unwrap_or(register)
+    }
+
+    /// Returns `true` when `operand` may be mutated or reused in place at
+    /// instruction `output`: no register in `operand`'s phi-copy alias class
+    /// (including `operand` itself) is observable after the mutation.
+    /// `live_after` is the reference liveness set at `output + 1`; `output`
+    /// itself is exempt because it is the freshly produced handle (a
+    /// generation-bumped reuse or a logically new value), never an observer of
+    /// the pre-mutation object.
+    pub(crate) fn inplace_safe(
+        &self,
+        operand: usize,
+        output: usize,
+        live_after: &[usize],
+        state: usize,
+        reply: usize,
+    ) -> bool {
+        let class = self.alias_class(operand);
+        live_after
+            .iter()
+            .copied()
+            .chain([state, reply])
+            .all(|member| member == output || self.alias_class(member) != class)
     }
 
     /// Rewrites a `RootPlan` so elided `RecordNew` registers are never
@@ -235,8 +280,14 @@ impl RecordAnalysis {
 
     /// Computes Perceus slot-reuse donor registers for inline `RecordNew` and
     /// `PrependInt` allocations. A dead inline-slot register `donor` consumed
-    /// earlier in the same basic block is paired with `alloc_idx` when no other
-    /// potentially-aliasing register of `donor`'s type remains live after `alloc_idx`.
+    /// earlier in the same basic block is paired with `alloc_idx` only when no
+    /// register in `donor`'s phi-copy alias class remains observable after the
+    /// allocation: reusing the slot bumps its generation, so any aliasing
+    /// handle that outlives the reuse would turn into a stale-generation
+    /// reference. Aliases created by heap extraction (record fields, list
+    /// tails) or managed calls need no compile-time proof because those
+    /// channels pin `Slot::unique` at runtime and `emit_reuse_or_alloc`
+    /// dynamically refuses pinned donors.
     pub(crate) fn compute_reuse_donors(
         &self,
         function: &Function,
@@ -278,21 +329,20 @@ impl RecordAnalysis {
             };
             if is_inline_target {
                 if let Some(donor) = recent_dead {
-                    let donor_ty = function.instructions[donor].ty;
                     let dead_now = !plan.at[index].contains(&donor)
                         && !plan.at[index + 1].contains(&donor)
                         && function.state != donor
                         && function.reply != donor
                         && !operands(op).any(|arg| resolve(&self.forwarded, arg) == donor);
-                    let alias_risk = dead_now
-                        && plan.at[index + 1].iter().any(|&other| {
-                            other != index
-                                && other != donor
-                                && function.instructions[other].ty == donor_ty
-                                && !is_guaranteed_shared_origin(function, other)
-                                && !operands(op).any(|arg| resolve(&self.forwarded, arg) == other)
-                        });
-                    if dead_now && !alias_risk {
+                    if dead_now
+                        && self.inplace_safe(
+                            donor,
+                            index,
+                            &plan.at[index + 1],
+                            function.state,
+                            function.reply,
+                        )
+                    {
                         *donor_slot = Some(donor);
                         recent_dead = None;
                     }
@@ -321,14 +371,91 @@ impl RecordAnalysis {
     }
 }
 
-fn is_guaranteed_shared_origin(function: &Function, reg: usize) -> bool {
-    matches!(
-        function.instructions[reg].operation,
-        Operation::State
-            | Operation::EmptyInts
-            | Operation::RecordField { .. }
-            | Operation::TailInts(_)
-    )
+fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+fn uf_union(parent: &mut [usize], a: usize, b: usize) {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra != rb {
+        parent[ra.max(rb)] = ra.min(rb);
+    }
+}
+
+/// Builds phi-copy alias classes: registers linked by merge copies may hold
+/// the same heap object at runtime. `Loop`/`EndLoop` inputs merge into the
+/// loop-header phi registers `header..header + arity`; `Else`/`EndIf` inputs
+/// merge into `endif..endif + arity`. Loop-exit registers are excluded
+/// deliberately: their value is the final loop-carried handle, which is either
+/// the pre-loop initial value (zero iterations, no mutation possible) or a
+/// post-mutation back-edge handle, never a stale observer.
+fn compute_alias_classes(function: &Function, forwarded: &[Option<usize>]) -> Vec<usize> {
+    let len = function.instructions.len();
+    let mut parent: Vec<usize> = (0..len).collect();
+    enum Region {
+        Loop { header: usize, arity: usize },
+        Branch { else_values: Option<Vec<usize>> },
+    }
+    let mut regions: Vec<Region> = Vec::new();
+    for (index, instruction) in function.instructions.iter().enumerate() {
+        match instruction.operation {
+            Operation::Loop(ref initials) => {
+                let arity = initials.len();
+                for (slot, &input) in initials.iter().enumerate() {
+                    if index + slot < len && input < len {
+                        uf_union(&mut parent, index + slot, resolve(forwarded, input));
+                    }
+                }
+                regions.push(Region::Loop {
+                    header: index,
+                    arity,
+                });
+            }
+            Operation::EndLoop(ref values) => {
+                if let Some(Region::Loop { header, arity }) = regions.pop() {
+                    for (slot, &input) in values.iter().enumerate().take(arity) {
+                        if header + slot < len && input < len {
+                            uf_union(&mut parent, header + slot, resolve(forwarded, input));
+                        }
+                    }
+                }
+            }
+            Operation::If(_) => {
+                regions.push(Region::Branch { else_values: None });
+            }
+            Operation::Else(ref values) => {
+                if let Some(Region::Branch { else_values }) = regions.last_mut() {
+                    *else_values = Some(values.clone());
+                }
+            }
+            Operation::EndIf(ref values) => {
+                if let Some(Region::Branch { else_values }) = regions.pop() {
+                    for (slot, &input) in values.iter().enumerate() {
+                        if index + slot < len && input < len {
+                            uf_union(&mut parent, index + slot, resolve(forwarded, input));
+                        }
+                    }
+                    if let Some(else_values) = else_values {
+                        for (slot, &input) in else_values.iter().enumerate().take(values.len()) {
+                            if index + slot < len && input < len {
+                                uf_union(&mut parent, index + slot, resolve(forwarded, input));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for index in 0..len {
+        uf_find(&mut parent, index);
+    }
+    parent
 }
 
 fn resolve(forwarded: &[Option<usize>], mut reg: usize) -> usize {
