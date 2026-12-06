@@ -25,14 +25,20 @@ impl IngressRequest {
     fn retire_scalar_ready(&self) -> i64 {
         let slot_ref = &self.table.slots[self.slot];
         let value = slot_ref.scalar_value.load(Ordering::Relaxed);
-        // Publisher already transitioned `PHASE_PENDING -> PHASE_SCALAR_READY`
-        // and will never touch `slot_ref` again; caller has exclusive ownership
-        // until `release_free_slot`.
-        let (retired, reusable) = unsafe {
-            let state = &mut *slot_ref.state.get();
-            let charge = state.pending.take().map(|pending| pending.charge);
-            state.generation = state.generation.checked_add(1).unwrap_or(0);
-            (charge, state.generation != 0)
+        // The publisher already transitioned `PHASE_PENDING -> PHASE_SCALAR_READY`
+        // and never touches `slot_ref` state again, but lagging notifications
+        // can still lock it — so the state write is lock-guarded like every
+        // other access. The generation bump publishes atomically in the packed
+        // word so publisher compare-exchanges stop matching immediately.
+        let (retired, reusable) = {
+            let mut slot = slot_ref.lock();
+            let charge = slot.pending.take().map(|pending| pending.charge);
+            slot.generation = slot.generation.checked_add(1).unwrap_or(0);
+            slot_ref.gen_phase.store(
+                pack_generation_phase(slot.generation, PHASE_SLOW_READY),
+                Ordering::Release,
+            );
+            (charge, slot.generation != 0)
         };
         if reusable {
             self.table.release_free_slot(self.slot);
@@ -46,7 +52,7 @@ impl IngressRequest {
             return Err(crate::VmError::RequestAlreadyConsumed.into());
         }
         let slot_ref = &self.table.slots[self.slot];
-        let phase = slot_ref.phase.load(Ordering::Acquire);
+        let (_, phase) = unpack_generation_phase(slot_ref.gen_phase.load(Ordering::Acquire));
         if phase == PHASE_SCALAR_READY {
             self.active = false;
             return Ok(Some(RequestOutcome::Reply(self.retire_scalar_ready())));
@@ -59,15 +65,18 @@ impl IngressRequest {
             }
             if phase == PHASE_PENDING
                 && slot_ref
-                    .phase
+                    .gen_phase
                     .compare_exchange(
-                        PHASE_PENDING,
-                        PHASE_SLOW_PENDING,
+                        pack_generation_phase(self.generation, PHASE_PENDING),
+                        pack_generation_phase(self.generation, PHASE_SLOW_PENDING),
                         Ordering::AcqRel,
                         Ordering::Acquire,
                     )
                     .err()
-                    == Some(PHASE_SCALAR_READY)
+                    .map(unpack_generation_phase)
+                    .is_some_and(|(generation, phase)| {
+                        generation == self.generation && phase == PHASE_SCALAR_READY
+                    })
             {
                 self.active = false;
                 return Ok(Some(RequestOutcome::Reply(self.retire_scalar_ready())));
@@ -90,7 +99,7 @@ impl IngressRequest {
             pending.caller = false;
             self.active = false;
         }
-        let (retired, reusable) = retire(&mut slot);
+        let (retired, reusable) = retire(slot_ref, &mut slot);
         drop(slot);
         if reusable {
             self.table.release_free_slot(self.slot);
@@ -177,15 +186,18 @@ impl IngressRequest {
         }
         let slot_ref = &self.table.slots[self.slot];
         if slot_ref
-            .phase
+            .gen_phase
             .compare_exchange(
-                PHASE_PENDING,
-                PHASE_SLOW_PENDING,
+                pack_generation_phase(self.generation, PHASE_PENDING),
+                pack_generation_phase(self.generation, PHASE_SLOW_PENDING),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
             .err()
-            == Some(PHASE_SCALAR_READY)
+            .map(unpack_generation_phase)
+            .is_some_and(|(generation, phase)| {
+                generation == self.generation && phase == PHASE_SCALAR_READY
+            })
         {
             self.table.notify_slot(self.slot);
             return Ok(());
@@ -201,7 +213,10 @@ impl IngressRequest {
                 RequestOutcome::Cancelled
             });
         }
-        slot_ref.phase.store(PHASE_SLOW_READY, Ordering::SeqCst);
+        slot_ref.gen_phase.store(
+            pack_generation_phase(self.generation, PHASE_SLOW_READY),
+            Ordering::SeqCst,
+        );
         let thread = slot.waiter.take();
         slot_ref.has_waiter.store(false, Ordering::Release);
         drop(slot);
@@ -219,15 +234,18 @@ impl Drop for IngressRequest {
         }
         let slot_ref = &self.table.slots[self.slot];
         if slot_ref
-            .phase
+            .gen_phase
             .compare_exchange(
-                PHASE_PENDING,
-                PHASE_SLOW_PENDING,
+                pack_generation_phase(self.generation, PHASE_PENDING),
+                pack_generation_phase(self.generation, PHASE_SLOW_PENDING),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
             .err()
-            == Some(PHASE_SCALAR_READY)
+            .map(unpack_generation_phase)
+            .is_some_and(|(generation, phase)| {
+                generation == self.generation && phase == PHASE_SCALAR_READY
+            })
         {
             let _ = self.retire_scalar_ready();
             return;
@@ -242,7 +260,7 @@ impl Drop for IngressRequest {
                 pending.outcome = Some(RequestOutcome::Cancelled);
             }
         }
-        let (retired, reusable) = retire(&mut slot);
+        let (retired, reusable) = retire(slot_ref, &mut slot);
         drop(slot);
         if reusable {
             self.table.release_free_slot(self.slot);
