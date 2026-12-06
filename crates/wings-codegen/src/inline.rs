@@ -18,11 +18,17 @@ pub(crate) fn optimize_procedures(procedures: &[Procedure]) -> Vec<Procedure> {
     }
     for _ in 0..MAX_INLINE_ROUNDS {
         let snapshot = current.clone();
+        let (own_roots, chain_roots) = procedure_chain_roots(&snapshot);
         let mut changed = false;
-        for proc in &mut current {
+        for (idx, proc) in current.iter_mut().enumerate() {
             let before_len = proc.function.instructions.len();
-            let max_roots = proc.function.root_plan().capacity;
-            let inlined = inline_small_leaf_calls_with_budget(&proc.function, &snapshot, max_roots);
+            let max_roots = own_roots[idx];
+            let inlined = inline_small_leaf_calls_with_budget(
+                &proc.function,
+                &snapshot,
+                max_roots,
+                Some(&chain_roots),
+            );
             if inlined.instructions.len() != before_len
                 || inlined
                     .instructions
@@ -49,10 +55,10 @@ pub(crate) fn optimize_procedures(procedures: &[Procedure]) -> Vec<Procedure> {
 /// `RecordAnalysis` (SRA) and `DirectSummary` can eliminate temporary structs
 /// and managed call frames across helper boundaries.
 pub(crate) fn inline_small_leaf_calls(caller: &Function, procedures: &[Procedure]) -> Function {
-    inline_small_leaf_calls_with_budget(caller, procedures, MAX_SHADOW_ROOTS)
+    inline_small_leaf_calls_with_budget(caller, procedures, MAX_SHADOW_ROOTS, None)
 }
 
-fn procedure_chain_roots(procedures: &[Procedure]) -> Vec<usize> {
+fn procedure_chain_roots(procedures: &[Procedure]) -> (Vec<usize>, Vec<usize>) {
     let own: Vec<usize> = procedures
         .iter()
         .map(|proc| proc.function.root_plan().capacity)
@@ -83,13 +89,14 @@ fn procedure_chain_roots(procedures: &[Procedure]) -> Vec<usize> {
             break;
         }
     }
-    chain
+    (own, chain)
 }
 
 fn inline_small_leaf_calls_with_budget(
     caller: &Function,
     procedures: &[Procedure],
     max_total_roots: usize,
+    cached_chain_roots: Option<&[usize]>,
 ) -> Function {
     if !caller
         .instructions
@@ -158,7 +165,14 @@ fn inline_small_leaf_calls_with_budget(
         state: caller_map[caller.state],
         reply: caller_map[caller.reply],
     };
-    let callee_chain_roots = procedure_chain_roots(procedures);
+    let owned_chain_roots;
+    let callee_chain_roots = match cached_chain_roots {
+        Some(cached) => cached,
+        None => {
+            owned_chain_roots = procedure_chain_roots(procedures).1;
+            &owned_chain_roots
+        }
+    };
     let remaining_callee_roots = candidate
         .instructions
         .iter()
