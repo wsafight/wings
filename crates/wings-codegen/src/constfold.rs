@@ -121,12 +121,12 @@ pub(crate) fn prune_constant_branches(function: &mut Function) -> bool {
     let len = function.instructions.len();
     let bounds = compute_branch_bounds(function);
     let mut has_candidate = false;
-    for index in 0..len {
+    for (index, &branch_bounds) in bounds.iter().enumerate() {
         if let Operation::If(cond) = function.instructions[index].operation {
             if matches!(
                 function.instructions[cond].operation,
                 Operation::Constant(_)
-            ) || is_trivial_identical_branch(function, index, bounds[index])
+            ) || is_trivial_identical_branch(function, index, branch_bounds)
             {
                 has_candidate = true;
                 break;
