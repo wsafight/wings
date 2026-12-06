@@ -306,20 +306,18 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
         ExprKind::InterpolatedString(parts)
     }
 
-    fn if_expr(&mut self, start: usize) -> Expr {
+    fn if_expr(&mut self) -> Expr {
         // `else if` chains are collected iteratively and folded bottom-up:
         // direct recursion here would bypass `expression_depth` (only the
         // 256-node budget bounds these chains) and deep chains overflowed
         // the parser stack.
         let mut arms: Vec<(usize, Expr, Block)> = Vec::new();
         let mut final_else: Option<Block> = None;
-        let mut end = start;
         loop {
             let arm_start = self.current().span.start;
             self.bump(); // 'if'
             let condition = self.expression(0, true, false);
             let then_branch = self.block();
-            end = then_branch.span.end;
             arms.push((arm_start, condition, then_branch));
             if !self.at(TokenKind::Else) {
                 break;
@@ -338,16 +336,25 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                         })),
                         span: err_span,
                     });
-                    end = err_span.end;
                     break;
                 }
                 continue;
             }
-            let block = self.block();
-            end = block.span.end;
-            final_else = Some(block);
+            final_else = Some(self.block());
             break;
         }
+        // The whole chain's end is the final `else` block's end, or the last
+        // `then` branch when the chain has no `else`.
+        let end = final_else.as_ref().map_or_else(
+            || {
+                arms.last()
+                    .expect("if expression has at least one arm")
+                    .2
+                    .span
+                    .end
+            },
+            |block| block.span.end,
+        );
         let mut else_branch = final_else;
         while let Some((arm_start, condition, then_branch)) = arms.pop() {
             let span = Span::new(arm_start, end);
@@ -375,7 +382,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
         let start = self.current().span.start;
         let mut span = self.current().span;
         let kind = match self.current().kind {
-            TokenKind::If => return self.if_expr(start),
+            TokenKind::If => return self.if_expr(),
             TokenKind::Match => return self.match_expr(start),
             TokenKind::LeftBracket => return self.list_literal(start),
             TokenKind::SelfKw => {
