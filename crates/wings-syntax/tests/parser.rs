@@ -893,7 +893,7 @@ fn stray_tokens_before_actor_are_diagnosed_and_skipped() {
         parsed
             .diagnostics
             .iter()
-            .any(|d| d.message == "expected 'actor', 'struct' or 'enum'")
+            .any(|d| d.message == "expected 'actor', 'struct', 'enum' or 'fn'")
     );
     assert_eq!(parsed.program.actors.len(), 1);
     assert_eq!(parsed.program.actors[0].name.text, "P");

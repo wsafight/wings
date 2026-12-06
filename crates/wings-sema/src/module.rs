@@ -6,8 +6,8 @@ use wings_syntax::ast::Program;
 use wings_syntax::{Parse, parse};
 
 use crate::module_support::{
-    collect_actor_sig_deps, collect_enum_deps, collect_struct_deps, normalize_path,
-    read_source_bounded, resolve_import_path,
+    collect_actor_sig_deps, collect_enum_deps, collect_function_sig_deps, collect_struct_deps,
+    normalize_path, read_source_bounded, resolve_import_path,
 };
 use crate::{Analysis, analyze_parsed};
 
@@ -35,6 +35,7 @@ impl ModuleAnalysis {
 enum ExportKind {
     Struct(usize),
     Enum(usize),
+    Function(usize),
     Actor(usize),
 }
 
@@ -85,6 +86,7 @@ where
             continue;
         };
         let local_actor_count = module.parsed.program.actors.len();
+        let local_fn_count = module.parsed.program.functions.len();
         let file_len = module.text.len();
         let analysis = analyze_parsed(
             Parse {
@@ -93,6 +95,7 @@ where
             },
             file_len,
             local_actor_count,
+            local_fn_count,
         );
         for diagnostic in analysis.diagnostics {
             state.diagnostics.push(ModuleDiagnostic {
@@ -243,6 +246,13 @@ fn collect_exports(program: &Program) -> HashMap<String, (ExportKind, bool, Span
             decl.name.span,
         ));
     }
+    for (index, func) in program.functions.iter().enumerate() {
+        exports.entry(func.name.text.clone()).or_insert((
+            ExportKind::Function(index),
+            func.is_pub,
+            func.name.span,
+        ));
+    }
     for (index, actor) in program.actors.iter().enumerate() {
         exports.entry(actor.name.text.clone()).or_insert((
             ExportKind::Actor(index),
@@ -262,6 +272,7 @@ fn build_visible_program(
         imports: module.parsed.program.imports.clone(),
         structs: module.parsed.program.structs.clone(),
         enums: module.parsed.program.enums.clone(),
+        functions: module.parsed.program.functions.clone(),
         actors: module.parsed.program.actors.clone(),
     };
 
@@ -273,6 +284,11 @@ fn build_visible_program(
         .collect();
     let mut imported_enum_names: HashSet<String> =
         program.enums.iter().map(|e| e.name.text.clone()).collect();
+    let mut imported_fn_names: HashSet<String> = program
+        .functions
+        .iter()
+        .map(|f| f.name.text.clone())
+        .collect();
     let mut imported_actor_names: HashSet<String> =
         program.actors.iter().map(|a| a.name.text.clone()).collect();
 
@@ -370,6 +386,13 @@ fn build_visible_program(
                         program.enums.push(decl.clone());
                     }
                 }
+                ExportKind::Function(idx) => {
+                    let func = &target.parsed.program.functions[idx];
+                    if imported_fn_names.insert(func.name.text.clone()) {
+                        collect_function_sig_deps(func, target_path, &mut transitive_queue);
+                        program.functions.push(func.clone());
+                    }
+                }
                 ExportKind::Actor(idx) => {
                     let actor = &target.parsed.program.actors[idx];
                     if imported_actor_names.insert(actor.name.text.clone()) {
@@ -409,6 +432,7 @@ fn build_visible_program(
                         program.enums.push(decl.clone());
                     }
                 }
+                ExportKind::Function(_) => {}
                 ExportKind::Actor(idx) => {
                     let actor = &owner.parsed.program.actors[idx];
                     if imported_actor_names.insert(actor.name.text.clone()) {
@@ -520,6 +544,19 @@ fn merge_and_analyze(
                 has_collision = true;
             }
         }
+        for func in &module.parsed.program.functions {
+            if record_unique_item(
+                &func.name.text,
+                func.name.span,
+                path,
+                &mut seen_names,
+                diagnostics,
+            ) {
+                merged.functions.push(func.clone());
+            } else {
+                has_collision = true;
+            }
+        }
         for actor in &module.parsed.program.actors {
             if record_unique_item(
                 &actor.name.text,
@@ -540,6 +577,7 @@ fn merge_and_analyze(
     }
 
     let actor_count = merged.actors.len();
+    let fn_count = merged.functions.len();
     let analysis = analyze_parsed(
         Parse {
             program: merged,
@@ -547,6 +585,7 @@ fn merge_and_analyze(
         },
         0,
         actor_count,
+        fn_count,
     );
     if !analysis.diagnostics.is_empty() {
         for diagnostic in analysis.diagnostics {

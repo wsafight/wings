@@ -190,6 +190,7 @@ pub struct Analysis {
     pub shorthand_spans: std::collections::HashSet<(usize, usize)>,
     pub actor_states: Vec<Vec<(String, Type)>>,
     pub actor_tables: Vec<ActorTables>,
+    pub functions: Vec<FunctionSignature>,
     pub target_actors: HashMap<(usize, usize), String>,
     pub optional_expr_types: HashMap<(usize, usize), Type>,
     pub monitor_handlers: std::collections::HashSet<(String, String)>,

@@ -45,13 +45,15 @@ fn check_static_function_depths(edges: &[Vec<usize>]) -> Vec<usize> {
 pub fn analyze(text: &str) -> Analysis {
     let parsed = parse(text);
     let actor_count = parsed.program.actors.len();
-    analyze_parsed(parsed, text.len(), actor_count)
+    let fn_count = parsed.program.functions.len();
+    analyze_parsed(parsed, text.len(), actor_count, fn_count)
 }
 
 pub(crate) fn analyze_parsed(
     parsed: wings_syntax::Parse,
     file_len: usize,
     local_actor_count: usize,
+    local_function_count: usize,
 ) -> Analysis {
     let file_span = Span::new(0, file_len);
     let mut checker = Checker {
@@ -99,6 +101,16 @@ pub(crate) fn analyze_parsed(
     let top_order = checker.register_top_level_types(&parsed.program, file_span);
     let global_structs = checker.structs.clone();
     let global_enums = checker.enums.clone();
+
+    checker.effects_allowed = false;
+    let (top_functions, top_fn_edges) = checker.check_function_group(
+        &parsed.program.functions,
+        local_function_count,
+        file_span,
+        0,
+        &[],
+    );
+    let top_fn_map = checker.functions.clone();
 
     // Pre-pass: resolve per-actor structs/enums and handler signatures across all actors
     type PrecomputedActor = (
@@ -310,127 +322,21 @@ pub(crate) fn analyze_parsed(
             continue;
         }
         checker.current_actor = actor.name.text.clone();
-        checker.functions.clear();
+        checker.functions = top_fn_map.clone();
         checker.current_call_targets.clear();
         checker.handlers = handler_map;
         checker.effects_allowed = false;
         checker.structs = actor_own_structs;
         checker.enums = actor_own_enums;
 
-        // Pass 1: register all function signatures up-front (supporting forward & recursive calls)
-        let mut fn_entries = Vec::new();
-        for function in &actor.functions {
-            if !function.name.text.is_empty() && !is_snake_case(&function.name.text) {
-                checker.error(
-                    "T020",
-                    "function names must use snake_case",
-                    function.name.span,
-                );
-            }
-            let parameters: Vec<_> = function
-                .parameters
-                .iter()
-                .map(|parameter| {
-                    if !parameter.name.text.is_empty() && !is_snake_case(&parameter.name.text) {
-                        checker.error(
-                            "T020",
-                            "parameter names must use snake_case",
-                            parameter.name.span,
-                        );
-                    }
-                    (
-                        parameter.name.text.clone(),
-                        checker.resolve_type(&parameter.ty),
-                    )
-                })
-                .collect();
-            let result = function
-                .result
-                .as_ref()
-                .map_or(Type::Unit, |ty| checker.resolve_type(ty));
-            if is_builtin_callable(&function.name.text)
-                || checker.functions.contains_key(&function.name.text)
-                || checker.structs.contains_key(&function.name.text)
-                || checker.enums.contains_key(&function.name.text)
-                || checker.actor_symbols.contains_key(&function.name.text)
-            {
-                checker.error(
-                    "T004",
-                    format!(
-                        "duplicate or reserved function name '{}'",
-                        function.name.text
-                    ),
-                    function.name.span,
-                );
-                continue;
-            }
-            let fn_idx = fn_entries.len();
-            let symbol = checker.symbols.len();
-            checker.symbols.push(Symbol {
-                name: function.name.text.clone(),
-                kind: SymbolKind::Function,
-                ty: Type::Function {
-                    parameters: parameters.clone(),
-                    result: Box::new(result.clone()),
-                },
-                span: function.name.span,
-                scope: actor.span,
-            });
-            checker
-                .functions
-                .insert(function.name.text.clone(), (symbol, fn_idx));
-            fn_entries.push((function, parameters, result));
-        }
-        actor_tables[actor_index].functions = fn_entries
-            .iter()
-            .map(|(_, parameters, result)| FunctionSignature {
-                parameters: parameters.clone(),
-                result: result.clone(),
-            })
-            .collect();
-
-        // Pass 2: check all function bodies and collect call-graph edges
-        let mut call_edges = vec![Vec::new(); fn_entries.len()];
-        for (fn_idx, (function, parameters, result)) in fn_entries.iter().enumerate() {
-            let mut scope = HashMap::new();
-            for (parameter, (_, ty)) in function.parameters.iter().zip(parameters) {
-                checker.bind(
-                    &parameter.name,
-                    SymbolKind::Parameter,
-                    ty.clone(),
-                    function.body.span,
-                    &mut scope,
-                );
-            }
-            checker.current_call_targets.clear();
-            let actual = checker.block(&function.body, &mut scope);
-            checker.require(
-                &actual,
-                result,
-                function
-                    .body
-                    .tail
-                    .as_ref()
-                    .map_or(function.body.span, |tail| tail.span),
-            );
-            let mut targets = std::mem::take(&mut checker.current_call_targets);
-            targets.sort_unstable();
-            targets.dedup();
-            call_edges[fn_idx] = targets;
-        }
-
-        for (fn_idx, depth) in check_static_function_depths(&call_edges)
-            .into_iter()
-            .enumerate()
-        {
-            if depth > 32 {
-                checker.error(
-                    "T017",
-                    "function call chain exceeds 32",
-                    fn_entries[fn_idx].0.name.span,
-                );
-            }
-        }
+        let (actor_fns, _) = checker.check_function_group(
+            &actor.functions,
+            actor.functions.len(),
+            actor.span,
+            top_fn_edges.len(),
+            &top_fn_edges,
+        );
+        actor_tables[actor_index].functions = actor_fns;
 
         let mut state_scope = HashMap::new();
         let mut resolved_states = Vec::with_capacity(actor.states.len());
@@ -526,6 +432,7 @@ pub(crate) fn analyze_parsed(
         shorthand_spans: checker.shorthand_spans,
         actor_states,
         actor_tables,
+        functions: top_functions,
         target_actors: checker.target_actors,
         optional_expr_types: checker.optional_expr_types,
         monitor_handlers: checker.monitor_handlers,

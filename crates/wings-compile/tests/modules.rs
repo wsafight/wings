@@ -150,3 +150,51 @@ fn cli_check_reports_private_import_with_file_and_code() {
     assert!(stderr.contains("error[M005]"), "{stderr}");
     assert!(stderr.contains("Hidden"), "{stderr}");
 }
+
+#[test]
+fn cli_build_app_compiles_imported_top_level_pub_fn() {
+    let dir = TempDir::new();
+    let math_path = dir.0.join("math.wings");
+    let main_path = dir.0.join("main.wings");
+    let bundle_dir = dir.0.join("bundle");
+
+    fs::write(
+        &math_path,
+        r#"
+fn scale(x: int) -> int => x * 3
+
+pub fn score(a: int, b: int) -> int => scale(a) + b
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &main_path,
+        r#"
+import "./math" { score }
+
+actor Scorer {
+    state total: int = 0
+
+    on add(a: int, b: int) -> int {
+        total = total + score(a, b)
+        total
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let out = run_cli(&[
+        OsStr::new("build-app"),
+        main_path.as_os_str(),
+        OsStr::new("-o"),
+        bundle_dir.as_os_str(),
+    ]);
+    assert!(
+        out.status.success(),
+        "build-app failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bundle_json = fs::read_to_string(bundle_dir.join("bundle.json")).expect("read bundle.json");
+    assert!(bundle_json.contains("\"Scorer\""), "{bundle_json}");
+}

@@ -264,4 +264,139 @@ impl Checker {
             },
         );
     }
+
+    pub(super) fn check_function_group(
+        &mut self,
+        functions: &[wings_syntax::ast::Function],
+        local_count: usize,
+        scope_span: Span,
+        base_fn_idx: usize,
+        base_edges: &[Vec<usize>],
+    ) -> (Vec<FunctionSignature>, Vec<Vec<usize>>) {
+        let mut fn_entries = Vec::new();
+        for (idx, function) in functions.iter().enumerate() {
+            let diag_checkpoint = self.diagnostics.len();
+            if !function.name.text.is_empty() && !is_snake_case(&function.name.text) {
+                self.error(
+                    "T020",
+                    "function names must use snake_case",
+                    function.name.span,
+                );
+            }
+            let parameters: Vec<_> = function
+                .parameters
+                .iter()
+                .map(|parameter| {
+                    if !parameter.name.text.is_empty() && !is_snake_case(&parameter.name.text) {
+                        self.error(
+                            "T020",
+                            "parameter names must use snake_case",
+                            parameter.name.span,
+                        );
+                    }
+                    (
+                        parameter.name.text.clone(),
+                        self.resolve_type(&parameter.ty),
+                    )
+                })
+                .collect();
+            let result = function
+                .result
+                .as_ref()
+                .map_or(Type::Unit, |ty| self.resolve_type(ty));
+            if crate::is_builtin_callable(&function.name.text)
+                || self.functions.contains_key(&function.name.text)
+                || self.structs.contains_key(&function.name.text)
+                || self.enums.contains_key(&function.name.text)
+                || self.actor_symbols.contains_key(&function.name.text)
+            {
+                if idx < local_count {
+                    self.error(
+                        "T004",
+                        format!(
+                            "duplicate or reserved function name '{}'",
+                            function.name.text
+                        ),
+                        function.name.span,
+                    );
+                } else {
+                    self.diagnostics.truncate(diag_checkpoint);
+                }
+                continue;
+            }
+            let fn_idx = base_fn_idx + fn_entries.len();
+            let symbol = self.symbols.len();
+            self.symbols.push(Symbol {
+                name: function.name.text.clone(),
+                kind: SymbolKind::Function,
+                ty: Type::Function {
+                    parameters: parameters.clone(),
+                    result: Box::new(result.clone()),
+                },
+                span: function.name.span,
+                scope: scope_span,
+            });
+            self.functions
+                .insert(function.name.text.clone(), (symbol, fn_idx));
+            if idx >= local_count {
+                self.diagnostics.truncate(diag_checkpoint);
+            }
+            fn_entries.push((idx < local_count, function, parameters, result));
+        }
+
+        let signatures = fn_entries
+            .iter()
+            .map(|(_, _, parameters, result)| FunctionSignature {
+                parameters: parameters.clone(),
+                result: result.clone(),
+            })
+            .collect();
+
+        let mut call_edges = Vec::with_capacity(base_edges.len() + fn_entries.len());
+        call_edges.extend_from_slice(base_edges);
+        call_edges.resize(base_edges.len() + fn_entries.len(), Vec::new());
+
+        for (offset, (is_local, function, parameters, result)) in fn_entries.iter().enumerate() {
+            if !*is_local {
+                continue;
+            }
+            let mut scope = HashMap::new();
+            for (parameter, (_, ty)) in function.parameters.iter().zip(parameters) {
+                self.bind(
+                    &parameter.name,
+                    SymbolKind::Parameter,
+                    ty.clone(),
+                    function.body.span,
+                    &mut scope,
+                );
+            }
+            self.current_call_targets.clear();
+            let actual = self.block(&function.body, &mut scope);
+            self.require(
+                &actual,
+                result,
+                function
+                    .body
+                    .tail
+                    .as_ref()
+                    .map_or(function.body.span, |tail| tail.span),
+            );
+            let mut targets = std::mem::take(&mut self.current_call_targets);
+            targets.sort_unstable();
+            targets.dedup();
+            call_edges[base_fn_idx + offset] = targets;
+        }
+
+        for (offset, (is_local, function, _, _)) in fn_entries.iter().enumerate() {
+            if !*is_local {
+                continue;
+            }
+            let depths = crate::check_static_function_depths(&call_edges);
+            if depths[base_fn_idx + offset] > 32 {
+                self.error("T017", "function call chain exceeds 32", function.name.span);
+            }
+        }
+
+        (signatures, call_edges)
+    }
 }

@@ -462,7 +462,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
         }
     }
 
-    fn function(&mut self) -> Function {
+    pub(super) fn function(&mut self) -> Function {
         let start = self.bump().start;
         let name = self.name();
         let parameters = self.parameter_list();
@@ -478,6 +478,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
         let body = self.callable_body();
         let span = Span::new(start, body.span.end);
         Function {
+            is_pub: false,
             name,
             parameters,
             result,

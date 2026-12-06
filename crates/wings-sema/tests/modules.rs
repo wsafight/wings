@@ -318,3 +318,60 @@ actor Main {
         result.diagnostics
     );
 }
+
+#[test]
+fn top_level_pub_fn_import_and_private_fn_rejection() {
+    let ok = analyze_virtual(
+        "app/main.wings",
+        &[
+            (
+                "app/math.wings",
+                r#"
+fn helper(x: int) -> int => x * 2
+
+pub fn clamp_double(x: int, limit: int) -> int {
+    let v = helper(x)
+    if v > limit { limit } else { v }
+}
+"#,
+            ),
+            (
+                "app/main.wings",
+                r#"
+import "./math" { clamp_double }
+
+actor Calc {
+    state last: int = 0
+
+    on compute(x: int) -> int {
+        last = clamp_double(x, 100)
+        last
+    }
+}
+"#,
+            ),
+        ],
+    );
+    assert!(ok.is_ok(), "diagnostics: {:?}", ok.diagnostics);
+    let analysis = ok.analysis.expect("merged analysis");
+    assert_eq!(analysis.functions.len(), 2);
+
+    let priv_err = analyze_virtual(
+        "app/main.wings",
+        &[
+            ("app/math.wings", "fn secret(x: int) -> int => x + 1\n"),
+            (
+                "app/main.wings",
+                "import \"./math\" { secret }\nactor A { on go -> int => secret(1) }\n",
+            ),
+        ],
+    );
+    assert!(
+        priv_err
+            .diagnostics
+            .iter()
+            .any(|d| d.diagnostic.code == "M005"),
+        "diagnostics: {:?}",
+        priv_err.diagnostics
+    );
+}

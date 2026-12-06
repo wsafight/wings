@@ -36,6 +36,7 @@ pub struct Program {
     pub imports: Vec<ImportDecl>,
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
+    pub functions: Vec<Function>,
     pub actors: Vec<Actor>,
 }
 
@@ -106,6 +107,7 @@ pub struct Handler {
 
 #[derive(Clone, Debug)]
 pub struct Function {
+    pub is_pub: bool,
     pub name: Name,
     pub parameters: Vec<Parameter>,
     pub result: Option<TypeExpr>,

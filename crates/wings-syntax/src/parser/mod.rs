@@ -54,8 +54,13 @@ pub fn parse(
                 decl.is_pub = true;
                 decl.span = Span::new(pub_start, decl.span.end);
                 program.enums.push(decl);
+            } else if parser.at(TokenKind::Fn) {
+                let mut func = parser.function();
+                func.is_pub = true;
+                func.span = Span::new(pub_start, func.span.end);
+                program.functions.push(func);
             } else {
-                parser.error("expected 'actor', 'struct' or 'enum' after 'pub'");
+                parser.error("expected 'actor', 'struct', 'enum' or 'fn' after 'pub'");
             }
         } else if parser.at(TokenKind::Actor) {
             program.actors.push(parser.actor());
@@ -63,10 +68,12 @@ pub fn parse(
             program.structs.push(parser.struct_decl());
         } else if parser.at(TokenKind::Enum) {
             program.enums.push(parser.enum_decl());
+        } else if parser.at(TokenKind::Fn) {
+            program.functions.push(parser.function());
         } else if parser.at(TokenKind::Semicolon) {
             parser.bump();
         } else {
-            parser.error("expected 'actor', 'struct' or 'enum'");
+            parser.error("expected 'actor', 'struct', 'enum' or 'fn'");
             parser.bump();
         }
     }

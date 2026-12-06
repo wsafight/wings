@@ -3,7 +3,9 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use wings_syntax::MAX_SOURCE_BYTES;
-use wings_syntax::ast::{Actor, EnumDecl, EnumVariantFields, StructDecl, TypeExpr, TypeKind};
+use wings_syntax::ast::{
+    Actor, EnumDecl, EnumVariantFields, Function, StructDecl, TypeExpr, TypeKind,
+};
 
 pub(crate) fn collect_struct_deps(
     decl: &StructDecl,
@@ -49,6 +51,19 @@ pub(crate) fn collect_actor_sig_deps(
         if let Some(reply) = &handler.reply_type {
             collect_type_expr_deps(reply, origin, queue);
         }
+    }
+}
+
+pub(crate) fn collect_function_sig_deps(
+    func: &Function,
+    origin: &Path,
+    queue: &mut Vec<(PathBuf, String)>,
+) {
+    for param in &func.parameters {
+        collect_type_expr_deps(&param.ty, origin, queue);
+    }
+    if let Some(result) = &func.result {
+        collect_type_expr_deps(result, origin, queue);
     }
 }
 

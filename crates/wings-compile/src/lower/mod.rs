@@ -100,10 +100,18 @@ fn lower_actor(
         }
     };
 
-    let functions: HashMap<&str, (usize, ValueType, Vec<ValueType>)> = actor
-        .functions
+    let all_functions: Vec<(&wings_syntax::ast::Function, &wings_sema::FunctionSignature)> =
+        analysis
+            .parsed
+            .program
+            .functions
+            .iter()
+            .zip(&analysis.functions)
+            .chain(actor.functions.iter().zip(&tables.functions))
+            .collect();
+
+    let functions: HashMap<&str, (usize, ValueType, Vec<ValueType>)> = all_functions
         .iter()
-        .zip(&tables.functions)
         .enumerate()
         .map(|(index, (function, signature))| {
             let ret =
@@ -118,7 +126,7 @@ fn lower_actor(
         .collect::<Result<_, String>>()?;
 
     let mut procedures = Vec::new();
-    for (function, signature) in actor.functions.iter().zip(&tables.functions) {
+    for (function, signature) in &all_functions {
         let parameters = signature
             .parameters
             .iter()
