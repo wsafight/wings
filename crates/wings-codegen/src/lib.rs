@@ -206,6 +206,7 @@ fn compile_actor_into_module(
             .map(|handler| wings_artifact::Handler {
                 name: handler.name.clone(),
                 parameters: handler.parameters.clone(),
+                source_parameters: handler.source_parameters.clone(),
                 reply: handler.reply,
                 completion: handler.completion,
             })

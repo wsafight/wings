@@ -1,7 +1,5 @@
 mod marshal;
-use marshal::{
-    expand_json_param, extract_bytes_array, is_struct_object_for_flat_leaf, match_flattened_args,
-};
+use marshal::{expand_json_param, extract_bytes_array};
 #[cfg(test)]
 use std::io::BufReader;
 use std::io::{BufRead, ErrorKind, Read, Write};

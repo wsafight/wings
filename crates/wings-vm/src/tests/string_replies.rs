@@ -53,6 +53,7 @@ fn fixture() -> (
         name: "Get".into(),
         parameters: vec![("length".into(), ValueType::Int)],
         reply: Some(ValueType::StringRef),
+        source_parameters: None,
         completion: None,
     }];
     data.entries = vec![return_string as ScalarEntry].into_boxed_slice();

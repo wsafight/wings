@@ -372,6 +372,7 @@ fn valid_program() -> Program {
             name: "Add".into(),
             parameters: vec![("delta".into(), ValueType::Int)],
             reply: Some(ValueType::Int),
+            source_parameters: None,
             completion: None,
             function: Function {
                 instructions: vec![
@@ -619,6 +620,7 @@ fn self_send_validates_target_kind_arguments_and_initializer_boundary() {
         name: "Notify".into(),
         parameters: vec![("value".into(), ValueType::Int)],
         reply: None,
+        source_parameters: None,
         completion: None,
         function: Function {
             instructions: vec![
@@ -769,6 +771,7 @@ fn requests_require_copyable_reply_local_id_and_exact_completion_protocol() {
             ("value".into(), ValueType::Int),
         ],
         reply: None,
+        source_parameters: None,
         completion: None,
         function: Function {
             instructions: vec![

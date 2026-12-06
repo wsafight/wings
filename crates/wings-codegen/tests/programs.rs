@@ -84,6 +84,7 @@ fn handler(
             .map(|(name, ty)| (name.into(), ty))
             .collect(),
         reply,
+        source_parameters: None,
         completion: None,
         function,
     }

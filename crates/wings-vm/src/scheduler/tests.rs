@@ -333,6 +333,7 @@ pub(super) fn module() -> ScalarModule {
                     ("value".into(), ValueType::Int),
                 ],
                 reply: None,
+                source_parameters: None,
                 completion: None,
             },
             Handler {
@@ -342,18 +343,21 @@ pub(super) fn module() -> ScalarModule {
                     ("list".into(), ValueType::ListRef),
                 ],
                 reply: None,
+                source_parameters: None,
                 completion: None,
             },
             Handler {
                 name: "Drop".into(),
                 parameters: vec![],
                 reply: None,
+                source_parameters: None,
                 completion: None,
             },
             Handler {
                 name: "Read".into(),
                 parameters: vec![],
                 reply: Some(ValueType::Int),
+                source_parameters: None,
                 completion: None,
             },
         ],
@@ -1966,6 +1970,7 @@ fn scheduler_hostcall_metrics_and_graceful_drain_end_to_end() {
                 ("payload".into(), ValueType::BytesRef),
             ],
             reply: Some(ValueType::BytesRef),
+            source_parameters: None,
             completion: None,
         }],
     };

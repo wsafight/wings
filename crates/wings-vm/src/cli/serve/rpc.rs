@@ -152,34 +152,29 @@ pub(super) fn submit_rpc(
     let records = &entry_module.manifest().records;
     let mut leaves: [(ValueType, JNode); 64] = [(ValueType::Unit, JNode::Null); 64];
     let mut leaf_count = 0usize;
-    if raw_args.len() == schema.parameters.len()
-        && schema
-            .parameters
-            .iter()
-            .zip(raw_args)
-            .all(|((_, ty), &val)| !is_struct_object_for_flat_leaf(view, *ty, val))
-    {
-        let mut node_budget = MAX_RECORD_REPLY_NODES;
-        for ((_, ty), &val) in schema.parameters.iter().zip(raw_args) {
-            expand_json_param(
-                view,
-                records,
-                *ty,
-                val,
-                &mut leaves,
-                &mut leaf_count,
-                &mut node_budget,
-            )
-            .map_err(RpcError::BadRequest)?;
-        }
-    } else {
-        match_flattened_args(
+    let arg_count = schema
+        .source_parameters
+        .as_ref()
+        .map_or(schema.parameters.len(), Vec::len);
+    if raw_args.len() != arg_count {
+        return Err(RpcError::BadRequest(
+            "handler argument count mismatch".into(),
+        ));
+    }
+    let mut node_budget = MAX_RECORD_REPLY_NODES;
+    for (index, &val) in raw_args.iter().enumerate() {
+        let ty = schema
+            .source_parameters
+            .as_ref()
+            .map_or_else(|| schema.parameters[index].1, |types| types[index]);
+        expand_json_param(
             view,
             records,
-            &schema.parameters,
-            raw_args,
+            ty,
+            val,
             &mut leaves,
             &mut leaf_count,
+            &mut node_budget,
         )
         .map_err(RpcError::BadRequest)?;
     }

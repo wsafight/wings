@@ -1,4 +1,4 @@
-use wings_abi::{MAX_RECORD_REPLY_NODES, RecordSchema, ValueType};
+use wings_abi::{RecordSchema, ValueType};
 
 use super::json_arena::{JNode, JsonView};
 
@@ -17,92 +17,6 @@ pub(super) fn extract_bytes_array<'a>(
         return Ok(arr);
     }
     Err("expected byte array or {\"bytes\": [...]} argument".into())
-}
-
-pub(super) fn is_struct_object_for_flat_leaf(
-    view: JsonView<'_>,
-    expected: ValueType,
-    val: JNode,
-) -> bool {
-    let Some(fields) = view.as_object(val) else {
-        return false;
-    };
-    match expected {
-        ValueType::RecordRef(_) => false,
-        ValueType::BytesRef => !(fields.len() == 1 && view.object_get(fields, "bytes").is_some()),
-        _ => true,
-    }
-}
-
-pub(super) fn match_flattened_args(
-    view: JsonView<'_>,
-    records: &[RecordSchema],
-    params: &[(String, ValueType)],
-    raw_args: &[JNode],
-    leaves: &mut [(ValueType, JNode); 64],
-    leaf_count: &mut usize,
-) -> Result<(), String> {
-    let mut param_idx = 0usize;
-    for &val in raw_args {
-        if param_idx >= params.len() {
-            return Err("handler argument count mismatch".into());
-        }
-        let expected_ty = params[param_idx].1;
-        if is_struct_object_for_flat_leaf(view, expected_ty, val) {
-            let mut matched = false;
-            for schema_idx in (0..records.len()).rev() {
-                let mut trial_leaves = *leaves;
-                let mut trial_count = *leaf_count;
-                let mut budget = MAX_RECORD_REPLY_NODES;
-                if expand_json_param(
-                    view,
-                    records,
-                    ValueType::RecordRef(schema_idx as u16),
-                    val,
-                    &mut trial_leaves,
-                    &mut trial_count,
-                    &mut budget,
-                )
-                .is_ok()
-                {
-                    let added = trial_count - *leaf_count;
-                    if param_idx + added <= params.len()
-                        && trial_leaves[*leaf_count..trial_count]
-                            .iter()
-                            .zip(&params[param_idx..param_idx + added])
-                            .all(|((lty, _), (_, pty))| lty == pty)
-                    {
-                        *leaves = trial_leaves;
-                        *leaf_count = trial_count;
-                        param_idx += added;
-                        matched = true;
-                        break;
-                    }
-                }
-            }
-            if !matched {
-                return Err(
-                    "JSON struct argument does not match any manifest struct schema".into(),
-                );
-            }
-        } else {
-            let mut budget = MAX_RECORD_REPLY_NODES;
-            expand_json_param(
-                view,
-                records,
-                expected_ty,
-                val,
-                leaves,
-                leaf_count,
-                &mut budget,
-            )?;
-            param_idx += 1;
-        }
-    }
-    if param_idx != params.len() {
-        return Err("handler argument count mismatch".into());
-    }
-    Ok(())
 }
 
 pub(super) fn expand_json_param(

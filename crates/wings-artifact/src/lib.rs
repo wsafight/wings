@@ -9,8 +9,8 @@ use wings_abi::{SCALAR_ABI_VERSION, ValueType, host_target};
 
 mod preflight;
 
-pub const FORMAT_VERSION: u32 = 2;
-pub const BUNDLE_FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
+pub const BUNDLE_FORMAT_VERSION: u32 = 3;
 pub const MAX_BUNDLE_ACTORS: usize = 32;
 pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 pub const MAX_BUNDLE_MANIFEST_BYTES: u64 = 512 * 1024;
@@ -91,6 +91,8 @@ pub struct Handler {
     pub reply: Option<ValueType>,
     #[serde(default)]
     pub completion: Option<ValueType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_parameters: Option<Vec<ValueType>>,
 }
 
 impl Handler {
@@ -100,6 +102,50 @@ impl Handler {
 
     pub fn completion_reply(&self) -> Option<ValueType> {
         wings_abi::completion_reply(self.completion, self.reply, &self.parameters)
+    }
+
+    fn validate_source_parameters(
+        &self,
+        records: &[wings_abi::RecordSchema],
+    ) -> Result<(), String> {
+        let Some(source) = &self.source_parameters else {
+            return Ok(());
+        };
+        let max_nodes = wings_abi::MAX_RECORD_REPLY_NODES;
+        if self.is_completion()
+            || source.len() > max_nodes
+            || !source
+                .iter()
+                .any(|ty| matches!(ty, ValueType::RecordRef(_)))
+        {
+            return Err("invalid source parameter schema".into());
+        }
+        let mut leaves = self.parameters.iter().map(|(_, ty)| *ty);
+        let mut nodes = 0;
+        for &ty in source {
+            if let ValueType::RecordRef(schema) = ty {
+                let expansion = wings_abi::expand_record_schema(records, schema)?;
+                nodes += expansion.nodes;
+                if !expansion.fields[..expansion.count]
+                    .iter()
+                    .all(|ty| leaves.next() == Some(*ty))
+                {
+                    return Err("source parameters do not match their flattened ABI types".into());
+                }
+            } else {
+                nodes += 1;
+                if leaves.next() != Some(ty) {
+                    return Err("source parameters do not match their flattened ABI types".into());
+                }
+            }
+            if nodes > max_nodes {
+                return Err("source parameter expansion exceeds 64 total nodes".into());
+            }
+        }
+        if leaves.next().is_some() {
+            return Err("source parameters do not match their flattened ABI types".into());
+        }
+        Ok(())
     }
 }
 
@@ -223,6 +269,7 @@ impl Manifest {
             if let Some(ValueType::RecordRef(schema)) = handler.reply {
                 wings_abi::expand_record_schema(&self.records, schema)?;
             }
+            handler.validate_source_parameters(&self.records)?;
         }
         Ok(())
     }

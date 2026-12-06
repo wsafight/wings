@@ -197,6 +197,7 @@ pub struct Function {
 pub struct Handler {
     pub name: String,
     pub parameters: Vec<(String, ValueType)>,
+    pub source_parameters: Option<Vec<ValueType>>,
     pub reply: Option<ValueType>,
     pub completion: Option<ValueType>,
     pub function: Function,

@@ -211,6 +211,7 @@ fn named_reply_rejects_invalid_handles_and_other_layouts_before_state_commit() {
                 name: "Get".into(),
                 parameters: vec![],
                 reply: Some(ValueType::RecordRef(0)),
+                source_parameters: None,
                 completion: None,
             }];
             data.entries = vec![entry].into_boxed_slice();
