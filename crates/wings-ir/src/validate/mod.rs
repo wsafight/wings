@@ -97,6 +97,7 @@ impl Program {
             .flat_map(|function| &function.instructions)
             .try_fold(0usize, |total, instruction| match &instruction.operation {
                 Operation::StringLiteral(value) => total.checked_add(value.len()),
+                Operation::FormatString { blob, .. } => total.checked_add(blob.len()),
                 Operation::BytesLiteral(value) => total.checked_add(value.len()),
                 _ => Some(total),
             })

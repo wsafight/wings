@@ -360,17 +360,38 @@ unsafe fn heap_call_inner(
             Err(status) => status,
         };
     }
-    if (wings_abi::HEAP_STRING_FROM_BYTES..=wings_abi::HEAP_STRING_LITERAL).contains(&operation)
+    let inplace = (operation & wings_abi::HEAP_OP_INPLACE_FLAG) != 0;
+    let base_op = operation & !wings_abi::HEAP_OP_INPLACE_FLAG;
+    if base_op == wings_abi::HEAP_FORMAT_STRING {
+        return match unsafe { super::format::format_string(context, inplace, argument as usize) } {
+            Ok(value) => {
+                unsafe { *output = value };
+                STATUS_OK
+            }
+            Err(status) => status,
+        };
+    }
+    if (wings_abi::HEAP_STRING_FROM_BYTES..=wings_abi::HEAP_STRING_LITERAL).contains(&base_op)
         || matches!(
-            operation,
+            base_op,
             wings_abi::HEAP_STRING_AT | wings_abi::HEAP_STRING_SLICE
         )
     {
         let arguments = unsafe { *(argument as usize as *const [i64; 3]) };
-        let result = if operation == wings_abi::HEAP_STRING_LITERAL {
+        if inplace && base_op == wings_abi::HEAP_CONCAT_STRINGS {
+            match unsafe { super::format::try_concat_in_place(context, arguments) } {
+                Ok(Some(value)) => {
+                    unsafe { *output = value };
+                    return STATUS_OK;
+                }
+                Ok(None) => {}
+                Err(status) => return status,
+            }
+        }
+        let result = if base_op == wings_abi::HEAP_STRING_LITERAL {
             unsafe { string_literal(context, arguments) }
         } else {
-            unsafe { string_call(context, operation, arguments) }
+            unsafe { string_call(context, base_op, arguments) }
         };
         return match result {
             Ok(value) => {
@@ -412,8 +433,6 @@ unsafe fn heap_call_inner(
             Err(status) => status,
         };
     }
-    let inplace = (operation & wings_abi::HEAP_OP_INPLACE_FLAG) != 0;
-    let base_op = operation & !wings_abi::HEAP_OP_INPLACE_FLAG;
     if (wings_abi::HEAP_FILL_BYTES..=wings_abi::HEAP_REPLACE_I64_BE).contains(&base_op) {
         let arguments = unsafe { *(argument as usize as *const [i64; 3]) };
         return match unsafe { byte_call(context, base_op, inplace, arguments) } {

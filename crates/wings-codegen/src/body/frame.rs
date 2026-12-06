@@ -56,6 +56,7 @@ pub(super) fn is_heap_op(operation: &Operation) -> bool {
             | Operation::ConcatStrings(_, _)
             | Operation::EqualStrings(_, _)
             | Operation::StringLiteral(_)
+            | Operation::FormatString { .. }
             | Operation::BytesLiteral(_)
             | Operation::IntToString(_)
             | Operation::BoolToString(_)
@@ -115,6 +116,54 @@ pub(super) fn setup_shadow_roots(
     } else {
         None
     }
+}
+
+pub(super) fn setup_call_scratches(
+    builder: &mut FunctionBuilder<'_>,
+    pointer_type: types::Type,
+    function: &Function,
+    elided: &[bool],
+    uses_heap: bool,
+) -> (Option<Value>, Option<Value>) {
+    let heap_output = uses_heap.then(|| {
+        let scratch_bytes = if function
+            .instructions
+            .iter()
+            .any(|instruction| matches!(instruction.operation, Operation::FormatString { .. }))
+        {
+            272
+        } else if function
+            .instructions
+            .iter()
+            .enumerate()
+            .any(|(index, instruction)| {
+                !elided[index] && matches!(instruction.operation, Operation::RecordNew { .. })
+            })
+        {
+            80
+        } else {
+            24
+        };
+        let slot = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            scratch_bytes,
+            3,
+        ));
+        builder.ins().stack_addr(pointer_type, slot, 0)
+    });
+    let effect_arguments = function
+        .instructions
+        .iter()
+        .any(|instruction| super::effects::is_effect_op(&instruction.operation))
+        .then(|| {
+            let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                64 * 8 + EFFECT_ARGUMENT_OFFSET as u32,
+                3,
+            ));
+            builder.ins().stack_addr(pointer_type, slot, 0)
+        });
+    (heap_output, effect_arguments)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -621,3 +621,26 @@ fn cli_check_reports_specific_error_positions_for_multiline_sources() {
     // The offending expression is on line 4.
     assert!(stderr.contains(":4:"), "{stderr}");
 }
+
+#[test]
+fn build_compiles_wide_interpolated_string_and_loop_append() {
+    let directory = Directory::new();
+    let source = r#"
+    actor Formatter {
+      state saved = ""
+
+      on wide(a: int, b: bool, c: str) -> str {
+        let s = f"0:{a}|1:{b}|2:{c}|3:{a}|4:{b}|5:{c}|6:{a}|7:{b}|8:{c}|9:{a}"
+        let i = 0
+        while i < 8 {
+          s = f"{s}+{i}"
+          i += 1
+        }
+        saved = s
+        s
+      }
+    }
+    "#;
+    build(source, &directory.artifact()).unwrap();
+    assert!(directory.artifact().join("manifest.json").is_file());
+}

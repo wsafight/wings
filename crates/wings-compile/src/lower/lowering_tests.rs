@@ -504,7 +504,7 @@ fn compound_string_assignment_uses_concat() {
 }
 
 #[test]
-fn interpolated_strings_convert_parts_and_concatenate_in_order() {
+fn interpolated_strings_fuse_parts_into_single_format_string() {
     let program = lower_ok(
         r#"
         actor P {
@@ -516,24 +516,32 @@ fn interpolated_strings_convert_parts_and_concatenate_in_order() {
     let function = &handler(&program, "t").function;
     assert_eq!(
         count(function, |op| matches!(op, Operation::IntToString(_))),
-        1
+        0
     );
     assert_eq!(
         count(function, |op| matches!(op, Operation::BoolToString(_))),
-        1
+        0
     );
-    // Two literal segments plus two converted parts -> three concatenations.
     assert_eq!(
         count(function, |op| matches!(op, Operation::ConcatStrings(..))),
-        3
+        0
+    );
+    assert_eq!(
+        count(function, |op| matches!(op, Operation::FormatString { .. })),
+        1
     );
     assert!(function.instructions.iter().any(|instruction| matches!(
         &instruction.operation,
-        Operation::StringLiteral(value) if value == "n"
-    )));
-    assert!(function.instructions.iter().any(|instruction| matches!(
-        &instruction.operation,
-        Operation::StringLiteral(value) if value == "b"
+        Operation::FormatString { blob, pieces, arguments }
+            if blob == "nb"
+                && arguments.len() == 2
+                && pieces
+                    == &[
+                        FormatPiece::Literal { offset: 0, len: 1 },
+                        FormatPiece::Int(0),
+                        FormatPiece::Literal { offset: 1, len: 1 },
+                        FormatPiece::Bool(1),
+                    ]
     )));
 }
 

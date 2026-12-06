@@ -341,7 +341,7 @@ impl RecordHeap {
             .extra
             .buffer_index()
             .ok_or_else(|| "missing occupied byte buffer".to_string())?;
-        let shared = {
+        let (shared, excess) = {
             let buffer = self
                 .buffers
                 .get_mut(buf_idx)
@@ -349,9 +349,19 @@ impl RecordHeap {
             if buffer.len() < SHARED_BYTES_THRESHOLD {
                 return Ok(None);
             }
-            buffer.promote_shared()
+            let shared = buffer.promote_shared();
+            let excess = u64::from(buffer.charged_bytes).saturating_sub(shared.len() as u64);
+            if excess > 0 {
+                buffer.charged_bytes = shared.len() as u32;
+            }
+            (shared, excess)
         };
+        if excess > 0 {
+            self.buffer_bytes -= excess;
+            self.account.refund_bytes(excess);
+        }
         self.slots[reference.slot as usize].inline_fields[0] = shared.as_ptr() as usize as u64;
+        self.slots[reference.slot as usize].unique = 0;
         Ok(Some(shared))
     }
 
@@ -533,12 +543,16 @@ impl RecordHeap {
         char_len: usize,
         cursor: &mut usize,
     ) -> Result<Option<HeapRef>, String> {
+        let is_owned = buffer
+            .as_ref()
+            .is_some_and(|b| matches!(b.storage, ByteStorage::Owned(_)));
         let reference = self.allocate_bytes_chunk(buffer, cursor)?;
         if let Some(reference) = reference {
             let slot = &mut self.slots[reference.slot as usize];
             let byte_len = slot.inline_fields[1] as usize;
             slot.inline_fields[1] = Self::pack_string_meta(byte_len, char_len);
             slot.layout = STRING_LAYOUT;
+            slot.unique = u8::from(is_owned);
         }
         Ok(reference)
     }
