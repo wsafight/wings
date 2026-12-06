@@ -8,10 +8,8 @@ use wings_ir::{
 use wings_sema::{Analysis, Type};
 use wings_syntax::ast::{
     BinaryOperator, Block, Expr, ExprKind, InterpolatedPart, MatchArm, MatchPattern, Name,
-    Statement, StructDecl, TypeExpr, TypeKind,
+    Statement,
 };
-
-use crate::check;
 
 mod assigned;
 mod effects;
@@ -24,36 +22,45 @@ mod lowering_tests;
 
 use assigned::{collect_assigned_arm, collect_assigned_block, collect_assigned_expr};
 
-use schema::{
-    build_external_actors, collect_actor_records, resolve_value_type, sema_type_to_value_type,
-};
+use schema::{build_external_actors, collect_actor_records, sema_type_to_value_type};
 
-pub fn lower(text: &str) -> Result<Program, String> {
-    let analysis = check(text);
+pub fn lower(analysis: &Analysis) -> Result<Program, String> {
     if !analysis.diagnostics.is_empty() {
-        return Err(crate::render_diagnostics("<source>", text, &analysis));
+        return Err("lowering requires a diagnostic-free analysis".into());
     }
     if analysis.parsed.program.actors.len() != 1 {
         return Err("scalar AOT requires exactly one actor per source file".into());
     }
-    lower_actor(&analysis, 0, &[])
+    lower_actor(analysis, 0, &[])
 }
 
-pub fn lower_app(text: &str) -> Result<Vec<Program>, String> {
-    let analysis = check(text);
+pub fn lower_app(analysis: &Analysis) -> Result<Vec<Program>, String> {
     if !analysis.diagnostics.is_empty() {
-        return Err(crate::render_diagnostics("<source>", text, &analysis));
+        return Err("lowering requires a diagnostic-free analysis".into());
     }
     let count = analysis.parsed.program.actors.len();
     if !(1..=32).contains(&count) {
         return Err("application bundle requires 1..=32 actors".into());
     }
-    let external_actors = build_external_actors(&analysis)?;
+    let external_actors = build_external_actors(analysis)?;
     let mut programs = Vec::with_capacity(count);
     for idx in 0..count {
-        programs.push(lower_actor(&analysis, idx, &external_actors)?);
+        programs.push(lower_actor(analysis, idx, &external_actors)?);
     }
     Ok(programs)
+}
+
+/// Parameters named `_` never enter scope, but their declared names still
+/// land in handler parameter metadata where duplicates are rejected: several
+/// `_` parameters in one signature would otherwise collide. Source
+/// identifiers cannot start with `$`, so the positional replacement is
+/// collision-proof.
+fn positional_parameter_name(name: &str, index: usize) -> String {
+    if name == "_" {
+        format!("$arg_{index}")
+    } else {
+        name.to_string()
+    }
 }
 
 fn lower_actor(
@@ -63,7 +70,8 @@ fn lower_actor(
 ) -> Result<Program, String> {
     let actor = &analysis.parsed.program.actors[actor_idx];
     let resolved_states = &analysis.actor_states[actor_idx];
-    let mut records = collect_actor_records(&analysis.parsed.program.structs, &actor.structs)?;
+    let tables = &analysis.actor_tables[actor_idx];
+    let mut records = collect_actor_records(&tables.structs)?;
 
     let state_fields: Vec<(String, ValueType)> = resolved_states
         .iter()
@@ -86,31 +94,30 @@ fn lower_actor(
     let functions: HashMap<&str, (usize, ValueType)> = actor
         .functions
         .iter()
+        .zip(&tables.functions)
         .enumerate()
-        .map(|(index, function)| {
-            let ret = match &function.result {
-                Some(ty) => resolve_value_type(ty, &records)?,
-                None => ValueType::Unit,
-            };
+        .map(|(index, (function, signature))| {
+            let ret = sema_type_to_value_type(&signature.result, &records)?;
             Ok((function.name.text.as_str(), (index, ret)))
         })
         .collect::<Result<_, String>>()?;
 
     let mut procedures = Vec::new();
-    for function in &actor.functions {
+    for (function, signature) in actor.functions.iter().zip(&tables.functions) {
         let mut lowerer = Lowerer {
             functions: functions.clone(),
             records: &records,
             ..Lowerer::default()
         };
         let state = lowerer.push(ValueType::Unit, Operation::Constant(0))?;
-        let parameters = function
+        let parameters = signature
             .parameters
             .iter()
-            .map(|parameter| {
+            .enumerate()
+            .map(|(index, (name, ty))| {
                 Ok((
-                    parameter.name.text.clone(),
-                    resolve_value_type(&parameter.ty, &records)?,
+                    positional_parameter_name(name, index),
+                    sema_type_to_value_type(ty, &records)?,
                 ))
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -121,10 +128,7 @@ fn lower_actor(
             }
         }
         let reply = lowerer.block(&function.body)?;
-        let result_ty = match &function.result {
-            Some(ty) => resolve_value_type(ty, &records)?,
-            None => ValueType::Unit,
-        };
+        let result_ty = sema_type_to_value_type(&signature.result, &records)?;
         procedures.push(Procedure {
             name: function.name.text.clone(),
             parameters,
@@ -182,8 +186,8 @@ fn lower_actor(
     };
 
     let mut handlers = Vec::new();
-    for handler in &actor.handlers {
-        if handler.parameters.len() > 64 {
+    for (handler, signature) in actor.handlers.iter().zip(&tables.handlers) {
+        if signature.parameters.len() > 64 {
             return Err("too many parameters: message exceeds 64 source parameters".into());
         }
         let mut lowerer = Lowerer {
@@ -218,20 +222,21 @@ fn lower_actor(
             _ => unreachable!(),
         }
 
-        let source_parameters = handler
+        let source_parameters = signature
             .parameters
             .iter()
-            .map(|parameter| {
+            .enumerate()
+            .map(|(index, (name, ty))| {
                 Ok((
-                    parameter.name.text.clone(),
-                    resolve_value_type(&parameter.ty, &records)?,
+                    positional_parameter_name(name, index),
+                    sema_type_to_value_type(ty, &records)?,
                 ))
             })
             .collect::<Result<Vec<_>, String>>()?;
         let expanded = source_parameters
             .iter()
             .any(|(_, ty)| matches!(ty, ValueType::RecordRef(_)));
-        let completion = if handler.is_reply && source_parameters.len() == 3 {
+        let completion = if signature.is_reply && source_parameters.len() == 3 {
             match source_parameters[2].1 {
                 ValueType::RecordRef(index)
                     if source_parameters[0].1 == ValueType::RequestId
@@ -286,10 +291,10 @@ fn lower_actor(
         handlers.push(Handler {
             name: handler.name.text.clone(),
             parameters,
-            reply: handler
-                .reply_type
+            reply: signature
+                .reply
                 .as_ref()
-                .map(|ty| resolve_value_type(ty, &records))
+                .map(|ty| sema_type_to_value_type(ty, &records))
                 .transpose()?,
             completion,
             function: Function {
@@ -531,10 +536,11 @@ impl Lowerer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::check;
 
     #[test]
     fn named_message_parameters_expand_to_typed_leaves_and_rebuild_independent_records() {
-        let program = lower(
+        let program = lower(&check(
             r#"
             actor P {
                 struct Empty {}
@@ -557,7 +563,7 @@ mod tests {
                 on ask_it { let _ = self.ask(query(make()), timeout: 1_000, then: done) }
             }
             "#,
-        )
+        ))
         .unwrap();
         for index in [0, 2] {
             assert_eq!(
@@ -597,7 +603,7 @@ mod tests {
 
     #[test]
     fn multi_state_and_loops_and_deep_assign_validate_cleanly() {
-        let program = lower(
+        let program = lower(&check(
             r#"
             actor Demo {
                 struct Inner { count: int, label: str }
@@ -627,7 +633,7 @@ mod tests {
                 on read_only -> int => count
             }
             "#,
-        )
+        ))
         .unwrap();
         program.validate().unwrap();
         assert_eq!(program.records.len(), 3); // Inner, Outer, $State
@@ -648,7 +654,11 @@ mod tests {
             "actor A { state count = 0 } actor B { state count = 0 }",
         ] {
             assert!(check(source).diagnostics.is_empty());
-            assert!(lower(source).unwrap_err().contains("exactly one actor"));
+            assert!(
+                lower(&check(source))
+                    .unwrap_err()
+                    .contains("exactly one actor")
+            );
         }
     }
 
@@ -659,7 +669,7 @@ mod tests {
             "0;".repeat(MAX_OPERATIONS - 2)
         );
         assert!(check(&source).diagnostics.is_empty());
-        let program = lower(&source).unwrap();
+        let program = lower(&check(&source)).unwrap();
         assert_eq!(
             program.handlers[0].function.instructions.len(),
             MAX_OPERATIONS
@@ -670,7 +680,7 @@ mod tests {
         );
         assert!(check(&source).diagnostics.is_empty());
         assert!(
-            lower(&source)
+            lower(&check(&source))
                 .unwrap_err()
                 .contains("exceeds 4096 operations")
         );

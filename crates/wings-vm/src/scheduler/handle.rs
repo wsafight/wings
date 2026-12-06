@@ -21,6 +21,15 @@ impl SchedulerHandle {
         self.shared.replies.set_reactor_wake_fd_shard(shard, fd);
     }
 
+    /// Wakes a reactor shard through the refcount-guarded pipe path: the
+    /// descriptor write provably completes before the pipe owner may close
+    /// it, unlike a cached raw fd which can race teardown and land in a
+    /// since-reused descriptor.
+    #[cfg(unix)]
+    pub fn notify_reactor_shard(&self, shard: usize) {
+        self.shared.replies.notify_reactor_shard(shard);
+    }
+
     #[cfg(unix)]
     pub fn ack_reply_wake_shard(&self, shard: usize) {
         self.shared.replies.ack_reactor_wake_shard(shard);

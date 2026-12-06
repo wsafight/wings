@@ -1,8 +1,8 @@
 use std::alloc::{Layout, alloc};
 
 use super::{
-    ByteStorage, HeapRef, INLINE_RECORD_FIELDS, MAX_BYTES, MAX_FIELDS, RecordHeap, STRING_LAYOUT,
-    Slot, StoredBuffer, advance_generation, allocate_array,
+    ByteBuffer, ByteStorage, HeapRef, INLINE_RECORD_FIELDS, MAX_BYTES, MAX_FIELDS, RecordHeap,
+    STRING_LAYOUT, Slot, StoredBuffer, advance_generation, allocate_array,
 };
 use crate::{Reservation, ResourceAccount, Resources};
 
@@ -258,11 +258,19 @@ impl BufferStorage {
         }
     }
 
-    pub(super) fn insert(&mut self, buffer: StoredBuffer) -> Result<u32, String> {
+    /// Inserts a byte buffer, returning its slot index and charged bytes.
+    ///
+    /// The owning `ByteBuffer` (with its live `Reservation`) is only detached
+    /// after every allocation the insertion needs has succeeded: converting
+    /// up-front would strand the charge whenever `try_reserve` or the pool
+    /// allocation fails, permanently leaking the reserved quota because
+    /// `StoredBuffer` has no `Drop` refund.
+    pub(super) fn insert(&mut self, buffer: ByteBuffer) -> Result<(u32, u64), String> {
         match self {
             Self::Empty => {
-                *self = Self::One(buffer);
-                Ok(0)
+                let charged = buffer.charged_bytes();
+                *self = Self::One(buffer.into_stored());
+                Ok((0, charged))
             }
             Self::One(_) => {
                 let mut pool = BufferPool::new()?;
@@ -272,10 +280,11 @@ impl BufferStorage {
                 let Self::One(first) = std::mem::replace(self, Self::Empty) else {
                     unreachable!()
                 };
+                let charged = buffer.charged_bytes();
                 pool.entries.push(Some(first));
-                pool.entries.push(Some(buffer));
+                pool.entries.push(Some(buffer.into_stored()));
                 *self = Self::Pool(pool);
-                Ok(1)
+                Ok((1, charged))
             }
             Self::Pool(pool) => pool.insert(buffer),
         }
@@ -399,18 +408,19 @@ impl BufferPool {
             .and_then(Option::as_mut)
     }
 
-    pub(super) fn insert(&mut self, buffer: StoredBuffer) -> Result<u32, String> {
+    pub(super) fn insert(&mut self, buffer: ByteBuffer) -> Result<(u32, u64), String> {
+        let charged = buffer.charged_bytes();
         if let Some(index) = self.free.pop() {
-            self.entries[index as usize] = Some(buffer);
-            return Ok(index);
+            self.entries[index as usize] = Some(buffer.into_stored());
+            return Ok((index, charged));
         }
         let index = u32::try_from(self.entries.len())
             .map_err(|_| "byte buffer table index exhausted".to_string())?;
         self.entries
             .try_reserve(1)
             .map_err(|error| error.to_string())?;
-        self.entries.push(Some(buffer));
-        Ok(index)
+        self.entries.push(Some(buffer.into_stored()));
+        Ok((index, charged))
     }
 
     #[inline]
@@ -487,6 +497,13 @@ impl RecordHeap {
             if vec.capacity() < target_cap && vec.try_reserve_exact(target_cap - old_len).is_err() {
                 return Err("string buffer reallocation failed".into());
             }
+            // Charging is exact-capacity across the heap (see `prepare_bytes`):
+            // allocator slack above the requested capacity would leave the
+            // buffer both over-capacity for its charge and invisible to
+            // exact-size spare-buffer reuse, so treat it as a hard failure.
+            if vec.capacity() != target_cap {
+                return Err("allocator changed string buffer capacity".into());
+            }
             let delta = charge.into_raw_bytes();
             stored.charged_bytes = target_cap as u32;
             self.buffer_bytes += delta;
@@ -528,12 +545,16 @@ impl RecordHeap {
                 return false;
             };
             let len = vec.len();
-            let excess = u64::from(stored.charged_bytes).saturating_sub(len as u64);
-            if excess == 0 {
+            if u64::from(stored.charged_bytes) == len as u64 {
                 return false;
             }
             vec.shrink_to_fit();
-            stored.charged_bytes = len as u32;
+            // `shrink_to_fit` may stop above `len`; reconcile the charge with
+            // the actual capacity so per-buffer accounting always matches the
+            // exact allocation it pays for.
+            let capacity = u32::try_from(vec.capacity()).expect("string capacity fits in u32");
+            let excess = u64::from(stored.charged_bytes).saturating_sub(u64::from(capacity));
+            stored.charged_bytes = capacity;
             (vec.as_ptr() as usize as u64, excess)
         };
         self.slots[reference.slot as usize].inline_fields[0] = new_ptr;

@@ -14,6 +14,13 @@ use wings_ir::{Function, Operation, RootPlan, operands};
 pub(crate) struct RecordAnalysis {
     pub(crate) forwarded: Vec<Option<usize>>,
     pub(crate) elided: Vec<bool>,
+    /// Fully compressed union-find representative per register, merging every
+    /// phi-merge copy edge (`Loop`/`EndLoop` and `Else`/`EndIf` merge inputs
+    /// with their result registers). Two registers in the same class may hold
+    /// the same heap object at runtime even when they are distinct SSA names,
+    /// so in-place mutation or donor reuse of one is only sound when no other
+    /// class member remains observable.
+    alias: Vec<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -177,7 +184,45 @@ impl RecordAnalysis {
             }
         }
 
-        Self { forwarded, elided }
+        let alias = compute_alias_classes(function, &forwarded);
+
+        Self {
+            forwarded,
+            elided,
+            alias,
+        }
+    }
+
+    /// Union-find representative of `register`'s phi-copy alias class,
+    /// canonicalized through forwarding first.
+    pub(crate) fn alias_class(&self, register: usize) -> usize {
+        self.alias
+            .get(resolve(&self.forwarded, register))
+            .copied()
+            .unwrap_or(register)
+    }
+
+    /// Returns `true` when `operand` may be mutated or reused in place at
+    /// instruction `output`: no register in `operand`'s phi-copy alias class
+    /// (including `operand` itself) is observable after the mutation.
+    /// `live_after` is the reference liveness set at `output + 1`; `output`
+    /// itself is exempt because it is the freshly produced handle (a
+    /// generation-bumped reuse or a logically new value), never an observer of
+    /// the pre-mutation object.
+    pub(crate) fn inplace_safe(
+        &self,
+        operand: usize,
+        output: usize,
+        live_after: &[usize],
+        state: usize,
+        reply: usize,
+    ) -> bool {
+        let class = self.alias_class(operand);
+        live_after
+            .iter()
+            .copied()
+            .chain([state, reply])
+            .all(|member| member == output || self.alias_class(member) != class)
     }
 
     /// Rewrites a `RootPlan` so elided `RecordNew` registers are never
@@ -235,8 +280,14 @@ impl RecordAnalysis {
 
     /// Computes Perceus slot-reuse donor registers for inline `RecordNew` and
     /// `PrependInt` allocations. A dead inline-slot register `donor` consumed
-    /// earlier in the same basic block is paired with `alloc_idx` when no other
-    /// potentially-aliasing register of `donor`'s type remains live after `alloc_idx`.
+    /// earlier in the same basic block is paired with `alloc_idx` only when no
+    /// register in `donor`'s phi-copy alias class remains observable after the
+    /// allocation: reusing the slot bumps its generation, so any aliasing
+    /// handle that outlives the reuse would turn into a stale-generation
+    /// reference. Aliases created by heap extraction (record fields, list
+    /// tails) or managed calls need no compile-time proof because those
+    /// channels pin `Slot::unique` at runtime and `emit_reuse_or_alloc`
+    /// dynamically refuses pinned donors.
     pub(crate) fn compute_reuse_donors(
         &self,
         function: &Function,
@@ -247,9 +298,6 @@ impl RecordAnalysis {
         let mut recent_dead: Option<usize> = None;
 
         for (index, donor_slot) in donors.iter_mut().enumerate() {
-            if self.is_no_op_heap(index) {
-                continue;
-            }
             let op = &function.instructions[index].operation;
             if matches!(
                 op,
@@ -266,39 +314,10 @@ impl RecordAnalysis {
                 continue;
             }
 
-            let is_inline_target = match op {
-                Operation::RecordNew { arguments, .. } => {
-                    arguments.len() <= wings_abi::HEAP_SLOT_INLINE_FIELDS
-                        && arguments.iter().all(|&reg| {
-                            function.instructions[reg].ty != wings_abi::ValueType::RequestId
-                        })
-                }
-                Operation::PrependInt(_, _) => true,
-                _ => false,
-            };
-            if is_inline_target {
-                if let Some(donor) = recent_dead {
-                    let donor_ty = function.instructions[donor].ty;
-                    let dead_now = !plan.at[index].contains(&donor)
-                        && !plan.at[index + 1].contains(&donor)
-                        && function.state != donor
-                        && function.reply != donor
-                        && !operands(op).any(|arg| resolve(&self.forwarded, arg) == donor);
-                    let alias_risk = dead_now
-                        && plan.at[index + 1].iter().any(|&other| {
-                            other != index
-                                && other != donor
-                                && function.instructions[other].ty == donor_ty
-                                && !is_guaranteed_shared_origin(function, other)
-                                && !operands(op).any(|arg| resolve(&self.forwarded, arg) == other)
-                        });
-                    if dead_now && !alias_risk {
-                        *donor_slot = Some(donor);
-                        recent_dead = None;
-                    }
-                }
-            }
-
+            // Death-read detection runs before the no-op skip: CSE/SRA
+            // forwarding replaces the *load*, not the consumption, so a
+            // forwarded read is still the exact point where its source
+            // register dies and becomes a reuse donor.
             if let Operation::RecordField { value, .. }
             | Operation::HeadInt(value)
             | Operation::TailInts(value)
@@ -316,19 +335,132 @@ impl RecordAnalysis {
                     recent_dead = Some(cand);
                 }
             }
+
+            if self.is_no_op_heap(index) {
+                continue;
+            }
+
+            let is_inline_target = match op {
+                Operation::RecordNew { arguments, .. } => {
+                    arguments.len() <= wings_abi::HEAP_SLOT_INLINE_FIELDS
+                        && arguments.iter().all(|&reg| {
+                            function.instructions[reg].ty != wings_abi::ValueType::RequestId
+                        })
+                }
+                Operation::PrependInt(_, _) => true,
+                _ => false,
+            };
+            if is_inline_target {
+                if let Some(donor) = recent_dead {
+                    let dead_now = !plan.at[index].contains(&donor)
+                        && !plan.at[index + 1].contains(&donor)
+                        && function.state != donor
+                        && function.reply != donor
+                        && !operands(op).any(|arg| resolve(&self.forwarded, arg) == donor);
+                    if dead_now
+                        && self.inplace_safe(
+                            donor,
+                            index,
+                            &plan.at[index + 1],
+                            function.state,
+                            function.reply,
+                        )
+                    {
+                        *donor_slot = Some(donor);
+                        recent_dead = None;
+                    }
+                }
+            }
         }
         donors
     }
 }
 
-fn is_guaranteed_shared_origin(function: &Function, reg: usize) -> bool {
-    matches!(
-        function.instructions[reg].operation,
-        Operation::State
-            | Operation::EmptyInts
-            | Operation::RecordField { .. }
-            | Operation::TailInts(_)
-    )
+fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+fn uf_union(parent: &mut [usize], a: usize, b: usize) {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra != rb {
+        parent[ra.max(rb)] = ra.min(rb);
+    }
+}
+
+/// Builds phi-copy alias classes: registers linked by merge copies may hold
+/// the same heap object at runtime. `Loop`/`EndLoop` inputs merge into the
+/// loop-header phi registers `header..header + arity`; `Else`/`EndIf` inputs
+/// merge into `endif..endif + arity`. Loop-exit registers are excluded
+/// deliberately: their value is the final loop-carried handle, which is either
+/// the pre-loop initial value (zero iterations, no mutation possible) or a
+/// post-mutation back-edge handle, never a stale observer.
+fn compute_alias_classes(function: &Function, forwarded: &[Option<usize>]) -> Vec<usize> {
+    let len = function.instructions.len();
+    let mut parent: Vec<usize> = (0..len).collect();
+    enum Region {
+        Loop { header: usize, arity: usize },
+        Branch { else_values: Option<Vec<usize>> },
+    }
+    let mut regions: Vec<Region> = Vec::new();
+    for (index, instruction) in function.instructions.iter().enumerate() {
+        match instruction.operation {
+            Operation::Loop(ref initials) => {
+                let arity = initials.len();
+                for (slot, &input) in initials.iter().enumerate() {
+                    if index + slot < len && input < len {
+                        uf_union(&mut parent, index + slot, resolve(forwarded, input));
+                    }
+                }
+                regions.push(Region::Loop {
+                    header: index,
+                    arity,
+                });
+            }
+            Operation::EndLoop(ref values) => {
+                if let Some(Region::Loop { header, arity }) = regions.pop() {
+                    for (slot, &input) in values.iter().enumerate().take(arity) {
+                        if header + slot < len && input < len {
+                            uf_union(&mut parent, header + slot, resolve(forwarded, input));
+                        }
+                    }
+                }
+            }
+            Operation::If(_) => {
+                regions.push(Region::Branch { else_values: None });
+            }
+            Operation::Else(ref values) => {
+                if let Some(Region::Branch { else_values }) = regions.last_mut() {
+                    *else_values = Some(values.clone());
+                }
+            }
+            Operation::EndIf(ref values) => {
+                if let Some(Region::Branch { else_values }) = regions.pop() {
+                    for (slot, &input) in values.iter().enumerate() {
+                        if index + slot < len && input < len {
+                            uf_union(&mut parent, index + slot, resolve(forwarded, input));
+                        }
+                    }
+                    if let Some(else_values) = else_values {
+                        for (slot, &input) in else_values.iter().enumerate().take(values.len()) {
+                            if index + slot < len && input < len {
+                                uf_union(&mut parent, index + slot, resolve(forwarded, input));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for index in 0..len {
+        uf_find(&mut parent, index);
+    }
+    parent
 }
 
 fn resolve(forwarded: &[Option<usize>], mut reg: usize) -> usize {
@@ -1059,5 +1191,43 @@ mod tests {
         alias_analysis.rewrite_root_plan(&aliased_fn, &mut alias_plan);
         let alias_donors = alias_analysis.compute_reuse_donors(&aliased_fn, &alias_plan);
         assert_eq!(alias_donors[7], None);
+    }
+
+    #[test]
+    fn forwarded_death_read_still_donates_its_source() {
+        // b1 (reg 3) is the CSE survivor and b2 (reg 4) forwards to it; the
+        // forwarding replaces the load but not the consumption, so reg 4 is
+        // still where `r` (reg 0) dies and the trailing RecordNew may reuse
+        // its slot.
+        let function = Function {
+            instructions: vec![
+                inst(ValueType::RecordRef(0), Operation::Argument(0)), // 0: r
+                inst(ValueType::Int, Operation::Constant(1)),          // 1
+                inst(ValueType::Int, Operation::Constant(2)),          // 2
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 0, field: 0 },
+                ), // 3: b1 (CSE survivor)
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 0, field: 0 },
+                ), // 4: b2 -> forwarded, r dies here
+                inst(
+                    ValueType::RecordRef(0),
+                    Operation::RecordNew {
+                        schema: 0,
+                        arguments: vec![1, 2],
+                    },
+                ), // 5: reuses 0
+            ],
+            state: 5,
+            reply: 5,
+        };
+        let analysis = RecordAnalysis::analyze(&function);
+        assert_eq!(analysis.forwarded[4], Some(3));
+        let mut plan = function.root_plan();
+        analysis.rewrite_root_plan(&function, &mut plan);
+        let donors = analysis.compute_reuse_donors(&function, &plan);
+        assert_eq!(donors[5], Some(0));
     }
 }

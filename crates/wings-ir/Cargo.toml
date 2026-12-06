@@ -11,3 +11,4 @@ publish.workspace = true
 
 [dependencies]
 wings-abi.workspace = true
+wings-analysis.workspace = true

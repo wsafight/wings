@@ -143,6 +143,44 @@ fn list_segments_are_canonical_bounded_and_match_the_schema() {
 }
 
 #[test]
+fn duplicate_shared_segments_are_billed_once() {
+    let vm = ResourceAccount::vm(limits(1 << 20));
+    let tenant = vm.tenant(limits(1 << 20)).unwrap();
+    let source = tenant.process(limits(1 << 20)).unwrap();
+
+    // Two fields referencing one backing allocation (the promotion path hands
+    // out clones of the same Arc) plus one distinct segment.
+    let shared: std::sync::Arc<[u8]> = vec![0xAA; 1024].into();
+    let other: std::sync::Arc<[u8]> = vec![0xBB; 512].into();
+    let payload = BytePayload::from_mixed_segments(
+        &source,
+        0b111,
+        0,
+        0b111,
+        3,
+        Box::new([
+            SharedSegment {
+                data: std::sync::Arc::clone(&shared),
+                char_len: None,
+            },
+            SharedSegment {
+                data: std::sync::Arc::clone(&shared),
+                char_len: None,
+            },
+            SharedSegment {
+                data: other,
+                char_len: None,
+            },
+        ]),
+    )
+    .unwrap();
+    // 1024 for the duplicated backing (once) + 512 + 3 inline bytes.
+    assert_eq!(source.used().bytes, (1024 + 512 + 3) as u64);
+    drop(payload);
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
 fn mixed_shared_and_inline_byte_segments_index_popcnt_and_enforce_invariants() {
     let vm = ResourceAccount::vm(limits(1 << 20));
     let tenant = vm.tenant(limits(1 << 20)).unwrap();

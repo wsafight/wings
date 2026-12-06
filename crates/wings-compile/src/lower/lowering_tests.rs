@@ -2,6 +2,7 @@
 //! frontend pipeline and inspects the resulting `wings-ir` instruction stream.
 
 use super::*;
+use crate::check;
 
 fn handler<'a>(program: &'a Program, name: &str) -> &'a Handler {
     program
@@ -44,7 +45,7 @@ fn lower_ok(source: &str) -> Program {
         "unexpected diagnostics: {:?}\nsource:\n{source}",
         analysis.diagnostics
     );
-    lower(source).expect("lowering failed")
+    lower(&analysis).expect("lowering failed")
 }
 
 // ---------------------------------------------------------------- literals
@@ -875,6 +876,55 @@ fn deep_field_assignment_rebuilds_one_record_per_nesting_level() {
     assert_eq!(schemas, vec!["Inner".to_string(), "Outer".to_string()]);
     // The final state must be the outermost rebuild, not the raw incoming state.
     assert_eq!(function.state, news[1]);
+}
+
+#[test]
+fn wildcard_parameters_lower_to_unique_positional_names() {
+    let program = lower_ok(
+        r#"
+        actor P {
+            on m(_: int, _: bool) {}
+        }
+        "#,
+    );
+    let names: Vec<&str> = handler(&program, "m")
+        .parameters
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(names, ["$arg_0", "$arg_1"]);
+}
+
+#[test]
+fn assignment_evaluates_rhs_before_rereading_the_base_binding() {
+    let program = lower_ok(
+        r#"
+        actor P {
+            struct Pair { x: int, y: int }
+            state data = Pair { x: 0, y: 0 }
+            on t {
+                data.x = if true { data.y = 5; 1 } else { 2 }
+            }
+        }
+        "#,
+    );
+    let function = &handler(&program, "t").function;
+    let state_reg = positions(function, |op| matches!(op, Operation::State))[0];
+    // The outermost rebuild belongs to `data.x = ...`; its untouched `y`
+    // field must be read from the binding produced by the right-hand side
+    // (which assigned `data.y`), not the pre-evaluation state snapshot.
+    let news = positions(function, |op| matches!(op, Operation::RecordNew { .. }));
+    let outer_new = *news.last().expect("outer rebuild missing");
+    let Operation::RecordNew { arguments, .. } = op_at(function, outer_new) else {
+        panic!("expected record rebuild");
+    };
+    let Operation::RecordField { value, .. } = op_at(function, arguments[1]) else {
+        panic!("expected field read for the untouched field");
+    };
+    assert_ne!(
+        *value, state_reg,
+        "untouched field read must use the post-rhs binding"
+    );
 }
 
 #[test]
@@ -2053,7 +2103,7 @@ fn lower_app_produces_one_program_per_actor_with_external_metadata() {
             }
         }
     "#;
-    let programs = lower_app(source).unwrap();
+    let programs = lower_app(&check(source)).unwrap();
     assert_eq!(programs.len(), 2);
     assert_eq!(programs[0].name, "Worker");
     assert_eq!(programs[1].name, "Main");
@@ -2100,7 +2150,7 @@ fn lower_app_cross_actor_sends_use_send_actor_and_send_after_actor() {
             }
         }
     "#;
-    let programs = lower_app(source).unwrap();
+    let programs = lower_app(&check(source)).unwrap();
     let boot = &handler(&programs[1], "boot").function;
     assert_eq!(
         count(boot, |op| matches!(op, Operation::SendActor { .. })),
@@ -2127,7 +2177,7 @@ fn lower_app_self_spawn_within_bundle_still_uses_spawn_self() {
             }
         }
     "#;
-    let programs = lower_app(source).unwrap();
+    let programs = lower_app(&check(source)).unwrap();
     let boot = &handler(&programs[1], "boot").function;
     assert_eq!(count(boot, |op| matches!(op, Operation::SpawnSelf)), 1);
     assert_eq!(count(boot, |op| matches!(op, Operation::SpawnActor(_))), 0);
@@ -2135,7 +2185,7 @@ fn lower_app_self_spawn_within_bundle_still_uses_spawn_self() {
 
 #[test]
 fn lower_app_rejects_actor_counts_outside_one_to_thirty_two() {
-    assert!(lower_app("").unwrap_err().contains("1..=32 actors"));
+    assert!(lower_app(&check("")).unwrap_err().contains("1..=32 actors"));
     let actors: String = (0..33)
         .map(|index| format!("actor A{index} {{ on x {{}} }}\n"))
         .collect();
@@ -2145,13 +2195,13 @@ fn lower_app_rejects_actor_counts_outside_one_to_thirty_two() {
         "{:?}",
         analysis.diagnostics
     );
-    assert!(lower_app(&actors).unwrap_err().contains("1..=32 actors"));
+    assert!(lower_app(&analysis).unwrap_err().contains("1..=32 actors"));
 }
 
 // ---------------------------------------------------------------- robustness
 
 #[test]
-fn lowering_frontend_errors_surface_rendered_diagnostics_not_panics() {
+fn lowering_refuses_dirty_analyses_instead_of_rechecking() {
     for source in [
         "actor P { state count: int = false }",
         "actor P { state n = 0 on t -> int { unknown_variable } }",
@@ -2162,11 +2212,11 @@ fn lowering_frontend_errors_surface_rendered_diagnostics_not_panics() {
         "actor P {",
         "not valid wings source at all",
     ] {
-        let result = lower(source);
+        let result = lower(&check(source));
         let error = result.unwrap_err();
         assert!(
-            error.contains("error["),
-            "expected rendered diagnostics for {source:?}, got: {error}"
+            error.contains("diagnostic-free"),
+            "expected the analysis contract error for {source:?}, got: {error}"
         );
     }
 }
@@ -2177,8 +2227,10 @@ fn lowering_rejects_cross_actor_spawn_in_single_file_mode() {
     // no external actor table, so unknown spawn targets cannot resolve. The
     // frontend rejects unknown actors first, so exercise the public error path
     // through `build`-level lowering instead: multi-actor sources are refused.
-    let error =
-        lower("actor A { state n = 0 on x {} } actor B { state n = 0 on x {} }").unwrap_err();
+    let error = lower(&check(
+        "actor A { state n = 0 on x {} } actor B { state n = 0 on x {} }",
+    ))
+    .unwrap_err();
     assert!(error.contains("exactly one actor"), "{error}");
 }
 

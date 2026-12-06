@@ -6,7 +6,7 @@
 
 - 源码仓库：<https://github.com/wsafight/wings>，统一采用 `Apache-2.0` 许可证（见根目录 [LICENSE](../../LICENSE)），仅向 crates.io 发布。
 - **早期阶段不承诺兼容**：在 `0.x` / `0.0.x` 阶段，新版本允许直接包含破坏性的语法、ABI、产物格式与 Rust API 变更，不为旧版本保留兼容垫片。
-- crates.io 已存在第三方同名 `wings` 包（WASM 插件库，与本项目无关）；本项目固定发布下述 10 个具名 Crate，不发布 `wings` 或 `wings-lang` 聚合占位包。
+- crates.io 已存在第三方同名 `wings` 包（WASM 插件库，与本项目无关）；本项目固定发布下述 11 个具名 Crate，不发布 `wings` 或 `wings-lang` 聚合占位包。
 
 ## 分支保护与手动发布流程
 
@@ -19,15 +19,16 @@
 内部依赖同时声明 `path` 与精确版本号，按以下无环拓扑顺序依次执行 `cargo publish -p <crate> --locked --registry crates-io`（本机配置镜像索引时需加 `CARGO_REGISTRIES_CRATES_IO_INDEX=sparse+https://index.crates.io/`）：
 
 1. `wings-source`
-2. `wings-syntax`
-3. `wings-sema`
-4. `wings-abi`
-5. `wings-ir`
-6. `wings-artifact`
-7. `wings-codegen`
-8. `wings-compile`
-9. `wings-lsp`
-10. `wings-vm`
+2. `wings-analysis`
+3. `wings-syntax`
+4. `wings-sema`
+5. `wings-abi`
+6. `wings-ir`
+7. `wings-artifact`
+8. `wings-codegen`
+9. `wings-compile`
+10. `wings-lsp`
+11. `wings-vm`
 
 ## 历史发布记录
 

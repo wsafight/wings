@@ -138,6 +138,36 @@ impl ValueType {
     }
 }
 
+/// Resolves the reply type a completion event carries: explicit record
+/// completion metadata wins, otherwise the canonical `(req, int, value)`
+/// parameter shape without a reply value marks a completion handler.
+pub fn completion_reply(
+    completion: Option<ValueType>,
+    reply: Option<ValueType>,
+    parameters: &[(String, ValueType)],
+) -> Option<ValueType> {
+    completion.or(match (reply, parameters) {
+        (
+            None,
+            [
+                (_, ValueType::RequestId),
+                (_, ValueType::Int),
+                (
+                    _,
+                    ty @ (ValueType::Int
+                    | ValueType::Bool
+                    | ValueType::Unit
+                    | ValueType::ListRef
+                    | ValueType::BytesRef
+                    | ValueType::StringRef
+                    | ValueType::Pid),
+                ),
+            ],
+        ) => Some(*ty),
+        _ => None,
+    })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordSchema {
@@ -418,6 +448,11 @@ pub const fn encode_capability(instance: u64, slot: u32, generation: u32) -> Opt
     Some(raw as i64)
 }
 
+/// Encodes a request capability, folding the 64-bit slot generation into the
+/// 32 bits the capability word carries. Validation inside the runtime compares
+/// the full 64-bit generation, so a generation at or above 2^32 would mint a
+/// capability that can never match again; the runtime retires request slots at
+/// that boundary instead, keeping every issued capability resolvable.
 pub const fn encode_request_capability(instance: u64, slot: u32, generation: u64) -> Option<i64> {
     if slot >= MAX_CAPABILITY_SLOTS || generation == 0 {
         return None;

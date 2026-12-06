@@ -237,12 +237,15 @@ impl WorkerRunQueue {
             return (fifo_empty, congested);
         }
         // Demote the previously cached LIFO actor into the FIFO queue so it
-        // remains runnable and stealable.
+        // remains runnable and stealable. Demotion always leaves this worker
+        // holding two runnable actors — the LIFO occupant plus the displaced
+        // one now visible to stealers — so waking a parked worker is never
+        // spurious regardless of what the inner push observed.
         let displaced = SharedMailbox {
             inner: unsafe { Arc::from_raw(prev) },
         };
-        let (_, congested) = self.push(displaced, ready_mask, bit);
-        (false, congested || true)
+        let _ = self.push(displaced, ready_mask, bit);
+        (false, true)
     }
 
     fn push(&self, mailbox: SharedMailbox, ready_mask: &AtomicU32, bit: u32) -> (bool, bool) {

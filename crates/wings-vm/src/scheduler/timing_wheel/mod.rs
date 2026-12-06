@@ -123,6 +123,7 @@ impl TimerHub {
             account,
             replies,
             _node_charge: node_charge,
+            retries: 0,
         })));
         shard.len.store(wheel.len(), Ordering::Release);
         let shard_earliest = self.encode_earliest(wheel.next_deadline());
@@ -190,8 +191,22 @@ impl TimerHub {
         }
     }
 
-    pub(super) fn requeue_deferred(&self, entries: Vec<TimerEntry>) {
-        for entry in entries {
+    /// Reinserts timers whose delivery was deferred because the target mailbox
+    /// was full. The deadline advances by an exponential backoff (`1ms << retries`,
+    /// capped at 128ms) instead of staying in the past: an unmodified requeue
+    /// keeps `timer_due()` permanently true and every worker busy-loops on
+    /// `pop_due -> failed push -> requeue` while the congested actor cannot get
+    /// the CPU it needs to drain. Equal backoff deadlines still resolve through
+    /// the original `(deadline, seq)` ordering.
+    pub(super) fn requeue_deferred(&self, entries: Vec<TimerEntry>, now: Instant) {
+        for mut entry in entries {
+            entry.0.retries = entry.0.retries.saturating_add(1).min(7);
+            let backoff = Duration::from_millis(1u64 << entry.0.retries);
+            if let Some(deadline) = now.checked_add(backoff) {
+                entry.0.deadline = deadline;
+            } else {
+                entry.0.deadline = now;
+            }
             let shard = &self.shards[self.shard_index(entry.0.target)];
             let mut wheel = shard
                 .wheel

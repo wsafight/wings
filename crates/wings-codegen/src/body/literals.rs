@@ -110,6 +110,8 @@ pub(super) fn emit_format_string_op(
     blob_len: usize,
     pieces: &[wings_ir::FormatPiece],
     arguments: &[usize],
+    index: usize,
+    analysis: &crate::sra::RecordAnalysis,
     live_after: &[usize],
     registers: &[Value],
     exit: Block,
@@ -163,10 +165,8 @@ pub(super) fn emit_format_string_op(
     }
     let inplace = matches!(pieces.first(), Some(wings_ir::FormatPiece::String(0)))
         && arguments.first().is_some_and(|&arg0| {
-            !live_after.contains(&arg0)
-                && function.state != arg0
-                && function.reply != arg0
-                && !arguments[1..].contains(&arg0)
+            !arguments[1..].contains(&arg0)
+                && analysis.inplace_safe(arg0, index, live_after, function.state, function.reply)
         });
     let op_code = if inplace {
         wings_abi::HEAP_FORMAT_STRING | wings_abi::HEAP_OP_INPLACE_FLAG

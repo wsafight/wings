@@ -396,8 +396,10 @@ impl SharedMailbox {
 
     /// Owner-only: reinserts a popped message at the head via the stash. The
     /// restored message lands ahead of any prefetched ones because it was
-    /// popped before them in queue order.
-    pub(in crate::scheduler) fn restore(&self, message: Envelope) {
+    /// popped before them in queue order. `release_claim` must be false for a
+    /// prechecked-direct pop that never incremented `claimed`, otherwise the
+    /// counter underflows and the mailbox reads as permanently full.
+    pub(in crate::scheduler) fn restore(&self, message: Envelope, release_claim: bool) {
         let new_len = unsafe {
             let stash = &mut *self.inner.stash.get();
             stash.push_front(message);
@@ -406,7 +408,9 @@ impl SharedMailbox {
         // The stash publishes before the claim releases so `count()` never
         // briefly under-counts the restored message.
         self.inner.stash_count.store(new_len, Ordering::Release);
-        self.inner.claimed.fetch_sub(1, Ordering::AcqRel);
+        if release_claim {
+            self.inner.claimed.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     #[cfg(test)]

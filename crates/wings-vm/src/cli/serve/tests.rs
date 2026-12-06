@@ -1,5 +1,7 @@
 use super::*;
 use std::io::Cursor;
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
 
 #[test]
 fn read_bounded_line_handles_multiline_eof_and_limit() {
@@ -476,4 +478,164 @@ fn kqueue_poller_preserves_changelist_across_failed_kevent_call() {
         events.iter().any(|ev| ev.token == 77 && ev.readable),
         "expected preserved EV_ADD to report token 77 readable, got: {events:?}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn reactor_conn_write_stall_and_buffer_cap_mechanics() {
+    use super::reactor::{MAX_REACTOR_WRITE_BUF_BYTES, ReactorConn};
+    use super::reactor_pool::ActiveConnTicket;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (server_stream, _) = listener.accept().unwrap();
+    server_stream.set_nonblocking(true).unwrap();
+    let vm = ResourceAccount::vm(Resources {
+        bytes: 16 << 20,
+        ..Resources::default()
+    });
+    let tenant = vm
+        .tenant_accounted(Resources {
+            bytes: 16 << 20,
+            ..Resources::default()
+        })
+        .unwrap();
+    let account = tenant
+        .process_accounted(Resources {
+            bytes: CONNECTION_QUOTA_BYTES,
+            ..Resources::default()
+        })
+        .unwrap();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let ticket = ActiveConnTicket::try_acquire(&counter, 8).unwrap();
+    let mut conn = ReactorConn::new(server_stream, account, ticket);
+
+    // Nothing pending: never stalls.
+    let t0 = Instant::now();
+    assert!(!conn.write_stall_expired(t0 + Duration::from_secs(3600)));
+
+    // Fresh output has a full timeout budget; expiry hits exactly at the
+    // socket I/O timeout measured from first queueing or last progress.
+    conn.write_buf.extend_from_slice(b"abc");
+    conn.write_progress_at = Some(t0);
+    assert!(!conn.write_stall_expired(t0));
+    assert!(!conn.write_stall_expired(t0 + SOCKET_IO_TIMEOUT - Duration::from_millis(1)));
+    assert!(conn.write_stall_expired(t0 + SOCKET_IO_TIMEOUT));
+
+    // A healthy flush drains the buffer and clears the stall clock.
+    conn.write_progress_at = Some(t0);
+    assert!(conn.flush_write());
+    assert!(conn.write_progress_at.is_none());
+    assert!(!conn.write_stall_expired(t0 + Duration::from_secs(3600)));
+    let mut buf = [0u8; 8];
+    let n = client.read(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"abc");
+
+    // Output beyond the hard cap closes the connection even when the client
+    // drains eagerly: unbounded single replies cannot accumulate.
+    conn.write_buf = vec![0u8; MAX_REACTOR_WRITE_BUF_BYTES + 1];
+    assert!(!conn.flush_write());
+    drop(conn);
+    drop((client, listener, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[cfg(unix)]
+#[test]
+fn reactor_rejects_http_smuggling_headers_with_400() {
+    use wings_vm::{Scheduler, SchedulerConfig};
+
+    let limits = Resources {
+        bytes: 128 << 20,
+        processes: 128,
+        messages: 256,
+        requests: 64,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 2,
+            capacity: 8,
+            requests: 64,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_reactor = Arc::clone(&stop);
+    let tenant_reactor = tenant.clone();
+    let handle_reactor = handle.clone();
+    let server = thread::spawn(move || {
+        reactor_pool::serve_reactor_on_listener(
+            ServeProtocol::Http,
+            listener,
+            &stop_reactor,
+            None,
+            &tenant_reactor,
+            None,
+            &handle_reactor,
+            1024,
+        )
+        .unwrap();
+    });
+
+    let exchange = |request: &[u8]| {
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(request).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    // Duplicate Content-Length must be rejected instead of silently
+    // overwriting — identical or not, this server does not coalesce.
+    let dup = exchange(
+        b"POST /Ping HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+    );
+    assert!(dup.starts_with("HTTP/1.1 400 Bad Request"), "got: {dup}");
+    assert!(dup.contains("duplicate Content-Length"), "got: {dup}");
+
+    // A whitespace-padded Transfer-Encoding field name must not slip past
+    // the exact-name rejection into body framing.
+    let padded = exchange(
+        b"POST /Ping HTTP/1.1\r\nHost: x\r\nTransfer-Encoding : chunked\r\nContent-Length: 2\r\n\r\n{}",
+    );
+    assert!(
+        padded.starts_with("HTTP/1.1 400 Bad Request"),
+        "got: {padded}"
+    );
+    assert!(
+        padded.contains("invalid HTTP header field name"),
+        "got: {padded}"
+    );
+
+    let chunked =
+        exchange(b"POST /Ping HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    assert!(
+        chunked.starts_with("HTTP/1.1 400 Bad Request"),
+        "got: {chunked}"
+    );
+
+    // Well-formed requests still pass through unaffected.
+    let health = exchange(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    assert!(health.starts_with("HTTP/1.1 200 OK"), "got: {health}");
+
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
+    drop((handle, scheduler, tenant));
+    assert_eq!(vm.used(), Resources::default());
 }

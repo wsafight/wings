@@ -97,8 +97,8 @@ fn rendered_diagnostics_include_one_based_utf16_positions_codes_and_paths() {
 fn build_does_not_emit_files_when_frontend_reports_errors() {
     let directory = Directory::new();
     let too_many_states = "actor P { state s1 = 0; state s2 = 0; state s3 = 0; state s4 = 0; state s5 = 0; state s6 = 0; state s7 = 0; state s8 = 0; state s9 = 0 }";
-    let error = build(too_many_states, &directory.artifact()).unwrap_err();
-    assert!(error.contains("error[T001]"), "{error}");
+    let error = build(&check(too_many_states), &directory.artifact()).unwrap_err();
+    assert!(error.contains("diagnostic-free"), "{error}");
     assert!(!directory.artifact().exists());
 }
 
@@ -111,7 +111,7 @@ fn public_build_reports_lowering_only_rejections() {
     ] {
         assert!(check(source).diagnostics.is_empty());
         assert!(
-            build(source, &directory.artifact())
+            build(&check(source), &directory.artifact())
                 .unwrap_err()
                 .contains("exactly one actor")
         );
@@ -124,7 +124,7 @@ fn public_build_propagates_backend_frame_limit_rejections() {
     let directory = Directory::new();
     for limit in [0, wings_codegen::MAX_SCALAR_FRAME_BYTES + 1, u32::MAX] {
         assert!(
-            build_with_frame_limit(SOURCE, &directory.artifact(), limit)
+            build_with_frame_limit(&check(SOURCE), &directory.artifact(), limit)
                 .unwrap_err()
                 .contains("frame limit must be within")
         );
@@ -253,7 +253,7 @@ fn cli_build_reports_lowering_errors_without_creating_output() {
     all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
 ))]
 #[test]
-fn cli_missing_linker_leaves_no_manifest() {
+fn cli_missing_linker_leaves_no_artifact() {
     let directory = Directory::new();
     let source = directory.source(SOURCE);
     let artifact = directory.artifact();
@@ -269,8 +269,7 @@ fn cli_missing_linker_leaves_no_manifest() {
         .unwrap();
     assert_exit(&output, 1);
     assert!(String::from_utf8_lossy(&output.stderr).contains("start system linker (cc or CC)"));
-    assert!(artifact.join("program.o").is_file());
-    assert!(!artifact.join("manifest.json").exists());
+    assert!(!artifact.exists());
 }
 
 #[cfg(any(
@@ -278,7 +277,7 @@ fn cli_missing_linker_leaves_no_manifest() {
     all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
 ))]
 #[test]
-fn cli_nonzero_linker_exit_leaves_no_manifest() {
+fn cli_nonzero_linker_exit_leaves_no_artifact() {
     let directory = Directory::new();
     let source = directory.source(SOURCE);
     let artifact = directory.artifact();
@@ -294,8 +293,7 @@ fn cli_nonzero_linker_exit_leaves_no_manifest() {
         .unwrap();
     assert_exit(&output, 1);
     assert!(String::from_utf8_lossy(&output.stderr).contains("system linker failed:"));
-    assert!(artifact.join("program.o").is_file());
-    assert!(!artifact.join("manifest.json").exists());
+    assert!(!artifact.exists());
 }
 
 #[cfg(any(
@@ -348,7 +346,7 @@ fn v2_ergonomic_features_build_cleanly() {
       }
     }
     "#;
-    build(showcase, &directory.artifact()).unwrap();
+    build(&check(showcase), &directory.artifact()).unwrap();
     assert!(directory.artifact().join("manifest.json").is_file());
 }
 
@@ -395,7 +393,7 @@ fn hostcall_builtin_compiles_to_aot_artifact() {
       }
     }
     "#;
-    build(source, &directory.artifact()).unwrap();
+    build(&check(source), &directory.artifact()).unwrap();
     assert!(directory.artifact().join("manifest.json").is_file());
 }
 
@@ -531,7 +529,7 @@ fn check_accepts_every_language_feature_example() {
 fn build_app_reports_lowering_failures_without_invoking_codegen() {
     let directory = Directory::new();
     assert!(
-        build_app("", &directory.artifact())
+        build_app(&check(""), &directory.artifact())
             .unwrap_err()
             .contains("1..=32 actors")
     );
@@ -539,31 +537,35 @@ fn build_app_reports_lowering_failures_without_invoking_codegen() {
         .map(|index| format!("actor A{index} {{ on x {{ }} }}\n"))
         .collect();
     assert!(
-        build_app(&actors, &directory.artifact())
+        build_app(&check(&actors), &directory.artifact())
             .unwrap_err()
             .contains("1..=32 actors")
     );
+    let dirty = check("actor P { state count: int = false }");
     assert!(
-        build_app(
-            "actor P { state count: int = false }",
-            &directory.artifact()
-        )
-        .unwrap_err()
-        .contains("error[T005]")
+        dirty
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "T005")
+    );
+    assert!(
+        build_app(&dirty, &directory.artifact())
+            .unwrap_err()
+            .contains("diagnostic-free")
     );
     assert!(!directory.artifact().exists());
 }
 
 #[test]
-fn build_reports_type_and_semantic_errors_before_creating_output() {
+fn build_refuses_dirty_analyses_before_creating_output() {
     let directory = Directory::new();
     for source in [
         "actor P { state count: int = false }",
         "actor P { state n = 0 on t -> int { unknown_variable } }",
         "actor P { state n = 0 on t { n = \"wrong\" } }",
     ] {
-        let error = build(source, &directory.artifact()).unwrap_err();
-        assert!(error.contains("error["), "{error}");
+        let error = build(&check(source), &directory.artifact()).unwrap_err();
+        assert!(error.contains("diagnostic-free"), "{error}");
         assert!(!directory.artifact().exists());
     }
 }
@@ -641,7 +643,7 @@ fn build_compiles_wide_interpolated_string_and_loop_append() {
       }
     }
     "#;
-    build(source, &directory.artifact()).unwrap();
+    build(&check(source), &directory.artifact()).unwrap();
     assert!(directory.artifact().join("manifest.json").is_file());
 }
 
@@ -685,6 +687,6 @@ fn build_compiles_shrink_wrapped_shadow_frames_across_fast_branches_loops_and_re
     }
     "#;
     let artifact = directory.artifact();
-    build(source, &artifact).unwrap();
+    build(&check(source), &artifact).unwrap();
     assert!(artifact.join("manifest.json").is_file());
 }

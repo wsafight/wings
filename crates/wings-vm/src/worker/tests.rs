@@ -106,6 +106,7 @@ mod payload_tests {
                         })
                         .unwrap(),
                 });
+                worker.mark_request_claimed(0);
                 let baseline = vm.used();
                 worker.flush_completions();
                 assert_eq!(vm.used(), baseline);
@@ -714,6 +715,7 @@ mod wait_tests {
                     })
                     .unwrap(),
             });
+            worker.mark_request_claimed(index);
         }
         assert_eq!(
             worker.wait(Duration::from_secs(1)).unwrap(),
@@ -745,6 +747,155 @@ mod wait_tests {
         );
         assert!(start.elapsed() >= Duration::from_millis(2));
         drop(worker);
+        assert_eq!(vm.used(), Resources::default());
+    }
+}
+
+#[cfg(test)]
+mod timer_tests {
+    use super::*;
+
+    fn timer_limits() -> Resources {
+        Resources {
+            bytes: 32 << 20,
+            processes: 4,
+            messages: 8,
+            requests: 4,
+        }
+    }
+
+    fn drain_back_and_stamp(
+        worker: &mut ScalarWorker,
+        deadlines: impl IntoIterator<Item = Instant>,
+    ) {
+        let mut nodes: Vec<Box<super::super::dispatch::ScheduledTimer>> = Vec::new();
+        while let Some(node) = worker.timer_heap.pop() {
+            nodes.push(node);
+        }
+        assert_eq!(worker.timer_heap.len(), 0);
+        let mut nodes = nodes.into_iter();
+        for deadline in deadlines {
+            let mut node = nodes.next().expect("one node per deadline");
+            node.deadline = deadline;
+            worker.timer_heap.push(node);
+        }
+        assert!(nodes.next().is_none());
+    }
+
+    fn mailbox_arguments(worker: &mut ScalarWorker, pid: Pid) -> Vec<i64> {
+        let actor = worker.actor_mut(pid).unwrap();
+        let mut values = Vec::new();
+        while actor.mailbox.count > 0 {
+            let message = actor.mailbox.slots[actor.mailbox.head].take().unwrap();
+            actor.mailbox.head = (actor.mailbox.head + 1) % actor.mailbox.slots.len();
+            actor.mailbox.count -= 1;
+            values.push(message.arguments[0]);
+        }
+        values
+    }
+
+    #[test]
+    fn timer_heap_fires_in_deadline_then_insertion_order_and_skips_blocked_targets() {
+        let limits = timer_limits();
+        let vm = ResourceAccount::vm(limits);
+        let tenant = vm.tenant_accounted(limits).unwrap();
+        let module = crate::tests::module();
+        let mut worker = ScalarWorker::with_request_capacity(&tenant, 2, 2).unwrap();
+        let first = worker.spawn_with_heap(&module, limits, 4, 4).unwrap();
+        let blocked = worker.spawn_with_heap(&module, limits, 1, 4).unwrap();
+        let add = module.handler("Add").unwrap();
+        let future = Duration::from_millis(60_000);
+        // Insertion order is [1, 2, 3] on `first` plus [9] on `blocked`; pop
+        // order during the re-stamp follows the insertion sequence numbers.
+        for value in [1, 2, 3] {
+            worker
+                .schedule_timer(
+                    first,
+                    &add,
+                    future.as_millis() as i64,
+                    &[value],
+                    128,
+                    &ListPayload::default(),
+                    BytePayload::default(),
+                )
+                .unwrap();
+        }
+        worker
+            .schedule_timer(
+                blocked,
+                &add,
+                future.as_millis() as i64,
+                &[9],
+                128,
+                &ListPayload::default(),
+                BytePayload::default(),
+            )
+            .unwrap();
+        // Re-stamp: node 1 and node 2 tie at 30ms ago (FIFO tie-break), node 3
+        // is 40ms ago (must jump ahead despite inserting last).
+        let now = Instant::now();
+        let stamp = |offset: u64| {
+            now.checked_sub(Duration::from_millis(offset))
+                .expect("boot time exceeds test offsets")
+        };
+        drain_back_and_stamp(&mut worker, [stamp(30), stamp(30), stamp(40), stamp(50)]);
+        // Fill the blocked actor's only mailbox slot so its timer cannot land.
+        worker.send(blocked, &add, &[0], 128).unwrap();
+        assert!(worker.flush_timers());
+        assert_eq!(mailbox_arguments(&mut worker, first), [3, 1, 2]);
+        assert_eq!(worker.timer_heap.len(), 1);
+        assert!(!worker.flush_timers());
+        assert_eq!(worker.actor(blocked).unwrap().mailbox.count, 1);
+        // Draining the mailbox unblocks the retained timer on the next pass.
+        let actor = worker.actor_mut(blocked).unwrap();
+        actor.mailbox.slots[actor.mailbox.head].take();
+        actor.mailbox.count = 0;
+        assert!(worker.flush_timers());
+        assert_eq!(mailbox_arguments(&mut worker, blocked), [9]);
+        assert_eq!(worker.timer_heap.len(), 0);
+        drop((worker, tenant));
+        assert_eq!(vm.used(), Resources::default());
+    }
+
+    #[test]
+    fn stopping_a_target_drops_its_pending_timers_without_disturbing_others() {
+        let limits = timer_limits();
+        let vm = ResourceAccount::vm(limits);
+        let tenant = vm.tenant_accounted(limits).unwrap();
+        let module = crate::tests::module();
+        let mut worker = ScalarWorker::with_request_capacity(&tenant, 2, 2).unwrap();
+        let kept = worker.spawn_with_heap(&module, limits, 4, 4).unwrap();
+        let doomed = worker.spawn_with_heap(&module, limits, 4, 4).unwrap();
+        let add = module.handler("Add").unwrap();
+        for (target, value) in [(kept, 1), (doomed, 2), (kept, 3)] {
+            worker
+                .schedule_timer(
+                    target,
+                    &add,
+                    60_000,
+                    &[value],
+                    128,
+                    &ListPayload::default(),
+                    BytePayload::default(),
+                )
+                .unwrap();
+        }
+        worker.stop(doomed).unwrap();
+        assert_eq!(worker.timer_heap.len(), 2);
+        let now = Instant::now();
+        // Pop order is insertion order (seq 0 then seq 2 remain), so value 1
+        // receives the earlier deadline and value 3 the later one.
+        drain_back_and_stamp(
+            &mut worker,
+            [
+                now - Duration::from_millis(2),
+                now - Duration::from_millis(1),
+            ],
+        );
+        assert!(worker.flush_timers());
+        assert_eq!(mailbox_arguments(&mut worker, kept), [1, 3]);
+        assert_eq!(worker.timer_heap.len(), 0);
+        drop((worker, tenant));
         assert_eq!(vm.used(), Resources::default());
     }
 }

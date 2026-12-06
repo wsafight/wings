@@ -508,7 +508,7 @@ fn rename_rejects_invalid_names_and_missing_new_name() {
         assert_eq!(responses[0]["error"]["code"], -32602, "{params}");
     }
 
-    // Empty, numeric start, keywords, punctuation and unicode identifiers.
+    // Empty, numeric start, keywords, punctuation.
     for bad in [
         "",
         "9lives",
@@ -516,10 +516,9 @@ fn rename_rejects_invalid_names_and_missing_new_name() {
         "actor",
         "null",
         "true",
+        "reply",
         "has-dash",
         "has space",
-        "héllo",
-        "日本語",
     ] {
         let responses = srv.handle(&json!({
             "jsonrpc": "2.0", "id": 1, "method": "textDocument/rename",
@@ -532,8 +531,17 @@ fn rename_rejects_invalid_names_and_missing_new_name() {
         assert_eq!(responses[0]["error"]["code"], -32602, "newName {bad:?}");
     }
 
-    // Valid shapes: leading underscore, digits after first char, mixed case.
-    for good in ["_x", "n2", "camelCase", "snake_case", "A"] {
+    // Valid shapes: leading underscore, digits after first char, mixed case,
+    // and Unicode identifiers, which the lexer accepts.
+    for good in [
+        "_x",
+        "n2",
+        "camelCase",
+        "snake_case",
+        "A",
+        "héllo",
+        "日本語",
+    ] {
         let responses = srv.handle(&json!({
             "jsonrpc": "2.0", "id": 1, "method": "textDocument/rename",
             "params": {

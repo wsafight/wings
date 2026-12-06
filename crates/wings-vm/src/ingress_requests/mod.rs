@@ -20,6 +20,16 @@ const PHASE_SCALAR_READY: u8 = 1;
 const PHASE_SLOW_PENDING: u8 = 2;
 const PHASE_SLOW_READY: u8 = 3;
 
+#[inline]
+fn pack_generation_phase(generation: u32, phase: u8) -> u64 {
+    (u64::from(generation) << 32) | u64::from(phase)
+}
+
+#[inline]
+fn unpack_generation_phase(packed: u64) -> (u32, u8) {
+    ((packed >> 32) as u32, packed as u8)
+}
+
 pub struct IngressRequest {
     table: Arc<ReplyTable>,
     reply_type: ValueType,
@@ -57,19 +67,33 @@ pub(crate) struct ReplyTable {
     free: Box<[AlignedWord]>,
     #[cfg(unix)]
     reactor_wakes: [(AtomicI32, AtomicBool); MAX_REACTOR_SHARDS],
+    /// Counts writers currently inside `notify_reactor_shard`. A pipe owner
+    /// tearing its shard down stores -1 and then waits for this counter to
+    /// drain before closing the descriptor, so a wake byte can never land in
+    /// a file descriptor the OS has since reused for an unrelated socket.
+    #[cfg(unix)]
+    reactor_wake_writers: AtomicUsize,
     account: ResourceAccount,
+    epoch: Instant,
     _charge: Reservation,
 }
 
 #[repr(align(64))]
 struct ReplySlot {
     locked: AtomicBool,
-    phase: AtomicU8,
+    /// Packed `(generation << 32) | phase` word: publishers validate and
+    /// transition both atomically, so a stale-generation completion can never
+    /// pass a phase check against a reused slot. `phase` must never be written
+    /// outside this word.
+    gen_phase: AtomicU64,
     has_waiter: AtomicBool,
     #[cfg(unix)]
     reactor_shard: AtomicU8,
     scalar_value: AtomicI64,
-    deadline: UnsafeCell<Instant>,
+    /// Request deadline as nanoseconds since `ReplyTable::epoch`; atomic so a
+    /// reused slot's initialization can never race a lagging publisher's read
+    /// (the previous `UnsafeCell<Instant>` was a cross-generation data race).
+    deadline_ns: AtomicU64,
     state: UnsafeCell<SlotState>,
 }
 
@@ -111,7 +135,7 @@ impl Drop for SlotGuard<'_> {
 impl ReplySlot {
     #[inline]
     fn is_ready(&self, ordering: Ordering) -> bool {
-        let phase = self.phase.load(ordering);
+        let (_, phase) = unpack_generation_phase(self.gen_phase.load(ordering));
         phase == PHASE_SCALAR_READY || phase == PHASE_SLOW_READY
     }
 
@@ -177,15 +201,14 @@ impl ReplyTable {
         slots
             .try_reserve_exact(capacity)
             .map_err(|_| "ingress result storage allocation failed")?;
-        let now = Instant::now();
         slots.resize_with(capacity, || ReplySlot {
             locked: AtomicBool::new(false),
-            phase: AtomicU8::new(PHASE_PENDING),
+            gen_phase: AtomicU64::new(pack_generation_phase(1, PHASE_PENDING)),
             has_waiter: AtomicBool::new(false),
             #[cfg(unix)]
             reactor_shard: AtomicU8::new(NO_REACTOR_SHARD),
             scalar_value: AtomicI64::new(0),
-            deadline: UnsafeCell::new(now),
+            deadline_ns: AtomicU64::new(0),
             state: UnsafeCell::new(SlotState {
                 generation: 1,
                 pending: None,
@@ -212,7 +235,10 @@ impl ReplyTable {
             free: free.into_boxed_slice(),
             #[cfg(unix)]
             reactor_wakes: std::array::from_fn(|_| (AtomicI32::new(-1), AtomicBool::new(false))),
+            #[cfg(unix)]
+            reactor_wake_writers: AtomicUsize::new(0),
             account: account.clone(),
+            epoch: Instant::now(),
             _charge: charge,
         }))
     }
@@ -275,8 +301,17 @@ impl ReplyTable {
     #[cfg(unix)]
     pub(crate) fn set_reactor_wake_fd_shard(&self, shard: usize, fd: i32) {
         if let Some((wake_fd, pending)) = self.reactor_wakes.get(shard) {
-            wake_fd.store(fd, Ordering::Release);
+            wake_fd.store(fd, Ordering::SeqCst);
             pending.store(false, Ordering::Release);
+            if fd < 0 {
+                // A notifier that registered as a writer before this store
+                // may still be writing to the descriptor the owner is about
+                // to close. Wait for every in-flight writer to finish so the
+                // close cannot race a write into a since-reused descriptor.
+                while self.reactor_wake_writers.load(Ordering::SeqCst) != 0 {
+                    std::hint::spin_loop();
+                }
+            }
         }
     }
 
@@ -293,9 +328,18 @@ impl ReplyTable {
         if let Some((wake_fd, pending)) = self.reactor_wakes.get(shard) {
             let fd = wake_fd.load(Ordering::Acquire);
             if fd >= 0 && !pending.swap(true, Ordering::AcqRel) {
-                let byte: u8 = 1;
-                // SAFETY: `fd` is a registered non-blocking pipe write end; ignoring EAGAIN/EBADF.
-                let _ = unsafe { libc::write(fd, std::ptr::from_ref(&byte).cast(), 1) };
+                // Register as a writer and revalidate: teardown stores -1
+                // before waiting for this counter to drain, so a writer that
+                // still observes a live descriptor after the revalidation
+                // provably finishes its write before the owner may close it.
+                self.reactor_wake_writers.fetch_add(1, Ordering::SeqCst);
+                let fd = wake_fd.load(Ordering::SeqCst);
+                if fd >= 0 {
+                    let byte: u8 = 1;
+                    // SAFETY: the write end stays open until this counter drains; EAGAIN is ignored.
+                    let _ = unsafe { libc::write(fd, std::ptr::from_ref(&byte).cast(), 1) };
+                }
+                self.reactor_wake_writers.fetch_sub(1, Ordering::SeqCst);
             }
         }
     }
@@ -375,31 +419,40 @@ impl ReplyTable {
         while let Some(index) = self.claim_free_slot() {
             let slot_ref = &self.slots[index];
             // Exclusive ownership via the free bitmap: no caller or publisher
-            // holds this slot until we publish it below.
-            let generation = unsafe {
-                let state = &mut *slot_ref.state.get();
-                if state.generation == 0 {
+            // of this generation exists yet, but a lagging notifier of the
+            // retired generation may still lock this slot — so the state write
+            // is lock-guarded like every other access.
+            let generation = {
+                let mut slot = slot_ref.lock();
+                if slot.generation == 0 {
+                    // Generation 0 marks a slot retired permanently after u32
+                    // wrap; it stays claimed and is never reused.
                     continue;
                 }
-                let generation = state.generation;
+                let generation = slot.generation;
                 let Some(charge) = charge.take() else {
                     return Err("missing request admission charge".into());
                 };
-                state.pending = Some(Pending {
+                slot.pending = Some(Pending {
                     deadline,
                     outcome: None,
                     caller: true,
                     publisher: true,
                     charge,
                 });
-                *slot_ref.deadline.get() = deadline;
                 generation
             };
+            slot_ref
+                .deadline_ns
+                .store(self.encode_deadline(deadline), Ordering::Relaxed);
             #[cfg(unix)]
             slot_ref
                 .reactor_shard
                 .store(NO_REACTOR_SHARD, Ordering::Relaxed);
-            slot_ref.phase.store(PHASE_PENDING, Ordering::Release);
+            slot_ref.gen_phase.store(
+                pack_generation_phase(generation, PHASE_PENDING),
+                Ordering::Release,
+            );
             return Ok((
                 IngressRequest {
                     table: self.clone(),
@@ -434,16 +487,19 @@ impl ReplyTable {
 
     fn finish_scalar(&self, index: usize, generation: u32, value: i64) {
         let slot_ref = &self.slots[index];
-        // `deadline` is initialized in `start()` before the publisher is
-        // created and never mutated until the slot is retired.
-        let deadline = unsafe { *slot_ref.deadline.get() };
-        if Instant::now() < deadline {
+        // The deadline gate is a pure fast-path hint: correctness never depends
+        // on it because the packed compare-exchange below validates the
+        // generation atomically together with the phase transition. A stale
+        // generation therefore cannot write the scalar result or flip a reused
+        // slot back to ready.
+        if Instant::now() < self.decode_deadline(slot_ref.deadline_ns.load(Ordering::Relaxed)) {
             slot_ref.scalar_value.store(value, Ordering::Relaxed);
+            let expected = pack_generation_phase(generation, PHASE_PENDING);
             if slot_ref
-                .phase
+                .gen_phase
                 .compare_exchange(
-                    PHASE_PENDING,
-                    PHASE_SCALAR_READY,
+                    expected,
+                    pack_generation_phase(generation, PHASE_SCALAR_READY),
                     Ordering::SeqCst,
                     Ordering::Acquire,
                 )
@@ -454,6 +510,21 @@ impl ReplyTable {
             }
         }
         self.finish(index, generation, RequestOutcome::Reply(value));
+    }
+
+    #[inline]
+    fn encode_deadline(&self, deadline: Instant) -> u64 {
+        deadline
+            .saturating_duration_since(self.epoch)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64
+    }
+
+    #[inline]
+    fn decode_deadline(&self, nanos: u64) -> Instant {
+        self.epoch
+            .checked_add(Duration::from_nanos(nanos))
+            .unwrap_or(self.epoch)
     }
 
     fn finish(&self, index: usize, generation: u32, outcome: RequestOutcome) {
@@ -475,12 +546,15 @@ impl ReplyTable {
             });
         }
         pending.publisher = false;
-        self.slots[index]
-            .phase
-            .store(PHASE_SLOW_READY, Ordering::Release);
+        // The slot lock validates the generation above, so packing the same
+        // generation here cannot regress a newer generation's word.
+        self.slots[index].gen_phase.store(
+            pack_generation_phase(generation, PHASE_SLOW_READY),
+            Ordering::Release,
+        );
         let thread = slot.waiter.take();
         self.slots[index].has_waiter.store(false, Ordering::Release);
-        let (retired, reusable) = retire(&mut slot);
+        let (retired, reusable) = retire(&self.slots[index], &mut slot);
         drop(slot);
         if reusable {
             self.release_free_slot(index);
@@ -493,7 +567,7 @@ impl ReplyTable {
     }
 }
 
-fn retire(slot: &mut SlotState) -> (Option<Reservation>, bool) {
+fn retire(slot_ref: &ReplySlot, slot: &mut SlotState) -> (Option<Reservation>, bool) {
     if slot
         .pending
         .as_ref()
@@ -501,6 +575,13 @@ fn retire(slot: &mut SlotState) -> (Option<Reservation>, bool) {
     {
         let charge = slot.pending.take().map(|pending| pending.charge);
         slot.generation = slot.generation.checked_add(1).unwrap_or(0);
+        // Publish the generation bump atomically in the packed word so
+        // publisher-side compare-exchanges stop matching this generation at
+        // the same instant the caller becomes able to reuse the slot.
+        slot_ref.gen_phase.store(
+            pack_generation_phase(slot.generation, PHASE_SLOW_READY),
+            Ordering::Release,
+        );
         (charge, slot.generation != 0)
     } else {
         (None, false)

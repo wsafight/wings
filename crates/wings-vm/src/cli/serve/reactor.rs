@@ -15,6 +15,11 @@ use super::*;
 pub(super) const MAX_REACTOR_CONNECTIONS: usize = 1024;
 pub(super) const REACTOR_READ_CHUNK: usize = 4096;
 pub(super) const REACTOR_BUFFER_SHRINK_THRESHOLD: usize = 8192;
+/// Hard cap on one connection's queued-but-unwritten bytes: replies have no
+/// inherent size limit, so without it a single huge reply (or a stalled
+/// reader absorbing many) grows `write_buf` unboundedly inside the 2 MiB
+/// connection quota's blind spot.
+pub(super) const MAX_REACTOR_WRITE_BUF_BYTES: usize = 1 << 20;
 const IDLE_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
@@ -55,6 +60,13 @@ pub(super) struct ReactorConn {
     pub(super) pending: Option<PendingResponse>,
     pub(super) close_after_write: bool,
     pub(super) eof_seen: bool,
+    /// Last time queued output made write progress (or was first queued);
+    /// `None` while nothing is pending. The idle sweep cannot use
+    /// `last_activity` for stalled writers — it is only refreshed by
+    /// successful writes, so a zero-window reader would pin the connection
+    /// slot forever. Any progress resets this deadline, so slow readers
+    /// survive and only permanently stuck connections are reclaimed.
+    pub(super) write_progress_at: Option<Instant>,
     in_pending_list: bool,
     mute_read_while_pending: bool,
     reg_read: bool,
@@ -79,6 +91,7 @@ impl ReactorConn {
             pending: None,
             close_after_write: false,
             eof_seen: false,
+            write_progress_at: None,
             in_pending_list: false,
             mute_read_while_pending: false,
             reg_read: true,
@@ -158,13 +171,23 @@ impl ReactorConn {
         }
     }
 
+    /// Writes as much of the queued output as the kernel accepts. Returns
+    /// false when the connection must close: hard I/O error, zero-progress
+    /// EOF, or a write buffer that already exceeds the hard cap.
     pub(super) fn flush_write(&mut self) -> bool {
+        if self.write_buf.len() - self.write_pos > MAX_REACTOR_WRITE_BUF_BYTES {
+            return false;
+        }
+        if self.write_pos == 0 && self.write_pos < self.write_buf.len() {
+            self.write_progress_at.get_or_insert_with(Instant::now);
+        }
         while self.write_pos < self.write_buf.len() {
             match self.stream.write(&self.write_buf[self.write_pos..]) {
                 Ok(0) => return false,
                 Ok(n) => {
                     self.write_pos += n;
                     self.last_activity = Instant::now();
+                    self.write_progress_at = Some(Instant::now());
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => return true,
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
@@ -173,10 +196,20 @@ impl ReactorConn {
         }
         self.write_buf.clear();
         self.write_pos = 0;
+        self.write_progress_at = None;
         if self.write_buf.capacity() > REACTOR_BUFFER_SHRINK_THRESHOLD {
             self.write_buf.shrink_to(REACTOR_BUFFER_SHRINK_THRESHOLD);
         }
         !self.close_after_write
+    }
+
+    /// True once queued output has gone without any write progress for the
+    /// socket I/O timeout. Progress of any size resets the deadline, so slow
+    /// readers survive and only permanently stuck zero-window clients are
+    /// reclaimed — including ones that stall before their first byte.
+    pub(super) fn write_stall_expired(&self, now: Instant) -> bool {
+        self.write_progress_at
+            .is_some_and(|since| now.saturating_duration_since(since) >= SOCKET_IO_TIMEOUT)
     }
 
     pub(super) fn queue_http_json(&mut self, status: u16, text: &str, body: &[u8], close: bool) {
@@ -382,10 +415,11 @@ pub(super) fn run_reactor_shard(
             for slot in 0..slab.slots.len() {
                 let expired = match slab.slots.get(slot) {
                     Some(SlabEntry::Occupied { conn, .. }) => {
-                        conn.pending.is_none()
-                            && !conn.has_write_pending()
-                            && now.saturating_duration_since(conn.last_activity)
-                                >= SOCKET_IO_TIMEOUT
+                        conn.write_stall_expired(now)
+                            || (conn.pending.is_none()
+                                && !conn.has_write_pending()
+                                && now.saturating_duration_since(conn.last_activity)
+                                    >= SOCKET_IO_TIMEOUT)
                     }
                     _ => false,
                 };

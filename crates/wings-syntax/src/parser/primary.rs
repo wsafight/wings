@@ -286,7 +286,9 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                         cursor: 0,
                         expression_nodes: self.expression_nodes,
                         expression_depth: self.expression_depth,
+                        expression_limit_reported: self.expression_limit_reported,
                         block_depth: self.block_depth,
+                        bracket_depth: 0,
                         diagnostics: Vec::new(),
                     };
                     let expr = sub.expression(0, true, true);
@@ -294,6 +296,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                         sub.error_at("unexpected tokens after interpolated expression", hole_span);
                     }
                     self.expression_nodes = sub.expression_nodes;
+                    self.expression_limit_reported |= sub.expression_limit_reported;
                     for diag in sub.diagnostics {
                         if self.diagnostics.len() < MAX_DIAGNOSTICS {
                             self.diagnostics.push(diag);
@@ -306,63 +309,83 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
         ExprKind::InterpolatedString(parts)
     }
 
-    fn if_expr(&mut self, start: usize) -> Expr {
-        self.bump(); // 'if'
-        let condition = self.expression(0, true, false);
-        let then_branch = self.block();
-        let (else_branch, end) = if self.at(TokenKind::Else) {
-            self.bump();
+    fn if_expr(&mut self) -> Expr {
+        // `else if` chains are collected iteratively and folded bottom-up:
+        // direct recursion here would bypass `expression_depth` (only the
+        // 256-node budget bounds these chains) and deep chains overflowed
+        // the parser stack.
+        let mut arms: Vec<(usize, Expr, Block)> = Vec::new();
+        let mut final_else: Option<Block> = None;
+        loop {
+            let arm_start = self.current().span.start;
+            self.bump(); // 'if'
+            let condition = self.expression(0, true, false);
+            let then_branch = self.block();
+            arms.push((arm_start, condition, then_branch));
+            if !self.at(TokenKind::Else) {
+                break;
+            }
+            self.bump(); // 'else'
             if self.at(TokenKind::If) {
                 self.expression_nodes += 1;
                 if self.expression_nodes > 256 {
                     self.error("expression exceeds the 256-node frontend limit");
                     let err_span = self.current().span;
-                    (
-                        Some(Block {
-                            statements: Vec::new(),
-                            tail: Some(Box::new(Expr {
-                                kind: ExprKind::Error,
-                                span: err_span,
-                            })),
+                    final_else = Some(Block {
+                        statements: Vec::new(),
+                        tail: Some(Box::new(Expr {
+                            kind: ExprKind::Error,
                             span: err_span,
-                        }),
-                        err_span.end,
-                    )
-                } else {
-                    let nested = self.if_expr(self.current().span.start);
-                    let nested_span = nested.span;
-                    (
-                        Some(Block {
-                            statements: Vec::new(),
-                            tail: Some(Box::new(nested)),
-                            span: nested_span,
-                        }),
-                        nested_span.end,
-                    )
+                        })),
+                        span: err_span,
+                    });
+                    break;
                 }
-            } else {
-                let block = self.block();
-                let block_end = block.span.end;
-                (Some(block), block_end)
+                continue;
             }
-        } else {
-            (None, then_branch.span.end)
-        };
-        Expr {
-            kind: ExprKind::If {
-                condition: Box::new(condition),
-                then_branch,
-                else_branch,
-            },
-            span: Span::new(start, end),
+            final_else = Some(self.block());
+            break;
         }
+        // The whole chain's end is the final `else` block's end, or the last
+        // `then` branch when the chain has no `else`.
+        let end = final_else.as_ref().map_or_else(
+            || {
+                arms.last()
+                    .expect("if expression has at least one arm")
+                    .2
+                    .span
+                    .end
+            },
+            |block| block.span.end,
+        );
+        let mut else_branch = final_else;
+        while let Some((arm_start, condition, then_branch)) = arms.pop() {
+            let span = Span::new(arm_start, end);
+            else_branch = Some(Block {
+                statements: Vec::new(),
+                tail: Some(Box::new(Expr {
+                    kind: ExprKind::If {
+                        condition: Box::new(condition),
+                        then_branch,
+                        else_branch,
+                    },
+                    span,
+                })),
+                span,
+            });
+        }
+        let Some(Expr { kind, span }) = else_branch.and_then(|block| block.tail.map(|tail| *tail))
+        else {
+            unreachable!("if expression always produces at least one arm");
+        };
+        Expr { kind, span }
     }
 
     pub(super) fn primary(&mut self, multiline: bool, allow_struct_init: bool) -> Expr {
         let start = self.current().span.start;
         let mut span = self.current().span;
         let kind = match self.current().kind {
-            TokenKind::If => return self.if_expr(start),
+            TokenKind::If => return self.if_expr(),
             TokenKind::Match => return self.match_expr(start),
             TokenKind::LeftBracket => return self.list_literal(start),
             TokenKind::SelfKw => {

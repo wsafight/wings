@@ -50,18 +50,23 @@ impl Lowerer<'_> {
         self.push(ty, operation)
     }
 
+    /// Rebuilds the record chain for `base.fields = rhs` bottom-up.
+    ///
+    /// `rhs_reg` must already be evaluated: the caller evaluates the
+    /// right-hand side before re-reading the base binding so a right-hand
+    /// side that itself assigns the same base cannot be overwritten by a
+    /// stale pre-evaluation snapshot.
     pub(super) fn lower_deep_assign(
         &mut self,
         base_reg: Register,
         fields: &[Name],
         operator: Option<BinaryOperator>,
-        rhs_expr: &Expr,
+        rhs_reg: Register,
     ) -> Result<Register, String> {
         if fields.is_empty() {
-            let rhs = self.expression(rhs_expr)?;
             return match operator {
-                None => Ok(rhs),
-                Some(op) => self.apply_binary_op(op, base_reg, rhs),
+                None => Ok(rhs_reg),
+                Some(op) => self.apply_binary_op(op, base_reg, rhs_reg),
             };
         }
         let ValueType::RecordRef(schema) = self.instructions[base_reg].ty else {
@@ -76,7 +81,7 @@ impl Lowerer<'_> {
         let target_ty = *target_ty;
 
         let new_child = if fields.len() == 1 && operator.is_none() {
-            self.expression(rhs_expr)?
+            rhs_reg
         } else {
             let old_child = self.push(
                 target_ty,
@@ -85,7 +90,7 @@ impl Lowerer<'_> {
                     field: target_idx,
                 },
             )?;
-            self.lower_deep_assign(old_child, &fields[1..], operator, rhs_expr)?
+            self.lower_deep_assign(old_child, &fields[1..], operator, rhs_reg)?
         };
 
         let mut new_args = Vec::with_capacity(schema_fields.len());
@@ -125,9 +130,15 @@ impl Lowerer<'_> {
                     operator,
                     value,
                 } => {
+                    // Evaluate the right-hand side before reading the target
+                    // binding: `p.a = if c { p.b = x; y } else { z }` mutates
+                    // `p` during evaluation, and reconstructing the assignment
+                    // from the pre-evaluation snapshot would silently discard
+                    // that mutation.
+                    let rhs = self.expression(value)?;
                     let current = self.bindings[&target.base.text];
                     let updated =
-                        self.lower_deep_assign(current, &target.fields, *operator, value)?;
+                        self.lower_deep_assign(current, &target.fields, *operator, rhs)?;
                     self.bindings.insert(target.base.text.clone(), updated);
                 }
                 Statement::Expr(value) => {
@@ -330,6 +341,26 @@ impl Lowerer<'_> {
         scrutinee: Register,
         arms: &[MatchArm],
     ) -> Result<Register, String> {
+        // The merge-key set is the union of assignments across every arm and
+        // never shrinks as the chain descends, so compute it once here instead
+        // of rescanning all remaining arms at each level (O(K^2) -> O(N)).
+        let mut mutated = BTreeSet::new();
+        for arm in arms {
+            collect_assigned_arm(arm, &mut mutated);
+        }
+        let mutated_keys: Vec<String> = mutated
+            .into_iter()
+            .filter(|key| self.bindings.contains_key(key))
+            .collect();
+        self.lower_match_chain(scrutinee, arms, &mutated_keys)
+    }
+
+    fn lower_match_chain(
+        &mut self,
+        scrutinee: Register,
+        arms: &[MatchArm],
+        mutated_keys: &[String],
+    ) -> Result<Register, String> {
         let [first, rest @ ..] = arms else {
             return Err("empty match arms".into());
         };
@@ -378,21 +409,11 @@ impl Lowerer<'_> {
             }
         };
 
-        let mut mutated = BTreeSet::new();
-        collect_assigned_arm(first, &mut mutated);
-        for arm in rest {
-            collect_assigned_arm(arm, &mut mutated);
-        }
-        let mutated_keys: Vec<String> = mutated
-            .into_iter()
-            .filter(|k| self.bindings.contains_key(k))
-            .collect();
-
         self.lower_branch_with(
             cond,
-            &mutated_keys,
+            mutated_keys,
             |this| this.lower_match_arm_body(scrutinee, first),
-            |this| this.lower_match_arms(scrutinee, rest),
+            |this| this.lower_match_chain(scrutinee, rest, mutated_keys),
         )
     }
 

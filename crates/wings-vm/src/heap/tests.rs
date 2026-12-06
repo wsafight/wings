@@ -596,3 +596,53 @@ fn sweep_except_sole_leaf_reclaims_multiple_temporaries_and_compacts_buffer_pool
     drop(heap);
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn in_place_string_append_and_slack_shrink_charge_exact_capacity() {
+    let limit = Resources {
+        bytes: 1 << 20,
+        processes: 4,
+        messages: 4,
+        requests: 4,
+    };
+    let vm = ResourceAccount::vm(limit);
+    let tenant = vm.tenant(limit).unwrap();
+    let process = tenant.process(limit).unwrap();
+    let mut heap = RecordHeap::new(&process, 16, 4).unwrap();
+    let base_bytes = heap.stats().charged_bytes;
+
+    let len = 32usize;
+    let mut buf = heap.prepare_bytes(len).unwrap();
+    buf.as_mut_vec().resize(len, b'a');
+    let mut pending = Some(buf);
+    let reference = loop {
+        if let Some(r) = heap
+            .allocate_string_chunk(&mut pending, len, &mut 0)
+            .unwrap()
+        {
+            break r;
+        }
+    };
+    assert_eq!(heap.stats().charged_bytes, base_bytes + len as u64);
+
+    // First growth doubles capacity to max(2 * 32, 64) = 64: charged +32.
+    let next = heap
+        .try_append_string_in_place(reference, &[b'b'; 8], 8)
+        .unwrap()
+        .expect("unique slot should accept in-place append");
+    assert_eq!(heap.stats().charged_bytes, base_bytes + 64);
+    // Appending within the reserved capacity charges nothing more.
+    let next = heap
+        .try_append_string_in_place(next, &[b'c'; 20], 20)
+        .unwrap()
+        .expect("append fits inside reserved capacity");
+    assert_eq!(heap.stats().charged_bytes, base_bytes + 64);
+
+    // Commit-time slack shrink refunds capacity minus the exact length.
+    assert!(heap.shrink_string_slack(next));
+    assert_eq!(heap.stats().charged_bytes, base_bytes + 60);
+    assert!(!heap.shrink_string_slack(next));
+
+    drop(heap);
+    assert_eq!(vm.used(), Resources::default());
+}

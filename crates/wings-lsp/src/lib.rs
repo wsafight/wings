@@ -216,7 +216,7 @@ impl Server {
                         let Some(new_name) = params.get("newName").and_then(Value::as_str) else {
                             return vec![error(id, -32602, "expected newName string")];
                         };
-                        if !is_valid_identifier(new_name) {
+                        if !wings_syntax::is_valid_identifier(new_name) {
                             return vec![error(
                                 id,
                                 -32602,
@@ -247,7 +247,11 @@ impl Server {
                     }
                     _ => {
                         let mut labels = HashMap::new();
-                        for keyword in ["actor", "struct", "state", "on", "reply", "fn", "let", "if", "else", "while", "for", "in", "match", "self", "spawn", "null", "true", "false"] {
+                        for keyword in wings_syntax::KEYWORDS
+                            .iter()
+                            .map(|&(word, _)| word)
+                            .chain(wings_syntax::CONTEXTUAL_KEYWORDS.iter().copied())
+                        {
                             labels.insert(keyword.to_owned(), json!({ "label": keyword, "kind": 14 }));
                         }
                         for ty in ["int", "bool", "str", "bytes", "pid", "req", "[int]"] {
@@ -402,40 +406,6 @@ fn find_symbol_index(analysis: &Analysis, offset: usize) -> Option<usize> {
                 .iter()
                 .position(|symbol| symbol.span.contains(offset))
         })
-}
-
-fn is_valid_identifier(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first == '_' || first.is_ascii_alphabetic()) {
-        return false;
-    }
-    if !chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric()) {
-        return false;
-    }
-    !matches!(
-        name,
-        "actor"
-            | "struct"
-            | "state"
-            | "on"
-            | "reply"
-            | "fn"
-            | "let"
-            | "if"
-            | "else"
-            | "while"
-            | "for"
-            | "in"
-            | "match"
-            | "self"
-            | "spawn"
-            | "null"
-            | "true"
-            | "false"
-    )
 }
 
 pub fn run(mut reader: impl BufRead, mut writer: impl Write) -> io::Result<bool> {

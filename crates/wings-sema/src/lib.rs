@@ -14,7 +14,10 @@ mod types;
 
 mod model;
 
-pub use model::{Analysis, Reference, Symbol, SymbolKind, Type};
+pub use model::{
+    ActorTables, Analysis, FunctionSignature, HandlerSignature, Reference, StructSchema, Symbol,
+    SymbolKind, Type,
+};
 fn is_pascal_case(text: &str) -> bool {
     text.as_bytes().first().is_some_and(u8::is_ascii_uppercase) && !text.contains('_')
 }
@@ -25,44 +28,15 @@ fn is_snake_case(text: &str) -> bool {
 
 type HandlerTriple = (Vec<(String, Type, Span)>, Option<Type>);
 
-fn check_acyclic_function_depths(edges: &[Vec<usize>]) -> Vec<Option<usize>> {
-    // 0 = unvisited, 1 = visiting, 2 = done
-    let n = edges.len();
-    let mut state = vec![0u8; n];
-    let mut memo: Vec<Option<usize>> = vec![None; n];
-
-    fn dfs(
-        u: usize,
-        edges: &[Vec<usize>],
-        state: &mut [u8],
-        memo: &mut [Option<usize>],
-    ) -> Option<usize> {
-        if state[u] == 1 {
-            return None;
-        }
-        if state[u] == 2 {
-            return memo[u];
-        }
-        state[u] = 1;
-        let mut max_depth = 1usize;
-        let mut reaches_cycle = false;
-        for &v in &edges[u] {
-            match dfs(v, edges, state, memo) {
-                Some(child_depth) => max_depth = max_depth.max(1 + child_depth),
-                None => reaches_cycle = true,
-            }
-        }
-        state[u] = 2;
-        memo[u] = (!reaches_cycle).then_some(max_depth);
-        memo[u]
-    }
-
-    for i in 0..n {
-        if state[i] == 0 {
-            dfs(i, edges, &mut state, &mut memo);
-        }
-    }
-    memo
+fn check_static_function_depths(edges: &[Vec<usize>]) -> Vec<usize> {
+    // Depths come from the SCC-condensed call DAG: edges inside a strongly
+    // connected component are recursion (bounded dynamically at runtime) and
+    // contribute a single entry, while edges between components accumulate
+    // exactly. Plain depth-first accounting instead infects every caller of a
+    // recursive leaf with "reaches a cycle", skipping the depth check for
+    // arbitrarily long acyclic chains that merely end in recursion.
+    let weights = vec![1usize; edges.len()];
+    wings_analysis::calls::acyclic_chain_costs(edges, &weights)
 }
 
 pub fn analyze(text: &str) -> Analysis {
@@ -81,6 +55,7 @@ pub fn analyze(text: &str) -> Analysis {
         current_call_targets: Vec::new(),
         handlers: HashMap::new(),
         effects_allowed: false,
+        in_state_initializer: false,
         structs: HashMap::new(),
         expr_depth: 0,
     };
@@ -117,6 +92,7 @@ pub fn analyze(text: &str) -> Analysis {
     // Pre-pass: resolve per-actor structs and handler signatures across all actors
     let mut precomputed_handlers: Vec<(HashMap<String, usize>, Vec<HandlerTriple>)> =
         Vec::with_capacity(parsed.program.actors.len());
+    let mut actor_tables: Vec<ActorTables> = Vec::with_capacity(parsed.program.actors.len());
 
     for actor in &parsed.program.actors {
         checker.current_actor = actor.name.text.clone();
@@ -293,13 +269,49 @@ pub fn analyze(text: &str) -> Analysis {
                 .actor_handlers
                 .insert(actor.name.text.clone(), handler_map.clone());
         }
+        let structs = parsed
+            .program
+            .structs
+            .iter()
+            .chain(actor.structs.iter())
+            .map(|decl| StructSchema {
+                name: decl.name.text.clone(),
+                fields: checker
+                    .structs
+                    .get(&decl.name.text)
+                    .map(|(_, fields)| fields.clone())
+                    .unwrap_or_default(),
+            })
+            .collect();
+        let handlers = actor
+            .handlers
+            .iter()
+            .zip(&handler_types)
+            .map(|(handler, (parameters, reply))| HandlerSignature {
+                parameters: parameters
+                    .iter()
+                    .map(|(name, ty, _)| (name.clone(), ty.clone()))
+                    .collect(),
+                reply: reply.clone(),
+                is_reply: handler.is_reply,
+            })
+            .collect();
+        actor_tables.push(ActorTables {
+            structs,
+            handlers,
+            functions: Vec::new(),
+        });
         precomputed_handlers.push((handler_map, handler_types));
     }
 
     let mut actor_states = Vec::with_capacity(parsed.program.actors.len());
 
-    for (actor, (handler_map, handler_types)) in
-        parsed.program.actors.iter().zip(precomputed_handlers)
+    for (actor_index, (actor, (handler_map, handler_types))) in parsed
+        .program
+        .actors
+        .iter()
+        .zip(precomputed_handlers)
+        .enumerate()
     {
         checker.current_actor = actor.name.text.clone();
         checker.functions.clear();
@@ -374,6 +386,13 @@ pub fn analyze(text: &str) -> Analysis {
                 .insert(function.name.text.clone(), (symbol, fn_idx));
             fn_entries.push((function, parameters, result));
         }
+        actor_tables[actor_index].functions = fn_entries
+            .iter()
+            .map(|(_, parameters, result)| FunctionSignature {
+                parameters: parameters.clone(),
+                result: result.clone(),
+            })
+            .collect();
 
         // Pass 2: check all function bodies and collect call-graph edges
         let mut call_edges = vec![Vec::new(); fn_entries.len()];
@@ -402,11 +421,11 @@ pub fn analyze(text: &str) -> Analysis {
             call_edges[fn_idx] = std::mem::take(&mut checker.current_call_targets);
         }
 
-        for (fn_idx, depth_opt) in check_acyclic_function_depths(&call_edges)
+        for (fn_idx, depth) in check_static_function_depths(&call_edges)
             .into_iter()
             .enumerate()
         {
-            if depth_opt.is_some_and(|depth| depth > 32) {
+            if depth > 32 {
                 checker.error(
                     "T017",
                     "function call chain exceeds 32",
@@ -421,7 +440,23 @@ pub fn analyze(text: &str) -> Analysis {
             if !state.name.text.is_empty() && !is_snake_case(&state.name.text) {
                 checker.error("T020", "state names must use snake_case", state.name.span);
             }
+            // The wildcard discards its initializer value but nothing can
+            // ever read the binding back, and several `state _` entries
+            // produce duplicate "_" fields in the synthesized $State record.
+            if state.name.text == "_" {
+                checker.error(
+                    "T004",
+                    "state bindings cannot use the wildcard '_'",
+                    state.name.span,
+                );
+            }
+            // State initializers may read earlier states, but assigning any
+            // state inside one would be silently dropped: the lowering pushes
+            // each initializer's value register into the `$State` record once,
+            // so intermediate mutations never reach it.
+            checker.in_state_initializer = true;
             let actual = checker.expression(&state.default, &state_scope);
+            checker.in_state_initializer = false;
             let declared = match &state.ty {
                 Some(ty_expr) => {
                     let decl = checker.resolve_type(ty_expr);
@@ -487,10 +522,14 @@ pub fn analyze(text: &str) -> Analysis {
         symbols: checker.symbols,
         references: checker.references,
         actor_states,
+        actor_tables,
         target_actors: checker.target_actors,
     }
 }
 
+// Lexer keywords (`wings_syntax::KEYWORDS`) never scan as identifiers, so
+// only the semantic reservations live here: built-in type spellings and
+// effect builtin names.
 fn is_reserved_name(name: &str) -> bool {
     matches!(
         name,
@@ -503,9 +542,6 @@ fn is_reserved_name(name: &str) -> bool {
             | "unit"
             | "box"
             | "gc"
-            | "self"
-            | "spawn"
-            | "null"
             | "send_after"
             | "monitor"
             | "hostcall"
@@ -529,6 +565,7 @@ struct Checker {
     current_call_targets: Vec<usize>,
     handlers: HashMap<String, usize>,
     effects_allowed: bool,
+    in_state_initializer: bool,
     structs: StructMap,
     expr_depth: usize,
 }

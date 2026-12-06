@@ -5,6 +5,7 @@ use super::emit_heap_alloc::{
 };
 use super::emit_heap_reuse::emit_inline_prepend_int;
 use super::emit_string::emit_inline_string_op;
+use super::sra::RecordAnalysis;
 use super::*;
 
 /// Shared inline slot-table lookup and generation/occupied validation for
@@ -181,6 +182,8 @@ pub(super) fn emit_heap_op(
     output: Value,
     function: &Function,
     operation: &Operation,
+    index: usize,
+    analysis: &RecordAnalysis,
     donor: Option<Value>,
     roots: Option<ShadowRoots>,
     live: &[usize],
@@ -269,9 +272,13 @@ pub(super) fn emit_heap_op(
                 ),
                 Operation::ConcatStrings(left, right) => {
                     let inplace = left != right
-                        && !live_after.contains(&left)
-                        && function.state != left
-                        && function.reply != left;
+                        && analysis.inplace_safe(
+                            left,
+                            index,
+                            live_after,
+                            function.state,
+                            function.reply,
+                        );
                     let op = if inplace {
                         wings_abi::HEAP_CONCAT_STRINGS | wings_abi::HEAP_OP_INPLACE_FLAG
                     } else {
@@ -283,27 +290,35 @@ pub(super) fn emit_heap_op(
                     wings_abi::HEAP_FILL_BYTES,
                     [Some(length), Some(value), None],
                 ),
-                Operation::ReplaceByte([value, index, byte]) => {
-                    let inplace = !live_after.contains(&value)
-                        && function.state != value
-                        && function.reply != value;
+                Operation::ReplaceByte([value, idx, byte]) => {
+                    let inplace = analysis.inplace_safe(
+                        value,
+                        index,
+                        live_after,
+                        function.state,
+                        function.reply,
+                    );
                     let op = if inplace {
                         wings_abi::HEAP_REPLACE_BYTE | wings_abi::HEAP_OP_INPLACE_FLAG
                     } else {
                         wings_abi::HEAP_REPLACE_BYTE
                     };
-                    (op, [Some(value), Some(index), Some(byte)])
+                    (op, [Some(value), Some(idx), Some(byte)])
                 }
-                Operation::ReplaceI64Be([value, index, number]) => {
-                    let inplace = !live_after.contains(&value)
-                        && function.state != value
-                        && function.reply != value;
+                Operation::ReplaceI64Be([value, idx, number]) => {
+                    let inplace = analysis.inplace_safe(
+                        value,
+                        index,
+                        live_after,
+                        function.state,
+                        function.reply,
+                    );
                     let op = if inplace {
                         wings_abi::HEAP_REPLACE_I64_BE | wings_abi::HEAP_OP_INPLACE_FLAG
                     } else {
                         wings_abi::HEAP_REPLACE_I64_BE
                     };
-                    (op, [Some(value), Some(index), Some(number)])
+                    (op, [Some(value), Some(idx), Some(number)])
                 }
                 _ => unreachable!(),
             };

@@ -516,6 +516,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "wings-analysis"
+version = "0.0.3"
+
+[[package]]
 name = "wings-artifact"
 version = "0.0.3"
 dependencies = [
@@ -555,6 +559,7 @@ name = "wings-ir"
 version = "0.0.3"
 dependencies = [
  "wings-abi",
+ "wings-analysis",
 ]
 
 [[package]]
@@ -571,6 +576,7 @@ dependencies = [
 name = "wings-sema"
 version = "0.0.3"
 dependencies = [
+ "wings-analysis",
  "wings-source",
  "wings-syntax",
 ]

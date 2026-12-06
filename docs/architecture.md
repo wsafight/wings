@@ -33,11 +33,12 @@ The workspace is organized into 10 focused crates along a strict Directed Acycli
 | Crate | Kind | Responsibility | Isolation Constraint |
 |---|---|---|---|
 | `wings-source` | lib | Source file IDs, UTF-8 byte spans, UTF-16 line/column mapping, diagnostics | Zero heavy external dependencies |
+| `wings-analysis` | lib | Dependency-free static analysis helpers (SCC-condensed call-chain cost accounting) shared across toolchain layers | No dependencies |
 | `wings-syntax` | lib | Lossless lexing, resilient recursive-descent parsing (with 64-level expression depth guard), AST definitions | Depends only on `wings-source` |
 | `wings-sema` | lib | Symbol resolution, type inference & checking, actor/struct/message validation | Independent of IR, Cranelift, and LSP wire types |
 | `wings-lsp` | bin + lib | `stdio` JSON-RPC language server (diagnostics, hover, goto-def, references, document symbols, rename, completion) | **Must never depend on** `wings-ir`, `wings-codegen`, or `wings-vm` |
 | `wings-abi` | lib | Managed C ABI layouts (`ScalarContext`, `EffectRequest`, `ShadowFrame`), status codes, type schemas | Pure contract definitions; no compiler or runtime logic |
-| `wings-ir` | lib | Validated managed IR, frame/step accounting, backward CFG live-reference root analysis | Depends only on `wings-abi` |
+| `wings-ir` | lib | Validated managed IR, frame/step accounting, backward CFG live-reference root analysis | Depends only on `wings-abi` and `wings-analysis` |
 | `wings-artifact` | lib | Bounded serialization & validation for `manifest.json` and multi-actor `bundle.json` | Depends only on `wings-abi` and `serde` |
 | `wings-codegen` | lib | IR-to-Cranelift machine code emission, superblock step coalescing, safepoints, native linking | Isolates heavy Cranelift dependencies |
 | `wings-compile` | bin + lib | End-to-end compilation driver, HIR lowering (`lower`), `check` / `build` / `build-app` CLI | Compiler toolchain entry point |

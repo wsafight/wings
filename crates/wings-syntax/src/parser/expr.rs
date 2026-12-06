@@ -146,19 +146,34 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
         multiline: bool,
         allow_struct_init: bool,
     ) -> Expr {
+        // The work-limit diagnostic fires once per statement: after recovery
+        // consumes the tail, every enclosing frame re-hits the same budget
+        // while unwinding, and re-reporting would bury the real error under
+        // copies of itself. Silent error nodes still let the structural
+        // parser consume brackets the first recovery deliberately left alone.
         if self.expression_depth >= 64 {
-            self.error("expression nesting exceeds the 64-level frontend limit");
+            let span = self.current().span;
+            if !self.expression_limit_reported {
+                self.expression_limit_reported = true;
+                self.error("expression nesting exceeds the 64-level frontend limit");
+                self.recover_expression_tail();
+            }
             return Expr {
                 kind: ExprKind::Error,
-                span: self.current().span,
+                span,
             };
         }
         self.expression_nodes += 1;
         if self.expression_nodes > 256 {
-            self.error("expression exceeds the 256-node frontend limit");
+            let span = self.current().span;
+            if !self.expression_limit_reported {
+                self.expression_limit_reported = true;
+                self.error("expression exceeds the 256-node frontend limit");
+                self.recover_expression_tail();
+            }
             return Expr {
                 kind: ExprKind::Error,
-                span: self.current().span,
+                span,
             };
         }
         self.expression_depth += 1;

@@ -613,6 +613,16 @@ fn sharded_request_hub_completes_concurrent_asks_and_cancels_off_global_state_lo
     for _ in 0..8 {
         owners.push(handle.spawn(&module, limits(8 << 20), 64).unwrap());
     }
+    let mut owner_caps = Vec::new();
+    for &owner in &owners {
+        let mut cap_req = handle
+            .request(owner, &fail, &[], 64, Duration::from_secs(5))
+            .unwrap();
+        let Some(RequestOutcome::Reply(cap)) = cap_req.wait(Duration::from_secs(5)).unwrap() else {
+            panic!("missing owner capability");
+        };
+        owner_caps.push(cap);
+    }
     // Wait for initial setup `Add` messages on targets to settle.
     let setup_deadline = std::time::Instant::now() + Duration::from_secs(5);
     for (idx, &t) in targets.iter().enumerate() {
@@ -646,7 +656,18 @@ fn sharded_request_hub_completes_concurrent_asks_and_cancels_off_global_state_lo
         let cancel_mode = i64::from(round % 2 == 1);
         let mut tickets = Vec::new();
         for (i, &owner) in owners.iter().enumerate() {
-            let target_cap = target_caps[i % target_caps.len()];
+            // Cancel rounds target the owner itself: while the owner is busy
+            // running `begin` (which issues and immediately cancels the ask),
+            // its queued self-`Get` cannot execute, so completion can never be
+            // recorded or begin delivery ahead of the inline cancel. A shared
+            // instant target races cancel against delivery pop — a cancel that
+            // loses is a fatal `InvalidCapability` for the owner — which is a
+            // genuine actor-model outcome but makes this test nondeterministic.
+            let target_cap = if cancel_mode == 1 {
+                owner_caps[i]
+            } else {
+                target_caps[i % target_caps.len()]
+            };
             tickets.push((
                 i,
                 handle

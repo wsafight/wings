@@ -49,7 +49,9 @@ impl Checker {
                         expression.span,
                     );
                 }
-                Type::Pid
+                // `self` provably addresses the current actor, so it carries
+                // the typed pid instead of erasing into bare `pid`.
+                Type::ActorPid(self.current_actor.clone())
             }
             ExprKind::Spawn(target_actor) => {
                 if !self.effects_allowed {
@@ -60,7 +62,7 @@ impl Checker {
                     );
                 }
                 match target_actor {
-                    None => Type::Pid,
+                    None => Type::ActorPid(self.current_actor.clone()),
                     Some(actor_name) => {
                         if actor_name.text.is_empty() {
                             Type::Unknown
@@ -477,12 +479,18 @@ impl Checker {
                     Type::Bool
                 }
                 BinaryOperator::Equal | BinaryOperator::NotEqual => {
-                    if left_type == Type::NullPid
-                        && matches!(right_type, Type::Pid | Type::ActorPid(_))
+                    // Equality is symmetric: `a == b` must be well-typed
+                    // exactly when `b == a` is. Compatibility in either
+                    // direction means the types overlap (identical, null
+                    // against any pid, or a typed pid against bare `pid`).
+                    if !self.types_compatible(&left_type, &right_type)
+                        && !self.types_compatible(&right_type, &left_type)
                     {
-                        // null == pid is valid
-                    } else {
-                        self.require(&right_type, &left_type, right.span);
+                        self.error(
+                            "T005",
+                            format!("cannot compare {left_type} with {right_type}"),
+                            expr_span,
+                        );
                     }
                     if matches!(
                         left_type,

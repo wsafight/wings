@@ -597,6 +597,60 @@ fn expression_work_limit_recovers_and_resets_for_following_handler() {
 }
 
 #[test]
+fn expression_limit_recovery_consumes_the_poisoned_tail_without_cascading() {
+    // A 300-term infix chain exceeds the 256-node budget mid-expression. The
+    // remaining terms must be consumed by recovery rather than re-parsed as
+    // phantom statements, so the parse reports exactly one diagnostic.
+    let long = std::iter::repeat_n("1", 300)
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let parsed = parse(&format!(
+        "actor P {{ state n = 0; on huge -> int {{ {long} }} }}"
+    ));
+    assert_eq!(
+        parsed
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "S003")
+            .count(),
+        1,
+        "{:?}",
+        parsed.diagnostics
+    );
+
+    // Multiline tails inside parentheses are part of the same expression:
+    // recovery must consume across the newlines inside the brackets without
+    // touching the enclosing closing parenthesis or the handler brace.
+    let spread = std::iter::repeat_n("1", 300)
+        .collect::<Vec<_>>()
+        .join("\n  + ");
+    let parsed = parse(&format!(
+        "actor P {{ state n = 0; on huge -> int {{ f({spread}) }} on next -> int {{ 1 }} }}"
+    ));
+    assert_eq!(
+        parsed
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "S003")
+            .count(),
+        1,
+        "{:?}",
+        parsed.diagnostics
+    );
+    assert_eq!(parsed.program.actors[0].handlers.len(), 2);
+    assert_eq!(
+        shape(
+            parsed.program.actors[0].handlers[1]
+                .body
+                .tail
+                .as_ref()
+                .unwrap()
+        ),
+        "1"
+    );
+}
+
+#[test]
 fn trivia_and_empty_input_are_valid_empty_programs() {
     for text in ["", " \r\n\t", "# 注释 😀\n", "// line comment\n"] {
         let parsed = parse(text);
@@ -659,4 +713,70 @@ fn hostile_and_malformed_inputs_never_panic_and_preserve_lossless_token_span() {
         let eof = parsed.tokens.last().expect("EOF token");
         assert_eq!(eof.span, Span::new(source.len(), source.len()));
     }
+}
+
+#[test]
+fn nested_list_types_stop_at_16_levels_without_consuming_the_file() {
+    for (opens, expect_error) in [(16usize, false), (17usize, true)] {
+        let ty = format!("{}int{}", "[".repeat(opens), "]".repeat(opens));
+        let source = format!("actor P {{ state items: {ty} = 0; on next -> int {{ 1 }} }}");
+        let parsed = parse(&source);
+        assert_eq!(
+            parsed
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("16-level")),
+            expect_error,
+            "depth {opens}: {:?}",
+            parsed.diagnostics
+        );
+        if expect_error {
+            // Recovery consumes only the type, so following items still parse.
+            assert_eq!(parsed.program.actors[0].handlers.len(), 1);
+        }
+    }
+
+    // Unclosed nested lists resynchronize at the statement boundary instead
+    // of swallowing the rest of the file.
+    let unclosed = format!(
+        "actor P {{ state items: {}int = 0; on next -> int {{ 1 }} }}",
+        "[".repeat(20)
+    );
+    let parsed = parse(&unclosed);
+    assert!(
+        parsed
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("16-level"))
+    );
+    assert_eq!(parsed.program.actors[0].handlers.len(), 1);
+}
+
+#[test]
+fn long_else_if_chains_parse_iteratively_and_stay_node_budgeted() {
+    // 60 chained `else if` arms would previously recurse ~60 frames deep;
+    // now they parse iteratively well within the shared 256-node budget.
+    let chain = std::iter::repeat_n("else if n == 0 { 1 } ", 60).collect::<String>();
+    let source = format!(
+        "actor P {{ state n = 0; on f -> int {{ if n == 1 {{ 0 }} {chain}else {{ 2 }} }} }}"
+    );
+    let parsed = parse(&source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+
+    // The outer budget is no longer refunded per block, so ~300 arms exceed
+    // the 256-node expression limit — the same accounting linear operator
+    // chains already follow — instead of crashing the parser stack.
+    let chain = std::iter::repeat_n("else if n == 0 { 1 } ", 300).collect::<String>();
+    let source = format!(
+        "actor P {{ state n = 0; on f -> int {{ if n == 1 {{ 0 }} {chain}else {{ 2 }} }} }}"
+    );
+    let parsed = parse(&source);
+    assert!(
+        parsed
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("256-node")),
+        "{:?}",
+        parsed.diagnostics
+    );
 }

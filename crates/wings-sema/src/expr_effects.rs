@@ -21,7 +21,17 @@ impl Checker {
                 }
                 let target_ty = self.expression(target, scope);
                 let resolved_target = match &target_ty {
-                    Type::Pid => Some(self.current_actor.clone()),
+                    Type::Pid => {
+                        // Bare `pid` carries no actor evidence: resolving the
+                        // handler against the current actor would silently
+                        // deliver the message with the wrong handler table.
+                        self.error(
+                            "T018",
+                            "cannot send to a bare 'pid'; annotate the target as 'pid<Actor>'",
+                            target.span,
+                        );
+                        None
+                    }
                     Type::ActorPid(name) => Some(name.clone()),
                     Type::Unknown => None,
                     other => {
@@ -114,7 +124,14 @@ impl Checker {
                 }
                 let target_ty = self.expression(target, scope);
                 let resolved_target = match &target_ty {
-                    Type::Pid => Some(self.current_actor.clone()),
+                    Type::Pid => {
+                        self.error(
+                            "T018",
+                            "cannot schedule a message to a bare 'pid'; annotate the target as 'pid<Actor>'",
+                            target.span,
+                        );
+                        None
+                    }
                     Type::ActorPid(name) => Some(name.clone()),
                     Type::Unknown => None,
                     other => {
@@ -259,7 +276,14 @@ impl Checker {
                 }
                 let target_ty = self.expression(target, scope);
                 let resolved_target = match &target_ty {
-                    Type::Pid => Some(self.current_actor.clone()),
+                    Type::Pid => {
+                        self.error(
+                            "T018",
+                            "cannot send a request to a bare 'pid'; annotate the target as 'pid<Actor>'",
+                            target.span,
+                        );
+                        None
+                    }
                     Type::ActorPid(name) => Some(name.clone()),
                     Type::Unknown => None,
                     other => {
@@ -361,7 +385,12 @@ impl Checker {
                                 then.span,
                             );
                         } else if let Some(expected_reply) = &target_reply {
-                            self.require(&parameters[2].1, expected_reply, then.span);
+                            // The reply value must be assignable into the
+                            // declared parameter: passing (declared, reply)
+                            // here inverted that check and accepted narrowing
+                            // assignments such as a bare-pid reply into a
+                            // `pid<Actor>` parameter.
+                            self.require(expected_reply, &parameters[2].1, then.span);
                         }
                     }
                 } else if !then.text.is_empty() {

@@ -103,10 +103,16 @@ pub fn build_with_frame_limit(
     let manifest_bytes = manifest.encode()?;
     let bytes = module.finish().emit().map_err(|error| error.to_string())?;
     fs::create_dir(directory).map_err(|error| format!("create new artifact directory: {error}"))?;
-    link_object_to_library(directory, bytes)?;
-    fs::write(directory.join("manifest.json"), manifest_bytes)
-        .map_err(|error| error.to_string())?;
-    Ok(())
+    let write_inner = (|| -> Result<(), String> {
+        link_object_to_library(directory, bytes)?;
+        fs::write(directory.join("manifest.json"), manifest_bytes)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    })();
+    if write_inner.is_err() {
+        let _ = fs::remove_dir_all(directory);
+    }
+    write_inner
 }
 
 fn new_object_module() -> Result<ObjectModule, String> {

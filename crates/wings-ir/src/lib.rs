@@ -156,6 +156,30 @@ pub enum Operation {
     PhiValue(usize),
 }
 
+impl Operation {
+    /// Runtime side effects suspend the coroutine at the effect boundary and
+    /// therefore require a resumable frame; pure operations execute inline.
+    pub fn is_effect(&self) -> bool {
+        matches!(
+            self,
+            Self::SendSelf { .. }
+                | Self::SendAfterSelf { .. }
+                | Self::Send { .. }
+                | Self::SendActor { .. }
+                | Self::SendAfter { .. }
+                | Self::SendAfterActor { .. }
+                | Self::Monitor { .. }
+                | Self::Hostcall { .. }
+                | Self::SelfPid
+                | Self::SpawnSelf
+                | Self::SpawnActor(_)
+                | Self::Request { .. }
+                | Self::RequestActor { .. }
+                | Self::CancelRequest(_)
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Instruction {
     pub ty: ValueType,
@@ -184,27 +208,7 @@ impl Handler {
     }
 
     pub fn completion_reply(&self) -> Option<ValueType> {
-        self.completion
-            .or(match (self.reply, self.parameters.as_slice()) {
-                (
-                    None,
-                    [
-                        (_, ValueType::RequestId),
-                        (_, ValueType::Int),
-                        (
-                            _,
-                            ty @ (ValueType::Int
-                            | ValueType::Bool
-                            | ValueType::Unit
-                            | ValueType::ListRef
-                            | ValueType::BytesRef
-                            | ValueType::StringRef
-                            | ValueType::Pid),
-                        ),
-                    ],
-                ) => Some(*ty),
-                _ => None,
-            })
+        wings_abi::completion_reply(self.completion, self.reply, &self.parameters)
     }
 }
 

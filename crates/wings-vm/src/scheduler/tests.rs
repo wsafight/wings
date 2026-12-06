@@ -855,7 +855,7 @@ fn large_mailboxes_preserve_fifo_wraparound_and_reserved_starting_position() {
             .is_err()
         );
         assert_eq!(actor.account().used(), baseline_full);
-        actor.mailbox.restore(first);
+        actor.mailbox.restore(first, true);
         for sequence in 1..=capacity / 2 {
             assert_eq!(actor.mailbox.pop().max_steps, sequence as u64);
         }
@@ -2526,6 +2526,7 @@ fn indexed_timer_wheel_drains_single_target_across_bucket_overflow_and_ready_pre
             account: proc_account.clone(),
             replies: replies.clone(),
             _node_charge: node_charge,
+            retries: 0,
         }))
     };
 

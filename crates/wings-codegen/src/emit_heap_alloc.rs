@@ -191,7 +191,7 @@ pub(super) fn emit_inline_arg_check(
             );
         }
         wings_abi::ValueType::BytesRef => {
-            let _ = emit_inline_slot_checked(
+            let (slot_ptr, _) = emit_inline_slot_checked(
                 builder,
                 pointer_type,
                 context,
@@ -205,9 +205,16 @@ pub(super) fn emit_inline_arg_check(
                     )
                 },
             );
+            let zero_i8 = builder.ins().iconst(types::I8, 0);
+            builder.ins().store(
+                MemFlags::new(),
+                zero_i8,
+                slot_ptr,
+                wings_abi::HEAP_SLOT_UNIQUE_OFFSET,
+            );
         }
         wings_abi::ValueType::StringRef => {
-            let _ = emit_inline_slot_checked(
+            let (slot_ptr, _) = emit_inline_slot_checked(
                 builder,
                 pointer_type,
                 context,
@@ -220,6 +227,13 @@ pub(super) fn emit_inline_arg_check(
                         i64::from(wings_abi::HEAP_LAYOUT_STRING),
                     )
                 },
+            );
+            let zero_i8 = builder.ins().iconst(types::I8, 0);
+            builder.ins().store(
+                MemFlags::new(),
+                zero_i8,
+                slot_ptr,
+                wings_abi::HEAP_SLOT_UNIQUE_OFFSET,
             );
         }
         wings_abi::ValueType::RecordRef(schema) => {

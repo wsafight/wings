@@ -1,6 +1,6 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NativeAllocatorStats {
@@ -14,10 +14,14 @@ pub struct NativeAllocatorStats {
 
 /// Global Rust heap ledger and optional hard-ceiling enforcement wrapper over [`System`].
 ///
-/// Tracks exact requested [`Layout`] bytes alongside size-class-rounded usable bytes
-/// (`usable_bytes - requested_bytes = fragmentation_bytes`) using deterministic
-/// layout-only size-class rounding so `alloc`, `realloc`, and `dealloc` stay symmetric
-/// without touching freed pointers.
+/// Tracks exact requested [`Layout`] bytes alongside *measured* allocator-usable bytes
+/// (`usable_bytes - requested_bytes = fragmentation_bytes`). Where the platform libc
+/// exposes block-size introspection (`malloc_usable_size` on Linux/Android,
+/// `malloc_size` on macOS), every charge measures the actual block it pays for, so
+/// over-aligned and huge allocations stop deviating from the size-class heuristic;
+/// other targets fall back to deterministic layout-only rounding. Either way charges
+/// are symmetric per pointer: `dealloc` re-measures the same live block before freeing
+/// it, so the ledger settles exactly with zero estimation error accumulation.
 ///
 /// Hot-path `alloc`/`dealloc` calls accumulate deltas in thread-local storage and
 /// flush in 64 KiB batches so normal allocations execute zero global atomic RMWs.
@@ -52,23 +56,66 @@ pub const fn allocator_usable_size(layout: Layout) -> usize {
     }
 }
 
+/// Measures the allocator-reported usable size of a live block. Must only be
+/// called with a non-null pointer returned by `System` that has not been freed
+/// or reallocated yet, which is exactly what every charge site guarantees.
+/// Accounting is symmetric per pointer rather than per layout, so the ledger
+/// never depends on how size classes round at all on these platforms.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[inline]
+unsafe fn measured_usable_size(ptr: *mut u8) -> u64 {
+    unsafe { libc::malloc_usable_size(ptr.cast()) as u64 }
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+unsafe fn measured_usable_size(ptr: *mut u8) -> u64 {
+    unsafe { libc::malloc_size(ptr.cast()) as u64 }
+}
+
+/// Usable bytes charged for one live block. Platforms with allocator
+/// introspection measure the block itself; the rest fall back to the
+/// deterministic size-class estimate so charges stay symmetric per layout.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[inline]
+unsafe fn usable_size_of(ptr: *mut u8, _layout: Layout) -> u64 {
+    unsafe { measured_usable_size(ptr) }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+#[inline]
+unsafe fn usable_size_of(_ptr: *mut u8, layout: Layout) -> u64 {
+    allocator_usable_size(layout) as u64
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+const MEASURED: bool = false;
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+const MEASURED: bool = true;
+
 // Keep the read-mostly hard limit isolated on its own cache line so hot-path
 // `alloc` loads stay in MESI Shared state even while other threads flush deltas.
 #[repr(align(64))]
 struct LimitLine(AtomicU64);
 
+// `requested`/`usable` are signed: cross-thread ownership transfer means a
+// consumer thread can flush a large negative delta while the producer's
+// matching positive delta still sits unflushed in its own thread-local
+// ledger. An unsigned counter would wrap to ~18 EB there — corrupting stats
+// and permanently failing every later hard-limit admission — while a signed
+// counter simply dips below zero transiently and settles exactly.
 #[repr(align(64))]
 struct GlobalCounters {
-    requested: AtomicU64,
-    usable: AtomicU64,
+    requested: AtomicI64,
+    usable: AtomicI64,
     peak_usable: AtomicU64,
     rejected: AtomicU64,
 }
 
 static ACTIVE_LIMIT: LimitLine = LimitLine(AtomicU64::new(0));
 static ACTIVE_COUNTERS: GlobalCounters = GlobalCounters {
-    requested: AtomicU64::new(0),
-    usable: AtomicU64::new(0),
+    requested: AtomicI64::new(0),
+    usable: AtomicI64::new(0),
     peak_usable: AtomicU64::new(0),
     rejected: AtomicU64::new(0),
 };
@@ -110,29 +157,25 @@ fn flush_active(pending: ActivePending) {
     if pending.requested == 0 && pending.usable == 0 {
         return;
     }
-    if pending.requested > 0 {
+    if pending.requested != 0 {
         ACTIVE_COUNTERS
             .requested
-            .fetch_add(pending.requested as u64, Ordering::Relaxed);
-    } else if pending.requested < 0 {
-        ACTIVE_COUNTERS
-            .requested
-            .fetch_sub(pending.requested.unsigned_abs(), Ordering::Relaxed);
+            .fetch_add(pending.requested, Ordering::Relaxed);
     }
-    if pending.usable > 0 {
+    if pending.usable != 0 {
         // Inside a TLS destructor a panic aborts the process, so saturate
-        // instead of checking overflow.
+        // instead of checking overflow. A negative flush can take `next`
+        // below zero while the matching positive delta is still unflushed
+        // on another thread; the peak must never sample that transient dip.
         let next = ACTIVE_COUNTERS
             .usable
-            .fetch_add(pending.usable as u64, Ordering::Relaxed)
-            .saturating_add(pending.usable as u64);
-        ACTIVE_COUNTERS
-            .peak_usable
-            .fetch_max(next, Ordering::Relaxed);
-    } else if pending.usable < 0 {
-        ACTIVE_COUNTERS
-            .usable
-            .fetch_sub(pending.usable.unsigned_abs(), Ordering::Relaxed);
+            .fetch_add(pending.usable, Ordering::Relaxed)
+            .saturating_add(pending.usable);
+        if next > 0 {
+            ACTIVE_COUNTERS
+                .peak_usable
+                .fetch_max(next as u64, Ordering::Relaxed);
+        }
     }
 }
 
@@ -182,6 +225,9 @@ fn active_sync() {
 #[inline(never)]
 fn try_reserve_limited(req_delta: u64, usable_delta: u64, limit: u64) -> bool {
     active_sync();
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let req_delta = i64::try_from(req_delta).unwrap_or(i64::MAX);
+    let usable_delta = i64::try_from(usable_delta).unwrap_or(i64::MAX);
     let mut current = ACTIVE_COUNTERS.usable.load(Ordering::Relaxed);
     loop {
         let Some(next) = current.checked_add(usable_delta) else {
@@ -204,9 +250,11 @@ fn try_reserve_limited(req_delta: u64, usable_delta: u64, limit: u64) -> bool {
                         .requested
                         .fetch_add(req_delta, Ordering::Relaxed);
                 }
-                ACTIVE_COUNTERS
-                    .peak_usable
-                    .fetch_max(next, Ordering::Relaxed);
+                if next > 0 {
+                    ACTIVE_COUNTERS
+                        .peak_usable
+                        .fetch_max(next as u64, Ordering::Relaxed);
+                }
                 return true;
             }
             Err(actual) => current = actual,
@@ -216,8 +264,11 @@ fn try_reserve_limited(req_delta: u64, usable_delta: u64, limit: u64) -> bool {
 
 pub fn global_allocator_stats() -> NativeAllocatorStats {
     active_sync();
-    let requested = ACTIVE_COUNTERS.requested.load(Ordering::Acquire);
-    let usable = ACTIVE_COUNTERS.usable.load(Ordering::Acquire);
+    // Transient negative dips (see GlobalCounters) are clamped at the read
+    // boundary: the true unsigned total cannot be negative once every
+    // thread-local ledger has flushed.
+    let requested = ACTIVE_COUNTERS.requested.load(Ordering::Acquire).max(0) as u64;
+    let usable = ACTIVE_COUNTERS.usable.load(Ordering::Acquire).max(0) as u64;
     NativeAllocatorStats {
         requested_bytes: requested,
         usable_bytes: usable,
@@ -262,16 +313,29 @@ impl WingsAllocator {
 }
 
 unsafe impl GlobalAlloc for WingsAllocator {
+    // Charges are admitted against the size-class estimate *before* the system
+    // allocator runs so a hard-limit rejection never pays for a syscall, then
+    // corrected to the measured block size afterwards. The correction bypasses
+    // limit admission, but it only ever adjusts by the estimator's error on a
+    // block the admission already accepted, so steady-state enforcement and
+    // the settled ledger are both exact.
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let req = layout.size() as u64;
-        let usable = allocator_usable_size(layout) as u64;
-        if !self.try_reserve(req, usable) {
+        let estimate = allocator_usable_size(layout) as u64;
+        if !self.try_reserve(req, estimate) {
             return std::ptr::null_mut();
         }
         let ptr = unsafe { System.alloc(layout) };
         if ptr.is_null() {
-            self.release(req, usable);
+            self.release(req, estimate);
+            return ptr;
+        }
+        if MEASURED {
+            let actual = unsafe { usable_size_of(ptr, layout) };
+            if actual != estimate {
+                active_add(0, actual as i64 - estimate as i64);
+            }
         }
         ptr
     }
@@ -279,13 +343,20 @@ unsafe impl GlobalAlloc for WingsAllocator {
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         let req = layout.size() as u64;
-        let usable = allocator_usable_size(layout) as u64;
-        if !self.try_reserve(req, usable) {
+        let estimate = allocator_usable_size(layout) as u64;
+        if !self.try_reserve(req, estimate) {
             return std::ptr::null_mut();
         }
         let ptr = unsafe { System.alloc_zeroed(layout) };
         if ptr.is_null() {
-            self.release(req, usable);
+            self.release(req, estimate);
+            return ptr;
+        }
+        if MEASURED {
+            let actual = unsafe { usable_size_of(ptr, layout) };
+            if actual != estimate {
+                active_add(0, actual as i64 - estimate as i64);
+            }
         }
         ptr
     }
@@ -296,38 +367,52 @@ unsafe impl GlobalAlloc for WingsAllocator {
             return std::ptr::null_mut();
         };
         let old_req = old_layout.size() as u64;
-        let old_usable = allocator_usable_size(old_layout) as u64;
-        let new_req = new_layout.size() as u64;
-        let new_usable = allocator_usable_size(new_layout) as u64;
-        if new_usable > old_usable {
-            let add_req = new_req.saturating_sub(old_req);
-            let add_usable = new_usable - old_usable;
-            if !self.try_reserve(add_req, add_usable) {
-                return std::ptr::null_mut();
-            }
-            let resized = unsafe { System.realloc(ptr, old_layout, new_size) };
-            if resized.is_null() {
-                self.release(add_req, add_usable);
-            } else if new_req < old_req {
-                let sub_req = old_req - new_req;
-                active_add(-(sub_req as i64), 0);
-            }
-            resized
+        let new_req = new_size as u64;
+        // The old block is still live here, so measuring it is exact regardless
+        // of platform. Growth admission must happen before the realloc because
+        // a successful realloc cannot be undone; growth is predicted with the
+        // size-class estimate of the new layout and corrected after measuring
+        // the resized block, while shrinkage needs no admission at all.
+        let old_usable = if MEASURED {
+            unsafe { usable_size_of(ptr, old_layout) }
         } else {
-            let resized = unsafe { System.realloc(ptr, old_layout, new_size) };
-            if !resized.is_null() {
-                let req_delta = new_req as i64 - old_req as i64;
-                let usable_delta = -((old_usable - new_usable) as i64);
-                active_add(req_delta, usable_delta);
-            }
-            resized
+            allocator_usable_size(old_layout) as u64
+        };
+        let estimate = allocator_usable_size(new_layout) as u64;
+        let growth = estimate.saturating_sub(old_usable);
+        let admitted = growth > 0 && self.try_reserve(new_req.saturating_sub(old_req), growth);
+        if growth > 0 && !admitted {
+            return std::ptr::null_mut();
         }
+        let resized = unsafe { System.realloc(ptr, old_layout, new_size) };
+        if resized.is_null() {
+            if admitted {
+                self.release(new_req.saturating_sub(old_req), growth);
+            }
+            return resized;
+        }
+        let new_usable = if MEASURED {
+            unsafe { usable_size_of(resized, new_layout) }
+        } else {
+            estimate
+        };
+        let req_delta = new_req as i64 - old_req as i64;
+        let usable_delta = new_usable as i64 - old_usable as i64;
+        if admitted {
+            let req_correction = req_delta - new_req.saturating_sub(old_req) as i64;
+            active_add(req_correction, usable_delta - growth as i64);
+        } else {
+            active_add(req_delta, usable_delta);
+        }
+        resized
     }
 
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         let req = layout.size() as u64;
-        let usable = allocator_usable_size(layout) as u64;
+        // Measure before freeing: the charge is symmetric per pointer, so the
+        // ledger settles exactly no matter how size classes round.
+        let usable = unsafe { usable_size_of(ptr, layout) };
         unsafe { System.dealloc(ptr, layout) };
         self.release(req, usable);
     }
@@ -336,46 +421,118 @@ unsafe impl GlobalAlloc for WingsAllocator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    // Exact-delta assertions share one global ledger, so the tests that
+    // depend on them must not interleave.
+    static LEDGER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn allocator_tracks_requested_usable_slack_and_hard_limit() {
+        let _guard = LEDGER_TEST_LOCK.lock().unwrap();
         let alloc = WingsAllocator::new();
         let before = alloc.stats();
         let layout = Layout::from_size_align(24, 8).unwrap();
         assert_eq!(allocator_usable_size(layout), 32);
         let ptr = unsafe { alloc.alloc(layout) };
         assert!(!ptr.is_null());
+        let first_usable = unsafe { usable_size_of(ptr, layout) };
+        assert!(first_usable >= 24);
         let stats = alloc.stats();
         assert_eq!(stats.requested_bytes, before.requested_bytes + 24);
-        assert_eq!(stats.usable_bytes, before.usable_bytes + 32);
-        assert_eq!(stats.fragmentation_bytes, before.fragmentation_bytes + 8);
+        assert_eq!(stats.usable_bytes, before.usable_bytes + first_usable);
+        assert_eq!(
+            stats.fragmentation_bytes,
+            before.fragmentation_bytes + (first_usable - 24)
+        );
         assert!(stats.peak_usable_bytes >= stats.usable_bytes);
 
-        alloc.set_limit_bytes(before.usable_bytes + 48);
+        alloc.set_limit_bytes(before.usable_bytes + first_usable + 1);
         let denied = unsafe { alloc.alloc(Layout::from_size_align(32, 8).unwrap()) };
         assert!(denied.is_null());
         assert_eq!(
             alloc.stats().rejected_allocations,
             before.rejected_allocations + 1
         );
-        assert_eq!(alloc.stats().usable_bytes, before.usable_bytes + 32);
+        assert_eq!(
+            alloc.stats().usable_bytes,
+            before.usable_bytes + first_usable
+        );
 
         alloc.set_limit_bytes(0);
         let grown = unsafe { alloc.realloc(ptr, layout, 100) };
         assert!(!grown.is_null());
+        let grown_layout = Layout::from_size_align(100, 8).unwrap();
+        let grown_usable = unsafe { usable_size_of(grown, grown_layout) };
+        assert!(grown_usable >= 100);
         let after_grow = alloc.stats();
         assert_eq!(after_grow.requested_bytes, before.requested_bytes + 100);
-        assert_eq!(after_grow.usable_bytes, before.usable_bytes + 112);
+        assert_eq!(after_grow.usable_bytes, before.usable_bytes + grown_usable);
         assert_eq!(
             after_grow.fragmentation_bytes,
-            before.fragmentation_bytes + 12
+            before.fragmentation_bytes + (grown_usable - 100)
         );
 
-        let grown_layout = Layout::from_size_align(100, 8).unwrap();
         unsafe { alloc.dealloc(grown, grown_layout) };
         let final_stats = alloc.stats();
         assert_eq!(final_stats.requested_bytes, before.requested_bytes);
         assert_eq!(final_stats.usable_bytes, before.usable_bytes);
         assert_eq!(final_stats.fragmentation_bytes, before.fragmentation_bytes);
+    }
+
+    #[test]
+    fn cross_thread_release_never_wraps_counters_or_pollutes_peak() {
+        let _guard = LEDGER_TEST_LOCK.lock().unwrap();
+        let alloc = WingsAllocator::new();
+
+        // Real cross-thread ownership transfer: allocate here, free on a
+        // consumer thread, and confirm the ledger settles exactly.
+        let layout = Layout::from_size_align(8192, 16).unwrap();
+        let ptrs: Vec<(*mut u8, u64)> = (0..8)
+            .map(|_| unsafe {
+                let ptr = alloc.alloc(layout);
+                assert!(!ptr.is_null());
+                (ptr, usable_size_of(ptr, layout))
+            })
+            .collect();
+        let usable_total: u64 = ptrs.iter().map(|&(_, usable)| usable).sum();
+        let before = alloc.stats();
+        let moved: Vec<usize> = ptrs.iter().map(|&(ptr, _)| ptr as usize).collect();
+        std::thread::spawn(move || {
+            for ptr in moved {
+                unsafe { alloc.dealloc(ptr as *mut u8, layout) };
+            }
+        })
+        .join()
+        .unwrap();
+        let settled = alloc.stats();
+        assert_eq!(settled.requested_bytes, before.requested_bytes - 8 * 8192);
+        assert_eq!(settled.usable_bytes, before.usable_bytes - usable_total);
+
+        // Direct probe of the pathological ordering: a consumer's large
+        // negative flush lands while the producer's positive delta is still
+        // thread-local, so the global counters transiently dip below zero.
+        // Stats must clamp the dip instead of wrapping to ~18 EB, the peak
+        // must never sample it, and the compensating positive flush must
+        // restore the exact baseline. The magnitude is derived from the
+        // live baseline so the dip is exactly -64 KiB regardless of how
+        // much heap earlier tests left allocated.
+        let baseline = alloc.stats();
+        let probe = (baseline.usable_bytes + (64 << 10)) as i64;
+        flush_active(ActivePending {
+            requested: -probe,
+            usable: -probe,
+        });
+        let dipped = alloc.stats();
+        assert_eq!(dipped.usable_bytes, 0);
+        assert_eq!(dipped.requested_bytes, 0);
+        assert_eq!(dipped.peak_usable_bytes, baseline.peak_usable_bytes);
+        flush_active(ActivePending {
+            requested: probe,
+            usable: probe,
+        });
+        let restored = alloc.stats();
+        assert_eq!(restored.requested_bytes, baseline.requested_bytes);
+        assert_eq!(restored.usable_bytes, baseline.usable_bytes);
     }
 }

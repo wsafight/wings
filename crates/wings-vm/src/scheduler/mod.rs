@@ -192,6 +192,9 @@ struct ScheduledTimer {
     account: ResourceAccount,
     replies: Arc<ReplyTable>,
     _node_charge: Reservation,
+    /// Mailbox-full requeue count driving the exponential backoff in
+    /// `requeue_deferred`; a successfully delivered timer never observes it.
+    retries: u32,
 }
 
 impl Drop for ScheduledTimer {

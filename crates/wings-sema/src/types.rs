@@ -257,14 +257,14 @@ impl Checker {
         if actual == expected {
             return true;
         }
-        match (actual, expected) {
-            (Type::NullPid, Type::Pid | Type::ActorPid(_)) => true,
-            (Type::ActorPid(_), Type::Pid) => true,
-            (Type::Pid, Type::ActorPid(name)) => {
-                !self.current_actor.is_empty() && name == &self.current_actor
-            }
-            _ => false,
-        }
+        // Widening only: a typed pid erases into bare `pid`, never the other
+        // way. A bare `pid` carries no actor evidence, so assigning it into a
+        // `pid<Actor>` binding — even the current actor's — would let a
+        // foreign process be messaged with this actor's handler table.
+        matches!(
+            (actual, expected),
+            (Type::NullPid, Type::Pid | Type::ActorPid(_)) | (Type::ActorPid(_), Type::Pid)
+        )
     }
 
     pub(super) fn require(&mut self, actual: &Type, expected: &Type, span: Span) {

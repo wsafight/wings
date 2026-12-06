@@ -113,6 +113,45 @@ pub struct Reference {
     pub symbol: usize,
 }
 
+/// One struct declaration with its resolved field types, in declaration
+/// order.
+#[derive(Clone, Debug)]
+pub struct StructSchema {
+    pub name: String,
+    pub fields: Vec<(String, Type)>,
+}
+
+/// A handler's resolved signature: parameter names with types in declaration
+/// order, the reply type when declared, and whether this is an `on reply`
+/// completion handler.
+#[derive(Clone, Debug)]
+pub struct HandlerSignature {
+    pub parameters: Vec<(String, Type)>,
+    pub reply: Option<Type>,
+    pub is_reply: bool,
+}
+
+/// A managed function's resolved signature.
+#[derive(Clone, Debug)]
+pub struct FunctionSignature {
+    pub parameters: Vec<(String, Type)>,
+    pub result: Type,
+}
+
+/// Per-actor resolved declaration tables, parallel to the actor's AST
+/// declarations. Structs merge the shared top-level declarations ahead of
+/// the actor-local ones, matching record-schema registration order.
+///
+/// Entries are only positionally aligned with their AST declarations when
+/// the analysis is diagnostic-free: semantic errors can skip registrations,
+/// and consumers reject dirty analyses before reading these tables.
+#[derive(Clone, Debug, Default)]
+pub struct ActorTables {
+    pub structs: Vec<StructSchema>,
+    pub handlers: Vec<HandlerSignature>,
+    pub functions: Vec<FunctionSignature>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Analysis {
     pub parsed: Parse,
@@ -120,6 +159,7 @@ pub struct Analysis {
     pub symbols: Vec<Symbol>,
     pub references: Vec<Reference>,
     pub actor_states: Vec<Vec<(String, Type)>>,
+    pub actor_tables: Vec<ActorTables>,
     pub target_actors: HashMap<(usize, usize), String>,
 }
 
