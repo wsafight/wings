@@ -17,13 +17,36 @@ The repository maintains semantically equivalent Wings and Erlang/OTP workloads 
 
 ## Current Measured Status (Dual-Platform Paired CI & CPU-Quota Runs)
 
-Automated paired runs in `.github/workflows/benchmark.yml` compare Wings and Erlang/OTP 28 across `hot-queue`, `sparse-256` (10,000 actors), `mixed-4k` (1,000 actors), and `fairness` (101 actors) on both **Linux x86-64 under `cgroup v2` hard CPU quotas (`cpu.max = 20000 10000`, `cpu.max.burst = 0`, 3s warmup / 5s sample × 3 alternating pairs)** and **macOS AArch64 (`macos-15`, 5s warmup / 5s sample × 3 alternating pairs)**:
+Automated paired runs in `.github/workflows/benchmark.yml` compare Wings and Erlang/OTP across `hot-queue`, `sparse-256` (10,000 actors), `mixed-4k` (1,000 actors), and `fairness` (101 actors) on both **Linux x86-64 (`ubuntu-24.04`, `cgroup v2` hard CPU quota `cpu.max = 20000 10000`, `cpu.max.burst = 0`, Erlang/OTP 28)** and **macOS AArch64 (`macos-15`, Erlang/OTP 29)**, using 3s warmup / 5s sample × 3 alternating pairs per case.
 
-- **Linux x86-64 (`cgroup v2` 2.0-vCPU Hard Quota, OTP 28)**:
-  - **Open-Loop Suites**: Wings passes 3/3 clean runs with zero rejections/timeouts across `hot-queue` (`10,000` on-time RPS, median service p99 `~3.4 µs` vs. BEAM `~6.6 µs`, process-tree peak PSS `~26.4 MB` vs. `~67.9 MB`), `sparse-256` (`1,000` RPS, 10,000 actors, service p99 `~3.5 µs` vs. `~8.9 µs`, process-tree PSS `~36.4 MB` vs. `~94.0 MB`, standalone VM peak usable heap `~20.2 MB`), and `mixed-4k` (`1,000` RPS, 1,000 actors, service p99 `~3.9 µs` vs. `~32.5 µs`, process-tree PSS `~20.8 MB` vs. `~64.2 MB`).
-  - **Preemptive Fairness**: Wings passes 3/3 clean runs with zero rejections/timeouts, CPU completion rate `~2,690.8/s` vs. BEAM `~126.0/s` (~21.4×), median heartbeat p99 `~187 µs` vs. BEAM `~458 µs`, and process-tree peak PSS `~19.9 MB` vs. `~59.0 MB` (the Python driver itself accounts for ~19 MB of the process-tree baseline).
-- **macOS AArch64 (Local Apple Silicon, OTP 29)**:
-  - Paired runs (3s warmup / 5s sample × 3 pairs, 3/3 clean runs) pass across `hot-queue` (service p99 `~5.4 µs` vs. `~14.5 µs`), `sparse-256` (`~7.9 µs` vs. `~19.0 µs`), `mixed-4k` (`~11.8 µs` vs. `~20.6 µs`), and `fairness` (CPU completion rate `~1,079.6/s` vs. `~68.2/s`, heartbeat p99 `~218 µs` vs. `~445 µs`). After the compact slot/mailbox/heap layout updates, standalone Apple Silicon VM memory measures `~20.1 MB` peak usable heap / `~6.0 MB` OS physical footprint on `sparse-256` (10,000 actors) and `~5.9 MB` peak usable heap on `mixed-4k`.
+### Latest Remote CI Snapshot (Run `#47667098303`, commit `d92dc3e`, `rustc 1.100.1`)
+
+All memory values below use binary mebibytes (`MiB`, `1024²` bytes). Process-tree memory (`PSS` on Linux, `physical footprint` on macOS) includes the Python benchmark driver (~19 MiB baseline); standalone VM numbers come from `WingsAllocator` peak usable heap and `native_memory_ledger` OS footprint.
+
+#### Linux x86-64 (`ubuntu-24.04`, `cgroup v2` 2.0-vCPU Hard Quota, OTP 28)
+
+| Workload | Scope | Throughput / CPU Rate (Wings vs. BEAM) | Latency p50 / p99 (Wings vs. BEAM) | Process-Tree Peak PSS (Wings vs. BEAM) | Wings VM Heap / OS | Gate (Clean Runs) |
+|---|---|---|---|---|---|---|
+| `hot-queue` | 1 hot actor, 10,000 RPS | `10,000.0/s` vs. `10,000.0/s` | `1.98 µs / 4.83 µs` vs. `1.65 µs / 8.45 µs` | `25.6 MiB` vs. `70.3 MiB` (`0.36×`) | `1.33 MiB` / `2.41 MiB` | Pass (`3/3` vs. `3/3`) |
+| `sparse-256` | 10,000 actors, 1,000 RPS | `1,000.0/s` vs. `1,000.0/s` | `2.83 µs / 7.46 µs` vs. `3.31 µs / 10.14 µs` | `37.5 MiB` vs. `93.6 MiB` (`0.40×`) | `19.65 MiB` / `21.58 MiB` | Pass (`3/3` vs. `3/3`) |
+| `mixed-4k` | 1,000 actors, 1,000 RPS | `1,000.0/s` vs. `1,000.0/s` | `3.04 µs / 6.88 µs` vs. `3.52 µs / 10.46 µs` | `24.2 MiB` vs. `67.6 MiB` (`0.36×`) | `5.76 MiB` / `3.89 MiB` | Pass (`3/3` vs. `3/3`) |
+| `fairness` | 101 actors, CPU saturation + heartbeat | `1,522.2/s` vs. `61.0/s` (`25.0×`) | `135.4 µs / 362.1 µs` vs. `233.8 µs / 629.6 µs` | `19.9 MiB` vs. `59.3 MiB` (`0.34×`) | `0.31 MiB` / `1.99 MiB` | Pass (`3/3` vs. `3/3`) |
+
+#### macOS AArch64 (`macos-15` Shared Cloud VM Runner, OTP 29)
+
+| Workload | Scope | Throughput / CPU Rate (Wings vs. BEAM) | Latency p50 / p99 (Wings vs. BEAM) | Process-Tree Peak Footprint (Wings vs. BEAM) | Wings VM Heap / OS | Gate (Clean Runs) |
+|---|---|---|---|---|---|---|
+| `hot-queue` | 1 hot actor, 10,000 RPS | `10,000.0/s` vs. `9,943.6/s` | `3.67 µs / 586.1 µs` vs. `2.67 µs / 7,433.8 µs` | `24.6 MiB` vs. `62.4 MiB` (`0.39×`) | `1.39 MiB` / `2.78 MiB` | Pass (`2/3` vs. `0/3`) |
+| `sparse-256` | 10,000 actors, 1,000 RPS | `1,000.0/s` vs. `1,000.0/s` | `8.04 µs / 1,856.3 µs` vs. `10.04 µs / 348.3 µs` | `37.5 MiB` vs. `93.0 MiB` (`0.40×`) | `19.46 MiB` / `5.52 MiB` | Pass (`3/3` vs. `2/3`) |
+| `mixed-4k` | 1,000 actors, 1,000 RPS | `1,000.0/s` vs. `1,000.0/s` | `9.50 µs / 3,077.0 µs` vs. `10.17 µs / 159.8 µs` | `25.9 MiB` vs. `61.6 MiB` (`0.42×`) | `5.84 MiB` / `6.81 MiB` | Pass (`3/3` vs. `3/3`) |
+| `fairness` | 101 actors, CPU saturation + heartbeat | `1,027.6/s` vs. `37.2/s` (`27.6×`) | `451.7 µs / 7,948.5 µs` vs. `614.2 µs / 16,278.4 µs` | `22.7 MiB` vs. `57.1 MiB` (`0.40×`) | `0.38 MiB` / `1.78 MiB` | Fail (`0/3` vs. `2/3`)¹ |
+
+¹ On the shared 3-vCPU virtualized `macos-15` runner, host scheduling jitter caused bursty `mailbox_full` refusals in Wings (`300`, `109`, `511` out of `50,000` arrivals per repetition) alongside multi-millisecond heartbeat p99 spikes in both Wings (`7.95 ms`) and BEAM (`16.28 ms`).
+
+### Local Apple Silicon Reference & Remaining Boundaries
+
+- **macOS AArch64 (Local Bare-Metal Apple Silicon, OTP 29)**:
+  - Paired runs (3s warmup / 5s sample × 3 pairs, 3/3 clean runs) pass across `hot-queue` (service p99 `~5.4 µs` vs. `~14.5 µs`), `sparse-256` (`~7.9 µs` vs. `~19.0 µs`), `mixed-4k` (`~11.8 µs` vs. `~20.6 µs`), and `fairness` (CPU completion rate `~1,079.6/s` vs. `~68.2/s`, heartbeat p99 `~218 µs` vs. `~445 µs`). Standalone Apple Silicon VM memory measures `~20.1 MB` peak usable heap / `~6.0 MB` OS physical footprint on `sparse-256` (10,000 actors) and `~5.9 MB` peak usable heap on `mixed-4k`.
 - **Remaining Boundaries & Caveats**:
   - Wings is still in `0.0.x` pre-release evolution; current benchmark numbers reflect the four micro-workloads above under bounded 3–5s windows (`WINGS_BENCH_WINDOW`) rather than a final release sign-off.
   - Manual benchmark CI uses bounded 3–5s windows (`WINGS_BENCH_WINDOW`) on shared cloud VMs; shared virtualized `macos-15` runners (3 vCPUs) can experience hypervisor scheduling jitter that induces millisecond-scale tail spikes in both Wings and BEAM, so dedicated bare-metal 30s warmup + 60s sample × 5-pair runs remain the authoritative sign-off. Routine `ci.yml` runs incremental correctness checks only, and `.github/workflows/benchmark.yml` is manual-only.
