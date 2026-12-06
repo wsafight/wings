@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use wings_abi::ValueType;
 use wings_vm::{
-    ByteStateSnapshot, ExecutionFault, Pid, RequestOutcome, ResourceAccount, Resources,
-    ScalarModule, ScalarWorker, WorkerEvent,
+    ByteStateSnapshot, ExecutionFault, IngressRequest, RequestOutcome, ResourceAccount, Resources,
+    ScalarModule, Scheduler, SchedulerConfig, SchedulerHandle, SchedulerPid,
 };
 
 const MAX_REQUESTS: usize = 256;
@@ -100,16 +100,14 @@ fn state(snapshot: Option<ByteStateSnapshot>, length: usize) -> Result<i64, Stri
     ))
 }
 
-fn advance(worker: &mut ScalarWorker, pid: Pid, deadline: Instant) -> Result<WorkerEvent, String> {
-    loop {
+fn wait_idle(handle: &SchedulerHandle, pid: SchedulerPid, deadline: Instant) -> Result<(), String> {
+    while handle.snapshot(pid)?.owner.is_some() {
         if Instant::now() >= deadline {
             return Err("actor deadline".into());
         }
-        match worker.tick(SLICE)? {
-            WorkerEvent::Suspended(actual) if actual == pid => {}
-            event => return Ok(event),
-        }
+        std::thread::yield_now();
     }
+    Ok(())
 }
 
 fn execute(directory: &Path, workload: &Workload) -> Result<(i32, Value), String> {
@@ -137,20 +135,34 @@ fn execute(directory: &Path, workload: &Workload) -> Result<(i32, Value), String
         return Err("Counter artifact schema mismatch".into());
     }
     let tenant = vm.tenant_accounted(limits())?;
-    let mut worker = ScalarWorker::with_request_capacity(&tenant, 1, WINDOW)?;
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 1,
+            requests: WINDOW,
+            slice_steps: SLICE,
+            ..SchedulerConfig::default()
+        },
+    )?;
+    let handle = scheduler.handle();
     let deadline = Instant::now() + DEADLINE;
-    let pid = worker.spawn_with_heap(&module, limits(), WINDOW, 4)?;
-    let configured = worker.request(
+    let pid = handle.spawn_with_heap(&module, limits(), WINDOW, 4)?;
+    let mut configured = handle.request(
         pid,
         &configure,
         &[workload.state_bytes as i64, workload.initial],
         MAX_STEPS,
         deadline.saturating_duration_since(Instant::now()),
     )?;
-    if advance(&mut worker, pid, deadline)? != WorkerEvent::Delivered(pid)
-        || worker.take_reply(configured)? != Some(RequestOutcome::Reply(workload.initial))
-        || state(worker.byte_state_snapshot(pid)?, workload.state_bytes)? != workload.initial
+    if configured.wait(deadline.saturating_duration_since(Instant::now()))?
+        != Some(RequestOutcome::Reply(workload.initial))
     {
+        return Err("Counter initialization mismatch".into());
+    }
+    drop(configured);
+    wait_idle(&handle, pid, deadline)?;
+    if state(handle.byte_state_snapshot(pid)?, workload.state_bytes)? != workload.initial {
         return Err("Counter initialization mismatch".into());
     }
     let mut replies = Vec::with_capacity(workload.count);
@@ -158,9 +170,9 @@ fn execute(directory: &Path, workload: &Workload) -> Result<(i32, Value), String
     let mut failed_seq = None;
     let mut committed = workload.initial;
     for batch in workload.requests[..workload.count].chunks(WINDOW) {
-        let mut pending = [None; WINDOW];
+        let mut pending: [Option<IngressRequest>; WINDOW] = std::array::from_fn(|_| None);
         for (index, request) in batch.iter().enumerate() {
-            pending[index] = Some(worker.request(
+            pending[index] = Some(handle.request(
                 pid,
                 &apply,
                 &[
@@ -174,29 +186,28 @@ fn execute(directory: &Path, workload: &Workload) -> Result<(i32, Value), String
             )?);
         }
         for (index, request) in batch.iter().enumerate() {
-            match advance(&mut worker, pid, deadline)? {
-                WorkerEvent::Delivered(actual) if actual == pid => {
-                    let outcome =
-                        worker.take_reply(pending[index].take().expect("pending request"))?;
-                    let Some(RequestOutcome::Reply(value)) = outcome else {
-                        return Err("request completion FIFO mismatch".into());
-                    };
-                    committed = state(worker.byte_state_snapshot(pid)?, workload.state_bytes)?;
-                    if committed != value {
-                        return Err("reply before committed state".into());
-                    }
+            let mut ticket = pending[index].take().expect("pending request");
+            match ticket.wait(deadline.saturating_duration_since(Instant::now()))? {
+                Some(RequestOutcome::Reply(value)) => {
+                    committed = value;
                     replies.push(json!({"seq": request.sequence, "value": value}));
                 }
-                WorkerEvent::Exited { pid: actual, .. } if actual == pid => {
-                    let exit = worker.last_exit().ok_or("missing failure snapshot")?;
-                    if exit.pid != pid
-                        || exit.handler() != "apply"
-                        || exit.queued != batch.len() - index - 1
-                    {
+                Some(RequestOutcome::Failed) => {
+                    drop(ticket);
+                    let exit = loop {
+                        if let Some(exit) = handle.last_exit() {
+                            break exit;
+                        }
+                        if Instant::now() >= deadline {
+                            return Err("missing failure snapshot".into());
+                        }
+                        std::thread::yield_now();
+                    };
+                    if exit.pid != pid || exit.handler() != "apply" {
                         return Err("failure identity or queue mismatch".into());
                     }
                     committed = state(exit.byte_state, workload.state_bytes)?;
-                    reason = Some(match exit.execution.fault {
+                    reason = Some(match exit.execution.and_then(|e| e.fault) {
                         Some(ExecutionFault::Overflow) => "overflow",
                         Some(ExecutionFault::DivisionByZero) if request.operation == 2 => {
                             "injected_failure"
@@ -204,29 +215,39 @@ fn execute(directory: &Path, workload: &Workload) -> Result<(i32, Value), String
                         _ => return Err("unexpected managed failure".into()),
                     });
                     failed_seq = Some(request.sequence);
-                    for pending in pending[index..batch.len()].iter_mut() {
-                        if worker.take_reply(pending.take().expect("pending failure"))?
+                    for remaining in pending[index + 1..batch.len()].iter_mut() {
+                        let mut ticket = remaining.take().expect("pending failure");
+                        if ticket.wait(deadline.saturating_duration_since(Instant::now()))?
                             != Some(RequestOutcome::Failed)
                         {
                             return Err("failed queue request did not terminate".into());
                         }
                     }
-                    if worker.process_count() != 0 || worker.tick(SLICE)? != WorkerEvent::Idle {
-                        return Err("failed actor continued execution".into());
+                    while handle.metrics().live_actors != 0 {
+                        if Instant::now() >= deadline {
+                            return Err("failed actor continued execution".into());
+                        }
+                        std::thread::yield_now();
                     }
                     break;
                 }
-                _ => return Err("unexpected worker event".into()),
+                _ => return Err("request completion FIFO mismatch".into()),
             }
         }
         if reason.is_some() {
             break;
         }
+        wait_idle(&handle, pid, deadline)?;
+        let actual = state(handle.byte_state_snapshot(pid)?, workload.state_bytes)?;
+        if actual != committed {
+            return Err("reply before committed state".into());
+        }
     }
     let code = if reason.is_some() { 1 } else { 0 };
     if code == 0 {
-        committed = state(worker.byte_state_snapshot(pid)?, workload.state_bytes)?;
-        worker.stop(pid)?;
+        wait_idle(&handle, pid, deadline)?;
+        committed = state(handle.byte_state_snapshot(pid)?, workload.state_bytes)?;
+        handle.stop(pid)?;
     }
     let mut output = json!({
         "version": 1, "status": if code == 0 { "ok" } else { "failure" },
@@ -240,7 +261,7 @@ fn execute(directory: &Path, workload: &Workload) -> Result<(i32, Value), String
         output["reason"] = json!(reason);
         output["failed_seq"] = json!(failed_seq);
     }
-    drop((configure, apply, worker, module, tenant));
+    drop((configure, apply, handle, scheduler, module, tenant));
     if vm.used() != bootstrap {
         return Err("Counter leaked resource reservations".into());
     }

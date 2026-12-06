@@ -87,24 +87,6 @@ impl std::ops::Deref for MessageArguments {
     }
 }
 
-pub(crate) fn validate_scalar_types(
-    types: &[ValueType],
-    arguments: &[i64],
-) -> Result<(), &'static str> {
-    if arguments.len() != types.len() || arguments.len() > MAX_ARGUMENTS {
-        return Err("handler argument count mismatch");
-    }
-    for (value, ty) in arguments.iter().zip(types) {
-        if ty.is_reference() {
-            return Err("reference payload mismatch");
-        }
-        if !ty.accepts(*value) {
-            return Err("scalar argument mismatch");
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn validate_scalar_arguments(
     parameters: &[(String, ValueType)],
     arguments: &[i64],

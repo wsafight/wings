@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use wings_vm::{
     CancellationToken, ExecutionStatus, PreemptionToken, ResourceAccount, Resources, ScalarModule,
-    ScalarTask, ScalarWorker, StackPool,
+    ScalarTask, Scheduler, SchedulerConfig, StackPool,
 };
 
 fn limits(bytes: u64) -> Resources {
@@ -219,10 +219,20 @@ fn main() {
     let foreign_vm = ResourceAccount::vm(limits(16 << 20));
     let foreign_tenant = foreign_vm.tenant(limits(16 << 20)).unwrap();
     let foreign_account = foreign_tenant.process(limits(8 << 20)).unwrap();
-    let mut foreign_worker = ScalarWorker::new(&foreign_tenant, 1).unwrap();
+    let foreign_scheduler = Scheduler::new(
+        &foreign_tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 1,
+            requests: 1,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let foreign_handle = foreign_scheduler.handle();
     let baseline = foreign_vm.used();
     assert!(
-        foreign_worker
+        foreign_handle
             .spawn(&module, limits(8 << 20), 1)
             .unwrap_err()
             .contains("different VM")
@@ -258,12 +268,23 @@ fn main() {
             .is_err()
     );
     assert_eq!(process.invoke("get", &[]).unwrap(), Some(0));
-    drop((foreign_pool, foreign_worker));
+    drop((foreign_pool, foreign_scheduler));
     assert_eq!(foreign_vm.used(), Resources::default());
     drop((process, pool));
-    let mut worker = ScalarWorker::new(&tenant, 1).unwrap();
-    let pid = worker.spawn(&module, limits(8 << 20), 1).unwrap();
-    worker
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 1,
+            requests: 2,
+            slice_steps: 1,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let pid = handle.spawn(&module, limits(8 << 20), 1).unwrap();
+    let mut request = handle
         .request(
             pid,
             &module.handler("inc").unwrap(),
@@ -272,10 +293,10 @@ fn main() {
             Duration::from_secs(60),
         )
         .unwrap();
-    worker.tick(1).unwrap();
     drop(module);
     assert!(vm.used().bytes > bytes);
-    drop(worker);
+    let _ = request.wait(Duration::from_secs(60)).unwrap();
+    drop((request, scheduler));
     assert_eq!(vm.used(), Resources::default());
     let module = unsafe { ScalarModule::load_accounted(directory, &vm) }.unwrap();
     let pool = StackPool::new_accounted(&tenant, 1, 0)

@@ -1,10 +1,6 @@
-use std::time::{Duration, Instant};
-
 use super::{accounts, limits};
-use crate::PreemptionToken;
 use crate::stack_pool::{EXECUTION_STACK_BYTES, SLOW_PATH_STACK_BYTES, StackPool};
-use crate::timer::DeadlineTimer;
-use crate::{ResourceAccount, Resources, WorkerParker};
+use crate::{ResourceAccount, Resources};
 use corosensei::stack::Stack;
 
 #[test]
@@ -301,79 +297,4 @@ fn demand_stack_configuration_and_cache_control_admission_roll_back() {
     assert!(pool.stats().charged_bytes < 4096);
     drop(pool);
     assert_eq!(vm.used(), Resources::default());
-}
-
-fn preemption_requested(token: &PreemptionToken) -> bool {
-    let module = super::module();
-    let pool = StackPool::new(1, 0).unwrap();
-    let mut task = crate::ScalarTask::new(module.instantiate().unwrap());
-    task.start(
-        &module.handler("Get").unwrap(),
-        &[],
-        1,
-        &crate::CancellationToken::default(),
-        token,
-        &pool,
-    )
-    .unwrap();
-    task.resume(1).unwrap() == crate::ExecutionStatus::Suspended
-}
-
-#[test]
-fn deadline_timer_past_deadline_sets_request_and_disarm_clears_it() {
-    let [vm, tenant, _] = accounts();
-    let token = PreemptionToken::default();
-    let timer = DeadlineTimer::new(&tenant, &token).unwrap();
-    timer.arm(Instant::now()).unwrap();
-    assert!(preemption_requested(&token));
-    // Observing a suspension consumes the flag; set it again to test disarm itself.
-    token.request();
-    timer.disarm();
-    assert!(!preemption_requested(&token));
-    drop(timer);
-    assert_eq!(vm.used(), Resources::default());
-}
-
-#[test]
-fn deadline_timer_rearm_clears_previous_flag_and_drop_does_not_wait_for_deadline() {
-    let [vm, tenant, _] = accounts();
-    let token = PreemptionToken::default();
-    let timer = DeadlineTimer::new(&tenant, &token).unwrap();
-    timer.arm(Instant::now()).unwrap();
-    timer
-        .arm(Instant::now() + Duration::from_secs(3600))
-        .unwrap();
-    assert!(!preemption_requested(&token));
-    let start = Instant::now();
-    drop(timer);
-    assert!(start.elapsed() < Duration::from_secs(5));
-    assert!(!preemption_requested(&token));
-    assert_eq!(vm.used(), Resources::default());
-}
-
-#[test]
-fn worker_wakeup_handles_early_notifications_coalescing_and_zero_timeout() {
-    let mut parker = WorkerParker::new().unwrap();
-    assert!(!parker.wait(Duration::ZERO).unwrap());
-    let notifier = parker.notifier();
-    for _ in 0..32 {
-        notifier.notify().unwrap();
-    }
-    assert!(parker.wait(Duration::ZERO).unwrap());
-    assert!(!parker.wait(Duration::ZERO).unwrap());
-    notifier.notify().unwrap();
-    assert!(parker.wait(Duration::from_secs(1)).unwrap());
-    assert!(!parker.wait(Duration::ZERO).unwrap());
-}
-
-#[test]
-fn worker_wakeup_accepts_cross_thread_notification_and_survives_owner_drop() {
-    let mut parker = WorkerParker::new().unwrap();
-    let notifier = parker.notifier();
-    let clone = notifier.clone();
-    let sender = std::thread::spawn(move || clone.notify().unwrap());
-    assert!(parker.wait(Duration::from_secs(5)).unwrap());
-    sender.join().unwrap();
-    drop(parker);
-    notifier.notify().unwrap();
 }

@@ -7,7 +7,7 @@ use serde_json::json;
 use wings_vm::{
     CancellationToken, ExecutionFault, ExecutionStatus, FieldType, MessageValue, PreemptionToken,
     RecordHeap, RecordValue, RequestOutcome, ResourceAccount, Resources, ScalarModule, ScalarTask,
-    ScalarWorker, ShadowRoots, StackPool, WorkerEvent,
+    Scheduler, SchedulerConfig, SchedulerHandle, SchedulerPid, ShadowRoots, StackPool,
 };
 
 struct Allocator;
@@ -199,57 +199,70 @@ fn invocation(module: &ScalarModule, accounts: [&ResourceAccount; 3], pool: &Sta
     }
 }
 
+fn wait_idle(handle: &SchedulerHandle, pid: SchedulerPid, deadline: Instant) {
+    while handle.snapshot(pid).unwrap().owner.is_some() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+}
+
 fn managed_buffer(module: &ScalarModule, tenant: &ResourceAccount, failures: usize) {
     let before = tenant.used();
-    let mut worker = ScalarWorker::new(tenant, 2).unwrap();
-    let failing = worker.spawn_with_heap(module, limits(), 1, 8).unwrap();
-    let healthy = worker.spawn_with_heap(module, limits(), 1, 8).unwrap();
-    let old = worker.byte_state_snapshot(failing).unwrap().unwrap();
+    let scheduler = Scheduler::new(
+        tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 2,
+            requests: 4,
+            slice_steps: 64,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let failing = handle.spawn_with_heap(module, limits(), 1, 8).unwrap();
+    let healthy = handle.spawn_with_heap(module, limits(), 1, 8).unwrap();
+    let old = handle.byte_state_snapshot(failing).unwrap().unwrap();
     assert_eq!(old.length, 256);
     assert_eq!(&old.prefix[..8], &7i64.to_be_bytes());
-    let request = worker
-        .request(
-            failing,
-            &module.handler("replace").unwrap(),
-            &[65536],
-            4096,
-            Duration::from_secs(3),
-        )
-        .unwrap();
-    arm(1, 65536, failures);
+    let replace = module.handler("replace").unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
-    let terminal = loop {
-        assert!(Instant::now() < deadline);
-        match worker.tick(64).unwrap() {
-            WorkerEvent::Suspended(actual) if actual == failing => {}
-            event => break event,
-        }
-    };
+    arm(1, 65536, failures);
+    let mut request = handle
+        .request(failing, &replace, &[65536], 4096, Duration::from_secs(3))
+        .unwrap();
+    let outcome = request.wait(Duration::from_secs(3)).unwrap();
     disarm(failures);
+    drop(request);
     if failures == 1 {
-        assert_eq!(terminal, WorkerEvent::Delivered(failing));
-        assert_eq!(
-            worker.take_reply(request).unwrap(),
-            Some(RequestOutcome::Reply(65536))
-        );
-        let state = worker.byte_state_snapshot(failing).unwrap().unwrap();
+        assert_eq!(outcome, Some(RequestOutcome::Reply(65536)));
+        wait_idle(&handle, failing, deadline);
+        let state = handle.byte_state_snapshot(failing).unwrap().unwrap();
         assert_eq!(state.length, 65536);
         assert_eq!(state.prefix, [9; 32]);
     } else {
-        assert!(matches!(terminal, WorkerEvent::Exited { pid, .. } if pid == failing));
-        assert_eq!(
-            worker.take_reply(request).unwrap(),
-            Some(RequestOutcome::Failed)
-        );
-        let exit = worker.last_exit().unwrap();
+        assert_eq!(outcome, Some(RequestOutcome::Failed));
+        let exit = loop {
+            if let Some(exit) = handle.last_exit() {
+                break exit;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        };
         assert_eq!(exit.pid, failing);
-        assert_eq!(exit.execution.fault, Some(ExecutionFault::HeapExhausted));
+        assert_eq!(
+            exit.execution.unwrap().fault,
+            Some(ExecutionFault::HeapExhausted)
+        );
         let state = exit.byte_state.unwrap();
         assert_eq!(state.length, old.length);
         assert_eq!(state.prefix, old.prefix);
-        assert_eq!(worker.process_count(), 1);
+        while handle.metrics().live_actors != 1 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
     }
-    let request = worker
+    let mut request = handle
         .request(
             healthy,
             &module.handler("touch").unwrap(),
@@ -258,38 +271,41 @@ fn managed_buffer(module: &ScalarModule, tenant: &ResourceAccount, failures: usi
             Duration::from_secs(3),
         )
         .unwrap();
-    loop {
-        assert!(Instant::now() < deadline);
-        match worker.tick(64).unwrap() {
-            WorkerEvent::Suspended(actual) if actual == healthy => {}
-            event => {
-                assert_eq!(event, WorkerEvent::Delivered(healthy));
-                break;
-            }
-        }
-    }
     assert_eq!(
-        worker.take_reply(request).unwrap(),
+        request.wait(Duration::from_secs(3)).unwrap(),
         Some(RequestOutcome::Reply(8))
     );
+    drop(request);
+    wait_idle(&handle, healthy, deadline);
     assert_eq!(
-        worker.byte_state_snapshot(healthy).unwrap().unwrap().length,
+        handle.byte_state_snapshot(healthy).unwrap().unwrap().length,
         256
     );
-    drop(worker);
+    drop(scheduler);
     assert_eq!(tenant.used(), before);
 }
 
 fn host_payload(module: &ScalarModule, accounts: [&ResourceAccount; 3]) {
-    let mut worker = ScalarWorker::new(accounts[1], 1).unwrap();
-    let pid = worker.spawn_with_heap(module, limits(), 1, 8).unwrap();
+    let scheduler = Scheduler::new(
+        accounts[1],
+        SchedulerConfig {
+            workers: 1,
+            capacity: 1,
+            requests: 2,
+            slice_steps: 64,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let pid = handle.spawn_with_heap(module, limits(), 1, 8).unwrap();
     let handler = module.handler("echo").unwrap();
     let payload = vec![5; 65536];
     let before = accounts.map(ResourceAccount::used);
-    let snapshot = worker.byte_state_snapshot(pid).unwrap();
+    let snapshot = handle.byte_state_snapshot(pid).unwrap();
     let live = LIVE.load(Ordering::SeqCst);
     arm(1, 65536, 1);
-    let result = worker.request_values(
+    let result = handle.request_values(
         pid,
         &handler,
         &[MessageValue::Bytes(&payload)],
@@ -297,12 +313,12 @@ fn host_payload(module: &ScalarModule, accounts: [&ResourceAccount; 3]) {
         Duration::from_secs(3),
     );
     disarm(1);
-    drop(result.expect_err("injected host payload copy must fail"));
+    drop(result.err().expect("injected host payload copy must fail"));
     assert_eq!(accounts.map(ResourceAccount::used), before);
-    assert_eq!(worker.queued(pid).unwrap(), 0);
-    assert_eq!(worker.byte_state_snapshot(pid).unwrap(), snapshot);
+    assert_eq!(handle.snapshot(pid).unwrap().queued, 0);
+    assert_eq!(handle.byte_state_snapshot(pid).unwrap(), snapshot);
     assert_eq!(LIVE.load(Ordering::SeqCst), live);
-    let request = worker
+    let mut request = handle
         .request_values(
             pid,
             &handler,
@@ -312,58 +328,57 @@ fn host_payload(module: &ScalarModule, accounts: [&ResourceAccount; 3]) {
         )
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        assert!(Instant::now() < deadline);
-        match worker.tick(64).unwrap() {
-            WorkerEvent::Suspended(actual) if actual == pid => {}
-            event => {
-                assert_eq!(event, WorkerEvent::Delivered(pid));
-                break;
-            }
-        }
-    }
     assert_eq!(
-        worker.take_reply(request).unwrap(),
+        request.wait(Duration::from_secs(3)).unwrap(),
         Some(RequestOutcome::Reply(65536))
     );
-    let state = worker.byte_state_snapshot(pid).unwrap().unwrap();
+    drop(request);
+    wait_idle(&handle, pid, deadline);
+    let state = handle.byte_state_snapshot(pid).unwrap().unwrap();
     assert_eq!(state.length, 65536);
     assert_eq!(state.prefix, [5; 32]);
+    drop(scheduler);
 }
 
 fn reply_payload(module: &ScalarModule, tenant: &ResourceAccount) {
     let before = tenant.used();
-    let mut worker = ScalarWorker::new(tenant, 1).unwrap();
-    let pid = worker.spawn_with_heap(module, limits(), 1, 8).unwrap();
-    let old = worker.byte_state_snapshot(pid).unwrap();
-    let request = worker
-        .request(
-            pid,
-            &module.handler("reply_candidate").unwrap(),
-            &[],
-            4096,
-            Duration::from_secs(3),
-        )
-        .unwrap();
-    arm(2, 4096, 1);
+    let scheduler = Scheduler::new(
+        tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 1,
+            requests: 2,
+            slice_steps: 64,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let pid = handle.spawn_with_heap(module, limits(), 1, 8).unwrap();
+    let old = handle.byte_state_snapshot(pid).unwrap();
+    let reply_candidate = module.handler("reply_candidate").unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
-    let event = loop {
-        assert!(Instant::now() < deadline);
-        match worker.tick(64).unwrap() {
-            WorkerEvent::Suspended(actual) if actual == pid => {}
-            event => break event,
-        }
-    };
+    arm(2, 4096, 1);
+    let mut request = handle
+        .request(pid, &reply_candidate, &[], 4096, Duration::from_secs(3))
+        .unwrap();
+    let outcome = request.wait(Duration::from_secs(3)).unwrap();
     disarm(1);
-    assert!(matches!(event, WorkerEvent::Exited { pid: actual, .. } if actual == pid));
+    drop(request);
+    assert_eq!(outcome, Some(RequestOutcome::Failed));
+    let exit = loop {
+        if let Some(exit) = handle.last_exit() {
+            break exit;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    };
     assert_eq!(
-        worker.take_reply(request).unwrap(),
-        Some(RequestOutcome::Failed)
+        exit.execution.unwrap().fault,
+        Some(ExecutionFault::HeapExhausted)
     );
-    let exit = worker.last_exit().unwrap();
-    assert_eq!(exit.execution.fault, Some(ExecutionFault::HeapExhausted));
     assert_eq!(exit.byte_state, old);
-    drop(worker);
+    drop(scheduler);
     assert_eq!(tenant.used(), before);
 }
 

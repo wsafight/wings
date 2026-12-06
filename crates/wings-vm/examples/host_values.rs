@@ -2,8 +2,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use wings_vm::{
-    MessageValue, RequestOutcome, ResourceAccount, Resources, RestartPolicy, ScalarModule,
-    ScalarSupervisor, ScalarWorker, Scheduler, SchedulerConfig, SupervisorEvent, WorkerEvent,
+    MessageValue, RequestOutcome, ResourceAccount, Resources, ScalarModule, Scheduler,
+    SchedulerConfig,
 };
 
 fn limits() -> Resources {
@@ -41,146 +41,6 @@ fn score(first: &[u8], second: &[u8], integers: &[i64]) -> i64 {
         data.len() as i64 * 512 + data.first().map_or(0, |value| i64::from(*value) * 2)
     };
     bytes(first) + bytes(second) + 8 + integers.iter().take(2).sum::<i64>()
-}
-
-fn drain(worker: &mut ScalarWorker, deadline: Instant) {
-    while worker.tick(1).unwrap() != WorkerEvent::Idle {
-        remaining(deadline);
-    }
-}
-
-fn single(module: &ScalarModule, tenant: &ResourceAccount) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut worker = ScalarWorker::with_request_capacity(tenant, 2, 2).unwrap();
-    let pid = worker.spawn_with_heap(module, limits(), 2, 68).unwrap();
-    for (first_length, second_length, list_length) in
-        [(0, 0, 0), (0, 65536, 1), (32768, 32768, 2), (65536, 0, 64)]
-    {
-        let mut first = vec![17; first_length];
-        let mut second = vec![23; second_length];
-        let mut integers = vec![3; list_length];
-        let expected = score(&first, &second, &integers);
-        worker
-            .send_values(
-                pid,
-                &module.handler("store").unwrap(),
-                &values(&first, &second, &integers),
-                32768,
-            )
-            .unwrap();
-        first.fill(99);
-        second.fill(99);
-        integers.fill(99);
-        let read = worker
-            .request_values(
-                pid,
-                &module.handler("get").unwrap(),
-                &[],
-                32768,
-                remaining(deadline),
-            )
-            .unwrap();
-        drain(&mut worker, deadline);
-        assert_eq!(
-            worker.take_reply(read).unwrap(),
-            Some(RequestOutcome::Reply(expected)),
-            "input sizes {first_length}/{second_length}/{list_length}, exit {:?}",
-            worker.last_exit()
-        );
-        let expected = score(&first, &second, &integers);
-        let query = worker
-            .request_values(
-                pid,
-                &module.handler("compute").unwrap(),
-                &values(&first, &second, &integers),
-                32768,
-                Duration::ZERO,
-            )
-            .unwrap();
-        assert_eq!(
-            worker.take_reply(query).unwrap(),
-            Some(RequestOutcome::TimedOut)
-        );
-        assert_eq!(worker.queued(pid).unwrap(), 1);
-        assert_eq!(worker.resources(pid).unwrap().requests, 1);
-        drain(&mut worker, deadline);
-        assert!(worker.take_reply(query).is_err());
-        assert_eq!(worker.committed_state(pid).unwrap(), expected);
-        let query = worker
-            .request_values(
-                pid,
-                &module.handler("compute").unwrap(),
-                &values(&first, &second, &integers),
-                32768,
-                remaining(deadline),
-            )
-            .unwrap();
-        worker.cancel_request(query).unwrap();
-        assert_eq!(
-            worker.take_reply(query).unwrap(),
-            Some(RequestOutcome::Cancelled)
-        );
-        drain(&mut worker, deadline);
-        assert_eq!(worker.committed_state(pid).unwrap(), expected);
-        assert_eq!(worker.resources(pid).unwrap().requests, 0);
-    }
-    let failing = worker.spawn_with_heap(module, limits(), 1, 2).unwrap();
-    let query = worker
-        .request_values(
-            failing,
-            &module.handler("compute").unwrap(),
-            &values(&[17; 8], &[23; 8], &[3, 5]),
-            32768,
-            remaining(deadline),
-        )
-        .unwrap();
-    drain(&mut worker, deadline);
-    assert_eq!(
-        worker.take_reply(query).unwrap(),
-        Some(RequestOutcome::Failed)
-    );
-    assert!(worker.committed_state(failing).is_err());
-    assert_eq!(worker.last_exit().unwrap().committed_state, Some(0));
-    remaining(deadline);
-}
-
-fn supervised(module: &ScalarModule, tenant: &ResourceAccount) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut supervisor = ScalarSupervisor::new(tenant, 1, 2).unwrap();
-    let child = supervisor
-        .spawn_with_heap(module, limits(), 2, 8, RestartPolicy::Never)
-        .unwrap();
-    let pid = supervisor.current_pid(child).unwrap();
-    supervisor
-        .send_values(
-            pid,
-            &module.handler("store").unwrap(),
-            &values(&[17; 8], &[23; 8], &[3, 5]),
-            32768,
-        )
-        .unwrap();
-    let query = supervisor
-        .request_values(
-            pid,
-            &module.handler("compute").unwrap(),
-            &values(&[], &[], &[]),
-            32768,
-            remaining(deadline),
-        )
-        .unwrap();
-    loop {
-        remaining(deadline);
-        match supervisor.tick(1).unwrap() {
-            SupervisorEvent::Worker(WorkerEvent::Idle) => break,
-            SupervisorEvent::Worker(WorkerEvent::Suspended(_) | WorkerEvent::Delivered(_)) => {}
-            event => panic!("unexpected typed host supervisor event: {event:?}"),
-        }
-    }
-    assert_eq!(
-        supervisor.take_reply(query).unwrap(),
-        Some(RequestOutcome::Reply(8))
-    );
-    supervisor.stop(child).unwrap();
 }
 
 fn scheduled(module: &ScalarModule, tenant: &ResourceAccount, workers: usize) {
@@ -304,8 +164,6 @@ fn main() {
     let baseline = vm.used();
     let module = unsafe { ScalarModule::load_accounted(Path::new(&arguments[1]), &vm) }.unwrap();
     let tenant = vm.tenant_accounted(limits()).unwrap();
-    single(&module, &tenant);
-    supervised(&module, &tenant);
     for workers in [1, 2] {
         scheduled(&module, &tenant, workers);
     }

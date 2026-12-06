@@ -3,8 +3,7 @@ use std::time::{Duration, Instant};
 
 use wings_vm::{
     CancellationToken, ExecutionStatus, MessageValue, PreemptionToken, RequestOutcome,
-    ResourceAccount, Resources, ScalarModule, ScalarWorker, Scheduler, SchedulerConfig, StackPool,
-    WorkerEvent,
+    ResourceAccount, Resources, ScalarModule, Scheduler, SchedulerConfig, StackPool,
 };
 
 fn limits() -> Resources {
@@ -179,31 +178,6 @@ fn messages(module: &ScalarModule, tenant: &ResourceAccount, workers: usize) {
     assert_eq!(tenant.used(), baseline);
 }
 
-fn single(module: &ScalarModule, tenant: &ResourceAccount) {
-    let baseline = tenant.used();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut worker = ScalarWorker::new(tenant, 2).unwrap();
-    let pid = worker.spawn_with_heap(module, limits(), 2, 8).unwrap();
-    let request = worker
-        .request_values(
-            pid,
-            &module.handler("compare").unwrap(),
-            &[MessageValue::String("中😀"), MessageValue::String("中😀")],
-            32768,
-            remaining(deadline),
-        )
-        .unwrap();
-    while worker.tick(1).unwrap() != WorkerEvent::Idle {
-        remaining(deadline);
-    }
-    assert_eq!(
-        worker.take_reply(request).unwrap(),
-        Some(RequestOutcome::Reply(1))
-    );
-    drop(worker);
-    assert_eq!(tenant.used(), baseline);
-}
-
 fn main() {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
     assert!(arguments.len() == 2 && arguments[0] == "--trusted");
@@ -212,7 +186,6 @@ fn main() {
     let module = unsafe { ScalarModule::load_accounted(Path::new(&arguments[1]), &vm) }.unwrap();
     let tenant = vm.tenant_accounted(limits()).unwrap();
     direct(&module, &tenant);
-    single(&module, &tenant);
     for workers in [1, 2] {
         messages(&module, &tenant, workers);
     }

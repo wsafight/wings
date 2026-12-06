@@ -1,9 +1,10 @@
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wings_vm::{
-    CancellationToken, ExecutionStatus, PreemptionToken, RequestOutcome, ResourceAccount,
-    Resources, ScalarModule, ScalarWorker, StackPool, WorkerEvent,
+    CancellationToken, ExecutionFault, ExecutionStatus, PreemptionToken, RequestOutcome,
+    ResourceAccount, Resources, ScalarModule, Scheduler, SchedulerConfig, SchedulerExitReason,
+    StackPool,
 };
 
 fn limits() -> Resources {
@@ -107,46 +108,41 @@ fn main() {
     drop((bound, pool));
     assert_eq!(vm.used(), Resources::default());
 
-    let mut worker = ScalarWorker::new(&tenant, 2).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 2,
+            requests: 4,
+            slice_steps: 1,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
     let baseline = vm.used();
-    assert!(worker.spawn(&module, limits(), 2).is_err());
+    assert!(handle.spawn(&module, limits(), 2).is_err());
     assert_eq!(vm.used(), baseline);
-    let first = worker.spawn_with_heap(&module, limits(), 2, 2).unwrap();
-    let second = worker.spawn_with_heap(&module, limits(), 2, 2).unwrap();
-    assert!(
-        worker
-            .committed_state(first)
-            .unwrap_err()
-            .contains("not exposed")
-    );
+    let first = handle.spawn_with_heap(&module, limits(), 2, 2).unwrap();
+    let second = handle.spawn_with_heap(&module, limits(), 2, 2).unwrap();
+    assert_eq!(handle.snapshot(first).unwrap().committed_state, None);
     let set = module.handler("set").unwrap();
-    let first_reply = worker
+    let mut first_reply = handle
         .request(first, &set, &[11], 128, Duration::from_secs(60))
         .unwrap();
-    let second_reply = worker
+    let mut second_reply = handle
         .request(second, &set, &[22], 128, Duration::from_secs(60))
         .unwrap();
-    let mut delivered = 0;
-    for _ in 0..128 {
-        match worker.tick(1).unwrap() {
-            WorkerEvent::Suspended(_) => {}
-            WorkerEvent::Delivered(_) => delivered += 1,
-            event => panic!("unexpected event {event:?}"),
-        }
-        if delivered == 2 {
-            break;
-        }
-    }
-    assert_eq!(delivered, 2);
     assert_eq!(
-        worker.take_reply(first_reply).unwrap(),
+        first_reply.wait(Duration::from_secs(60)).unwrap(),
         Some(RequestOutcome::Reply(11))
     );
     assert_eq!(
-        worker.take_reply(second_reply).unwrap(),
+        second_reply.wait(Duration::from_secs(60)).unwrap(),
         Some(RequestOutcome::Reply(22))
     );
-    let fail = worker
+    drop((first_reply, second_reply));
+    let mut fail = handle
         .request(
             first,
             &module.handler("fail").unwrap(),
@@ -155,14 +151,25 @@ fn main() {
             Duration::from_secs(60),
         )
         .unwrap();
-    assert!(
-        matches!(worker.tick(128).unwrap(), WorkerEvent::Exited { pid, reason } if pid == first && reason.contains("division by zero"))
-    );
     assert_eq!(
-        worker.take_reply(fail).unwrap(),
+        fail.wait(Duration::from_secs(60)).unwrap(),
         Some(RequestOutcome::Failed)
     );
-    let get = worker
+    drop(fail);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exit = loop {
+        if let Some(exit) = handle.last_exit() {
+            break exit;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    };
+    assert_eq!(exit.pid, first);
+    assert_eq!(
+        exit.reason,
+        SchedulerExitReason::Managed(ExecutionFault::DivisionByZero)
+    );
+    let mut get = handle
         .request(
             second,
             &module.handler("get").unwrap(),
@@ -171,18 +178,22 @@ fn main() {
             Duration::from_secs(60),
         )
         .unwrap();
-    assert_eq!(worker.tick(128).unwrap(), WorkerEvent::Delivered(second));
     assert_eq!(
-        worker.take_reply(get).unwrap(),
+        get.wait(Duration::from_secs(60)).unwrap(),
         Some(RequestOutcome::Reply(22))
     );
-    worker
+    drop(get);
+    handle
         .send(second, &module.handler("replace").unwrap(), &[33], 128)
         .unwrap();
-    assert_eq!(worker.tick(1).unwrap(), WorkerEvent::Suspended(second));
-    worker.stop(second).unwrap();
+    handle.stop(second).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while handle.metrics().live_actors != 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
     assert_eq!(vm.used(), baseline);
-    drop(worker);
+    drop(scheduler);
     assert_eq!(vm.used(), Resources::default());
     println!(
         "Persistent records verified: committed/candidate roots, repeated GC, final checkpoint, isolated workers, failures and cleanup"

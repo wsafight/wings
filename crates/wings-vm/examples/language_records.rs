@@ -1,8 +1,9 @@
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wings_vm::{
-    RequestOutcome, ResourceAccount, Resources, ScalarModule, ScalarWorker, WorkerEvent,
+    ExecutionFault, RequestOutcome, ResourceAccount, Resources, ScalarModule, Scheduler,
+    SchedulerConfig, SchedulerExitReason,
 };
 
 fn limits() -> Resources {
@@ -21,42 +22,42 @@ fn main() {
         .expect("source record fixture");
     let vm = ResourceAccount::vm(limits());
     let tenant = vm.tenant(limits()).expect("tenant");
-    let mut worker = ScalarWorker::new(&tenant, 2).expect("worker");
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 2,
+            requests: 4,
+            slice_steps: 1,
+            ..SchedulerConfig::default()
+        },
+    )
+    .expect("scheduler");
+    let handle = scheduler.handle();
     let baseline = vm.used();
-    let first = worker
+    let first = handle
         .spawn_with_heap(&module, limits(), 2, 2)
         .expect("first heap actor");
-    let second = worker
+    let second = handle
         .spawn_with_heap(&module, limits(), 2, 2)
         .expect("second heap actor");
     let work = module.handler("work").expect("work");
-    let request = worker
+    let mut request = handle
         .request(first, &work, &[11], 128, Duration::from_secs(60))
         .expect("request first");
-    let other = worker
+    let mut other = handle
         .request(second, &work, &[22], 128, Duration::from_secs(60))
         .expect("request second");
-    let mut deliveries = 0;
-    for _ in 0..128 {
-        match worker.tick(1).expect("tick") {
-            WorkerEvent::Suspended(_) => {}
-            WorkerEvent::Delivered(_) => deliveries += 1,
-            event => panic!("unexpected event {event:?}"),
-        }
-        if deliveries == 2 {
-            break;
-        }
-    }
-    assert_eq!(deliveries, 2);
     assert_eq!(
-        worker.take_reply(request).unwrap(),
+        request.wait(Duration::from_secs(60)).unwrap(),
         Some(RequestOutcome::Reply(11))
     );
     assert_eq!(
-        worker.take_reply(other).unwrap(),
+        other.wait(Duration::from_secs(60)).unwrap(),
         Some(RequestOutcome::Reply(22))
     );
-    let full = worker
+    drop((request, other));
+    let mut full = handle
         .request(
             first,
             &module.handler("full").expect("full"),
@@ -65,25 +66,42 @@ fn main() {
             Duration::from_secs(60),
         )
         .expect("full request");
-    assert!(
-        matches!(worker.tick(128).expect("heap exhaustion"), WorkerEvent::Exited { pid, reason } if pid == first && reason.contains("heap exhausted"))
-    );
     assert_eq!(
-        worker.take_reply(full).unwrap(),
+        full.wait(Duration::from_secs(60)).unwrap(),
         Some(RequestOutcome::Failed)
     );
-    assert_eq!(worker.committed_state(second).unwrap(), 22);
-    let pending = worker
+    drop(full);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exit = loop {
+        if let Some(exit) = handle.last_exit() {
+            break exit;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    };
+    assert_eq!(exit.pid, first);
+    assert_eq!(
+        exit.reason,
+        SchedulerExitReason::Managed(ExecutionFault::HeapExhausted)
+    );
+    assert_eq!(handle.snapshot(second).unwrap().committed_state, Some(22));
+    let mut pending = handle
         .request(second, &work, &[44], 128, Duration::from_secs(60))
         .expect("pending");
-    assert_eq!(worker.tick(1).unwrap(), WorkerEvent::Suspended(second));
-    worker.stop(second).expect("stop suspended heap actor");
-    assert_eq!(
-        worker.take_reply(pending).unwrap(),
-        Some(RequestOutcome::Failed)
-    );
+    handle.stop(second).expect("stop heap actor");
+    let outcome = pending.wait(Duration::from_secs(60)).unwrap();
+    assert!(matches!(
+        outcome,
+        Some(RequestOutcome::Failed | RequestOutcome::Reply(44))
+    ));
+    drop(pending);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while handle.metrics().live_actors != 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
     assert_eq!(vm.used(), baseline);
-    drop(worker);
+    drop(scheduler);
     assert_eq!(vm.used(), Resources::default());
     println!(
         "Language records verified: source AOT, isolated worker heaps, request/reply, GC, failures and stop cleanup"

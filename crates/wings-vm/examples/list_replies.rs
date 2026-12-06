@@ -4,9 +4,8 @@ use std::time::{Duration, Instant};
 use wings_abi::ValueType;
 use wings_vm::{
     CancellationToken, ExecutionFault, ExecutionPhase, ExecutionStatus, IntListReply, MessageValue,
-    PreemptionToken, RequestOutcome, ResourceAccount, Resources, RestartPolicy, ScalarModule,
-    ScalarSupervisor, ScalarTask, ScalarWorker, Scheduler, SchedulerConfig, SchedulerExitReason,
-    StackPool, SupervisorEvent, WorkerEvent,
+    PreemptionToken, RequestOutcome, ResourceAccount, Resources, ScalarModule, ScalarTask,
+    Scheduler, SchedulerConfig, SchedulerExitReason, StackPool,
 };
 
 fn limits() -> Resources {
@@ -32,15 +31,6 @@ fn reply(outcome: Option<RequestOutcome>) -> IntListReply {
     match outcome {
         Some(RequestOutcome::ReplyList(values)) => values,
         other => panic!("expected owned list reply: {other:?}"),
-    }
-}
-
-fn drain(worker: &mut ScalarWorker, deadline: Instant) {
-    loop {
-        remaining(deadline);
-        if worker.tick(1).unwrap() == WorkerEvent::Idle {
-            break;
-        }
     }
 }
 
@@ -108,154 +98,6 @@ fn direct(module: &ScalarModule, tenant: &ResourceAccount) {
     drop((candidate, task, pool, shared, account));
     assert_eq!(retained.as_slice(), expected(17, 64));
     drop(retained);
-    remaining(deadline);
-}
-
-fn worker_host(module: &ScalarModule, tenant: &ResourceAccount) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut worker = ScalarWorker::with_request_capacity(tenant, 2, 4).unwrap();
-    worker.enable_wait().unwrap();
-    let owner = worker.spawn_with_heap(module, limits(), 3, 140).unwrap();
-    for length in [0, 1, 64] {
-        let request = worker
-            .request(
-                owner,
-                &module.handler("make").unwrap(),
-                &[17, length],
-                32768,
-                remaining(deadline),
-            )
-            .unwrap();
-        drain(&mut worker, deadline);
-        let list = reply(worker.take_reply(request).unwrap());
-        assert_eq!(list.as_slice(), expected(17, length as usize));
-    }
-    let input = [i64::MIN, i64::MAX, 0];
-    let request = worker
-        .request_values(
-            owner,
-            &module.handler("echo").unwrap(),
-            &[MessageValue::IntList(&input)],
-            32768,
-            remaining(deadline),
-        )
-        .unwrap();
-    drain(&mut worker, deadline);
-    assert_eq!(reply(worker.take_reply(request).unwrap()).as_slice(), input);
-    let request = worker
-        .request(
-            owner,
-            &module.handler("make").unwrap(),
-            &[17, 64],
-            32768,
-            Duration::ZERO,
-        )
-        .unwrap();
-    assert_eq!(
-        worker.take_reply(request).unwrap(),
-        Some(RequestOutcome::TimedOut)
-    );
-    assert_eq!(worker.resources(owner).unwrap().requests, 1);
-    drain(&mut worker, deadline);
-    let request = worker
-        .request(
-            owner,
-            &module.handler("current").unwrap(),
-            &[],
-            32768,
-            remaining(deadline),
-        )
-        .unwrap();
-    drain(&mut worker, deadline);
-    let retained = reply(worker.take_reply(request).unwrap());
-    assert_eq!(retained.as_slice(), expected(17, 64));
-    let request = worker
-        .request(
-            owner,
-            &module.handler("make").unwrap(),
-            &[91, 1],
-            32768,
-            remaining(deadline),
-        )
-        .unwrap();
-    worker.cancel_request(request).unwrap();
-    assert_eq!(
-        worker.take_reply(request).unwrap(),
-        Some(RequestOutcome::Cancelled)
-    );
-    drain(&mut worker, deadline);
-    let request = worker
-        .request(
-            owner,
-            &module.handler("current").unwrap(),
-            &[],
-            32768,
-            remaining(deadline),
-        )
-        .unwrap();
-    drain(&mut worker, deadline);
-    assert_eq!(reply(worker.take_reply(request).unwrap()).as_slice(), &[91]);
-    let request = worker
-        .request(
-            owner,
-            &module.handler("fail").unwrap(),
-            &[],
-            32768,
-            remaining(deadline),
-        )
-        .unwrap();
-    drain(&mut worker, deadline);
-    assert_eq!(
-        worker.take_reply(request).unwrap(),
-        Some(RequestOutcome::Failed)
-    );
-    assert_eq!(
-        worker.last_exit().unwrap().execution.fault,
-        Some(ExecutionFault::DivisionByZero)
-    );
-    let owner = worker.spawn_with_heap(module, limits(), 2, 140).unwrap();
-    let sender = worker
-        .open_request_ingress(owner, &module.handler("make").unwrap(), 2, 32768)
-        .unwrap();
-    let (mut request, _) = sender.request(&[37, 64], remaining(deadline)).unwrap();
-    assert_eq!(request.reply_type(), ValueType::ListRef);
-    drain(&mut worker, deadline);
-    drop(worker);
-    let list = reply(request.try_take().unwrap());
-    assert_eq!(list.as_slice(), expected(37, 64));
-    assert_eq!(retained.as_slice(), expected(17, 64));
-    assert!(request.try_take().is_err());
-    remaining(deadline);
-}
-
-fn supervised(module: &ScalarModule, tenant: &ResourceAccount) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut supervisor = ScalarSupervisor::new(tenant, 1, 3).unwrap();
-    let child = supervisor
-        .spawn_with_heap(module, limits(), 2, 140, RestartPolicy::Never)
-        .unwrap();
-    let owner = supervisor.current_pid(child).unwrap();
-    let request = supervisor
-        .request_values(
-            owner,
-            &module.handler("make").unwrap(),
-            &[MessageValue::Int(17), MessageValue::Int(64)],
-            32768,
-            remaining(deadline),
-        )
-        .unwrap();
-    loop {
-        remaining(deadline);
-        match supervisor.tick(1).unwrap() {
-            SupervisorEvent::Worker(WorkerEvent::Idle) => break,
-            SupervisorEvent::Worker(WorkerEvent::Suspended(_) | WorkerEvent::Delivered(_)) => {}
-            other => panic!("unexpected list reply supervisor event: {other:?}"),
-        }
-    }
-    let retained = reply(supervisor.take_reply(request).unwrap());
-    supervisor.stop(child).unwrap();
-    drop(supervisor);
-    assert_eq!(retained.as_slice(), expected(17, 64));
     remaining(deadline);
 }
 
@@ -370,99 +212,6 @@ fn check(status: i64, list: &IntListReply, length: usize, mode: usize, same: boo
     );
 }
 
-fn language_worker(
-    module: &ScalarModule,
-    tenant: &ResourceAccount,
-    length: usize,
-    mode: usize,
-    same: bool,
-) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut worker = ScalarWorker::with_request_capacity(tenant, 2, 4).unwrap();
-    let owner = worker.spawn_with_heap(module, limits(), 3, 140).unwrap();
-    assert!(
-        worker
-            .send(owner, &module.handler("done").unwrap(), &[1, 0, 0], 128)
-            .is_err()
-    );
-    let request = worker
-        .request(
-            owner,
-            &module.handler("start").unwrap(),
-            &args(length, mode, same),
-            32768,
-            remaining(deadline),
-        )
-        .unwrap();
-    drain(&mut worker, deadline);
-    let outcome = worker.take_reply(request).unwrap();
-    if (same && mode == 3) || (mode == 2 && !same && outcome == Some(RequestOutcome::Failed)) {
-        let exit = worker.last_exit().unwrap();
-        assert_eq!(exit.pid, owner);
-        assert_eq!(
-            exit.execution.fault,
-            Some(if same {
-                ExecutionFault::DivisionByZero
-            } else {
-                ExecutionFault::RequestRejected
-            })
-        );
-        if same {
-            assert_eq!(outcome, Some(RequestOutcome::Reply(9)));
-        }
-    } else {
-        assert_eq!(outcome, Some(RequestOutcome::Reply(9)));
-        let status = worker
-            .request(
-                owner,
-                &module.handler("completed_status").unwrap(),
-                &[],
-                32768,
-                remaining(deadline),
-            )
-            .unwrap();
-        let list = worker
-            .request(
-                owner,
-                &module.handler("completed_values").unwrap(),
-                &[],
-                32768,
-                remaining(deadline),
-            )
-            .unwrap();
-        drain(&mut worker, deadline);
-        let Some(RequestOutcome::Reply(status)) = worker.take_reply(status).unwrap() else {
-            panic!("missing status");
-        };
-        check(
-            status,
-            &reply(worker.take_reply(list).unwrap()),
-            length,
-            mode,
-            same,
-        );
-    }
-    if !same && mode != 3 {
-        let child = worker.pids().find(|pid| *pid != owner).unwrap();
-        let request = worker
-            .request(
-                child,
-                &module.handler("current").unwrap(),
-                &[],
-                32768,
-                remaining(deadline),
-            )
-            .unwrap();
-        drain(&mut worker, deadline);
-        assert_eq!(
-            reply(worker.take_reply(request).unwrap()).as_slice(),
-            expected(17, length)
-        );
-    }
-    assert_eq!(tenant.used().requests, 0);
-    assert_eq!(tenant.used().messages, 0);
-}
-
 fn language_scheduler(
     module: &ScalarModule,
     tenant: &ResourceAccount,
@@ -573,69 +322,46 @@ fn language_scheduler(
 
 fn import_failure(module: &ScalarModule, tenant: &ResourceAccount, workers: usize) {
     let deadline = Instant::now() + Duration::from_secs(3);
-    if workers == 0 {
-        let mut worker = ScalarWorker::with_request_capacity(tenant, 2, 4).unwrap();
-        let owner = worker.spawn_with_heap(module, limits(), 3, 3).unwrap();
-        let request = worker
-            .request(
-                owner,
-                &module.handler("start_import_fail").unwrap(),
-                &[],
-                32768,
-                remaining(deadline),
-            )
-            .unwrap();
-        drain(&mut worker, deadline);
-        assert_eq!(
-            worker.take_reply(request).unwrap(),
-            Some(RequestOutcome::Reply(9))
-        );
-        let exit = worker.last_exit().unwrap();
-        assert_eq!(exit.pid, owner);
-        assert_eq!(exit.handler(), "done");
-        assert_eq!(exit.execution.fault, Some(ExecutionFault::HeapExhausted));
-    } else {
-        let scheduler = Scheduler::new(
-            tenant,
-            SchedulerConfig {
-                workers,
-                capacity: 2,
-                requests: 4,
-                slice_steps: 1,
-                ..SchedulerConfig::default()
-            },
+    let scheduler = Scheduler::new(
+        tenant,
+        SchedulerConfig {
+            workers,
+            capacity: 2,
+            requests: 4,
+            slice_steps: 1,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let owner = handle.spawn_with_heap(module, limits(), 3, 3).unwrap();
+    let mut request = handle
+        .request(
+            owner,
+            &module.handler("start_import_fail").unwrap(),
+            &[],
+            32768,
+            remaining(deadline),
         )
         .unwrap();
-        let handle = scheduler.handle();
-        let owner = handle.spawn_with_heap(module, limits(), 3, 3).unwrap();
-        let mut request = handle
-            .request(
-                owner,
-                &module.handler("start_import_fail").unwrap(),
-                &[],
-                32768,
-                remaining(deadline),
-            )
-            .unwrap();
-        assert_eq!(
-            request.wait(remaining(deadline)).unwrap(),
-            Some(RequestOutcome::Reply(9))
-        );
-        loop {
-            remaining(deadline);
-            if let Some(exit) = handle.last_exit() {
-                assert_eq!(exit.pid, owner);
-                assert_eq!(exit.handler(), "done");
-                assert_eq!(
-                    exit.reason,
-                    SchedulerExitReason::Managed(ExecutionFault::HeapExhausted)
-                );
-                break;
-            }
-            std::thread::yield_now();
+    assert_eq!(
+        request.wait(remaining(deadline)).unwrap(),
+        Some(RequestOutcome::Reply(9))
+    );
+    loop {
+        remaining(deadline);
+        if let Some(exit) = handle.last_exit() {
+            assert_eq!(exit.pid, owner);
+            assert_eq!(exit.handler(), "done");
+            assert_eq!(
+                exit.reason,
+                SchedulerExitReason::Managed(ExecutionFault::HeapExhausted)
+            );
+            break;
         }
-        drop((request, handle, scheduler));
+        std::thread::yield_now();
     }
+    drop((request, handle, scheduler));
     remaining(deadline);
 }
 
@@ -647,22 +373,19 @@ fn main() {
     let module = unsafe { ScalarModule::load_accounted(Path::new(&arguments[1]), &vm) }.unwrap();
     let tenant = vm.tenant_accounted(limits()).unwrap();
     direct(&module, &tenant);
-    worker_host(&module, &tenant);
-    supervised(&module, &tenant);
     for workers in [1, 2] {
         scheduler_host(&module, &tenant, workers);
     }
     for length in [0, 1, 64] {
         for mode in 0..4 {
             for same in [false, true] {
-                language_worker(&module, &tenant, length, mode, same);
                 for workers in [1, 2] {
                     language_scheduler(&module, &tenant, workers, length, mode, same);
                 }
             }
         }
     }
-    for workers in [0, 1, 2] {
+    for workers in [1, 2] {
         import_failure(&module, &tenant, workers);
     }
     drop((module, tenant));

@@ -57,15 +57,9 @@ impl ScalarTask {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn committed_state(&self) -> i64 {
         self.process.state
-    }
-
-    pub(crate) fn byte_state_snapshot(&self) -> Option<crate::ByteStateSnapshot> {
-        if self.process.module.manifest().state != wings_abi::ValueType::BytesRef {
-            return None;
-        }
-        self.process.heap.as_deref()?.byte_state_snapshot()
     }
 
     pub fn start(

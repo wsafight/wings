@@ -18,7 +18,6 @@ mod execution;
 mod heap;
 mod host_values;
 mod hostcall;
-mod ingress;
 mod ingress_requests;
 mod message_values;
 mod module;
@@ -36,8 +35,6 @@ mod stack_pool;
 mod supervision;
 mod telemetry;
 mod timer;
-mod wakeup;
-mod worker;
 
 #[cfg(test)]
 mod tests;
@@ -59,7 +56,6 @@ pub use hostcall::{
     CapabilityGrant, ClockCapability, HostCapability, HostCapabilityRegistry, HostcallContext,
     HostcallError, HostcallResponse, MAX_HOSTCALL_PAYLOAD_BYTES,
 };
-pub use ingress::{IngressSender, IngressWake};
 pub use ingress_requests::{IngressRequest, MAX_REACTOR_SHARDS};
 pub use module::{HandlerId, ScalarModule};
 pub use native_memory::{
@@ -69,7 +65,7 @@ pub use preemption::{
     PreemptionCounters, PreemptionObservation, PreemptionToken, YieldObservation,
 };
 pub use record_reply::{RecordReply, RecordReplyValues};
-pub use reply::{BytesReply, IntListReply, ReplyValue, StringReply};
+pub use reply::{BytesReply, IntListReply, ReplyValue, RequestOutcome, StringReply};
 pub use resources::{Reservation, ResourceAccount, ResourceLevel, Resources};
 pub use scheduler::{
     Scheduler, SchedulerChildId, SchedulerConfig, SchedulerContentionMetrics,
@@ -80,13 +76,8 @@ pub use scheduler::{
     SchedulerYieldSample, SchedulerYieldStatistics,
 };
 pub use stack_pool::{StackPool, StackPoolStats};
-pub use supervision::{ChildId, RestartPolicy, RestartStatus, ScalarSupervisor, SupervisorEvent};
+pub use supervision::RestartPolicy;
 pub use telemetry::{DrainReport, FaultReport, MAX_FAULT_REPORTS, SchedulerMetrics};
-pub use wakeup::{WorkerNotifier, WorkerParker};
-pub use worker::{
-    ExitSnapshot, Pid, ProcessPhase, ProcessSnapshot, RequestId, RequestOutcome, ScalarWorker,
-    WorkerEvent, WorkerWait,
-};
 
 pub struct ScalarProcess {
     module: ScalarModule,

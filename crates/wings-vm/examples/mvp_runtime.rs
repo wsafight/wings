@@ -12,8 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use wings_vm::{
-    MessageValue, RequestOutcome, ResourceAccount, Resources, ScalarModule, ScalarWorker,
-    Scheduler, SchedulerConfig, WorkerEvent,
+    RequestOutcome, ResourceAccount, Resources, ScalarModule, Scheduler, SchedulerConfig,
 };
 
 struct ChildGuard(Child);
@@ -34,135 +33,10 @@ fn main() {
     let bundle_dir = Path::new(&arguments[1]);
     let vm_bin = Path::new(&arguments[2]);
 
-    verify_scalar_worker_pid_timers_and_monitors(bundle_dir);
     verify_scheduler_and_serve_tcp_http(bundle_dir, vm_bin);
     println!(
         "MVP runtime verified: nullable pid state, send_after, monitor restart, multi-worker bundle, and TCP/HTTP serve"
     );
-}
-
-fn verify_scalar_worker_pid_timers_and_monitors(bundle_dir: &Path) {
-    let limits = Resources {
-        bytes: 64 << 20,
-        processes: 32,
-        messages: 128,
-        requests: 64,
-    };
-    let vm = ResourceAccount::vm_accounted(limits).unwrap();
-    let bootstrap = vm.used();
-    {
-        let tenant = vm.tenant_accounted(limits).unwrap();
-        let (modules, entry_idx) =
-            unsafe { ScalarModule::load_bundle_accounted(bundle_dir, &vm) }.unwrap();
-        let mut worker = ScalarWorker::new(&tenant, 16).unwrap();
-        worker.enable_wait().unwrap();
-        worker.register_modules(&modules).unwrap();
-        let entry_mod = &modules[entry_idx];
-        let manager = worker.spawn_with_heap(entry_mod, limits, 32, 64).unwrap();
-
-        let req = worker
-            .request(
-                manager,
-                &entry_mod.handler("boot").unwrap(),
-                &[],
-                100_000,
-                Duration::from_secs(2),
-            )
-            .unwrap();
-        drain_worker(&mut worker);
-        assert_eq!(
-            worker.take_reply(req).unwrap(),
-            Some(RequestOutcome::Reply(1))
-        );
-
-        let wait_until = Instant::now() + Duration::from_millis(25);
-        while Instant::now() < wait_until {
-            let _ = worker
-                .wait(wait_until.saturating_duration_since(Instant::now()))
-                .unwrap();
-            drain_worker(&mut worker);
-        }
-
-        let req = worker
-            .request_values(
-                manager,
-                &entry_mod.handler("dispatch").unwrap(),
-                &[MessageValue::Int(7), MessageValue::String("hello")],
-                100_000,
-                Duration::from_secs(2),
-            )
-            .unwrap();
-        drain_worker(&mut worker);
-        assert_eq!(
-            worker.take_reply(req).unwrap(),
-            Some(RequestOutcome::Reply(1))
-        );
-
-        let req = worker
-            .request_values(
-                manager,
-                &entry_mod.handler("dispatch").unwrap(),
-                &[MessageValue::Int(7), MessageValue::String("boom")],
-                100_000,
-                Duration::from_secs(2),
-            )
-            .unwrap();
-        drain_worker(&mut worker);
-        assert_eq!(
-            worker.take_reply(req).unwrap(),
-            Some(RequestOutcome::Reply(1))
-        );
-
-        let req = worker
-            .request_values(
-                manager,
-                &entry_mod.handler("dispatch").unwrap(),
-                &[MessageValue::Int(9), MessageValue::String("recovered")],
-                100_000,
-                Duration::from_secs(2),
-            )
-            .unwrap();
-        drain_worker(&mut worker);
-        assert_eq!(
-            worker.take_reply(req).unwrap(),
-            Some(RequestOutcome::Reply(1))
-        );
-
-        let status_req = worker
-            .request(
-                manager,
-                &entry_mod.handler("status").unwrap(),
-                &[],
-                100_000,
-                Duration::from_secs(2),
-            )
-            .unwrap();
-        drain_worker(&mut worker);
-        let Some(RequestOutcome::ReplyRecord(record)) = worker.take_reply(status_req).unwrap()
-        else {
-            panic!("expected SessionStatus record reply");
-        };
-        let vals: Vec<_> = record.values().collect();
-        assert_eq!(
-            vals,
-            vec![
-                MessageValue::Bool(true),
-                MessageValue::Int(2),
-                MessageValue::Int(1),
-                MessageValue::Int(1),
-                MessageValue::String("s9#1:recovered"),
-            ]
-        );
-    }
-    assert_eq!(vm.used(), bootstrap);
-}
-
-fn drain_worker(worker: &mut ScalarWorker) {
-    for _ in 0..256 {
-        if worker.tick(10_000).unwrap() == WorkerEvent::Idle {
-            break;
-        }
-    }
 }
 
 fn verify_scheduler_and_serve_tcp_http(bundle_dir: &Path, vm_bin: &Path) {

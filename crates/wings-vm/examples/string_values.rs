@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use wings_vm::{
     CancellationToken, ExecutionFault, ExecutionStatus, MessageValue, PreemptionToken,
-    RequestOutcome, ResourceAccount, Resources, ScalarModule, ScalarWorker, Scheduler,
-    SchedulerConfig, StackPool, WorkerEvent,
+    RequestOutcome, ResourceAccount, Resources, ScalarModule, Scheduler, SchedulerConfig,
+    StackPool,
 };
 
 fn limits() -> Resources {
@@ -172,7 +172,6 @@ fn main() {
     let module = unsafe { ScalarModule::load_accounted(Path::new(&arguments[1]), &vm) }.unwrap();
     let tenant = vm.tenant_accounted(limits()).unwrap();
     direct(&module, &tenant);
-    message_single(&module, &tenant);
     for workers in [1, 2] {
         scheduler(&module, &tenant, workers);
         message_scheduler(&module, &tenant, workers);
@@ -191,162 +190,6 @@ fn remaining(deadline: Instant) -> Duration {
     let remaining = deadline.saturating_duration_since(Instant::now());
     assert!(!remaining.is_zero(), "String message stage deadline");
     remaining
-}
-
-fn drain(worker: &mut ScalarWorker, deadline: Instant) {
-    while worker.tick(1).unwrap() != WorkerEvent::Idle {
-        remaining(deadline);
-    }
-}
-
-fn message_single(module: &ScalarModule, tenant: &ResourceAccount) {
-    let baseline = tenant.used();
-    for text in [
-        String::new(),
-        "中😀\0".into(),
-        "a".repeat(255) + "中😀",
-        "a".repeat(65536),
-        "😀".repeat(16384),
-    ] {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut worker = ScalarWorker::with_request_capacity(tenant, 2, 2).unwrap();
-        let pid = worker.spawn_with_heap(module, limits(), 2, 16).unwrap();
-        let mut source = text.clone();
-        let request = worker
-            .request_values(
-                pid,
-                &module.handler("echo").unwrap(),
-                &[MessageValue::String(&source)],
-                32768,
-                remaining(deadline),
-            )
-            .unwrap();
-        source.clear();
-        drain(&mut worker, deadline);
-        let retained = match worker.take_reply(request).unwrap() {
-            Some(RequestOutcome::ReplyBytes(value)) => value,
-            other => panic!("expected copied text: {other:?}"),
-        };
-        assert_eq!(retained.as_slice(), text.as_bytes());
-        for terminal in [0, 1] {
-            let request = worker
-                .request_values(
-                    pid,
-                    &module.handler("count_text").unwrap(),
-                    &[MessageValue::String(&text)],
-                    32768,
-                    if terminal == 0 {
-                        Duration::ZERO
-                    } else {
-                        remaining(deadline)
-                    },
-                )
-                .unwrap();
-            if terminal == 1 {
-                worker.cancel_request(request).unwrap();
-            }
-            assert_eq!(
-                worker.take_reply(request).unwrap(),
-                Some(if terminal == 0 {
-                    RequestOutcome::TimedOut
-                } else {
-                    RequestOutcome::Cancelled
-                })
-            );
-            drain(&mut worker, deadline);
-            let read = worker
-                .request(
-                    pid,
-                    &module.handler("read").unwrap(),
-                    &[],
-                    32768,
-                    remaining(deadline),
-                )
-                .unwrap();
-            drain(&mut worker, deadline);
-            assert_eq!(
-                worker.take_reply(read).unwrap(),
-                Some(RequestOutcome::Reply(text.chars().count() as i64))
-            );
-        }
-        worker.stop(pid).unwrap();
-        drop(worker);
-        assert_eq!(retained.as_slice(), text.as_bytes());
-        drop(retained);
-        assert_eq!(tenant.used(), baseline);
-    }
-    for length in [0, 256, 65536] {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut worker = ScalarWorker::with_request_capacity(tenant, 2, 2).unwrap();
-        let parent = worker.spawn_with_heap(module, limits(), 2, 16).unwrap();
-        let request = worker
-            .request(
-                parent,
-                &module.handler("send_text").unwrap(),
-                &[length],
-                32768,
-                remaining(deadline),
-            )
-            .unwrap();
-        drain(&mut worker, deadline);
-        assert_eq!(
-            worker.take_reply(request).unwrap(),
-            Some(RequestOutcome::Reply(length))
-        );
-        let child = worker.pids().find(|pid| *pid != parent).unwrap();
-        let read = worker
-            .request(
-                child,
-                &module.handler("read").unwrap(),
-                &[],
-                32768,
-                remaining(deadline),
-            )
-            .unwrap();
-        drain(&mut worker, deadline);
-        assert_eq!(
-            worker.take_reply(read).unwrap(),
-            Some(RequestOutcome::Reply(length))
-        );
-        drop(worker);
-        assert_eq!(tenant.used(), baseline);
-    }
-    for failure in ["over_text", "send_then_fail"] {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut worker = ScalarWorker::new(tenant, 2).unwrap();
-        let pid = worker.spawn_with_heap(module, limits(), 2, 16).unwrap();
-        worker
-            .send(pid, &module.handler(failure).unwrap(), &[], 32768)
-            .unwrap();
-        drain(&mut worker, deadline);
-        assert_eq!(
-            worker.last_exit().unwrap().execution.fault,
-            Some(if failure == "over_text" {
-                ExecutionFault::SendRejected
-            } else {
-                ExecutionFault::DivisionByZero
-            })
-        );
-        if failure == "send_then_fail" {
-            let child = worker.pids().next().unwrap();
-            let read = worker
-                .request(
-                    child,
-                    &module.handler("read").unwrap(),
-                    &[],
-                    32768,
-                    remaining(deadline),
-                )
-                .unwrap();
-            drain(&mut worker, deadline);
-            assert_eq!(
-                worker.take_reply(read).unwrap(),
-                Some(RequestOutcome::Reply(9))
-            );
-        }
-        drop(worker);
-        assert_eq!(tenant.used(), baseline);
-    }
 }
 
 fn message_scheduler(module: &ScalarModule, tenant: &ResourceAccount, workers: usize) {

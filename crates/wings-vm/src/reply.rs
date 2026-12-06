@@ -32,6 +32,33 @@ impl ReplyValue {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RequestOutcome {
+    Reply(i64),
+    ReplyList(IntListReply),
+    ReplyBytes(BytesReply),
+    ReplyString(StringReply),
+    ReplyRecord(RecordReply),
+    TimedOut,
+    Cancelled,
+    Failed,
+}
+
+impl RequestOutcome {
+    pub fn into_reply_value(self, reply_type: Option<ValueType>) -> Result<ReplyValue, Self> {
+        match (self, reply_type) {
+            (Self::Reply(raw), Some(ty)) => {
+                ReplyValue::from_scalar(ty, raw).map_err(|_| Self::Failed)
+            }
+            (Self::ReplyList(v), Some(ValueType::ListRef)) => Ok(ReplyValue::IntList(v)),
+            (Self::ReplyBytes(v), Some(ValueType::BytesRef)) => Ok(ReplyValue::Bytes(v)),
+            (Self::ReplyString(v), Some(ValueType::StringRef)) => Ok(ReplyValue::String(v)),
+            (Self::ReplyRecord(v), Some(ValueType::RecordRef(_))) => Ok(ReplyValue::Record(v)),
+            (other, _) => Err(other),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct BytesReply {
     inner: Arc<ByteContents>,

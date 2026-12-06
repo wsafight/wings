@@ -2,7 +2,9 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use wings_vm::{RequestOutcome, ResourceAccount, Resources, ScalarModule, ScalarWorker};
+use wings_vm::{
+    RequestOutcome, ResourceAccount, Resources, ScalarModule, Scheduler, SchedulerConfig,
+};
 
 const STACK_BYTES: usize = 2 << 20;
 const THREAD_BYTES: u64 = STACK_BYTES as u64 + 4096;
@@ -48,46 +50,58 @@ fn main() {
             std::thread::Builder::new()
                 .stack_size(STACK_BYTES)
                 .spawn(move || {
-                    let mut worker = ScalarWorker::new(&tenant, 1).unwrap();
-                    let mut foreign_worker = ScalarWorker::new(&foreign, 1).unwrap();
+                    let scheduler = Scheduler::new(
+                        &tenant,
+                        SchedulerConfig {
+                            workers: 1,
+                            capacity: 1,
+                            requests: 2,
+                            slice_steps: 1,
+                            ..SchedulerConfig::default()
+                        },
+                    )
+                    .unwrap();
+                    let handle = scheduler.handle();
+                    let foreign_scheduler = Scheduler::new(
+                        &foreign,
+                        SchedulerConfig {
+                            workers: 1,
+                            capacity: 1,
+                            requests: 1,
+                            ..SchedulerConfig::default()
+                        },
+                    )
+                    .unwrap();
+                    let foreign_handle = foreign_scheduler.handle();
                     let baseline = foreign.used();
-                    assert!(worker.pids().next().is_none());
-                    assert!(foreign_worker.spawn(&module, limits(), 1).is_err());
+                    assert_eq!(handle.metrics().live_actors, 0);
+                    assert!(foreign_handle.spawn(&module, limits(), 1).is_err());
                     assert_eq!(foreign.used(), baseline);
-                    drop(foreign_worker);
-                    let pid = worker.spawn(&module, limits(), 1).unwrap();
+                    drop(foreign_scheduler);
+                    let pid = handle.spawn(&module, limits(), 1).unwrap();
                     drop(module);
                     ready.send(()).unwrap();
                     start_receiver
                         .recv_timeout(Duration::from_secs(10))
                         .unwrap();
                     for expected in 1..=16 {
-                        let request = worker
+                        let mut request = handle
                             .request(pid, &increment, &[index + 1], 128, Duration::from_secs(60))
                             .unwrap();
-                        let mut suspended = false;
-                        for _ in 0..32 {
-                            let event = worker.tick(1).unwrap();
-                            suspended |= matches!(event, wings_vm::WorkerEvent::Suspended(_));
-                        }
-                        assert!(suspended);
                         assert_eq!(
-                            worker.take_reply(request).unwrap(),
+                            request.wait(Duration::from_secs(60)).unwrap(),
                             Some(RequestOutcome::Reply(expected * (index + 1)))
                         );
                     }
-                    let request = worker
+                    let mut request = handle
                         .request(pid, &get, &[], 128, Duration::from_secs(60))
                         .unwrap();
-                    for _ in 0..16 {
-                        worker.tick(1).unwrap();
-                    }
                     let expected = 16 * (index + 1);
                     assert_eq!(
-                        worker.take_reply(request).unwrap(),
+                        request.wait(Duration::from_secs(60)).unwrap(),
                         Some(RequestOutcome::Reply(expected))
                     );
-                    drop(worker);
+                    drop((request, scheduler));
                     assert_eq!(tenant.used(), Resources::default());
                     expected
                 })

@@ -1016,11 +1016,169 @@ fn scheduler_bool_replies_and_initializer_failure_preserve_budget() {
     assert_eq!(vm.used(), Resources::default());
 }
 
+fn request_events_fixture() -> ScalarModule {
+    use wings_abi::{EFFECT_CANCEL_REQUEST, EFFECT_REQUEST, EFFECT_SELF_PID, EffectRequest};
+
+    unsafe extern "C" fn req_identity(
+        state: i64,
+        _a0: i64,
+        _a1: i64,
+        _a2: i64,
+        _arguments: *const i64,
+        context: *mut wings_abi::ScalarContext,
+    ) -> u32 {
+        let request = EffectRequest {
+            operation: EFFECT_SELF_PID,
+            handler: 0,
+            target: 0,
+            arguments: std::ptr::null(),
+            count: 0,
+            callback: 0,
+            timeout_ms: 0,
+            list_mask: 0,
+            bytes_mask: 0,
+            string_mask: 0,
+        };
+        unsafe {
+            ((*context).output).state = state;
+            ((*context).effect_call.unwrap())(context, &request, &mut ((*context).output).reply)
+        }
+    }
+
+    unsafe extern "C" fn req_begin(
+        state: i64,
+        _a0: i64,
+        _a1: i64,
+        _a2: i64,
+        arguments: *const i64,
+        context: *mut wings_abi::ScalarContext,
+    ) -> u32 {
+        for _ in 0..2 {
+            let status = unsafe { checkpoint(context) };
+            if status != STATUS_OK {
+                return status;
+            }
+        }
+        let request = EffectRequest {
+            operation: EFFECT_REQUEST,
+            handler: 2,
+            target: unsafe { *arguments },
+            arguments: std::ptr::null(),
+            count: 0,
+            callback: 8,
+            timeout_ms: unsafe { *arguments.add(1) },
+            list_mask: 0,
+            bytes_mask: 0,
+            string_mask: 0,
+        };
+        let mut id = 0;
+        let status = unsafe { ((*context).effect_call.unwrap())(context, &request, &mut id) };
+        if status != STATUS_OK {
+            return status;
+        }
+        let mode = unsafe { *arguments.add(2) };
+        if mode == 1 {
+            let request = EffectRequest {
+                operation: EFFECT_CANCEL_REQUEST,
+                handler: 0,
+                target: id,
+                arguments: std::ptr::null(),
+                count: 0,
+                callback: 0,
+                timeout_ms: 0,
+                list_mask: 0,
+                bytes_mask: 0,
+                string_mask: 0,
+            };
+            let status = unsafe { ((*context).effect_call.unwrap())(context, &request, &mut id) };
+            if status != STATUS_OK {
+                return status;
+            }
+        }
+        if mode == 2 {
+            return STATUS_DIVISION_BY_ZERO;
+        }
+        if mode >= 3 {
+            let status = unsafe { checkpoint(context) };
+            if status != STATUS_OK {
+                return status;
+            }
+            let request = EffectRequest {
+                operation: EFFECT_CANCEL_REQUEST,
+                handler: 0,
+                target: if mode == 3 { id } else { unsafe { *arguments } },
+                arguments: std::ptr::null(),
+                count: 0,
+                callback: 0,
+                timeout_ms: 0,
+                list_mask: 0,
+                bytes_mask: 0,
+                string_mask: 0,
+            };
+            let status = unsafe { ((*context).effect_call.unwrap())(context, &request, &mut id) };
+            if status != STATUS_OK {
+                return status;
+            }
+        }
+        unsafe {
+            (*context).output = ScalarOutput {
+                state: state + 9,
+                reply: id,
+            };
+        }
+        STATUS_OK
+    }
+
+    unsafe extern "C" fn req_done(
+        _state: i64,
+        _a0: i64,
+        _a1: i64,
+        _a2: i64,
+        arguments: *const i64,
+        context: *mut wings_abi::ScalarContext,
+    ) -> u32 {
+        unsafe {
+            (*context).output = ScalarOutput {
+                state: *arguments.add(1) * 100 + *arguments.add(2),
+                reply: 0,
+            };
+        }
+        STATUS_OK
+    }
+
+    let mut module = module();
+    let data = Arc::get_mut(&mut module.inner).unwrap();
+    data.entries[3] = req_begin;
+    data.manifest.handlers[3].parameters = vec![
+        ("target".into(), ValueType::Int),
+        ("timeout".into(), ValueType::Int),
+        ("mode".into(), ValueType::Int),
+    ];
+    data.manifest.handlers[3].reply = Some(ValueType::Int);
+    data.entries[4] = req_identity;
+    data.manifest.handlers[4].reply = Some(ValueType::Int);
+    data.manifest.handlers.push(Handler {
+        name: "Done".into(),
+        parameters: vec![
+            ("id".into(), ValueType::RequestId),
+            ("status".into(), ValueType::Int),
+            ("value".into(), ValueType::Int),
+        ],
+        reply: None,
+        completion: None,
+    });
+    let mut entries = data.entries.to_vec();
+    entries.push(req_done);
+    data.entries = entries.into_boxed_slice();
+    data.manifest.validate().unwrap();
+    module
+}
+
 #[test]
 fn scheduler_language_request_deadlines_and_cancellation_keep_terminal_outcome() {
     let (vm, tenant, scheduler) = fixture(2, 4);
     let handle = scheduler.handle();
-    let mut module = super::request_events::fixture();
+    let mut module = request_events_fixture();
     let data = Arc::get_mut(&mut module.inner).unwrap();
     data.manifest.handlers.push(Handler {
         name: "Spin".into(),
