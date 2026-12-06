@@ -418,24 +418,32 @@ impl SchedulerHandle {
     }
 
     pub fn metrics(&self) -> crate::SchedulerMetrics {
-        let (live_actors, queued_messages, closed) = {
-            let state = self.shared.lock();
-            let mut live = 0usize;
+        let closed = self.shared.run_queues.closed.load(Ordering::Acquire);
+        let live_actors = self.shared.slot_pool.live_count();
+        let queued_messages = if live_actors == 0 || self.shared.tenant.used().messages == 0 {
+            0
+        } else {
             let mut queued = 0usize;
-            for slot in &state.slots {
-                if let Some(actor) = &slot.actor {
-                    live += 1;
-                    queued = queued.saturating_add(actor.mailbox.count());
+            self.shared.slot_pool.for_each_live_slot(|slot| {
+                let generation = self.shared.slot_pool.generation(slot);
+                if let Some(entry) = self.shared.fast_slots.get(slot) {
+                    if let Some(count) = entry.with_mailbox(
+                        generation,
+                        self.shared.fast_slot_contention(),
+                        |mailbox| mailbox.count(),
+                    ) {
+                        queued = queued.saturating_add(count);
+                    }
                 }
-            }
-            (live, queued, state.closed)
+            });
+            queued
         };
         let alloc = crate::global_allocator_stats();
         let rss = crate::sample_process_memory().map(|m| m.resident_bytes);
         crate::SchedulerMetrics {
             workers: self.shared.run_queues.worker_count(),
             draining: self.shared.run_queues.draining.load(Ordering::Acquire),
-            closed: closed || self.shared.run_queues.closed.load(Ordering::Acquire),
+            closed,
             live_actors,
             active_actors: self.shared.run_queues.total_active(),
             queued_messages,

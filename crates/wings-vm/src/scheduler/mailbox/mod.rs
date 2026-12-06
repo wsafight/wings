@@ -103,6 +103,7 @@ pub(super) struct SharedMailboxInner {
     pub(super) pid: SchedulerPid,
     pub(super) account: ResourceAccount,
     pub(super) ring_len: u16,
+    pub(super) heap_records: Option<std::num::NonZeroU16>,
 
     // --- Cache line 1 (64..128): producer-hot CAS counter ---
     _align_tail: Align64,
@@ -306,6 +307,7 @@ impl SharedMailbox {
         committed_state: Option<i64>,
         extra_segs: Box<[AtomicPtr<SeqSlot>]>,
         ring_len: usize,
+        heap_records: Option<std::num::NonZeroU16>,
         stash: VecDeque<Envelope>,
         contention_observation: Option<Arc<locks::LockContentionObservation>>,
     ) -> Self {
@@ -325,6 +327,7 @@ impl SharedMailbox {
                 seg0: AtomicPtr::new(std::ptr::null_mut()),
                 extra_segs,
                 ring_len,
+                heap_records,
                 slot_recip,
                 _align_tail: Align64,
                 tail: AtomicUsize::new(0),

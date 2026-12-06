@@ -75,7 +75,7 @@ unsafe extern "C" fn direct_inline_effect(
     }
     let target = unsafe { &*target_ptr };
     let request = unsafe { &*request };
-    unsafe { target.try_effect(context, request, output, context.remaining_steps) }
+    unsafe { target.try_effect(context, request, output, context.remaining_steps, true) }
         .unwrap_or(wings_abi::STATUS_INVALID_CONTROL)
 }
 

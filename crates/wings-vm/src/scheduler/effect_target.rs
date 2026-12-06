@@ -238,6 +238,7 @@ impl EffectSendTarget {
         request: &wings_abi::EffectRequest,
         output: *mut i64,
         budget: u64,
+        on_host_stack: bool,
     ) -> Option<u32> {
         let reject = || {
             if self.shared.run_queues.closed.load(Ordering::Acquire) || self.mailbox.is_retired() {
@@ -267,6 +268,61 @@ impl EffectSendTarget {
                 }
                 unsafe { output.write(self.capability) };
                 Some(wings_abi::STATUS_OK)
+            }
+            wings_abi::EFFECT_SPAWN_SELF | wings_abi::EFFECT_SPAWN_ACTOR => {
+                if !on_host_stack
+                    || request.count != 0
+                    || request.list_mask != 0
+                    || request.bytes_mask != 0
+                    || request.string_mask != 0
+                {
+                    return None;
+                }
+                if self.mailbox.is_retired()
+                    || self.mailbox.is_stopping()
+                    || self.shared.run_queues.closed.load(Ordering::Acquire)
+                {
+                    return Some(wings_abi::STATUS_SPAWN_REJECTED);
+                }
+                let limits = self.mailbox.inner.account.limit();
+                let capacity = self.mailbox.capacity();
+                let heap_records = self
+                    .mailbox
+                    .inner
+                    .heap_records
+                    .map(|n| usize::from(n.get()));
+                let spawned = if request.operation == wings_abi::EFFECT_SPAWN_SELF {
+                    self.shared.spawn_actor(
+                        &self.mailbox.inner.module,
+                        limits,
+                        capacity,
+                        heap_records,
+                        None,
+                        None,
+                        self.worker_index,
+                    )
+                } else {
+                    let Some(target_mod) = self.shared.registered_module(request.handler as usize)
+                    else {
+                        return Some(wings_abi::STATUS_SPAWN_REJECTED);
+                    };
+                    self.shared.spawn_actor(
+                        &target_mod,
+                        limits,
+                        capacity,
+                        heap_records,
+                        None,
+                        None,
+                        self.worker_index,
+                    )
+                };
+                match spawned {
+                    Ok((_, child_capability)) => {
+                        unsafe { output.write(child_capability) };
+                        Some(wings_abi::STATUS_OK)
+                    }
+                    Err(_) => Some(wings_abi::STATUS_SPAWN_REJECTED),
+                }
             }
             wings_abi::EFFECT_SEND_SELF | wings_abi::EFFECT_SEND => {
                 if self.mailbox.is_retired()

@@ -238,7 +238,9 @@ pub(super) unsafe extern "C" fn send_self_reusable(
             (control.inline, control.budget)
         };
         if let Some(inline) = inline {
-            if let Some(status) = unsafe { inline.try_effect(context, request, output, budget) } {
+            if let Some(status) =
+                unsafe { inline.try_effect(context, request, output, budget, false) }
+            {
                 return status;
             }
         }
