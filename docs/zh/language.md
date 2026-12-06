@@ -151,7 +151,7 @@ actor SessionManager {
 - **延时消息、监控与 Hostcall**：
   - `send_after(delay_ms, msg(args...))` 在指定毫秒后向 `self` 投递单向消息。
   - `target.monitor(on_down_handler)` 返回 `()`，监控目标 Actor 生命周期；若目标已退出或后续异常/正常终止，向当前 Actor 投递一次 `on_down_handler(dead: pid<TargetActor>, reason: int)` 通知。
-  - `hostcall(capability, payload, timeout_ms) -> bytes` 在 handler 中受授权、配额、载荷上限与超时约束地调用宿主注册能力并返回受管 `bytes`。
+  - `hostcall(capability, payload, timeout_ms) -> bytes` 调用显式授权的非阻塞宿主能力。超时依赖协作式检查，无法强制打断原生代码。
 - **副作用边界**：`spawn`、`!` / `.tell`、`.ask`、`send_after`、`monitor` 与 `hostcall` 在调用点立即生效并扣费；后续若当前 handler 发生受管失败，已发出的消息或创建的子进程不会撤回（不承诺跨进程事务）。
 
 ---
