@@ -286,7 +286,6 @@ fn completion_includes_keywords_types_builtins_methods_and_visible_symbols() {
         "struct",
         "state",
         "on",
-        "reply",
         "fn",
         "let",
         "if",
@@ -330,6 +329,7 @@ fn completion_includes_keywords_types_builtins_methods_and_visible_symbols() {
         "set_i64",
         "to_str",
         "ask",
+        "tell",
         "cancel",
         // visible user symbols: actors, structs and in-scope state/locals
         "Helper",
@@ -368,9 +368,27 @@ fn completion_includes_keywords_types_builtins_methods_and_visible_symbols() {
     assert_eq!(actor["kind"], 7);
     let keyword = items.iter().find(|i| i["label"] == "actor").unwrap();
     assert_eq!(keyword["kind"], 14);
+    assert!(!items.iter().any(|item| item["label"] == "reply"));
     let builtin = items.iter().find(|i| i["label"] == "hostcall").unwrap();
     assert_eq!(builtin["kind"], 3);
     assert_eq!(builtin["detail"], "(str, bytes, int) -> bytes");
+}
+
+#[test]
+fn completion_suggests_reply_only_as_a_handler_modifier() {
+    let mut srv = server();
+    let text = "actor P { on reply done(_: req, _: int, _: int) {} }";
+    open_clean(&mut srv, text);
+    let start = text.find("reply").unwrap();
+    for offset in [start, start + 2, start + "reply".len()] {
+        let response = query_at(&mut srv, "textDocument/completion", text, offset);
+        let items = response["result"]["items"].as_array().unwrap();
+        assert!(items.iter().any(|item| item["label"] == "reply"));
+    }
+    let offset = text.find("done").unwrap() + "do".len();
+    let response = query_at(&mut srv, "textDocument/completion", text, offset);
+    let items = response["result"]["items"].as_array().unwrap();
+    assert!(!items.iter().any(|item| item["label"] == "reply"));
 }
 
 #[test]
@@ -563,7 +581,6 @@ fn rename_rejects_invalid_names_and_missing_new_name() {
         "actor",
         "null",
         "true",
-        "reply",
         "has-dash",
         "has space",
         "camelCase",
@@ -580,7 +597,17 @@ fn rename_rejects_invalid_names_and_missing_new_name() {
         assert_eq!(responses[0]["error"]["code"], -32602, "newName {bad:?}");
     }
 
-    for good in ["_x", "n2", "snake_case", "héllo", "日本語"] {
+    for good in [
+        "_x",
+        "n2",
+        "snake_case",
+        "héllo",
+        "日本語",
+        "reply",
+        "int",
+        "gc",
+        "fail",
+    ] {
         let responses = srv.handle(&json!({
             "jsonrpc": "2.0", "id": 1, "method": "textDocument/rename",
             "params": {
@@ -592,6 +619,33 @@ fn rename_rejects_invalid_names_and_missing_new_name() {
         assert!(
             responses[0].get("result").is_some(),
             "newName {good:?} must be accepted"
+        );
+    }
+}
+
+#[test]
+fn rename_checks_reserved_names_in_the_target_namespace() {
+    let mut srv = server();
+    let text = "actor P { fn work() -> int => 1; on get -> int => work() }";
+    open_clean(&mut srv, text);
+    for (name, accepted) in [
+        ("int", true),
+        ("monitor", true),
+        ("reply", true),
+        ("fail", false),
+    ] {
+        let responses = srv.handle(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "textDocument/rename",
+            "params": {
+                "textDocument": { "uri": URI },
+                "position": position_json(text, text.rfind("work").unwrap()),
+                "newName": name
+            }
+        }));
+        assert_eq!(
+            responses[0].get("result").is_some(),
+            accepted,
+            "{responses:?}"
         );
     }
 }

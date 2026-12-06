@@ -12,6 +12,8 @@ mod expr_effects;
 mod stmt;
 mod types;
 
+pub use types::BUILTIN_TYPES;
+
 mod model;
 
 pub use model::{
@@ -354,7 +356,7 @@ pub fn analyze(text: &str) -> Analysis {
                 .result
                 .as_ref()
                 .map_or(Type::Unit, |ty| checker.resolve_type(ty));
-            if is_reserved_name(&function.name.text)
+            if is_builtin_callable(&function.name.text)
                 || checker.functions.contains_key(&function.name.text)
                 || checker.structs.contains_key(&function.name.text)
                 || checker.actor_symbols.contains_key(&function.name.text)
@@ -535,23 +537,8 @@ pub fn analyze(text: &str) -> Analysis {
     }
 }
 
-// Lexer keywords (`wings_syntax::KEYWORDS`) never scan as identifiers, so
-// only the semantic reservations live here: built-in type spellings and
-// effect builtin names.
-pub fn is_reserved_name(name: &str) -> bool {
-    matches!(
-        name,
-        "int"
-            | "bool"
-            | "str"
-            | "bytes"
-            | "pid"
-            | "req"
-            | "gc"
-            | "send_after"
-            | "monitor"
-            | "hostcall"
-    )
+fn is_builtin_callable(name: &str) -> bool {
+    matches!(name, "gc" | "fail" | "send_after" | "hostcall")
 }
 
 type StructMap = HashMap<String, (usize, Vec<(String, Type)>)>;

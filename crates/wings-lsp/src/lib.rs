@@ -228,10 +228,7 @@ impl Server {
                         let Some(new_name) = params.get("newName").and_then(Value::as_str) else {
                             return vec![error(id, -32602, "expected newName string")];
                         };
-                        if new_name == "_"
-                            || !wings_syntax::is_valid_identifier(new_name)
-                            || wings_sema::is_reserved_name(new_name)
-                        {
+                        if new_name == "_" || !wings_syntax::is_valid_identifier(new_name) {
                             return vec![error(
                                 id,
                                 -32602,
@@ -263,6 +260,7 @@ impl Server {
                             ("set_i64", "bytes.set_i64(int, int) -> bytes"),
                             ("to_str", "int/bool/bytes.to_str() -> str"),
                             ("monitor", "pid.monitor(handler) -> ()"),
+                            ("tell", "pid.tell(msg) -> ()"),
                             ("ask", "pid.ask(msg, timeout: int, then: handler) -> req"),
                             ("cancel", "req.cancel() -> ()"),
                         ] {
@@ -271,17 +269,13 @@ impl Server {
                                 json!({ "label": name, "kind": 2, "detail": detail }),
                             );
                         }
-                        for keyword in wings_syntax::KEYWORDS
-                            .iter()
-                            .map(|&(word, _)| word)
-                            .chain(wings_syntax::CONTEXTUAL_KEYWORDS.iter().copied())
-                        {
+                        for &(keyword, _) in wings_syntax::KEYWORDS {
                             labels.insert(
                                 keyword.to_owned(),
                                 json!({ "label": keyword, "kind": 14 }),
                             );
                         }
-                        for ty in ["int", "bool", "str", "bytes", "pid", "req", "[int]"] {
+                        for ty in wings_sema::BUILTIN_TYPES.iter().map(|(name, _)| *name).chain(["[int]"]) {
                             labels.insert(ty.to_owned(), json!({ "label": ty, "kind": 7 }));
                         }
                         for (name, detail) in [
@@ -307,6 +301,10 @@ impl Server {
                                 symbol.name.clone(),
                                 json!({ "label": symbol.name, "kind": kind, "detail": symbol.ty.to_string() }),
                             );
+                        }
+                        if expects_reply_modifier(&document.source.text()[..offset]) {
+                            let label = wings_syntax::REPLY_MODIFIER;
+                            labels.insert(label.to_owned(), json!({ "label": label, "kind": 14 }));
                         }
                         let mut items: Vec<Value> = labels.into_values().collect();
                         items.sort_by(|left, right| {
@@ -405,6 +403,34 @@ fn response(id: &Value, result: Value) -> Value {
 
 fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+fn expects_reply_modifier(prefix: &str) -> bool {
+    use wings_syntax::{REPLY_MODIFIER, TokenKind};
+
+    let word = prefix
+        .rsplit(|ch: char| ch != '_' && !ch.is_alphanumeric())
+        .next()
+        .unwrap_or("");
+    if !REPLY_MODIFIER.starts_with(word) {
+        return false;
+    }
+    let (tokens, _) = wings_syntax::lex(prefix);
+    let mut tokens = tokens
+        .iter()
+        .rev()
+        .skip(1)
+        .skip_while(|token| token.kind == TokenKind::Whitespace);
+    if !word.is_empty()
+        && !tokens
+            .next()
+            .is_some_and(|token| token.kind == TokenKind::Identifier)
+    {
+        return false;
+    }
+    tokens
+        .find(|token| !token.kind.is_trivia())
+        .is_some_and(|token| token.kind == TokenKind::On)
 }
 
 fn find_reference_at(analysis: &Analysis, offset: usize) -> Option<usize> {

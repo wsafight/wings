@@ -454,6 +454,26 @@ fn match_exhaustiveness_and_reachability() {
     );
 }
 
+#[test]
+fn match_rejects_repeated_cases_and_arms_after_full_coverage() {
+    for (ty, arms) in [
+        ("int", "1_000 => 1, 1s => 2, _ => 0"),
+        ("str", r#""hi" => 1, "hi" => 2, _ => 0"#),
+        ("pid", "null => 1, null => 2, _ => 0"),
+        ("bool", "true => 1, true => 2, false => 0"),
+        ("bool", "false => 0, true => 1, _ => 2"),
+        ("[int]", "[] => 0, [] => 1, [_, .._] => 2"),
+        ("[int]", "[head, ..tail] => head, [_, .._] => 0, [] => 0"),
+        ("[int]", "[] => 0, [_, .._] => 1, _ => 2"),
+    ] {
+        assert_error(
+            &format!("actor P {{ on f(value: {ty}) -> int => match value {{ {arms} }} }}"),
+            "T005",
+            "unreachable match arm",
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Let bindings and scoping
 // ---------------------------------------------------------------------------
@@ -910,9 +930,9 @@ fn struct_names_collide_with_actors_and_reserved_names() {
     );
     // reserved builtin names are rejected as struct names
     assert_error(
-        "struct gc { x: int }",
+        "struct int { x: int }",
         "T004",
-        "duplicate or reserved struct name 'gc'",
+        "duplicate or reserved struct name 'int'",
     );
     // PascalCase struct names are fine even when they differ from builtins only by case
     checked("struct Gc { x: int }");
@@ -1004,7 +1024,7 @@ fn functions_validate_return_types_and_arguments() {
 #[test]
 fn function_names_cannot_be_reserved_or_duplicated() {
     // reserved names that parse as identifiers are rejected by the checker
-    for reserved in ["gc", "send_after", "monitor", "hostcall"] {
+    for reserved in ["gc", "fail", "send_after", "hostcall"] {
         assert_error(
             &format!("actor P {{ fn {reserved}() {{}} on ping {{}} }}"),
             "T004",
@@ -1020,6 +1040,31 @@ fn function_names_cannot_be_reserved_or_duplicated() {
         "actor P { fn myFunc() {} on ping {} }",
         "T020",
         "snake_case",
+    );
+}
+
+#[test]
+fn builtin_and_contextual_names_only_apply_in_their_own_positions() {
+    checked(
+        r#"
+        actor P {
+          state int = 1
+          state fail = 2
+          state reply = 3
+          fn bool(value: int) -> bool => value == 1
+          fn monitor() -> int => 4
+          on reply -> int => reply + monitor()
+          on test -> int {
+            let gc = 2
+            gc();
+            if bool(int) { fail + gc } else { fail("test"); 0 }
+          }
+          on request(timeout: int, then: int) {
+            self.ask(reply, timeout: timeout + then, then: done);
+          }
+          on reply done(_: req, _: int, _: int) {}
+        }
+        "#,
     );
 }
 
@@ -2589,28 +2634,28 @@ fn interpolated_bytes_literal_parses_cleanly() {
 }
 
 #[test]
-fn else_less_if_chain_checks_request_id_symmetrically() {
+fn unit_blocks_require_explicit_discard_of_request_results() {
     for source in [
         r#"actor P {
             on read -> int => 1
             on reply done(id: req, status: int, value: int) {}
             on go(a: bool, b: bool) {
-                if a { self.ask(read, timeout: 10, then: done) } else if b { () }
+                if a { self.ask(read, timeout: 10, then: done); } else if b { () }
             }
         }"#,
         r#"actor P {
             on read -> int => 1
             on reply done(id: req, status: int, value: int) {}
             on go(a: bool, b: bool) {
-                if a { self.ask(read, timeout: 10, then: done) } else if b { self.ask(read, timeout: 10, then: done) }
+                if a { () } else if b { self.ask(read, timeout: 10, then: done); }
             }
         }"#,
     ] {
-        let analysis = wings_sema::analyze(source);
-        assert!(
-            analysis.diagnostics.is_empty(),
-            "{source}: {:?}",
-            analysis.diagnostics
+        checked(source);
+        assert_error(
+            &source.replace("then: done);", "then: done)"),
+            "T005",
+            "expected (), found req",
         );
     }
     assert_error(

@@ -1,5 +1,41 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum PatternCase<'pattern> {
+    Fallback,
+    Null,
+    Integer(i64),
+    Boolean(bool),
+    String(&'pattern str),
+    EmptyList,
+    NonemptyList,
+}
+
+impl<'pattern> From<&'pattern MatchPattern> for PatternCase<'pattern> {
+    fn from(pattern: &'pattern MatchPattern) -> Self {
+        match pattern {
+            MatchPattern::Wildcard(_) => Self::Fallback,
+            MatchPattern::Null(_) => Self::Null,
+            MatchPattern::Integer(value, _) => Self::Integer(*value),
+            MatchPattern::Boolean(value, _) => Self::Boolean(*value),
+            MatchPattern::String(value, _) => Self::String(value),
+            MatchPattern::EmptyList(_) => Self::EmptyList,
+            MatchPattern::ConsList { .. } => Self::NonemptyList,
+        }
+    }
+}
+
+fn covers_all_cases(cases: &HashSet<PatternCase<'_>>, ty: &Type) -> bool {
+    use PatternCase::*;
+
+    cases.contains(&Fallback)
+        || match ty {
+            Type::Bool => cases.contains(&Boolean(true)) && cases.contains(&Boolean(false)),
+            Type::IntList => cases.contains(&EmptyList) && cases.contains(&NonemptyList),
+            _ => false,
+        }
+}
+
 impl Checker {
     pub(super) fn check_assign_target(
         &mut self,
@@ -222,21 +258,21 @@ impl Checker {
             return Type::Unknown;
         }
         let mut expected_result: Option<Type> = None;
-        let mut has_wildcard = false;
-        let mut has_true = false;
-        let mut has_false = false;
-        let mut has_empty = false;
-        let mut has_cons = false;
+        let mut cases = HashSet::new();
 
         for arm in arms {
-            if has_wildcard {
-                self.error("T005", "unreachable match arm after '_'", arm.span);
+            let already_exhaustive = covers_all_cases(&cases, &scrutinee_ty);
+            let duplicate = !cases.insert(PatternCase::from(&arm.pattern));
+            if already_exhaustive || duplicate {
+                self.error(
+                    "T005",
+                    "unreachable match arm: pattern already covered",
+                    arm.span,
+                );
             }
             let mut arm_scope = scope.clone();
             match &arm.pattern {
-                MatchPattern::Wildcard(_) => {
-                    has_wildcard = true;
-                }
+                MatchPattern::Wildcard(_) => {}
                 MatchPattern::Null(pat_span) => {
                     if !matches!(
                         scrutinee_ty,
@@ -252,20 +288,14 @@ impl Checker {
                 MatchPattern::Integer(_, pat_span) => {
                     self.require(&Type::Int, &scrutinee_ty, *pat_span);
                 }
-                MatchPattern::Boolean(val, pat_span) => {
+                MatchPattern::Boolean(_, pat_span) => {
                     self.require(&Type::Bool, &scrutinee_ty, *pat_span);
-                    if *val {
-                        has_true = true;
-                    } else {
-                        has_false = true;
-                    }
                 }
                 MatchPattern::String(_, pat_span) => {
                     self.require(&Type::String, &scrutinee_ty, *pat_span);
                 }
                 MatchPattern::EmptyList(pat_span) => {
                     self.require(&Type::IntList, &scrutinee_ty, *pat_span);
-                    has_empty = true;
                 }
                 MatchPattern::ConsList {
                     head,
@@ -273,7 +303,6 @@ impl Checker {
                     span: pat_span,
                 } => {
                     self.require(&Type::IntList, &scrutinee_ty, *pat_span);
-                    has_cons = true;
                     if head.text != "_" && !head.text.is_empty() {
                         if !is_snake_case(&head.text) {
                             self.error("T020", "pattern bindings must use snake_case", head.span);
@@ -314,14 +343,7 @@ impl Checker {
             }
         }
 
-        let exhaustive = has_wildcard
-            || match scrutinee_ty {
-                Type::Bool => has_true && has_false,
-                Type::IntList => has_empty && has_cons,
-                Type::Unknown => true,
-                _ => false,
-            };
-        if !exhaustive {
+        if scrutinee_ty != Type::Unknown && !covers_all_cases(&cases, &scrutinee_ty) {
             self.error(
                 "T005",
                 "non-exhaustive match; add missing cases or a '_' fallback arm",

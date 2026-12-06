@@ -19,6 +19,7 @@ import verify_workspace as workspace
 ROOT = Path(__file__).resolve().parent.parent
 GLOBAL_INPUTS = ("Cargo.toml", "Cargo.lock", ".cargo/", "rust-toolchain", "rust-toolchain.toml", "scripts/", ".github/", "AGENTS.md")
 SMOKE_PACKAGES = {"wings-abi", "wings-ir", "wings-codegen", "wings-artifact", "wings-compile", "wings-vm"}
+LANGUAGE_DOCS = ("docs/language.md", "docs/zh/language.md")
 
 
 def git(root, *arguments):
@@ -108,7 +109,7 @@ def make_plan(changes, graph, directories, all_tasks=False):
                       "commands": commands, "dependencies": list(dependencies)})
 
     if python or packages or documentation:
-        add("python", "command", ["examples/"], [[sys.executable, "-m", "unittest", "discover", "-s", "scripts/tests", "-t", "scripts", "-p", "*_tests.py"]])
+        add("python", "command", ["examples/", *LANGUAGE_DOCS], [[sys.executable, "-m", "unittest", "discover", "-s", "scripts/tests", "-t", "scripts", "-p", "*_tests.py"]])
     if file_sizes or packages:
         add("file-sizes", "command", [*directories.values(), "site/src/", "scripts/verify_file_sizes.py"],
             [[sys.executable, "scripts/verify_file_sizes.py"]])

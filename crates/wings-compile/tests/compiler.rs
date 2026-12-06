@@ -72,20 +72,21 @@ fn check_accepts_the_repository_counter_without_diagnostics() {
 }
 
 #[test]
-fn build_lowers_request_tails_in_if_chains_without_a_final_else() {
+fn build_lowers_explicitly_discarded_requests_in_unit_blocks() {
     let directory = Directory::new();
     let analysis = check(
         r#"
         actor Requests {
             on start(ready: bool, retry: bool) {
                 if ready {
-                    self.ask(work, timeout: 10ms, then: done)
+                    self.ask(work, timeout: 10ms, then: done);
                 } else if retry {
-                    self.ask(work, timeout: 10ms, then: done)
+                    self.ask(work, timeout: 10ms, then: done);
                 } else if !ready {
-                    self.ask(work, timeout: 10ms, then: done)
+                    self.ask(work, timeout: 10ms, then: done);
                 }
             }
+            on directly { self.ask(work, timeout: 10ms, then: done); }
             on work -> int { 2 }
             on reply done(_: req, _: int, _: int) {}
             on choose(ready: bool, retry: bool) -> int {
