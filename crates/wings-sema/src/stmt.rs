@@ -208,6 +208,7 @@ impl Checker {
                 | Type::IntList
                 | Type::Pid
                 | Type::ActorPid(_)
+                | Type::NullPid
                 | Type::Unknown
         ) {
             self.error(
@@ -237,7 +238,10 @@ impl Checker {
                     has_wildcard = true;
                 }
                 MatchPattern::Null(pat_span) => {
-                    if !matches!(scrutinee_ty, Type::Pid | Type::ActorPid(_) | Type::Unknown) {
+                    if !matches!(
+                        scrutinee_ty,
+                        Type::Pid | Type::ActorPid(_) | Type::NullPid | Type::Unknown
+                    ) {
                         self.error(
                             "T005",
                             format!("expected pid for 'null' pattern, found {scrutinee_ty}"),
