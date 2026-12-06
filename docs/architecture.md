@@ -28,7 +28,7 @@ Wings uses a three-tier architecture combining a **single `wings-lang` frontend,
 
 ## Workspace Crates & Dependency Isolation
 
-The workspace is organized into 10 focused crates along a strict Directed Acyclic Graph (DAG), keeping internal subsystems like GC and scheduling cohesive inside `wings-vm`:
+The workspace is organized into 11 focused crates along a strict Directed Acyclic Graph (DAG), keeping internal subsystems like GC and scheduling cohesive inside `wings-vm`:
 
 | Crate | Kind | Responsibility | Isolation Constraint |
 |---|---|---|---|

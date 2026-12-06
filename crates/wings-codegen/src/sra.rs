@@ -352,11 +352,15 @@ impl RecordAnalysis {
             };
             if is_inline_target {
                 if let Some(donor) = recent_dead {
+                    let donor_class = self.alias_class(donor);
                     let dead_now = !plan.at[index].contains(&donor)
                         && !plan.at[index + 1].contains(&donor)
                         && function.state != donor
                         && function.reply != donor
-                        && !operands(op).any(|arg| resolve(&self.forwarded, arg) == donor);
+                        && !operands(op).any(|arg| {
+                            let resolved = resolve(&self.forwarded, arg);
+                            resolved == donor || self.alias_class(resolved) == donor_class
+                        });
                     if dead_now
                         && self.inplace_safe(
                             donor,
@@ -1229,5 +1233,41 @@ mod tests {
         analysis.rewrite_root_plan(&function, &mut plan);
         let donors = analysis.compute_reuse_donors(&function, &plan);
         assert_eq!(donors[5], Some(0));
+    }
+
+    #[test]
+    fn aliased_operand_is_not_reused_as_donor() {
+        // `x` (reg 1) is aliased through an `if` merge into `m` (reg 6). After
+        // `x` dies at its field read (reg 7), `y = RecordNew(m, ..)` (reg 8)
+        // consumes `m` as its last use; static analysis must refuse `x` as a
+        // reuse donor because `m` is in `x`'s alias class.
+        let function = Function {
+            instructions: vec![
+                inst(ValueType::Bool, Operation::Argument(0)), // 0: cond
+                inst(ValueType::RecordRef(0), Operation::Argument(1)), // 1: x
+                inst(ValueType::Int, Operation::Constant(7)),  // 2: c
+                inst(ValueType::Unit, Operation::If(0)),       // 3
+                inst(ValueType::Unit, Operation::Else(vec![1])), // 4
+                inst(ValueType::RecordRef(0), Operation::EndIf(vec![1])), // 5: m (alias of x)
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 1, field: 0 },
+                ), // 6: x dies here
+                inst(
+                    ValueType::RecordRef(0),
+                    Operation::RecordNew {
+                        schema: 0,
+                        arguments: vec![5, 2],
+                    },
+                ), // 7: consumes m (alias of x), must not reuse x
+            ],
+            state: 7,
+            reply: 7,
+        };
+        let analysis = RecordAnalysis::analyze(&function);
+        let mut plan = function.root_plan();
+        analysis.rewrite_root_plan(&function, &mut plan);
+        let donors = analysis.compute_reuse_donors(&function, &plan);
+        assert_eq!(donors[7], None);
     }
 }

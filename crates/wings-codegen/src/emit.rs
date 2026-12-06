@@ -505,6 +505,27 @@ pub(super) fn fail_if(builder: &mut FunctionBuilder<'_>, condition: Value, statu
     builder.switch_to_block(continuation);
 }
 
+/// Maps loop-header phi roots (`header..header + initials.len()`) back to their
+/// pre-loop `initials` so a pre-header poll publishes only registers defined
+/// before the loop block.
+pub(super) fn remap_pre_loop_roots(
+    live: &[usize],
+    header: usize,
+    initials: &[usize],
+) -> Vec<usize> {
+    let mut mapped: Vec<usize> = live
+        .iter()
+        .map(|&r| {
+            r.checked_sub(header)
+                .and_then(|s| initials.get(s).copied())
+                .unwrap_or(r)
+        })
+        .collect();
+    mapped.sort_unstable();
+    mapped.dedup();
+    mapped
+}
+
 /// Emits a zero-call inline fast path for reading inline fields (`0` or `1`) of
 /// a 32-byte `#[repr(C)]` `RecordHeap::Slot` directly from `ScalarContext::heap_slots`,
 /// falling back to `slow_fallback` on any invalid reference, layout mismatch,
