@@ -111,51 +111,17 @@ pub(super) fn dispatch_http_frame(
         );
         return true;
     }
-    let mut content_length = 0usize;
-    let mut close_conn = version == "HTTP/1.0";
-    for line in lines {
-        if line.is_empty() {
-            break;
-        }
-        let Some((name, val)) = line.split_once(':') else {
-            conn.queue_http_json(
-                400,
-                "Bad Request",
-                b"{\"error\":\"malformed HTTP header\"}\n",
-                true,
-            );
-            return true;
-        };
-        let val = val.trim();
-        if name.eq_ignore_ascii_case("content-length") {
-            match val.parse::<usize>() {
-                Ok(len) if len <= MAX_HTTP_BODY_BYTES => content_length = len,
-                _ => {
-                    conn.queue_http_json(
-                        400,
-                        "Bad Request",
-                        b"{\"error\":\"invalid or oversized Content-Length\"}\n",
-                        true,
-                    );
-                    return true;
-                }
-            }
-        } else if name.eq_ignore_ascii_case("connection") {
-            if val.eq_ignore_ascii_case("close") {
-                close_conn = true;
-            } else if val.eq_ignore_ascii_case("keep-alive") {
-                close_conn = false;
-            }
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            conn.queue_http_json(
-                400,
-                "Bad Request",
-                b"{\"error\":\"chunked Transfer-Encoding is not supported; use Content-Length\"}\n",
-                true,
-            );
+    let (content_length, close_conn) = match scan_http_request_headers(lines, version == "HTTP/1.0")
+    {
+        Ok(scan) => scan,
+        Err(msg) => {
+            bufs.out.clear();
+            let _ = serde_json::to_writer(&mut bufs.out, &ErrorResponse { error: msg });
+            bufs.out.push(b'\n');
+            conn.queue_http_json(400, "Bad Request", &bufs.out, true);
             return true;
         }
-    }
+    };
     let total_len = header_end + content_length;
     if unconsumed.len() < total_len {
         return true;

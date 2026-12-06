@@ -1,5 +1,79 @@
 use super::*;
 
+/// RFC 9110 token characters valid in a header field name. Names containing
+/// whitespace or separators (notably `Transfer-Encoding :` with a space
+/// before the colon) must never match the semantics-bearing checks below:
+/// a fronting proxy that tolerates or strips such names would desynchronize
+/// the body framing this server applies.
+fn is_http_token(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Validates the framing-relevant headers of one HTTP/1.x request.
+///
+/// Returns `(content_length, close)` or a rejection reason. Duplicate
+/// `Content-Length` fields — even identical ones — are rejected outright
+/// because this server does not implement RFC 9112 coalescing, and any
+/// `Transfer-Encoding` field is rejected since chunked framing is not
+/// supported; both rules keep the authoritative body length unambiguous.
+pub(super) fn scan_http_request_headers<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    initial_close: bool,
+) -> Result<(usize, bool), &'static str> {
+    let mut content_length: Option<usize> = None;
+    let mut close_conn = initial_close;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            return Err("malformed HTTP header");
+        };
+        if !is_http_token(name) {
+            return Err("invalid HTTP header field name");
+        }
+        let val = val.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err("duplicate Content-Length header");
+            }
+            match val.parse::<usize>() {
+                Ok(len) if len <= MAX_HTTP_BODY_BYTES => content_length = Some(len),
+                _ => return Err("invalid or oversized Content-Length"),
+            }
+        } else if name.eq_ignore_ascii_case("connection") {
+            if val.eq_ignore_ascii_case("close") {
+                close_conn = true;
+            } else if val.eq_ignore_ascii_case("keep-alive") {
+                close_conn = false;
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err("chunked Transfer-Encoding is not supported; use Content-Length");
+        }
+    }
+    Ok((content_length.unwrap_or(0), close_conn))
+}
+
 #[cfg(not(unix))]
 pub(super) fn handle_http_connection(
     stream: TcpStream,
@@ -64,44 +138,17 @@ pub(super) fn handle_http_connection(
             );
             break;
         }
-        let mut content_length: usize = 0;
-        let mut close_conn = version == "HTTP/1.0";
-        let mut bad_header = None;
-        for line in lines {
-            if line.is_empty() {
-                break;
-            }
-            let Some((name, val)) = line.split_once(':') else {
-                bad_header = Some("malformed HTTP header");
-                break;
+        let (content_length, close_conn) =
+            match scan_http_request_headers(lines, version == "HTTP/1.0") {
+                Ok(scan) => scan,
+                Err(msg) => {
+                    out.clear();
+                    let _ = serde_json::to_writer(&mut out, &ErrorResponse { error: msg });
+                    out.push(b'\n');
+                    let _ = write_http_response(&mut writer, 400, "Bad Request", &out, true);
+                    break;
+                }
             };
-            let val = val.trim();
-            if name.eq_ignore_ascii_case("content-length") {
-                match val.parse::<usize>() {
-                    Ok(len) if len <= MAX_HTTP_BODY_BYTES => content_length = len,
-                    _ => {
-                        bad_header = Some("invalid or oversized Content-Length");
-                        break;
-                    }
-                }
-            } else if name.eq_ignore_ascii_case("connection") {
-                if val.eq_ignore_ascii_case("close") {
-                    close_conn = true;
-                } else if val.eq_ignore_ascii_case("keep-alive") {
-                    close_conn = false;
-                }
-            } else if name.eq_ignore_ascii_case("transfer-encoding") {
-                bad_header = Some("chunked Transfer-Encoding is not supported; use Content-Length");
-                break;
-            }
-        }
-        if let Some(msg) = bad_header {
-            out.clear();
-            let _ = serde_json::to_writer(&mut out, &ErrorResponse { error: msg });
-            out.push(b'\n');
-            let _ = write_http_response(&mut writer, 400, "Bad Request", &out, true);
-            break;
-        }
         body_buf.clear();
         body_buf.resize(content_length, 0);
         if content_length > 0 && reader.read_exact(&mut body_buf).is_err() {
@@ -342,6 +389,59 @@ pub(super) fn trim_ascii(mut slice: &[u8]) -> &[u8] {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn scan_http_request_headers_rejects_smuggling_vectors() {
+        let scan = |lines: &[&str]| scan_http_request_headers(lines.iter().copied(), false);
+
+        // Happy paths.
+        assert_eq!(scan(&["Content-Length: 5"]), Ok((5, false)));
+        assert_eq!(scan(&[]), Ok((0, false)));
+        assert_eq!(scan(&["Host: example", "X-Foo: bar"]), Ok((0, false)));
+        assert_eq!(scan(&["Connection: close"]), Ok((0, true)));
+        assert_eq!(
+            scan_http_request_headers(["Connection: keep-alive"].iter().copied(), true),
+            Ok((0, false))
+        );
+
+        // Duplicate Content-Length is rejected even when the values agree:
+        // this server does not implement RFC 9112 list coalescing.
+        assert_eq!(
+            scan(&["Content-Length: 5", "Content-Length: 5"]),
+            Err("duplicate Content-Length header")
+        );
+        assert_eq!(
+            scan(&["Content-Length: 5", "Content-Length: 9"]),
+            Err("duplicate Content-Length header")
+        );
+
+        // Whitespace or separators inside the field name must not bypass the
+        // Transfer-Encoding rejection — a proxy normalizing such names would
+        // desynchronize body framing otherwise.
+        assert_eq!(
+            scan(&["Transfer-Encoding : chunked"]),
+            Err("invalid HTTP header field name")
+        );
+        assert_eq!(
+            scan(&["Transfer Encoding: chunked"]),
+            Err("invalid HTTP header field name")
+        );
+        assert_eq!(
+            scan(&["Transfer-Encoding: chunked"]),
+            Err("chunked Transfer-Encoding is not supported; use Content-Length")
+        );
+
+        // Malformed lines and invalid/oversized lengths stay rejected.
+        assert_eq!(scan(&["no-colon-here"]), Err("malformed HTTP header"));
+        assert_eq!(
+            scan(&["Content-Length: abc"]),
+            Err("invalid or oversized Content-Length")
+        );
+        assert_eq!(
+            scan(&["Content-Length: 99999999"]),
+            Err("invalid or oversized Content-Length")
+        );
+    }
 
     #[test]
     fn trim_ascii_strips_leading_and_trailing_whitespace() {

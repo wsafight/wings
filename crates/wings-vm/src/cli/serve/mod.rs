@@ -40,7 +40,7 @@ mod reactor_pool;
 mod rpc;
 #[cfg(not(unix))]
 use http::handle_http_connection;
-use http::{trim_ascii, write_http_response};
+use http::{scan_http_request_headers, trim_ascii, write_http_response};
 #[cfg(not(unix))]
 use pool::finish_graceful_drain;
 #[cfg(any(not(unix), test))]
