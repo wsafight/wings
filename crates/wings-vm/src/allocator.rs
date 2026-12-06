@@ -1,6 +1,6 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NativeAllocatorStats {
@@ -57,18 +57,24 @@ pub const fn allocator_usable_size(layout: Layout) -> usize {
 #[repr(align(64))]
 struct LimitLine(AtomicU64);
 
+// `requested`/`usable` are signed: cross-thread ownership transfer means a
+// consumer thread can flush a large negative delta while the producer's
+// matching positive delta still sits unflushed in its own thread-local
+// ledger. An unsigned counter would wrap to ~18 EB there — corrupting stats
+// and permanently failing every later hard-limit admission — while a signed
+// counter simply dips below zero transiently and settles exactly.
 #[repr(align(64))]
 struct GlobalCounters {
-    requested: AtomicU64,
-    usable: AtomicU64,
+    requested: AtomicI64,
+    usable: AtomicI64,
     peak_usable: AtomicU64,
     rejected: AtomicU64,
 }
 
 static ACTIVE_LIMIT: LimitLine = LimitLine(AtomicU64::new(0));
 static ACTIVE_COUNTERS: GlobalCounters = GlobalCounters {
-    requested: AtomicU64::new(0),
-    usable: AtomicU64::new(0),
+    requested: AtomicI64::new(0),
+    usable: AtomicI64::new(0),
     peak_usable: AtomicU64::new(0),
     rejected: AtomicU64::new(0),
 };
@@ -110,29 +116,25 @@ fn flush_active(pending: ActivePending) {
     if pending.requested == 0 && pending.usable == 0 {
         return;
     }
-    if pending.requested > 0 {
+    if pending.requested != 0 {
         ACTIVE_COUNTERS
             .requested
-            .fetch_add(pending.requested as u64, Ordering::Relaxed);
-    } else if pending.requested < 0 {
-        ACTIVE_COUNTERS
-            .requested
-            .fetch_sub(pending.requested.unsigned_abs(), Ordering::Relaxed);
+            .fetch_add(pending.requested, Ordering::Relaxed);
     }
-    if pending.usable > 0 {
+    if pending.usable != 0 {
         // Inside a TLS destructor a panic aborts the process, so saturate
-        // instead of checking overflow.
+        // instead of checking overflow. A negative flush can take `next`
+        // below zero while the matching positive delta is still unflushed
+        // on another thread; the peak must never sample that transient dip.
         let next = ACTIVE_COUNTERS
             .usable
-            .fetch_add(pending.usable as u64, Ordering::Relaxed)
-            .saturating_add(pending.usable as u64);
-        ACTIVE_COUNTERS
-            .peak_usable
-            .fetch_max(next, Ordering::Relaxed);
-    } else if pending.usable < 0 {
-        ACTIVE_COUNTERS
-            .usable
-            .fetch_sub(pending.usable.unsigned_abs(), Ordering::Relaxed);
+            .fetch_add(pending.usable, Ordering::Relaxed)
+            .saturating_add(pending.usable);
+        if next > 0 {
+            ACTIVE_COUNTERS
+                .peak_usable
+                .fetch_max(next as u64, Ordering::Relaxed);
+        }
     }
 }
 
@@ -182,6 +184,9 @@ fn active_sync() {
 #[inline(never)]
 fn try_reserve_limited(req_delta: u64, usable_delta: u64, limit: u64) -> bool {
     active_sync();
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let req_delta = i64::try_from(req_delta).unwrap_or(i64::MAX);
+    let usable_delta = i64::try_from(usable_delta).unwrap_or(i64::MAX);
     let mut current = ACTIVE_COUNTERS.usable.load(Ordering::Relaxed);
     loop {
         let Some(next) = current.checked_add(usable_delta) else {
@@ -204,9 +209,11 @@ fn try_reserve_limited(req_delta: u64, usable_delta: u64, limit: u64) -> bool {
                         .requested
                         .fetch_add(req_delta, Ordering::Relaxed);
                 }
-                ACTIVE_COUNTERS
-                    .peak_usable
-                    .fetch_max(next, Ordering::Relaxed);
+                if next > 0 {
+                    ACTIVE_COUNTERS
+                        .peak_usable
+                        .fetch_max(next as u64, Ordering::Relaxed);
+                }
                 return true;
             }
             Err(actual) => current = actual,
@@ -216,8 +223,11 @@ fn try_reserve_limited(req_delta: u64, usable_delta: u64, limit: u64) -> bool {
 
 pub fn global_allocator_stats() -> NativeAllocatorStats {
     active_sync();
-    let requested = ACTIVE_COUNTERS.requested.load(Ordering::Acquire);
-    let usable = ACTIVE_COUNTERS.usable.load(Ordering::Acquire);
+    // Transient negative dips (see GlobalCounters) are clamped at the read
+    // boundary: the true unsigned total cannot be negative once every
+    // thread-local ledger has flushed.
+    let requested = ACTIVE_COUNTERS.requested.load(Ordering::Acquire).max(0) as u64;
+    let usable = ACTIVE_COUNTERS.usable.load(Ordering::Acquire).max(0) as u64;
     NativeAllocatorStats {
         requested_bytes: requested,
         usable_bytes: usable,
@@ -336,9 +346,15 @@ unsafe impl GlobalAlloc for WingsAllocator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    // Exact-delta assertions share one global ledger, so the tests that
+    // depend on them must not interleave.
+    static LEDGER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn allocator_tracks_requested_usable_slack_and_hard_limit() {
+        let _guard = LEDGER_TEST_LOCK.lock().unwrap();
         let alloc = WingsAllocator::new();
         let before = alloc.stats();
         let layout = Layout::from_size_align(24, 8).unwrap();
@@ -377,5 +393,61 @@ mod tests {
         assert_eq!(final_stats.requested_bytes, before.requested_bytes);
         assert_eq!(final_stats.usable_bytes, before.usable_bytes);
         assert_eq!(final_stats.fragmentation_bytes, before.fragmentation_bytes);
+    }
+
+    #[test]
+    fn cross_thread_release_never_wraps_counters_or_pollutes_peak() {
+        let _guard = LEDGER_TEST_LOCK.lock().unwrap();
+        let alloc = WingsAllocator::new();
+
+        // Real cross-thread ownership transfer: allocate here, free on a
+        // consumer thread, and confirm the ledger settles exactly.
+        let layout = Layout::from_size_align(8192, 16).unwrap();
+        let usable = allocator_usable_size(layout) as u64;
+        let ptrs: Vec<*mut u8> = (0..8)
+            .map(|_| unsafe {
+                let ptr = alloc.alloc(layout);
+                assert!(!ptr.is_null());
+                ptr
+            })
+            .collect();
+        let before = alloc.stats();
+        let moved: Vec<usize> = ptrs.iter().map(|ptr| *ptr as usize).collect();
+        std::thread::spawn(move || {
+            for ptr in moved {
+                unsafe { alloc.dealloc(ptr as *mut u8, layout) };
+            }
+        })
+        .join()
+        .unwrap();
+        let settled = alloc.stats();
+        assert_eq!(settled.requested_bytes, before.requested_bytes - 8 * 8192);
+        assert_eq!(settled.usable_bytes, before.usable_bytes - 8 * usable);
+
+        // Direct probe of the pathological ordering: a consumer's large
+        // negative flush lands while the producer's positive delta is still
+        // thread-local, so the global counters transiently dip below zero.
+        // Stats must clamp the dip instead of wrapping to ~18 EB, the peak
+        // must never sample it, and the compensating positive flush must
+        // restore the exact baseline. The magnitude is derived from the
+        // live baseline so the dip is exactly -64 KiB regardless of how
+        // much heap earlier tests left allocated.
+        let baseline = alloc.stats();
+        let probe = (baseline.usable_bytes + (64 << 10)) as i64;
+        flush_active(ActivePending {
+            requested: -probe,
+            usable: -probe,
+        });
+        let dipped = alloc.stats();
+        assert_eq!(dipped.usable_bytes, 0);
+        assert_eq!(dipped.requested_bytes, 0);
+        assert_eq!(dipped.peak_usable_bytes, baseline.peak_usable_bytes);
+        flush_active(ActivePending {
+            requested: probe,
+            usable: probe,
+        });
+        let restored = alloc.stats();
+        assert_eq!(restored.requested_bytes, baseline.requested_bytes);
+        assert_eq!(restored.usable_bytes, baseline.usable_bytes);
     }
 }
