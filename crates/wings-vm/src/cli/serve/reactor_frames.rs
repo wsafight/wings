@@ -295,16 +295,18 @@ pub(super) fn handle_readable(
             Ok(n) => {
                 conn.last_activity = Instant::now();
                 if conn.unconsumed_len() + n > max_read {
-                    if matches!(protocol, ServeProtocol::Http) {
-                        conn.queue_http_json(
-                            400,
-                            "Bad Request",
-                            b"{\"error\":\"request exceeds size limit\"}\n",
-                            true,
-                        );
-                        return conn.flush_write();
-                    }
-                    return false;
+                    // Both protocols answer the oversized frame with an error
+                    // queued behind any already-pipelined replies and close
+                    // only after the output drains; silently dropping the
+                    // connection here would discard those replies (and leave
+                    // TCP clients without any diagnostic at all).
+                    conn.queue_rpc_error(
+                        protocol,
+                        &RpcError::BadRequest("request exceeds size limit".into()),
+                        true,
+                        &mut bufs.out,
+                    );
+                    return conn.flush_write();
                 }
                 conn.read_buf.extend_from_slice(&read_tmp[..n]);
             }

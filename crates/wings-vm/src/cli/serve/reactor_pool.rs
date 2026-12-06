@@ -86,14 +86,16 @@ impl Drop for ReplyWakePipe<'_> {
 
 pub(super) struct HandoffQueue {
     incoming: Mutex<Vec<ReactorConn>>,
-    wake_write_fd: libc::c_int,
+    shard: usize,
+    handle: SchedulerHandle,
 }
 
 impl HandoffQueue {
-    fn new(wake_write_fd: libc::c_int) -> Arc<Self> {
+    fn new(shard: usize, handle: &SchedulerHandle) -> Arc<Self> {
         Arc::new(Self {
             incoming: Mutex::new(Vec::new()),
-            wake_write_fd,
+            shard,
+            handle: handle.clone(),
         })
     }
 
@@ -106,11 +108,10 @@ impl HandoffQueue {
     }
 
     pub(super) fn wake(&self) {
-        if self.wake_write_fd >= 0 {
-            let byte: u8 = 1;
-            // SAFETY: `wake_write_fd` is a live non-blocking pipe owned by the worker shard.
-            let _ = unsafe { libc::write(self.wake_write_fd, std::ptr::from_ref(&byte).cast(), 1) };
-        }
+        #[cfg(unix)]
+        self.handle.notify_reactor_shard(self.shard);
+        #[cfg(not(unix))]
+        let _ = self.shard;
     }
 
     pub(super) fn drain_into(&self, out: &mut Vec<ReactorConn>) {
@@ -194,7 +195,7 @@ pub(super) fn serve_reactor_on_listener(
             let Some(worker_wake) = ReplyWakePipe::install_shard(handle, shard_idx) else {
                 break;
             };
-            let queue = HandoffQueue::new(worker_wake.write_fd);
+            let queue = HandoffQueue::new(shard_idx, handle);
             let queue_rx = Arc::clone(&queue);
             let active_clone = Arc::clone(&active_conns);
             let shard_stop_ref = &shard_stop;

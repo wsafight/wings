@@ -67,6 +67,12 @@ pub(crate) struct ReplyTable {
     free: Box<[AlignedWord]>,
     #[cfg(unix)]
     reactor_wakes: [(AtomicI32, AtomicBool); MAX_REACTOR_SHARDS],
+    /// Counts writers currently inside `notify_reactor_shard`. A pipe owner
+    /// tearing its shard down stores -1 and then waits for this counter to
+    /// drain before closing the descriptor, so a wake byte can never land in
+    /// a file descriptor the OS has since reused for an unrelated socket.
+    #[cfg(unix)]
+    reactor_wake_writers: AtomicUsize,
     account: ResourceAccount,
     epoch: Instant,
     _charge: Reservation,
@@ -229,6 +235,8 @@ impl ReplyTable {
             free: free.into_boxed_slice(),
             #[cfg(unix)]
             reactor_wakes: std::array::from_fn(|_| (AtomicI32::new(-1), AtomicBool::new(false))),
+            #[cfg(unix)]
+            reactor_wake_writers: AtomicUsize::new(0),
             account: account.clone(),
             epoch: Instant::now(),
             _charge: charge,
@@ -293,8 +301,17 @@ impl ReplyTable {
     #[cfg(unix)]
     pub(crate) fn set_reactor_wake_fd_shard(&self, shard: usize, fd: i32) {
         if let Some((wake_fd, pending)) = self.reactor_wakes.get(shard) {
-            wake_fd.store(fd, Ordering::Release);
+            wake_fd.store(fd, Ordering::SeqCst);
             pending.store(false, Ordering::Release);
+            if fd < 0 {
+                // A notifier that registered as a writer before this store
+                // may still be writing to the descriptor the owner is about
+                // to close. Wait for every in-flight writer to finish so the
+                // close cannot race a write into a since-reused descriptor.
+                while self.reactor_wake_writers.load(Ordering::SeqCst) != 0 {
+                    std::hint::spin_loop();
+                }
+            }
         }
     }
 
@@ -311,9 +328,18 @@ impl ReplyTable {
         if let Some((wake_fd, pending)) = self.reactor_wakes.get(shard) {
             let fd = wake_fd.load(Ordering::Acquire);
             if fd >= 0 && !pending.swap(true, Ordering::AcqRel) {
-                let byte: u8 = 1;
-                // SAFETY: `fd` is a registered non-blocking pipe write end; ignoring EAGAIN/EBADF.
-                let _ = unsafe { libc::write(fd, std::ptr::from_ref(&byte).cast(), 1) };
+                // Register as a writer and revalidate: teardown stores -1
+                // before waiting for this counter to drain, so a writer that
+                // still observes a live descriptor after the revalidation
+                // provably finishes its write before the owner may close it.
+                self.reactor_wake_writers.fetch_add(1, Ordering::SeqCst);
+                let fd = wake_fd.load(Ordering::SeqCst);
+                if fd >= 0 {
+                    let byte: u8 = 1;
+                    // SAFETY: the write end stays open until this counter drains; EAGAIN is ignored.
+                    let _ = unsafe { libc::write(fd, std::ptr::from_ref(&byte).cast(), 1) };
+                }
+                self.reactor_wake_writers.fetch_sub(1, Ordering::SeqCst);
             }
         }
     }
