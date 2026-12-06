@@ -65,17 +65,6 @@ impl DetachedProcess {
         self.image.as_ref()?.heap.as_deref()
     }
 
-    pub(crate) fn hibernate(&mut self) -> Result<bool, String> {
-        let Some(heap) = self
-            .image
-            .as_mut()
-            .and_then(|image| image.heap.as_deref_mut())
-        else {
-            return Ok(false);
-        };
-        heap.hibernate()
-    }
-
     #[inline]
     pub(crate) fn hibernate_if_expanded(&mut self) {
         if let Some(heap) = self

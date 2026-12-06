@@ -207,11 +207,8 @@ impl ScalarModule {
         directory: &Path,
         vm: Option<&ResourceAccount>,
     ) -> Result<(Vec<Self>, usize), String> {
-        let trace = crate::startup_trace::begin_load();
-        crate::startup_trace::mark(trace, "module_load_begin");
-        let (resolved, library, lease) = unsafe { Self::open_library(directory, vm, trace)? };
+        let (resolved, library, lease) = unsafe { Self::open_library(directory, vm)? };
         let bundle = wings_artifact::BundleManifest::read(&resolved)?;
-        crate::startup_trace::mark(trace, "module_manifest_ready");
         let entry_idx = bundle
             .actors
             .iter()
@@ -232,25 +229,18 @@ impl ScalarModule {
             }?;
             modules.push(module);
         }
-        crate::startup_trace::mark(trace, "module_symbols_ready");
         Ok((modules, entry_idx))
     }
 
     unsafe fn load(directory: &Path, vm: Option<&ResourceAccount>) -> Result<Self, String> {
-        let trace = crate::startup_trace::begin_load();
-        crate::startup_trace::mark(trace, "module_load_begin");
-        let (resolved, library, lease) = unsafe { Self::open_library(directory, vm, trace)? };
+        let (resolved, library, lease) = unsafe { Self::open_library(directory, vm)? };
         let manifest = Manifest::read(&resolved)?;
-        crate::startup_trace::mark(trace, "module_manifest_ready");
-        let module = unsafe { Self::resolve_symbols(manifest, library, lease, None) }?;
-        crate::startup_trace::mark(trace, "module_symbols_ready");
-        Ok(module)
+        unsafe { Self::resolve_symbols(manifest, library, lease, None) }
     }
 
     unsafe fn open_library(
         directory: &Path,
         vm: Option<&ResourceAccount>,
-        trace: u64,
     ) -> Result<OpenedLibrary, String> {
         let mut lease = vm
             .map(|vm| {
@@ -273,7 +263,6 @@ impl ScalarModule {
                 .canonicalize()
                 .map_err(|error| error.to_string())?
         };
-        crate::startup_trace::mark(trace, "module_path_ready");
         let library_path = directory.join(library_name());
         let metadata = library_path
             .symlink_metadata()
@@ -281,25 +270,20 @@ impl ScalarModule {
         if !metadata.is_file() || metadata.len() > MAX_LIBRARY_BYTES {
             return Err("artifact library must be a regular file of at most 64 MiB".into());
         }
-        crate::startup_trace::mark(trace, "module_metadata_ready");
         if let Some(lease) = lease.as_mut() {
             let file_bytes = metadata.len().div_ceil(4096) * 4096;
             lease._library_charge = Some(lease.vm.reserve(Resources {
                 bytes: file_bytes,
                 ..Resources::default()
             })?);
-            crate::startup_trace::mark(trace, "module_image_begin");
             let image_bytes = crate::module_image::read_image_bytes(&library_path, metadata.len())?;
             lease._image_charge = Some(lease.vm.reserve(Resources {
                 bytes: image_bytes.saturating_sub(file_bytes),
                 ..Resources::default()
             })?);
-            crate::startup_trace::mark(trace, "module_image_ready");
         }
-        crate::startup_trace::mark(trace, "module_dlopen_begin");
         let library =
             Arc::new(unsafe { Library::new(&library_path) }.map_err(|error| error.to_string())?);
-        crate::startup_trace::mark(trace, "module_dlopen_ready");
         Ok((directory, library, lease.map(Arc::new)))
     }
 

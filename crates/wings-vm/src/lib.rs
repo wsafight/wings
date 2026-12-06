@@ -33,7 +33,6 @@ mod reply;
 mod resources;
 mod scheduler;
 mod stack_pool;
-mod startup_trace;
 mod supervision;
 mod telemetry;
 mod timer;
@@ -45,7 +44,6 @@ mod tests;
 
 pub use allocator::{
     NativeAllocatorStats, WingsAllocator, allocator_usable_size, global_allocator_stats,
-    set_global_allocator_limit,
 };
 pub use detached::DetachedProcess;
 pub use error::VmError;
