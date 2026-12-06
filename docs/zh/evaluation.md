@@ -17,13 +17,36 @@ Wings 的核心目标是**在相同业务负载下同时取得高于 BEAM 的持
 
 ## 当前实测状态（双平台配对基准与 `cgroup v2` 硬配额）
 
-`.github/workflows/benchmark.yml` 在 **Linux x86-64 `cgroup v2` 硬 CPU 配额（`cpu.max = 20000 10000`、`cpu.max.burst = 0`，3s 预热 / 5s 采样 × 3 对交替重复）** 与 **macOS AArch64（`macos-15`，5s 预热 / 5s 采样 × 3 对交替重复）** 上自动化对比 Wings 与 Erlang/OTP 28 的四组工作负载：
+`.github/workflows/benchmark.yml` 在 **Linux x86-64（`ubuntu-24.04`，`cgroup v2` 硬 CPU 配额 `cpu.max = 20000 10000`、`cpu.max.burst = 0`，Erlang/OTP 28）** 与 **macOS AArch64（`macos-15`，Erlang/OTP 29）** 上自动化对比 Wings 与 BEAM 的四组工作负载（`hot-queue`、`sparse-256`、`mixed-4k`、`fairness`），每组采用 3s 预热 / 5s 采样 × 3 对交替重复。
 
-- **Linux x86-64（`cgroup v2` 2.0-vCPU 硬配额，OTP 28）**：
-  - **开环吞吐与服务延迟**：三组开环场景均以 3/3 零拒绝、零超时通过：`hot-queue`（`10,000` 准时 RPS，服务 p99 约 `3.4 µs` vs BEAM `6.6 µs`，进程树峰值 PSS 约 `26.4 MB` vs `67.9 MB`）、`sparse-256`（10,000 Actor，`1,000` RPS，服务 p99 约 `3.5 µs` vs `8.9 µs`，进程树 PSS 约 `36.4 MB` vs `94.0 MB`，单 VM 峰值可用堆约 `20.2 MB`）与 `mixed-4k`（1,000 Actor，`1,000` RPS，服务 p99 约 `3.9 µs` vs `32.5 µs`，进程树 PSS 约 `20.8 MB` vs `64.2 MB`）。
-  - **Fairness 抢占公平性**：3/3 轮零拒绝、零超时通过，计算完成率约 `2,690.8/s` vs BEAM `126.0/s`（约 21.4 倍），心跳 p99 约 `187 µs` vs `458 µs`，进程树峰值 PSS 约 `19.9 MB` vs `59.0 MB`（其中 Python 驱动进程基线约占 19 MB）。
-- **macOS AArch64（本机 Apple Silicon，OTP 29）**：
-  - 同口径（3s 预热 / 5s 采样 × 3 对）四组配对套件均以 3/3 零拒绝、零超时通过：`hot-queue`（服务 p99 约 `5.4 µs` vs `14.5 µs`）、`sparse-256`（服务 p99 约 `7.9 µs` vs `19.0 µs`）、`mixed-4k`（服务 p99 约 `11.8 µs` vs `20.6 µs`）与 `fairness`（计算完成率约 `1,079.6/s` vs `68.2/s`，心跳 p99 约 `218 µs` vs `445 µs`）。完成槽位/邮箱/堆紧凑布局改造后，本机单 VM 实测 `sparse-256`（10,000 Actor）峰值可用堆降至约 `20.1 MB`（OS 物理占用约 `6.0 MB`），`mixed-4k` 峰值可用堆降至约 `5.9 MB`。
+### 最新远程 CI 实测快照（Run `#47667098303`，commit `d92dc3e`，`rustc 1.100.1`）
+
+下表内存单位均为二进制兆字节（`MiB`，`1024²` 字节）。进程树内存（Linux 为 `PSS`，macOS 为 `physical footprint`）包含约 19 MiB 的 Python 驱动基线；单 VM 指标来自 `WingsAllocator` 峰值可用堆与 `native_memory_ledger` 的 OS 物理占用。
+
+#### Linux x86-64（`ubuntu-24.04`，`cgroup v2` 2.0-vCPU 硬配额，OTP 28）
+
+| 场景 | 规模与负载 | 吞吐 / 计算完成率（Wings vs BEAM） | 延迟 p50 / p99（Wings vs BEAM） | 进程树峰值 PSS（Wings vs BEAM） | Wings 单 VM 堆 / OS | 门禁（洁净轮次） |
+|---|---|---|---|---|---|---|
+| `hot-queue` | 单热点 Actor，10,000 RPS | `10,000.0/s` vs `10,000.0/s` | `1.98 µs / 4.83 µs` vs `1.65 µs / 8.45 µs` | `25.6 MiB` vs `70.3 MiB`（`0.36×`） | `1.33 MiB` / `2.41 MiB` | 通过（`3/3` vs `3/3`） |
+| `sparse-256` | 10,000 Actor，1,000 RPS | `1,000.0/s` vs `1,000.0/s` | `2.83 µs / 7.46 µs` vs `3.31 µs / 10.14 µs` | `37.5 MiB` vs `93.6 MiB`（`0.40×`） | `19.65 MiB` / `21.58 MiB` | 通过（`3/3` vs `3/3`） |
+| `mixed-4k` | 1,000 Actor，1,000 RPS | `1,000.0/s` vs `1,000.0/s` | `3.04 µs / 6.88 µs` vs `3.52 µs / 10.46 µs` | `24.2 MiB` vs `67.6 MiB`（`0.36×`） | `5.76 MiB` / `3.89 MiB` | 通过（`3/3` vs `3/3`） |
+| `fairness` | 101 Actor，计算饱和 + 心跳 | `1,522.2/s` vs `61.0/s`（`25.0×`） | `135.4 µs / 362.1 µs` vs `233.8 µs / 629.6 µs` | `19.9 MiB` vs `59.3 MiB`（`0.34×`） | `0.31 MiB` / `1.99 MiB` | 通过（`3/3` vs `3/3`） |
+
+#### macOS AArch64（`macos-15` 云端共享虚拟化 Runner，OTP 29）
+
+| 场景 | 规模与负载 | 吞吐 / 计算完成率（Wings vs BEAM） | 延迟 p50 / p99（Wings vs BEAM） | 进程树峰值物理内存（Wings vs BEAM） | Wings 单 VM 堆 / OS | 门禁（洁净轮次） |
+|---|---|---|---|---|---|---|
+| `hot-queue` | 单热点 Actor，10,000 RPS | `10,000.0/s` vs `9,943.6/s` | `3.67 µs / 586.1 µs` vs `2.67 µs / 7,433.8 µs` | `24.6 MiB` vs `62.4 MiB`（`0.39×`） | `1.39 MiB` / `2.78 MiB` | 通过（`2/3` vs `0/3`） |
+| `sparse-256` | 10,000 Actor，1,000 RPS | `1,000.0/s` vs `1,000.0/s` | `8.04 µs / 1,856.3 µs` vs `10.04 µs / 348.3 µs` | `37.5 MiB` vs `93.0 MiB`（`0.40×`） | `19.46 MiB` / `5.52 MiB` | 通过（`3/3` vs `2/3`） |
+| `mixed-4k` | 1,000 Actor，1,000 RPS | `1,000.0/s` vs `1,000.0/s` | `9.50 µs / 3,077.0 µs` vs `10.17 µs / 159.8 µs` | `25.9 MiB` vs `61.6 MiB`（`0.42×`） | `5.84 MiB` / `6.81 MiB` | 通过（`3/3` vs `3/3`） |
+| `fairness` | 101 Actor，计算饱和 + 心跳 | `1,027.6/s` vs `37.2/s`（`27.6×`） | `451.7 µs / 7,948.5 µs` vs `614.2 µs / 16,278.4 µs` | `22.7 MiB` vs `57.1 MiB`（`0.40×`） | `0.38 MiB` / `1.78 MiB` | 未通过（`0/3` vs `2/3`）¹ |
+
+¹ 在云端共享 3-vCPU 虚拟化 `macos-15` runner 上，宿主机调度抖动导致 Wings 三轮均出现少量突发 `mailbox_full` 拒绝（每轮 50,000 次到达中分别为 `300` / `109` / `511` 次），同时 Wings（`7.95 ms`）与 BEAM（`16.28 ms`）均出现毫秒级心跳 p99 毛刺。
+
+### 本机 Apple Silicon 参考与保留边界
+
+- **macOS AArch64（本机独占 Apple Silicon，OTP 29）**：
+  - 同口径（3s 预热 / 5s 采样 × 3 对）四组配对套件均以 3/3 零拒绝、零超时通过：`hot-queue`（服务 p99 约 `5.4 µs` vs `14.5 µs`）、`sparse-256`（服务 p99 约 `7.9 µs` vs `19.0 µs`）、`mixed-4k`（服务 p99 约 `11.8 µs` vs `20.6 µs`）与 `fairness`（计算完成率约 `1,079.6/s` vs `68.2/s`，心跳 p99 约 `218 µs` vs `445 µs`）。本机单 VM 实测 `sparse-256`（10,000 Actor）峰值可用堆约 `20.1 MB`（OS 物理占用约 `6.0 MB`），`mixed-4k` 峰值可用堆约 `5.9 MB`。
 - **保留边界说明**：
   - 项目仍处于 `0.0.x` 早期演进阶段，当前数字仅反映上述四组微基准在 3–5s 有界窗口下的实测结果，不作为正式发布版本承诺。
   - 手动基准 CI 采用有界 3–5s 窗口（`WINGS_BENCH_WINDOW`）适配云端共享 runner；共享虚拟化 `macos-15` runner（3 vCPU）仍可能受宿主机调度抖动影响，对 Wings 与 BEAM 同时引入毫秒级尾延迟毛刺，因此独占物理机 30s 预热 + 60s 采样 × 5 对脚本仍是权威长稳验收口径。日常 `ci.yml` 仅执行增量正确性检查，`.github/workflows/benchmark.yml` 仅手动触发。
