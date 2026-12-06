@@ -26,7 +26,7 @@ Wings 采用 **`wings-lang` 单前端 + Cranelift AOT 编译后端 + Rust 受管
 
 ## Workspace Crate 拆分与依赖隔离
 
-Workspace 固定拆分为 10 个包，按依赖方向严格单向组织，不把 GC、调度器等运行时内部模块拆成碎包：
+Workspace 固定拆分为 11 个包，按依赖方向严格单向组织，不把 GC、调度器等运行时内部模块拆成碎包：
 
 | Crate | 形态 | 职责边界 | 隔离约束 |
 |---|---|---|---|

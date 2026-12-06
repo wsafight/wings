@@ -552,3 +552,35 @@ fn non_scalar_finish_and_abandon_notify_reactor_wake_fd_immediately() {
     drop((req1, req2, table, account, tenant));
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn stale_scalar_completion_cannot_overwrite_reused_slot_value() {
+    let account = ResourceAccount::vm(Resources {
+        bytes: 8192,
+        requests: 2,
+        ..Resources::default()
+    });
+    let table = ReplyTable::new(&account, 1).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+
+    // Generation 1 completes and frees slot 0.
+    let (mut req1, pub1) = table.start(deadline, &account, ValueType::Int).unwrap();
+    let stale_slot = pub1.slot;
+    let stale_gen = pub1.generation;
+    pub1.complete(111);
+    assert_eq!(req1.try_take().unwrap(), Some(RequestOutcome::Reply(111)));
+
+    // Generation 2 reuses slot 0 and publishes its own scalar reply.
+    let (mut req2, pub2) = table.start(deadline, &account, ValueType::Int).unwrap();
+    assert_eq!(req2.slot, stale_slot as usize);
+    assert_ne!(req2.generation, stale_gen);
+    pub2.complete(222);
+
+    // A lagging scalar completion for generation 1 arrives before req2 reads
+    // `scalar_value`; it must never overwrite generation 2's reply value.
+    table.complete(stale_slot, stale_gen, RequestOutcome::Reply(999));
+    assert_eq!(req2.try_take().unwrap(), Some(RequestOutcome::Reply(222)));
+
+    drop((req1, req2, table));
+    assert_eq!(account.used(), Resources::default());
+}

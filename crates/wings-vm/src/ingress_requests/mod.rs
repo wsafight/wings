@@ -16,9 +16,10 @@ use crate::{RequestOutcome, Reservation, ResourceAccount, Resources};
 const MAX_BITMAP_SLOTS: usize = wings_abi::MAX_CAPABILITY_SLOTS as usize;
 
 const PHASE_PENDING: u8 = 0;
-const PHASE_SCALAR_READY: u8 = 1;
-const PHASE_SLOW_PENDING: u8 = 2;
-const PHASE_SLOW_READY: u8 = 3;
+const PHASE_SCALAR_WRITING: u8 = 1;
+const PHASE_SCALAR_READY: u8 = 2;
+const PHASE_SLOW_PENDING: u8 = 3;
+const PHASE_SLOW_READY: u8 = 4;
 
 #[inline]
 fn pack_generation_phase(generation: u32, phase: u8) -> u64 {
@@ -487,24 +488,27 @@ impl ReplyTable {
 
     fn finish_scalar(&self, index: usize, generation: u32, value: i64) {
         let slot_ref = &self.slots[index];
-        // The deadline gate is a pure fast-path hint: correctness never depends
-        // on it because the packed compare-exchange below validates the
-        // generation atomically together with the phase transition. A stale
-        // generation therefore cannot write the scalar result or flip a reused
-        // slot back to ready.
+        // The deadline gate is a pure fast-path hint. Claiming
+        // `(generation, PHASE_PENDING) -> (generation, PHASE_SCALAR_WRITING)`
+        // *before* touching `scalar_value` ensures a lagging publisher from a
+        // retired generation can never overwrite a reused slot's reply value.
         if Instant::now() < self.decode_deadline(slot_ref.deadline_ns.load(Ordering::Relaxed)) {
-            slot_ref.scalar_value.store(value, Ordering::Relaxed);
             let expected = pack_generation_phase(generation, PHASE_PENDING);
             if slot_ref
                 .gen_phase
                 .compare_exchange(
                     expected,
-                    pack_generation_phase(generation, PHASE_SCALAR_READY),
-                    Ordering::SeqCst,
+                    pack_generation_phase(generation, PHASE_SCALAR_WRITING),
+                    Ordering::AcqRel,
                     Ordering::Acquire,
                 )
                 .is_ok()
             {
+                slot_ref.scalar_value.store(value, Ordering::Relaxed);
+                slot_ref.gen_phase.store(
+                    pack_generation_phase(generation, PHASE_SCALAR_READY),
+                    Ordering::SeqCst,
+                );
                 self.notify_slot_after_seqcst(index);
                 return;
             }

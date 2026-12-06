@@ -1,5 +1,33 @@
 use super::*;
 
+impl ReplySlot {
+    /// If `observed` shows this generation's publisher has claimed the fast
+    /// scalar path (`PHASE_SCALAR_WRITING` or `PHASE_SCALAR_READY`), spin over
+    /// the bounded `scalar_value` store until `PHASE_SCALAR_READY` is visible.
+    #[inline]
+    fn wait_scalar_ready_if_writing(&self, generation: u32, observed: u64) -> bool {
+        let (obs_gen, phase) = unpack_generation_phase(observed);
+        if obs_gen != generation {
+            return false;
+        }
+        if phase == PHASE_SCALAR_READY {
+            return true;
+        }
+        if phase != PHASE_SCALAR_WRITING {
+            return false;
+        }
+        loop {
+            std::hint::spin_loop();
+            let (cur_gen, cur_phase) =
+                unpack_generation_phase(self.gen_phase.load(Ordering::Acquire));
+            debug_assert_eq!(cur_gen, generation);
+            if cur_phase == PHASE_SCALAR_READY {
+                return true;
+            }
+        }
+    }
+}
+
 impl IngressRequest {
     pub fn reply_type(&self) -> ValueType {
         self.reply_type
@@ -52,11 +80,12 @@ impl IngressRequest {
             return Err(crate::VmError::RequestAlreadyConsumed.into());
         }
         let slot_ref = &self.table.slots[self.slot];
-        let (_, phase) = unpack_generation_phase(slot_ref.gen_phase.load(Ordering::Acquire));
-        if phase == PHASE_SCALAR_READY {
+        let packed = slot_ref.gen_phase.load(Ordering::Acquire);
+        if slot_ref.wait_scalar_ready_if_writing(self.generation, packed) {
             self.active = false;
             return Ok(Some(RequestOutcome::Reply(self.retire_scalar_ready())));
         }
+        let (_, phase) = unpack_generation_phase(packed);
         let mut now = None;
         if phase != PHASE_SLOW_READY {
             let current = Instant::now();
@@ -73,9 +102,8 @@ impl IngressRequest {
                         Ordering::Acquire,
                     )
                     .err()
-                    .map(unpack_generation_phase)
-                    .is_some_and(|(generation, phase)| {
-                        generation == self.generation && phase == PHASE_SCALAR_READY
+                    .is_some_and(|actual| {
+                        slot_ref.wait_scalar_ready_if_writing(self.generation, actual)
                     })
             {
                 self.active = false;
@@ -194,10 +222,7 @@ impl IngressRequest {
                 Ordering::Acquire,
             )
             .err()
-            .map(unpack_generation_phase)
-            .is_some_and(|(generation, phase)| {
-                generation == self.generation && phase == PHASE_SCALAR_READY
-            })
+            .is_some_and(|actual| slot_ref.wait_scalar_ready_if_writing(self.generation, actual))
         {
             self.table.notify_slot(self.slot);
             return Ok(());
@@ -242,10 +267,7 @@ impl Drop for IngressRequest {
                 Ordering::Acquire,
             )
             .err()
-            .map(unpack_generation_phase)
-            .is_some_and(|(generation, phase)| {
-                generation == self.generation && phase == PHASE_SCALAR_READY
-            })
+            .is_some_and(|actual| slot_ref.wait_scalar_ready_if_writing(self.generation, actual))
         {
             let _ = self.retire_scalar_ready();
             return;

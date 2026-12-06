@@ -212,9 +212,34 @@ pub(super) fn compile_body(
                 continue;
             }
         }
+        macro_rules! emit_poll {
+            ($live:expr, $steps:expr) => {
+                poll_control(
+                    &mut builder,
+                    pointer_type,
+                    context_ptr,
+                    control_ptr,
+                    budget,
+                    slow_signature,
+                    exit,
+                    roots,
+                    $live,
+                    &registers,
+                    $steps,
+                );
+            };
+        }
         let instruction = &function.instructions[index];
         let early_count = match instruction.operation {
             Operation::Loop(ref initials) => {
+                // Flush pre-loop deferred steps before entering the loop header
+                // so they are charged once instead of repeating per iteration.
+                if !block_terminated && deferred_steps > 0 {
+                    let pre_live =
+                        crate::emit::remap_pre_loop_roots(&plan.at[index], index, initials);
+                    emit_poll!(&pre_live, deferred_steps as i64);
+                    deferred_steps = 0;
+                }
                 let header = builder.create_block();
                 let after = builder.create_block();
                 let arity = initials.len();
@@ -263,19 +288,7 @@ pub(super) fn compile_body(
             deferred_steps += 1;
         } else {
             let step_charge = (deferred_steps + 1 + usize::from(tail_call)) as i64;
-            poll_control(
-                &mut builder,
-                pointer_type,
-                context_ptr,
-                control_ptr,
-                budget,
-                slow_signature,
-                exit,
-                roots,
-                &plan.at[index],
-                &registers,
-                step_charge,
-            );
+            emit_poll!(&plan.at[index], step_charge);
             if published_roots != Some(plan.at[index].as_slice()) {
                 published_roots = None;
             }
