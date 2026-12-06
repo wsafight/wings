@@ -1,9 +1,9 @@
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wings_vm::{
-    ExecutionFault, Pid, RequestOutcome, ResourceAccount, Resources, ScalarModule, ScalarWorker,
-    WorkerEvent,
+    ExecutionFault, RequestOutcome, ResourceAccount, Resources, ScalarModule, Scheduler,
+    SchedulerConfig, SchedulerHandle, SchedulerPid,
 };
 
 fn limits() -> Resources {
@@ -15,8 +15,8 @@ fn limits() -> Resources {
     }
 }
 
-fn read(worker: &mut ScalarWorker, module: &ScalarModule, pid: Pid) -> i64 {
-    let ticket = worker
+fn read(handle: &SchedulerHandle, module: &ScalarModule, pid: SchedulerPid) -> i64 {
+    let mut ticket = handle
         .request(
             pid,
             &module.handler("read").unwrap(),
@@ -25,13 +25,21 @@ fn read(worker: &mut ScalarWorker, module: &ScalarModule, pid: Pid) -> i64 {
             Duration::from_secs(60),
         )
         .unwrap();
-    for _ in 0..64 {
-        worker.tick(128).unwrap();
-        if let Some(RequestOutcome::Reply(value)) = worker.take_reply(ticket).unwrap() {
-            return value;
-        }
+    match ticket.wait(Duration::from_secs(60)).unwrap() {
+        Some(RequestOutcome::Reply(value)) => value,
+        other => panic!("unexpected read reply: {other:?}"),
     }
-    panic!("read did not finish");
+}
+
+fn wait_for_exit(handle: &SchedulerHandle) -> wings_vm::SchedulerExitSnapshot {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(exit) = handle.last_exit() {
+            return exit;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
 }
 
 fn main() {
@@ -42,13 +50,27 @@ fn main() {
         for fail in [false, true] {
             let vm = ResourceAccount::vm(limits());
             let tenant = vm.tenant(limits()).unwrap();
-            let mut worker = ScalarWorker::new(&tenant, 3).unwrap();
+            let scheduler = Scheduler::new(
+                &tenant,
+                SchedulerConfig {
+                    workers: 1,
+                    capacity: 3,
+                    requests: 4,
+                    ..SchedulerConfig::default()
+                },
+            )
+            .unwrap();
+            let handle = scheduler.handle();
             let pid = if heap {
-                worker.spawn_with_heap(&module, limits(), 2, 3).unwrap()
+                handle.spawn_with_heap(&module, limits(), 2, 3).unwrap()
             } else {
-                worker.spawn(&module, limits(), 2).unwrap()
+                handle.spawn(&module, limits(), 2).unwrap()
             };
-            let ticket = worker
+            assert_eq!(
+                handle.snapshot(pid).unwrap().committed_state,
+                if heap { None } else { Some(0) }
+            );
+            let mut ticket = handle
                 .request(
                     pid,
                     &module.handler("start").unwrap(),
@@ -57,24 +79,7 @@ fn main() {
                     Duration::from_secs(60),
                 )
                 .unwrap();
-            assert_eq!(worker.tick(128).unwrap(), WorkerEvent::Suspended(pid));
-            assert_eq!(worker.process_count(), 2);
-            let child = worker.pids().find(|child| *child != pid).unwrap();
-            assert_eq!(worker.queued(child).unwrap(), 0);
-            assert_eq!(
-                worker.snapshot(pid).unwrap().committed_state,
-                if heap { None } else { Some(0) }
-            );
-            assert_eq!(worker.tick(128).unwrap(), WorkerEvent::Suspended(pid));
-            assert_eq!(worker.queued(child).unwrap(), 1);
-            let mut result = None;
-            for _ in 0..32 {
-                worker.tick(128).unwrap();
-                if let Some(outcome) = worker.take_reply(ticket).unwrap() {
-                    result = Some(outcome);
-                    break;
-                }
-            }
+            let result = ticket.wait(Duration::from_secs(60)).unwrap();
             assert_eq!(
                 result,
                 Some(if fail {
@@ -83,31 +88,49 @@ fn main() {
                     RequestOutcome::Reply(9)
                 })
             );
-            assert_eq!(read(&mut worker, &module, child), 4);
-            assert_eq!(worker.process_count(), if fail { 1 } else { 2 });
+            drop(ticket);
             if fail {
+                let exit = wait_for_exit(&handle);
                 assert_eq!(
-                    worker.last_exit().unwrap().execution.fault,
+                    exit.execution.unwrap().fault,
                     Some(ExecutionFault::DivisionByZero)
                 );
+                assert!(handle.drain(Duration::from_secs(5)).drained);
+                assert_eq!(handle.metrics().live_actors, 1);
             } else {
-                assert_eq!(read(&mut worker, &module, pid), 9);
-                worker.stop(pid).unwrap();
-                assert_eq!(read(&mut worker, &module, child), 4);
+                assert_eq!(read(&handle, &module, pid), 9);
+                assert!(handle.drain(Duration::from_secs(5)).drained);
+                assert_eq!(handle.metrics().live_actors, 2);
+                handle.stop(pid).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while handle.metrics().live_actors != 1 {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
             }
-            worker.stop(child).unwrap();
-            drop(worker);
+            drop(scheduler);
             assert_eq!(vm.used(), Resources::default());
         }
+
         let vm = ResourceAccount::vm(limits());
         let tenant = vm.tenant(limits()).unwrap();
-        let mut worker = ScalarWorker::new(&tenant, 2).unwrap();
+        let scheduler = Scheduler::new(
+            &tenant,
+            SchedulerConfig {
+                workers: 1,
+                capacity: 2,
+                requests: 4,
+                ..SchedulerConfig::default()
+            },
+        )
+        .unwrap();
+        let handle = scheduler.handle();
         let pid = if heap {
-            worker.spawn_with_heap(&module, limits(), 1, 3).unwrap()
+            handle.spawn_with_heap(&module, limits(), 1, 3).unwrap()
         } else {
-            worker.spawn(&module, limits(), 1).unwrap()
+            handle.spawn(&module, limits(), 1).unwrap()
         };
-        worker
+        let mut ticket = handle
             .request(
                 pid,
                 &module.handler("start").unwrap(),
@@ -116,22 +139,39 @@ fn main() {
                 Duration::from_secs(60),
             )
             .unwrap();
-        assert_eq!(worker.tick(128).unwrap(), WorkerEvent::Suspended(pid));
-        let child = worker.pids().find(|child| *child != pid).unwrap();
-        worker.stop(pid).unwrap();
-        assert_eq!(read(&mut worker, &module, child), 0);
-        drop(worker);
+        assert_eq!(
+            ticket.wait(Duration::from_secs(60)).unwrap(),
+            Some(RequestOutcome::Reply(9))
+        );
+        drop(ticket);
+        handle.stop(pid).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while handle.metrics().live_actors != 1 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        drop(scheduler);
         assert_eq!(vm.used(), Resources::default());
 
         let vm = ResourceAccount::vm(limits());
         let tenant = vm.tenant(limits()).unwrap();
-        let mut worker = ScalarWorker::new(&tenant, 1).unwrap();
+        let scheduler = Scheduler::new(
+            &tenant,
+            SchedulerConfig {
+                workers: 1,
+                capacity: 1,
+                requests: 2,
+                ..SchedulerConfig::default()
+            },
+        )
+        .unwrap();
+        let handle = scheduler.handle();
         let pid = if heap {
-            worker.spawn_with_heap(&module, limits(), 1, 3).unwrap()
+            handle.spawn_with_heap(&module, limits(), 1, 3).unwrap()
         } else {
-            worker.spawn(&module, limits(), 1).unwrap()
+            handle.spawn(&module, limits(), 1).unwrap()
         };
-        let ticket = worker
+        let mut ticket = handle
             .request(
                 pid,
                 &module.handler("start").unwrap(),
@@ -140,30 +180,36 @@ fn main() {
                 Duration::from_secs(60),
             )
             .unwrap();
-        assert_eq!(worker.tick(128).unwrap(), WorkerEvent::Suspended(pid));
-        assert_eq!(worker.process_count(), 1);
-        assert!(matches!(
-            worker.tick(128).unwrap(),
-            WorkerEvent::Exited { .. }
-        ));
         assert_eq!(
-            worker.last_exit().unwrap().execution.fault,
-            Some(ExecutionFault::SpawnRejected)
-        );
-        assert_eq!(
-            worker.take_reply(ticket).unwrap(),
+            ticket.wait(Duration::from_secs(60)).unwrap(),
             Some(RequestOutcome::Failed)
         );
-        drop(worker);
+        drop(ticket);
+        let exit = wait_for_exit(&handle);
+        assert_eq!(
+            exit.execution.unwrap().fault,
+            Some(ExecutionFault::SpawnRejected)
+        );
+        drop(scheduler);
         assert_eq!(vm.used(), Resources::default());
     }
 
     let module = unsafe { ScalarModule::load_trusted(Path::new(&arguments[1])) }.unwrap();
     let vm = ResourceAccount::vm(limits());
     let tenant = vm.tenant(limits()).unwrap();
-    let mut worker = ScalarWorker::new(&tenant, 4).unwrap();
-    let pid = worker.spawn(&module, limits(), 2).unwrap();
-    let ticket = worker
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 4,
+            requests: 4,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let pid = handle.spawn(&module, limits(), 2).unwrap();
+    let mut ticket = handle
         .request(
             pid,
             &module.handler("me").unwrap(),
@@ -172,16 +218,14 @@ fn main() {
             Duration::from_secs(60),
         )
         .unwrap();
-    for _ in 0..16 {
-        worker.tick(128).unwrap();
-    }
     assert_eq!(
-        worker.take_reply(ticket).unwrap(),
+        ticket.wait(Duration::from_secs(60)).unwrap(),
         Some(RequestOutcome::Reply(0))
     );
-    assert_eq!(read(&mut worker, &module, pid), 6);
+    drop(ticket);
+    assert_eq!(read(&handle, &module, pid), 6);
     for flag in [false, true] {
-        let ticket = worker
+        let mut ticket = handle
             .request(
                 pid,
                 &module.handler("choose").unwrap(),
@@ -190,16 +234,13 @@ fn main() {
                 Duration::from_secs(60),
             )
             .unwrap();
-        for _ in 0..16 {
-            worker.tick(128).unwrap();
-        }
         assert!(matches!(
-            worker.take_reply(ticket).unwrap(),
+            ticket.wait(Duration::from_secs(60)).unwrap(),
             Some(RequestOutcome::Reply(_))
         ));
     }
-    assert_eq!(read(&mut worker, &module, pid), 13);
-    drop(worker);
+    assert_eq!(read(&handle, &module, pid), 13);
+    drop(scheduler);
     assert_eq!(vm.used(), Resources::default());
     println!(
         "Local processes verified: capabilities, fresh children, call-point sends, parent failure, stop and cleanup"

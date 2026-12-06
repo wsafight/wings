@@ -301,31 +301,11 @@ impl ReplyPublisher {
         (table, me.generation, me.slot)
     }
 
-    #[inline]
-    fn finish_once(self, outcome: RequestOutcome) {
-        let me = std::mem::ManuallyDrop::new(self);
-        let table = unsafe { std::ptr::read(&me.table) };
-        table.finish(me.slot as usize, me.generation, outcome);
-    }
-
-    pub(crate) fn complete_string(self, value: crate::StringReply) {
-        self.finish_once(RequestOutcome::ReplyString(value));
-    }
-    pub(crate) fn complete_list(self, value: crate::IntListReply) {
-        self.finish_once(RequestOutcome::ReplyList(value));
-    }
-
-    pub(crate) fn complete_bytes(self, value: crate::BytesReply) {
-        self.finish_once(RequestOutcome::ReplyBytes(value));
-    }
+    #[cfg(test)]
     pub(crate) fn complete(self, value: i64) {
         let me = std::mem::ManuallyDrop::new(self);
         let table = unsafe { std::ptr::read(&me.table) };
         table.finish_scalar(me.slot as usize, me.generation, value);
-    }
-
-    pub(crate) fn complete_record(self, value: crate::RecordReply) {
-        self.finish_once(RequestOutcome::ReplyRecord(value));
     }
 }
 

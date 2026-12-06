@@ -289,7 +289,6 @@ impl Server {
                             ("i64_at", "bytes.i64_at(int) -> int"),
                             ("set_i64", "bytes.set_i64(int, int) -> bytes"),
                             ("to_str", "int/bool/bytes.to_str() -> str"),
-                            ("send_after", "pid.send_after(int, msg) -> ()"),
                             ("monitor", "pid.monitor(handler) -> ()"),
                             ("ask", "pid.ask(msg, timeout: int, then: handler) -> req"),
                             ("cancel", "req.cancel() -> ()"),
@@ -317,7 +316,6 @@ impl Server {
                             ("fail", "([str]) -> ()"),
                             ("spawn", "([Actor]) -> pid<Actor>"),
                             ("send_after", "(int, msg) -> ()"),
-                            ("monitor", "(pid, handler) -> ()"),
                             ("hostcall", "(str, bytes, int) -> bytes"),
                             ("bytes::fill", "(int, int) -> bytes"),
                         ] {

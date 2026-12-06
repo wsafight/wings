@@ -914,11 +914,6 @@ fn struct_names_collide_with_actors_and_reserved_names() {
         "T004",
         "duplicate or reserved struct name 'gc'",
     );
-    assert_error(
-        "struct box { x: int }",
-        "T004",
-        "duplicate or reserved struct name 'box'",
-    );
     // PascalCase struct names are fine even when they differ from builtins only by case
     checked("struct Gc { x: int }");
     // a top-level struct duplicating another top-level struct
@@ -1009,7 +1004,7 @@ fn functions_validate_return_types_and_arguments() {
 #[test]
 fn function_names_cannot_be_reserved_or_duplicated() {
     // reserved names that parse as identifiers are rejected by the checker
-    for reserved in ["unit", "box", "gc", "send_after", "monitor", "hostcall"] {
+    for reserved in ["gc", "send_after", "monitor", "hostcall"] {
         assert_error(
             &format!("actor P {{ fn {reserved}() {{}} on ping {{}} }}"),
             "T004",
@@ -1353,7 +1348,7 @@ fn spawn_send_ask_monitor_and_send_after_are_handler_only() {
         "only supported in handlers",
     );
     assert_error(
-        "actor P { fn f() { monitor(self, down) } on down(dead: pid, reason: int) {} on ping {} }",
+        "actor P { fn f() { self.monitor(down) } on down(dead: pid, reason: int) {} on ping {} }",
         "T018",
         "only supported in handlers",
     );
@@ -1365,7 +1360,7 @@ fn spawn_send_ask_monitor_and_send_after_are_handler_only() {
             let child = spawn()
             child ! ping
             send_after(10, ping)
-            monitor(child, down)
+            child.monitor(down)
             let id = self.ask(read, timeout: 100, then: done)
           }
           on ping {}
@@ -1480,7 +1475,6 @@ fn monitor_validates_target_and_handler_shape() {
         actor P {
           on start {
             let child = spawn()
-            monitor(child, on_down)
             child.monitor(on_down)
           }
           on on_down(dead: pid, reason: int) {}
@@ -1489,36 +1483,36 @@ fn monitor_validates_target_and_handler_shape() {
     );
     // target must be a pid
     assert_error(
-        "actor P { on start { monitor(1, on_down) } on on_down(dead: pid, reason: int) {} }",
+        "actor P { on start { 1.monitor(on_down) } on on_down(dead: pid, reason: int) {} }",
         "T005",
         "expected pid",
     );
     // handler must exist
     assert_error(
-        "actor P { on start { monitor(self, missing) } }",
+        "actor P { on start { self.monitor(missing) } }",
         "T018",
         "unknown monitor handler 'missing'",
     );
     // handler must be one-way with exactly two parameters
     assert_error(
-        "actor P { on start { monitor(self, on_down) } on on_down(dead: pid) {} }",
+        "actor P { on start { self.monitor(on_down) } on on_down(dead: pid) {} }",
         "T018",
         "monitor handler must be",
     );
     assert_error(
-        "actor P { on start { monitor(self, on_down) } on on_down(dead: pid, reason: int) -> int => 1 }",
+        "actor P { on start { self.monitor(on_down) } on on_down(dead: pid, reason: int) -> int => 1 }",
         "T018",
         "monitor handler must be",
     );
     // reason parameter must be an int
     assert_error(
-        "actor P { on start { monitor(self, on_down) } on on_down(dead: pid, reason: str) {} }",
+        "actor P { on start { self.monitor(on_down) } on on_down(dead: pid, reason: str) {} }",
         "T005",
         "expected int",
     );
     // a reply completion handler cannot be a monitor target handler
     assert_error(
-        "actor P { on start { monitor(self, done) } on reply done(id: req, status: int, value: int) {} }",
+        "actor P { on start { self.monitor(done) } on reply done(id: req, status: int, value: int) {} }",
         "T018",
         "monitor handler must be",
     );
@@ -1944,7 +1938,7 @@ fn bare_pids_cannot_be_messaged_or_narrowed() {
           state saved: pid = null
           on track(target: pid) {
             saved = target
-            monitor(target, down)
+            target.monitor(down)
             if saved == target {}
           }
           on down(dead: pid, reason: int) {}
@@ -2187,7 +2181,6 @@ fn pid_type_annotations_resolve_known_actors() {
     );
     // unit type annotations work
     checked("actor P { state u: () = (); on ping {} }");
-    checked("actor P { state u: unit = (); on ping {} }");
 }
 
 // ---------------------------------------------------------------------------

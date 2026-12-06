@@ -186,7 +186,6 @@ impl Checker {
                 "bytes" => Type::Bytes,
                 "pid" => Type::Pid,
                 "req" => Type::RequestId,
-                "unit" => Type::Unit,
                 "" => Type::Unknown,
                 _ if self.structs.contains_key(&name.text) => {
                     let sym = self.structs[&name.text].0;

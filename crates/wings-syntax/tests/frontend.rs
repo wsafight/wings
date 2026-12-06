@@ -51,10 +51,10 @@ fn string_interpolation_and_byte_literals_parse_cleanly() {
     assert!(matches!(&parts[1], InterpolatedPart::Expr(_)));
     assert!(matches!(&parts[2], InterpolatedPart::Literal(s) if s == " {lit}"));
 
-    let ExprKind::InterpolatedString(dollar_parts) = expression(r#""val=${n}""#).kind else {
-        panic!("expected dollar interpolation")
+    let ExprKind::String(plain_dollar) = expression(r#""val=${n}""#).kind else {
+        panic!("expected plain string")
     };
-    assert_eq!(dollar_parts.len(), 2);
+    assert_eq!(plain_dollar, "val=${n}");
 
     let ExprKind::Bytes(bytes) = expression(r#"b"AB\x00\xff\n""#).kind else {
         panic!("expected byte literal")
@@ -408,7 +408,7 @@ fn arithmetic_logic_pipeline_precedence_and_associativity_are_structural() {
 
 #[test]
 fn parentheses_and_trailing_operators_allow_multiline_expressions() {
-    for text in ["(1\n + 2)", "1 +\n 2", "(1\r\n + 2)", "1 + # continue\n 2"] {
+    for text in ["(1\n + 2)", "1 +\n 2", "(1\r\n + 2)", "1 + // continue\n 2"] {
         assert_eq!(shape(&expression(text)), "(1 + 2)", "{text}");
     }
 }
@@ -557,12 +557,10 @@ fn source_size_limit_is_inclusive_and_measured_in_bytes() {
     let at_limit = " ".repeat(MAX_SOURCE_BYTES);
     let parsed = parse(&at_limit);
     assert!(parsed.diagnostics.is_empty());
-    assert_eq!(parsed.tokens.last().unwrap().kind, TokenKind::Eof);
     let oversized = format!("{at_limit}中");
     let parsed = parse(&oversized);
     assert_eq!(parsed.diagnostics.len(), 1);
     assert_eq!(parsed.diagnostics[0].code, "S002");
-    assert!(parsed.tokens.is_empty());
     assert!(parsed.program.actors.is_empty());
 }
 
@@ -574,7 +572,6 @@ fn diagnostic_limit_caps_lexer_and_parser_without_dropping_tokens() {
     assert_eq!(tokens.len(), text.len() + 1);
     let parsed = parse(&text);
     assert_eq!(parsed.diagnostics.len(), MAX_DIAGNOSTICS);
-    assert_eq!(parsed.tokens.len(), tokens.len());
 }
 
 #[test]
@@ -652,14 +649,10 @@ fn expression_limit_recovery_consumes_the_poisoned_tail_without_cascading() {
 
 #[test]
 fn trivia_and_empty_input_are_valid_empty_programs() {
-    for text in ["", " \r\n\t", "# 注释 😀\n", "// line comment\n"] {
+    for text in ["", " \r\n\t", "// 注释 😀\n", "// line comment\n"] {
         let parsed = parse(text);
         assert!(parsed.diagnostics.is_empty());
         assert!(parsed.program.actors.is_empty());
-        assert_eq!(
-            parsed.tokens.last().unwrap().span,
-            Span::new(text.len(), text.len())
-        );
     }
 }
 
@@ -709,9 +702,10 @@ fn hostile_and_malformed_inputs_never_panic_and_preserve_lossless_token_span() {
     ];
 
     for source in samples {
-        let parsed = parse(source);
-        let eof = parsed.tokens.last().expect("EOF token");
+        let (tokens, _) = lex(source);
+        let eof = tokens.last().expect("EOF token");
         assert_eq!(eof.span, Span::new(source.len(), source.len()));
+        let _ = parse(source);
     }
 }
 

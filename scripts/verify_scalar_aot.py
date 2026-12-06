@@ -1394,25 +1394,6 @@ def main():
         example("resource_accounts")
         print(example("sync_accounting").stdout, end="")
         example("record_heap")
-        example("worker_wakeup")
-        worker_source = parent / "worker.wings"
-        worker_source.write_text("""actor Queue {
-  state count = 0
-  on add(value: int) => count += value
-  on set(value: int) => count = value
-  on fail { count = 99; let failure = 1 / 0 }
-  on get -> int => count
-  on bump(value: int) -> int { count += value; count }
-  on ack -> () {}
-  on echo_bool(value: bool) -> bool => value
-  on fail_request -> int { count = 99; 1 / 0 }
-}
-""")
-        worker_artifact = parent / "worker"
-        command([COMPILER, "build", worker_source, "-o", worker_artifact])
-        example("scalar_worker", worker_artifact)
-        example("worker_ingress", worker_artifact)
-        example("worker_ingress_requests", worker_artifact)
         list_messages = parent / "list-messages"
         command([COMPILER, "build", ROOT / "examples/list-messages.wings", "-o", list_messages])
         example("list_messages", list_messages)
@@ -1437,11 +1418,6 @@ def main():
         result = example("host_values", host_values)
         assert "Typed host values verified" in result.stdout
         print(result.stdout.strip())
-        typed_ingress = parent / "typed-ingress"
-        command([COMPILER, "build", ROOT / "examples/typed-ingress.wings", "-o", typed_ingress])
-        result = example("typed_ingress", typed_ingress)
-        assert "Typed ingress verified" in result.stdout
-        print(result.stdout.strip())
         tcp_artifact = parent / "tcp-counter"
         command([COMPILER, "build", ROOT / "examples/tcp-counter.wings", "-o", tcp_artifact])
         verify_tcp_service(tcp_artifact)
@@ -1454,31 +1430,6 @@ def main():
         from verify_allocation_failures import verify as verify_allocation_failures
         verify_allocation_failures(allocation_artifact, parent / "allocation-failure-evidence")
         command([TARGET / PROFILE / "examples/tcp_counter", "--trusted", counter, 1, 1], expected=1)
-        example("scalar_requests", worker_artifact)
-        example("scalar_supervisor", worker_artifact)
-        timer_source = parent / "timer.wings"
-        timer_bindings = "\n".join(f"let value_{index} = seed + {index}" for index in range(128))
-        timer_groups = "\n".join(
-            f"let group_{group} = " + " + ".join(f"value_{index}" for index in range(group * 64, (group + 1) * 64))
-            for group in range(2)
-        )
-        timer_total = " + ".join(f"group_{group}" for group in range(2))
-        timer_source.write_text(f"""actor Timer {{
-  state count = 0
-  on work(seed: int) -> int {{
-    {timer_bindings}
-    {timer_groups}
-    let total = {timer_total}
-    count += total
-    total
-  }}
-  on get -> int => count
-  on fail -> int {{ count = 99; 1 / 0 }}
-}}
-""")
-        timer_artifact = parent / "timer"
-        command([COMPILER, "build", timer_source, "-o", timer_artifact])
-        example("worker_timer", timer_artifact)
         command([TARGET / PROFILE / "examples/frame_limits", parent / "frame-limit-rejected"])
         resume_source = parent / "resume.wings"
         bindings = "\n".join(f"let value_{index} = seed + {index}" for index in range(48))
@@ -1554,7 +1505,6 @@ def main():
         result = command([VM, "run", "--trusted", record_state, "--heap-records", 1], json.dumps(message("set", 1)) + "\n", expected=1)
         assert not result.stdout and "heap exhausted" in result.stderr
         example("persistent_records", record_state)
-        example("record_supervisor", record_state)
         command([sys.executable, Path(__file__), "--check-record-roots", record_state])
         branches = parent / "branches"
         command([COMPILER, "build", ROOT / "examples/branches.wings", "-o", branches])
@@ -1669,10 +1619,6 @@ def main():
         command([COMPILER, "build", ROOT / "examples/local-process-roots.wings", "-o", local_process_roots])
         example("local_processes", local_processes, local_process_roots)
         command([sys.executable, Path(__file__), "--check-local-process-roots", local_process_roots])
-        request_events = parent / "request-events"
-        command([COMPILER, "build", ROOT / "examples/request-events.wings", "-o", request_events])
-        example("request_events", request_events)
-        example("worker_wait", request_events)
         scalar_completions = parent / "scalar-completions"
         command([COMPILER, "build", ROOT / "examples/scalar-completions.wings", "-o", scalar_completions])
         result = example("scalar_completions", scalar_completions)

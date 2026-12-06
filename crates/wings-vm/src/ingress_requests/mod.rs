@@ -289,17 +289,6 @@ impl ReplyTable {
         }
     }
 
-    #[cfg(unix)]
-    pub(crate) fn set_reactor_wake_fd(&self, fd: i32) {
-        self.set_reactor_wake_fd_shard(0, fd);
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn ack_reactor_wake(&self) {
-        self.ack_reactor_wake_shard(0);
-    }
-
-    #[cfg(unix)]
     pub(crate) fn set_reactor_wake_fd_shard(&self, shard: usize, fd: i32) {
         if let Some((wake_fd, pending)) = self.reactor_wakes.get(shard) {
             wake_fd.store(fd, Ordering::SeqCst);
@@ -347,20 +336,15 @@ impl ReplyTable {
 
     #[inline]
     fn notify_reactor_wake(&self, index: usize) {
-        #[cfg(unix)]
-        {
-            // Paired with `bind_reactor_shard`'s `reactor_shard.store(SeqCst)`
-            // + `gen_phase.load(SeqCst)` Dekker handshake.
-            let shard = self.slots[index].reactor_shard.load(Ordering::SeqCst);
-            let target = if shard == NO_REACTOR_SHARD {
-                0
-            } else {
-                shard as usize
-            };
-            self.notify_reactor_shard(target);
-        }
-        #[cfg(not(unix))]
-        let _ = index;
+        // Paired with `bind_reactor_shard`'s `reactor_shard.store(SeqCst)`
+        // + `gen_phase.load(SeqCst)` Dekker handshake.
+        let shard = self.slots[index].reactor_shard.load(Ordering::SeqCst);
+        let target = if shard == NO_REACTOR_SHARD {
+            0
+        } else {
+            shard as usize
+        };
+        self.notify_reactor_shard(target);
     }
 
     #[inline]

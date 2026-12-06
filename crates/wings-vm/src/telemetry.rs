@@ -181,13 +181,6 @@ impl FaultLog {
             .map(|guard| guard.iter().cloned().collect())
             .unwrap_or_default()
     }
-
-    pub(crate) fn drain(&self) -> Vec<FaultReport> {
-        self.entries
-            .lock()
-            .map(|mut guard| guard.drain(..).collect())
-            .unwrap_or_default()
-    }
 }
 
 #[cfg(test)]
@@ -241,8 +234,5 @@ mod tests {
         let snap = log.snapshot();
         assert_eq!(snap.len(), MAX_FAULT_REPORTS);
         assert_eq!(snap.first().unwrap().reason, "err-10");
-        let drained = log.drain();
-        assert_eq!(drained.len(), MAX_FAULT_REPORTS);
-        assert!(log.snapshot().is_empty());
     }
 }

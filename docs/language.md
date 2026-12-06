@@ -150,7 +150,7 @@ actor SessionManager {
   - `==` / `!=` on pid values is symmetric: operands must overlap in either direction (identical types, `null` against any pid, or a typed pid against bare `pid`); pids of two different actors never compare.
 - **Timers, Monitors & Hostcalls**:
   - `send_after(delay_ms, msg(args...))` schedules a delayed one-way message to `self`.
-  - `target.monitor(on_down_handler)` (or `monitor(target_pid, on_down_handler)`) returns `()`, watches a target actor, and delivers `on_down_handler(dead: pid<TargetActor>, reason: int)` once if the target has already exited or terminates later.
+  - `target.monitor(on_down_handler)` returns `()`, watches a target actor, and delivers `on_down_handler(dead: pid<TargetActor>, reason: int)` once if the target has already exited or terminates later.
   - `hostcall(capability, payload, timeout_ms) -> bytes` invokes an explicitly granted host capability from inside a handler under quota, payload-size, and timeout bounds.
 - **Effect Commit Boundary**: `spawn`, `!` / `.tell`, `.ask`, `send_after`, `monitor`, and `hostcall` take effect and charge quotas immediately at the call site; if the handler subsequently faults, already-dispatched messages and spawned children are not rolled back (no cross-process distributed transactions).
 

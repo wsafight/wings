@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use wings_abi::ValueType;
 use wings_vm::{
-    IngressSender, IngressWake, Pid, RequestOutcome, Reservation, ResourceAccount, Resources,
-    ScalarModule, ScalarWorker, WorkerEvent,
+    HandlerId, RequestOutcome, Reservation, ResourceAccount, Resources, ScalarModule, Scheduler,
+    SchedulerConfig, SchedulerHandle, SchedulerPid,
 };
 
 const THREAD_BYTES: usize = 256 * 1024;
@@ -48,7 +48,9 @@ struct Adapter {
 impl Adapter {
     fn start(
         account: &ResourceAccount,
-        sender: IngressSender,
+        handle: SchedulerHandle,
+        pid: SchedulerPid,
+        handler: HandlerId,
         connections: usize,
         frames: usize,
     ) -> Result<Self, String> {
@@ -81,7 +83,9 @@ impl Adapter {
             .spawn(move || {
                 serve(
                     listener,
-                    sender,
+                    handle,
+                    pid,
+                    handler,
                     &account,
                     connections,
                     frames,
@@ -96,10 +100,6 @@ impl Adapter {
             address,
             _charge: charge,
         })
-    }
-
-    fn is_finished(&self) -> bool {
-        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     fn join(&mut self) -> Result<Report, String> {
@@ -120,9 +120,12 @@ impl Drop for Adapter {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve(
     listener: TcpListener,
-    sender: IngressSender,
+    handle: SchedulerHandle,
+    pid: SchedulerPid,
+    handler: HandlerId,
     account: &ResourceAccount,
     max_connections: usize,
     frames: usize,
@@ -159,7 +162,9 @@ fn serve(
             }
         };
         report.connections += 1;
-        if let Err(error) = handle_connection(stream, &sender, frames, stopped, &mut report) {
+        if let Err(error) =
+            handle_connection(stream, &handle, pid, &handler, frames, stopped, &mut report)
+        {
             if error.kind() != std::io::ErrorKind::UnexpectedEof {
                 report.io_errors += 1;
             }
@@ -170,7 +175,9 @@ fn serve(
 
 fn handle_connection(
     mut stream: TcpStream,
-    sender: &IngressSender,
+    handle: &SchedulerHandle,
+    pid: SchedulerPid,
+    handler: &HandlerId,
     max_frames: usize,
     stopped: &AtomicBool,
     report: &mut Report,
@@ -195,13 +202,15 @@ fn handle_connection(
             report.invalid += 1;
             break;
         }
-        let outcome = match sender.request(
+        let outcome = match handle.request(
+            pid,
+            handler,
             &[value, i64::from(operation == 2)],
+            4096,
             Duration::from_millis(50),
         ) {
-            Ok((mut request, wake)) => {
+            Ok(mut request) => {
                 report.published += 1;
-                report.wake_errors += u64::from(wake == IngressWake::WakeFailed);
                 request
                     .wait(Duration::from_millis(50))
                     .map_err(std::io::Error::other)?
@@ -397,27 +406,15 @@ fn write_frame(
 }
 
 fn finish_request(
-    worker: &mut ScalarWorker,
-    pid: Pid,
-    handler: &wings_vm::HandlerId,
+    handle: &SchedulerHandle,
+    pid: SchedulerPid,
+    handler: &HandlerId,
     arguments: &[i64],
 ) -> Result<RequestOutcome, String> {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let request = worker.request(pid, handler, arguments, 4096, Duration::from_secs(3))?;
-    loop {
-        if Instant::now() >= deadline {
-            return Err("TCP Bytes state request deadline".into());
-        }
-        match worker.tick(64)? {
-            WorkerEvent::Delivered(actual) if actual == pid => {
-                return worker
-                    .take_reply(request)?
-                    .ok_or("missing TCP Bytes state reply".into());
-            }
-            WorkerEvent::Suspended(actual) if actual == pid => {}
-            _ => return Err("TCP Bytes state request failed".into()),
-        }
-    }
+    let mut request = handle.request(pid, handler, arguments, 4096, Duration::from_secs(3))?;
+    request
+        .wait(Duration::from_secs(3))?
+        .ok_or("missing TCP Bytes state reply".into())
 }
 
 fn verify_full_state(bytes: &[u8], length: usize, value: i64) -> Result<(), String> {
@@ -457,8 +454,17 @@ fn run(
     {
         return Err("TCP Counter state mode or Apply(Int, Bool) -> Int schema mismatch".into());
     }
-    let mut worker = ScalarWorker::new(&tenant, 1)?;
-    worker.enable_wait()?;
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 1,
+            requests: 4,
+            slice_steps: 64,
+            ..SchedulerConfig::default()
+        },
+    )?;
+    let handle = scheduler.handle();
     let pid = if let Some(length) = state_bytes {
         let configure = module.handler("configure")?;
         let read = module.handler("read")?;
@@ -472,19 +478,15 @@ fn run(
                 "TCP Bytes Counter requires Configure(Int) -> Int and Read -> Bytes".into(),
             );
         }
-        let pid = worker.spawn_with_heap(&module, limits, 1, 4)?;
-        if finish_request(&mut worker, pid, &configure, &[length as i64])?
-            != RequestOutcome::Reply(0)
-        {
+        let pid = handle.spawn_with_heap(&module, limits, 1, 4)?;
+        if finish_request(&handle, pid, &configure, &[length as i64])? != RequestOutcome::Reply(0) {
             return Err("TCP Bytes configuration mismatch".into());
         }
         pid
     } else {
-        worker.spawn(&module, limits, 1)?
+        handle.spawn(&module, limits, 1)?
     };
-    let sender = worker.open_request_ingress(pid, &handler, 2, 4096)?;
-    drop(handler);
-    let mut adapter = Adapter::start(&tenant, sender, connections, frames)?;
+    let mut adapter = Adapter::start(&tenant, handle.clone(), pid, handler, connections, frames)?;
     writeln!(
         std::io::stdout(),
         "{}",
@@ -492,19 +494,16 @@ fn run(
     )
     .and_then(|()| std::io::stdout().flush())
     .map_err(|error| error.to_string())?;
-    while !adapter.is_finished() {
-        worker.tick(64)?;
-        worker.wait(Duration::from_millis(20))?;
-    }
     let report = adapter.join()?;
+    let _ = handle.drain(Duration::from_secs(3));
     let mut full_state_verified = false;
     let committed = if let Some(length) = state_bytes {
-        let snapshot = worker
+        let snapshot = handle
             .byte_state_snapshot(pid)
             .ok()
             .flatten()
             .or_else(|| {
-                worker
+                handle
                     .last_exit()
                     .filter(|exit| exit.pid == pid)
                     .and_then(|exit| exit.byte_state)
@@ -517,8 +516,8 @@ fn run(
             return Err("TCP Bytes committed prefix mismatch".into());
         }
         let value = i64::from_be_bytes(snapshot.prefix[..8].try_into().unwrap());
-        if worker.process_count() == 1 {
-            let outcome = finish_request(&mut worker, pid, &module.handler("read")?, &[])?;
+        if handle.metrics().live_actors == 1 {
+            let outcome = finish_request(&handle, pid, &module.handler("read")?, &[])?;
             let RequestOutcome::ReplyBytes(bytes) = outcome else {
                 return Err("missing TCP Bytes full state reply".into());
             };
@@ -527,13 +526,17 @@ fn run(
         }
         Some(value)
     } else {
-        worker.committed_state(pid).ok().or_else(|| {
-            worker
-                .last_exit()
-                .and_then(|snapshot| snapshot.committed_state)
-        })
+        handle
+            .snapshot(pid)
+            .ok()
+            .and_then(|snapshot| snapshot.committed_state)
+            .or_else(|| {
+                handle
+                    .last_exit()
+                    .and_then(|snapshot| snapshot.committed_state)
+            })
     };
-    drop((adapter, worker, module, tenant));
+    drop((adapter, handle, scheduler, module, tenant));
     if vm.used() != bootstrap {
         return Err("TCP service leaked resource reservations".into());
     }

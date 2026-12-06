@@ -3,7 +3,6 @@ use std::fmt;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 
 use super::rpc::RouteError;
-use super::trim_ascii;
 
 const SHRINK_CAP: usize = 4096;
 const MAX_JSON_NODES: usize = 4096;
@@ -106,7 +105,7 @@ impl JsonScratch {
             return Err(RouteError::NotFound);
         }
         self.reset();
-        let trimmed = trim_ascii(body);
+        let trimmed = body.trim_ascii();
         if trimmed.is_empty() {
             let view = JsonView {
                 input: trimmed,

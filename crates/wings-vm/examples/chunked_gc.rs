@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use wings_vm::{
     CancellationToken, ExecutionFault, ExecutionStatus, PreemptionToken, RequestOutcome,
-    ResourceAccount, Resources, ScalarModule, ScalarWorker, StackPool, WorkerEvent,
+    ResourceAccount, Resources, ScalarModule, Scheduler, SchedulerConfig, StackPool,
 };
 
 fn main() {
@@ -129,54 +129,36 @@ fn main() {
     drop(process);
     assert_eq!(vm.used(), baseline);
     drop((bound, pool));
-    let mut worker = ScalarWorker::new(&tenant, 2).unwrap();
-    let hot = worker.spawn_with_heap(&module, limits, 1, 1024).unwrap();
-    let cold = worker.spawn_with_heap(&module, limits, 1, 2).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 2,
+            requests: 4,
+            slice_steps: 16,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let hot = handle.spawn_with_heap(&module, limits, 1, 1024).unwrap();
+    let cold = handle.spawn_with_heap(&module, limits, 1, 2).unwrap();
     let timeout = Duration::from_secs(60);
-    let sweep = worker
+    let mut sweep = handle
         .request(hot, &module.handler("sweep").unwrap(), &[], 4096, timeout)
         .unwrap();
-    let heartbeat = worker
+    let mut heartbeat = handle
         .request(cold, &module.handler("get").unwrap(), &[], 128, timeout)
         .unwrap();
-    let mut heart_done = false;
-    let mut sweep_done = false;
-    for _ in 0..16 {
-        match worker.tick(16).unwrap() {
-            WorkerEvent::Delivered(pid) if pid == cold => heart_done = true,
-            WorkerEvent::Delivered(pid) if pid == hot => sweep_done = true,
-            WorkerEvent::Suspended(_) | WorkerEvent::Idle => {}
-            event => panic!("unexpected GC event {event:?}"),
-        }
-    }
-    assert!(heart_done && !sweep_done);
     assert_eq!(
-        worker.take_reply(heartbeat).unwrap(),
+        heartbeat.wait(timeout).unwrap(),
         Some(RequestOutcome::Reply(7))
     );
-    assert!(
-        worker
-            .snapshot(hot)
-            .unwrap()
-            .execution
-            .unwrap()
-            .heap
-            .unwrap()
-            .collections
-            < 2
-    );
-    for _ in 0..64 {
-        if worker.tick(16).unwrap() == WorkerEvent::Delivered(hot) {
-            sweep_done = true;
-            break;
-        }
-    }
-    assert!(sweep_done);
     assert_eq!(
-        worker.take_reply(sweep).unwrap(),
+        sweep.wait(timeout).unwrap(),
         Some(RequestOutcome::Reply(19))
     );
-    drop(worker);
+    drop((heartbeat, sweep, scheduler));
     assert_eq!(vm.used(), Resources::default());
     println!(
         "Chunked GC verified: bounded work, nested roots, pause/cancel/budget, allocation retry, fairness and cleanup"

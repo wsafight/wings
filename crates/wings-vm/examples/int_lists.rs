@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use wings_vm::{
     CancellationToken, ExecutionFault, ExecutionStatus, PreemptionToken, RequestOutcome,
-    ResourceAccount, Resources, ScalarModule, ScalarWorker, StackPool, WorkerEvent,
+    ResourceAccount, Resources, ScalarModule, Scheduler, SchedulerConfig, StackPool,
 };
 
 fn main() {
@@ -103,11 +103,20 @@ fn main() {
     drop(process);
     assert_eq!(vm.used(), baseline);
     drop((bound, pool));
-    let mut worker = ScalarWorker::new(&tenant, 1).unwrap();
-    let pid = worker.spawn_with_heap(&module, limits, 1, 4).unwrap();
-    assert_eq!(worker.snapshot(pid).unwrap().committed_state, None);
-    assert!(worker.committed_state(pid).is_err());
-    let request = worker
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 1,
+            requests: 2,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let pid = handle.spawn_with_heap(&module, limits, 1, 4).unwrap();
+    assert_eq!(handle.snapshot(pid).unwrap().committed_state, None);
+    let mut request = handle
         .request(
             pid,
             &module.handler("pop").unwrap(),
@@ -116,18 +125,19 @@ fn main() {
             Duration::from_secs(60),
         )
         .unwrap();
-    assert!(matches!(
-        worker.tick(128).unwrap(),
-        WorkerEvent::Exited { .. }
-    ));
-    let exit = worker.last_exit().unwrap();
-    assert_eq!(exit.committed_state, None);
-    assert_eq!(exit.execution.fault, Some(ExecutionFault::EmptyList));
     assert_eq!(
-        worker.take_reply(request).unwrap(),
+        request.wait(Duration::from_secs(60)).unwrap(),
         Some(RequestOutcome::Failed)
     );
-    drop(worker);
+    drop(request);
+    assert!(handle.drain(Duration::from_secs(5)).drained);
+    let exit = handle.last_exit().unwrap();
+    assert_eq!(exit.committed_state, None);
+    assert_eq!(
+        exit.execution.unwrap().fault,
+        Some(ExecutionFault::EmptyList)
+    );
+    drop(scheduler);
     assert_eq!(vm.used(), Resources::default());
     println!(
         "IntList verified: shared tails, state roots, loops, calls, empty failures and cleanup"

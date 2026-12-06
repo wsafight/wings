@@ -520,10 +520,6 @@ impl SchedulerHandle {
         self.shared.fault_log.snapshot()
     }
 
-    pub fn drain_faults(&self) -> Vec<crate::FaultReport> {
-        self.shared.fault_log.drain()
-    }
-
     pub fn register_host_capability(&self, capability: Arc<dyn crate::HostCapability>) {
         self.shared.host_capabilities.register(capability);
     }
@@ -558,26 +554,5 @@ impl SchedulerHandle {
             .image
             .as_ref()
             .and_then(DetachedProcess::byte_state_snapshot))
-    }
-
-    /// Reclaims idle heap and scratch-buffer memory for a cold actor
-    /// (BEAM-style hibernation): drops cached buffers, sweeps unreachable
-    /// burst allocations, and shrinks its elastic heap back toward
-    /// `min_capacity`. Returns `Ok(false)` without blocking if the actor is
-    /// currently executing or has nothing to reclaim.
-    pub fn hibernate(&self, pid: SchedulerPid) -> Result<bool, String> {
-        let mailbox = {
-            let state = self.shared.lock();
-            state.open()?;
-            (*state.actor(self.shared.identity, pid)?.mailbox).clone()
-        };
-        let mut exec = mailbox.exec_lock();
-        if exec.owner.is_some() || exec.retired {
-            return Ok(false);
-        }
-        let Some(image) = exec.image.as_mut() else {
-            return Ok(false);
-        };
-        image.hibernate()
     }
 }

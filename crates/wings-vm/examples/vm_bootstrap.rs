@@ -1,10 +1,9 @@
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use wings_vm::{
-    CancellationToken, ExecutionFault, ExecutionStatus, PreemptionToken, RequestOutcome,
-    ResourceAccount, Resources, ScalarModule, ScalarTask, ScalarWorker, Scheduler, SchedulerConfig,
-    StackPool, WorkerEvent,
+    CancellationToken, ExecutionStatus, PreemptionToken, RequestOutcome, ResourceAccount,
+    Resources, ScalarModule, ScalarTask, Scheduler, SchedulerConfig, StackPool,
 };
 
 const CONTROL_BYTES: u64 = 4352;
@@ -141,139 +140,6 @@ fn direct_entries(directory: &Path) {
     }
 }
 
-fn scalar(directory: &Path) {
-    let tool_module = unsafe { ScalarModule::load_trusted(directory) }.unwrap();
-    for stop in [false, true] {
-        let vm = ResourceAccount::vm_accounted(limits()).unwrap();
-        let bootstrap = vm.used();
-        assert!(bootstrap.bytes > 0);
-        let full = vm
-            .reserve(Resources {
-                bytes: vm.limit().bytes - bootstrap.bytes,
-                ..Resources::default()
-            })
-            .unwrap();
-        let before = vm.used();
-        assert!(vm.tenant(limits()).is_err());
-        assert!(unsafe { ScalarModule::load_accounted(directory, &vm) }.is_err());
-        assert_eq!(vm.used(), before);
-        drop(full);
-        let tenant = vm.tenant(limits()).unwrap();
-        assert!(vm.used().bytes > bootstrap.bytes);
-        let module = unsafe { ScalarModule::load_accounted(directory, &vm) }.unwrap();
-        let full = vm
-            .reserve(Resources {
-                bytes: vm.limit().bytes - vm.used().bytes,
-                ..Resources::default()
-            })
-            .unwrap();
-        let before = vm.used();
-        assert!(ScalarWorker::new(&tenant, 1).is_err());
-        assert_eq!(vm.used(), before);
-        drop(full);
-        let mut worker = ScalarWorker::new(&tenant, 1).unwrap();
-        let before = vm.used();
-        assert!(
-            worker
-                .spawn(&tool_module, limits(), 2)
-                .unwrap_err()
-                .contains("accounted module")
-        );
-        assert_eq!(vm.used(), before);
-        let pid = worker.spawn(&module, limits(), 2).unwrap();
-        let handler = module.handler("inc").unwrap();
-        let request = worker
-            .request(pid, &handler, &[5], 128, Duration::ZERO)
-            .unwrap();
-        assert_eq!(worker.tick(1).unwrap(), WorkerEvent::Suspended(pid));
-        assert_eq!(
-            worker.take_reply(request).unwrap(),
-            Some(RequestOutcome::TimedOut)
-        );
-        assert_eq!(vm.used().requests, 1);
-        if stop {
-            worker.stop(pid).unwrap();
-        } else {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            loop {
-                assert!(Instant::now() < deadline, "accounted root scalar deadline");
-                if worker.tick(128).unwrap() == WorkerEvent::Delivered(pid) {
-                    break;
-                }
-            }
-            assert_eq!(worker.committed_state(pid).unwrap(), 5);
-        }
-        assert_eq!(vm.used().requests, 0);
-        assert_eq!(vm.used().messages, 0);
-        drop((handler, worker, module, tenant));
-        assert_eq!(vm.used(), bootstrap);
-    }
-}
-
-fn heap(directory: &Path) {
-    let tool_module = unsafe { ScalarModule::load_trusted(directory) }.unwrap();
-    let vm = ResourceAccount::vm_accounted(limits()).unwrap();
-    let bootstrap = vm.used();
-    let tenant = vm.tenant(limits()).unwrap();
-    let module = unsafe { ScalarModule::load_accounted(directory, &vm) }.unwrap();
-    let account = tenant.process(limits()).unwrap();
-    let pool = StackPool::new_accounted(&tenant, 1, 0)
-        .unwrap()
-        .for_process(&account)
-        .unwrap();
-    let before = vm.used();
-    let slots = pool.stats();
-    assert!(
-        tool_module
-            .instantiate_with_heap(&pool, &account, 4)
-            .is_err()
-    );
-    assert_eq!(vm.used(), before);
-    assert_eq!(pool.stats(), slots);
-    drop((pool, account));
-    let mut worker = ScalarWorker::new(&tenant, 1).unwrap();
-    let before = vm.used();
-    assert!(
-        worker
-            .spawn_with_heap(&tool_module, limits(), 1, 4)
-            .unwrap_err()
-            .contains("accounted module")
-    );
-    assert_eq!(vm.used(), before);
-    let pid = worker.spawn_with_heap(&module, limits(), 1, 4).unwrap();
-    for (name, arguments, expected) in [
-        ("fill", &[4096, 7][..], RequestOutcome::Reply(4096)),
-        ("fail", &[][..], RequestOutcome::Failed),
-    ] {
-        let handler = module.handler(name).unwrap();
-        let request = worker
-            .request(pid, &handler, arguments, 8192, Duration::from_secs(3))
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            assert!(Instant::now() < deadline, "accounted root heap deadline");
-            worker.tick(64).unwrap();
-            if let Some(outcome) = worker.take_reply(request).unwrap() {
-                assert_eq!(outcome, expected);
-                break;
-            }
-        }
-        if name == "fill" {
-            let state = worker.byte_state_snapshot(pid).unwrap().unwrap();
-            assert_eq!(state.length, 4096);
-            assert_eq!(state.prefix, [7; 32]);
-        } else {
-            let exit = worker.last_exit().unwrap();
-            assert_eq!(exit.execution.fault, Some(ExecutionFault::DivisionByZero));
-            let state = exit.byte_state.unwrap();
-            assert_eq!(state.length, 4096);
-            assert_eq!(state.prefix, [7; 32]);
-        }
-    }
-    drop((worker, module, tenant));
-    assert_eq!(vm.used(), bootstrap);
-}
-
 fn scheduler(directory: &Path, heap: bool) {
     let tool_module = unsafe { ScalarModule::load_trusted(directory) }.unwrap();
     for workers in [1, 2] {
@@ -342,8 +208,6 @@ fn main() {
     assert!(arguments.len() == 3 && arguments[0] == "--trusted");
     tool_execution(Path::new(&arguments[1]));
     direct_entries(Path::new(&arguments[1]));
-    scalar(Path::new(&arguments[1]));
-    heap(Path::new(&arguments[2]));
     scheduler(Path::new(&arguments[1]), false);
     scheduler(Path::new(&arguments[2]), true);
     println!(

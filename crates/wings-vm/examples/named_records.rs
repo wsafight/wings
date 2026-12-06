@@ -3,8 +3,7 @@ use std::time::{Duration, Instant};
 
 use wings_vm::{
     CancellationToken, ExecutionStatus, PreemptionToken, RequestOutcome, ResourceAccount,
-    Resources, RestartPolicy, RestartStatus, ScalarModule, ScalarSupervisor, ScalarWorker,
-    Scheduler, SchedulerConfig, StackPool, SupervisorEvent, WorkerEvent,
+    Resources, ScalarModule, Scheduler, SchedulerConfig, StackPool,
 };
 
 fn limits() -> Resources {
@@ -130,36 +129,6 @@ fn synchronous(module: &ScalarModule, tenant: &ResourceAccount) {
     }
 }
 
-fn worker(module: &ScalarModule, tenant: &ResourceAccount) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut worker = ScalarWorker::new(tenant, 2).unwrap();
-    let first = worker.spawn_with_heap(module, limits(), 2, 16).unwrap();
-    let healthy = worker.spawn_with_heap(module, limits(), 2, 16).unwrap();
-    for (owner, name, expected) in [
-        (first, "advance", Some(RequestOutcome::Reply(8))),
-        (first, "fail", Some(RequestOutcome::Failed)),
-        (healthy, "read", Some(RequestOutcome::Reply(33))),
-    ] {
-        let request = worker
-            .request(
-                owner,
-                &module.handler(name).unwrap(),
-                &[],
-                4096,
-                remaining(deadline),
-            )
-            .unwrap();
-        loop {
-            remaining(deadline);
-            if worker.tick(1).unwrap() == WorkerEvent::Idle {
-                break;
-            }
-        }
-        assert_eq!(worker.take_reply(request).unwrap(), expected);
-    }
-    worker.stop(healthy).unwrap();
-}
-
 fn scheduler(module: &ScalarModule, tenant: &ResourceAccount, workers: usize) {
     let deadline = Instant::now() + Duration::from_secs(3);
     let scheduler = Scheduler::new(
@@ -195,94 +164,6 @@ fn scheduler(module: &ScalarModule, tenant: &ResourceAccount, workers: usize) {
     handle.stop(healthy).unwrap();
 }
 
-fn supervised(module: &ScalarModule, tenant: &ResourceAccount) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut supervisor = ScalarSupervisor::new(tenant, 1, 4).unwrap();
-    let child = supervisor
-        .spawn_with_heap(
-            module,
-            limits(),
-            2,
-            16,
-            RestartPolicy::OnFailure {
-                max_restarts: 1,
-                within: Duration::from_secs(60),
-            },
-        )
-        .unwrap();
-    for attempt in 0..2 {
-        let owner = supervisor.current_pid(child).unwrap();
-        for (name, expected) in [("read", 33), ("advance", 8)] {
-            let request = supervisor
-                .request(
-                    owner,
-                    &module.handler(name).unwrap(),
-                    &[],
-                    4096,
-                    remaining(deadline),
-                )
-                .unwrap();
-            loop {
-                remaining(deadline);
-                match supervisor.tick(1).unwrap() {
-                    SupervisorEvent::Worker(WorkerEvent::Suspended(_)) => {}
-                    SupervisorEvent::Worker(WorkerEvent::Delivered(actual)) => {
-                        assert_eq!(actual, owner);
-                        break;
-                    }
-                    other => panic!("unexpected supervised event: {other:?}"),
-                }
-            }
-            assert_eq!(
-                supervisor.take_reply(request).unwrap(),
-                Some(RequestOutcome::Reply(expected))
-            );
-        }
-        let request = supervisor
-            .request(
-                owner,
-                &module.handler("fail").unwrap(),
-                &[],
-                4096,
-                remaining(deadline),
-            )
-            .unwrap();
-        loop {
-            remaining(deadline);
-            match supervisor.tick(1).unwrap() {
-                SupervisorEvent::Worker(WorkerEvent::Suspended(_)) => {}
-                SupervisorEvent::Exited {
-                    child: actual_child,
-                    pid,
-                    reason,
-                    restart,
-                } => {
-                    assert_eq!((actual_child, pid), (child, owner));
-                    assert!(reason.contains("division by zero"));
-                    if attempt == 0 {
-                        let next = supervisor.current_pid(child).unwrap();
-                        assert_ne!(next, owner);
-                        assert_eq!(restart, RestartStatus::Restarted(next));
-                        assert!(
-                            supervisor
-                                .send(owner, &module.handler("advance").unwrap(), &[], 4096)
-                                .is_err()
-                        );
-                    } else {
-                        assert_eq!(restart, RestartStatus::IntensityExceeded);
-                    }
-                    break;
-                }
-                other => panic!("unexpected supervised failure: {other:?}"),
-            }
-        }
-        assert_eq!(
-            supervisor.take_reply(request).unwrap(),
-            Some(RequestOutcome::Failed)
-        );
-    }
-}
-
 fn main() {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
     assert!(arguments.len() == 2 && arguments[0] == "--trusted");
@@ -291,10 +172,6 @@ fn main() {
     let tenant = vm.tenant_accounted(limits()).unwrap();
     let baseline = vm.used();
     synchronous(&module, &tenant);
-    assert_eq!(vm.used(), baseline);
-    worker(&module, &tenant);
-    assert_eq!(vm.used(), baseline);
-    supervised(&module, &tenant);
     assert_eq!(vm.used(), baseline);
     for workers in [1, 2] {
         scheduler(&module, &tenant, workers);

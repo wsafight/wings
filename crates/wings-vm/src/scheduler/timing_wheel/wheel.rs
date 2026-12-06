@@ -339,28 +339,6 @@ impl TimerWheel {
         popped
     }
 
-    /// Pops the earliest `(deadline, seq)` timer whose deadline is `<= now`.
-    #[allow(dead_code)]
-    pub(in crate::scheduler) fn pop_due(&mut self, now: Instant) -> Option<TimerEntry> {
-        if self.earliest.is_none_or(|head| head > now) {
-            return None;
-        }
-        self.harvest_due(now);
-        let head_due = self
-            .ready
-            .peek()
-            .is_some_and(|id| node_ref(&self.nodes, id).entry.0.deadline <= now);
-        if !head_due {
-            return None;
-        }
-        let id = self.ready.pop(&mut self.nodes, HeapKind::Ready)?;
-        self.unlink_target(id);
-        let entry = self.free_node(id);
-        self.len -= 1;
-        self.refresh_earliest();
-        Some(entry)
-    }
-
     /// Removes every timer targeting `target` in `O(k log M)` time.
     pub(in crate::scheduler) fn drain_for_target(
         &mut self,

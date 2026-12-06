@@ -1,10 +1,10 @@
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wings_vm::{
     CancellationToken, ExecutionFault, ExecutionPhase, ExecutionStatus, PreemptionToken,
-    ProcessPhase, RequestOutcome, ResourceAccount, Resources, ScalarModule, ScalarTask,
-    ScalarWorker, StackPool, WorkerEvent,
+    RequestOutcome, ResourceAccount, Resources, ScalarModule, ScalarTask, Scheduler,
+    SchedulerConfig, StackPool,
 };
 
 fn main() {
@@ -115,9 +115,20 @@ fn main() {
     }
     drop((bound, pool));
     assert_eq!(vm.used(), Resources::default());
-    let mut worker = ScalarWorker::new(&tenant, 1).unwrap();
-    let pid = worker.spawn_with_heap(&module, limits, 1, 3).unwrap();
-    let pending = worker
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 1,
+            requests: 2,
+            slice_steps: 1,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let pid = handle.spawn_with_heap(&module, limits, 1, 3).unwrap();
+    let mut pending = handle
         .request(
             pid,
             &module.handler("nested").unwrap(),
@@ -126,28 +137,12 @@ fn main() {
             Duration::from_secs(60),
         )
         .unwrap();
-    let mut done = false;
-    for _ in 0..4096 {
-        match worker.tick(1).unwrap() {
-            WorkerEvent::Suspended(_) => {
-                let snapshot = worker.snapshot(pid).unwrap();
-                assert_eq!(snapshot.phase, ProcessPhase::Suspended);
-                assert_eq!(snapshot.committed_state, None);
-                assert!(snapshot.heap.unwrap().allocated <= 3);
-            }
-            WorkerEvent::Delivered(_) => {
-                done = true;
-                break;
-            }
-            event => panic!("unexpected event {event:?}"),
-        }
-    }
-    assert!(done);
     assert_eq!(
-        worker.take_reply(pending).unwrap(),
+        pending.wait(Duration::from_secs(60)).unwrap(),
         Some(RequestOutcome::Reply(17))
     );
-    let failed = worker
+    drop(pending);
+    let mut failed = handle
         .request(
             pid,
             &module.handler("fail").unwrap(),
@@ -156,27 +151,32 @@ fn main() {
             Duration::from_secs(60),
         )
         .unwrap();
-    assert!(
-        matches!(worker.tick(4096).unwrap(), WorkerEvent::Exited { reason, .. } if reason.contains("division by zero"))
-    );
-    assert!(worker.snapshot(pid).is_err());
-    let exit = *worker.last_exit().unwrap();
-    assert_eq!(exit.handler(), "fail");
-    assert_eq!(exit.execution.fault, Some(ExecutionFault::DivisionByZero));
-    assert_eq!(exit.committed_state, None);
-    assert!(exit.execution.heap.unwrap().collections > 0);
     assert_eq!(
-        worker.take_reply(failed).unwrap(),
+        failed.wait(Duration::from_secs(60)).unwrap(),
         Some(RequestOutcome::Failed)
     );
+    drop(failed);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while handle.snapshot(pid).is_ok() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let exit = handle.last_exit().unwrap();
+    assert_eq!(exit.handler(), "fail");
+    assert_eq!(
+        exit.execution.unwrap().fault,
+        Some(ExecutionFault::DivisionByZero)
+    );
+    assert_eq!(exit.committed_state, None);
+    assert!(exit.execution.unwrap().heap.unwrap().collections > 0);
     for (capacity, budget, fault) in [
         (3, 16, ExecutionFault::BudgetExhausted),
         (1, 4096, ExecutionFault::HeapExhausted),
     ] {
-        let pid = worker
+        let pid = handle
             .spawn_with_heap(&module, limits, 1, capacity)
             .unwrap();
-        let request = worker
+        let mut request = handle
             .request(
                 pid,
                 &module.handler("count").unwrap(),
@@ -185,22 +185,24 @@ fn main() {
                 Duration::from_secs(60),
             )
             .unwrap();
-        assert!(matches!(
-            worker.tick(4096).unwrap(),
-            WorkerEvent::Exited { .. }
-        ));
-        let exit = worker.last_exit().unwrap();
-        assert_eq!(exit.pid, pid);
-        assert_eq!(exit.handler(), "count");
-        assert_eq!(exit.execution.fault, Some(fault));
-        assert_eq!(exit.execution.heap.unwrap().capacity, capacity);
-        assert_eq!(exit.committed_state, None);
         assert_eq!(
-            worker.take_reply(request).unwrap(),
+            request.wait(Duration::from_secs(60)).unwrap(),
             Some(RequestOutcome::Failed)
         );
+        drop(request);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while handle.snapshot(pid).is_ok() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let exit = handle.last_exit().unwrap();
+        assert_eq!(exit.pid, pid);
+        assert_eq!(exit.handler(), "count");
+        assert_eq!(exit.execution.unwrap().fault, Some(fault));
+        assert_eq!(exit.execution.unwrap().heap.unwrap().capacity, capacity);
+        assert_eq!(exit.committed_state, None);
     }
-    drop(worker);
+    drop(scheduler);
     assert_eq!(vm.used(), Resources::default());
     println!(
         "Record loops verified: zero/multiple/nested iterations, roots, slices, failure and accounting"

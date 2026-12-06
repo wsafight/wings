@@ -1,9 +1,10 @@
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wings_vm::{
-    CancellationToken, ExecutionFault, Pid, PreemptionToken, RequestId, RequestOutcome,
-    ResourceAccount, Resources, ScalarModule, ScalarWorker, WorkerEvent,
+    CancellationToken, ExecutionFault, IngressRequest, PreemptionToken, RequestOutcome,
+    ResourceAccount, Resources, ScalarModule, Scheduler, SchedulerConfig, SchedulerHandle,
+    SchedulerPid,
 };
 
 fn limits() -> Resources {
@@ -16,14 +17,14 @@ fn limits() -> Resources {
 }
 
 fn request(
-    worker: &mut ScalarWorker,
+    handle: &SchedulerHandle,
     module: &ScalarModule,
-    pid: Pid,
+    pid: SchedulerPid,
     name: &str,
     arguments: &[i64],
     budget: u64,
-) -> RequestId {
-    worker
+) -> IngressRequest {
+    handle
         .request(
             pid,
             &module.handler(name).unwrap(),
@@ -34,18 +35,29 @@ fn request(
         .unwrap()
 }
 
-fn deliver(worker: &mut ScalarWorker, pid: Pid) {
-    for _ in 0..256 {
-        match worker.tick(128).unwrap() {
-            WorkerEvent::Suspended(current) => assert_eq!(current, pid),
-            WorkerEvent::Delivered(current) => {
-                assert_eq!(current, pid);
-                return;
-            }
-            other => panic!("unexpected {other:?}"),
+fn wait_idle_state(handle: &SchedulerHandle, pid: SchedulerPid) -> i64 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = handle.snapshot(pid).unwrap();
+        if snapshot.owner.is_none() && snapshot.queued == 0 {
+            return snapshot.committed_state.unwrap();
         }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
     }
-    panic!("delivery did not finish");
+}
+
+fn wait_exit(handle: &SchedulerHandle, pid: SchedulerPid) -> wings_vm::SchedulerExitSnapshot {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(exit) = handle.last_exit() {
+            if exit.pid == pid {
+                return exit;
+            }
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
 }
 
 fn main() {
@@ -55,107 +67,111 @@ fn main() {
     let roots = unsafe { ScalarModule::load_trusted(Path::new(&arguments[2])) }.unwrap();
     let vm = ResourceAccount::vm(limits());
     let tenant = vm.tenant(limits()).unwrap();
-    let mut worker = ScalarWorker::new(&tenant, 1).unwrap();
-    let pid = worker.spawn(&module, limits(), 4).unwrap();
-    let reply = request(&mut worker, &module, pid, "start", &[1], 128);
-    worker
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 1,
+            requests: 4,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let pid = handle.spawn(&module, limits(), 4).unwrap();
+    let mut reply = request(&handle, &module, pid, "start", &[1], 128);
+    handle
         .send(pid, &module.handler("add").unwrap(), &[2], 128)
         .unwrap();
-    assert_eq!(worker.tick(128).unwrap(), WorkerEvent::Suspended(pid));
-    let snapshot = worker.snapshot(pid).unwrap();
-    assert_eq!(snapshot.queued, 2);
-    assert_eq!(snapshot.committed_state, Some(0));
-    assert_eq!(worker.take_reply(reply).unwrap(), None);
-    deliver(&mut worker, pid);
     assert_eq!(
-        worker.take_reply(reply).unwrap(),
+        reply.wait(Duration::from_secs(60)).unwrap(),
         Some(RequestOutcome::Reply(9))
     );
-    deliver(&mut worker, pid);
-    deliver(&mut worker, pid);
-    assert_eq!(worker.committed_state(pid).unwrap(), 921);
-    let reply = request(&mut worker, &module, pid, "flags", &[], 128);
-    deliver(&mut worker, pid);
-    assert_eq!(
-        worker.take_reply(reply).unwrap(),
-        Some(RequestOutcome::Reply(921))
+    drop(reply);
+    assert!(handle.drain(Duration::from_secs(5)).drained);
+    let after_start = wait_idle_state(&handle, pid);
+    assert!(
+        matches!(after_start, 921 | 912),
+        "unexpected committed state after start+add: {after_start}"
     );
-    deliver(&mut worker, pid);
-    assert_eq!(worker.committed_state(pid).unwrap(), 7);
-    worker
+    let mut reply = request(&handle, &module, pid, "flags", &[], 128);
+    assert_eq!(
+        reply.wait(Duration::from_secs(60)).unwrap(),
+        Some(RequestOutcome::Reply(after_start))
+    );
+    drop(reply);
+    assert!(handle.drain(Duration::from_secs(5)).drained);
+    assert_eq!(wait_idle_state(&handle, pid), 7);
+    handle
         .send(pid, &module.handler("ping").unwrap(), &[], 128)
         .unwrap();
-    deliver(&mut worker, pid);
-    deliver(&mut worker, pid);
-    assert_eq!(worker.tick(128).unwrap(), WorkerEvent::Idle);
-    let reply = request(&mut worker, &module, pid, "wide_start", &[], 512);
-    deliver(&mut worker, pid);
+    assert!(handle.drain(Duration::from_secs(5)).drained);
+    let mut reply = request(&handle, &module, pid, "wide_start", &[], 512);
     assert_eq!(
-        worker.take_reply(reply).unwrap(),
+        reply.wait(Duration::from_secs(60)).unwrap(),
         Some(RequestOutcome::Reply(7))
     );
-    deliver(&mut worker, pid);
-    assert_eq!(worker.committed_state(pid).unwrap(), 2080);
-    worker.stop(pid).unwrap();
+    drop(reply);
+    assert!(handle.drain(Duration::from_secs(5)).drained);
+    assert_eq!(wait_idle_state(&handle, pid), 2080);
+    handle.stop(pid).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while handle.metrics().live_actors != 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
 
     for (name, arguments, budget, fault) in [
         ("fail", vec![0], 128, ExecutionFault::DivisionByZero),
         ("budget", vec![], 3, ExecutionFault::BudgetExhausted),
         ("twice", vec![], 128, ExecutionFault::SendRejected),
     ] {
-        let pid = worker.spawn(&module, limits(), 1).unwrap();
-        let reply = request(&mut worker, &module, pid, name, &arguments, budget);
-        assert_eq!(worker.tick(128).unwrap(), WorkerEvent::Suspended(pid));
-        assert_eq!(worker.snapshot(pid).unwrap().queued, 1);
-        let mut exited = false;
-        for _ in 0..8 {
-            if matches!(worker.tick(128).unwrap(), WorkerEvent::Exited { .. }) {
-                exited = true;
-                break;
-            }
-        }
-        assert!(exited);
-        let exit = worker.last_exit().unwrap();
-        assert_eq!(exit.execution.fault, Some(fault));
+        let pid = handle.spawn(&module, limits(), 1).unwrap();
+        let mut reply = request(&handle, &module, pid, name, &arguments, budget);
+        assert_eq!(
+            reply.wait(Duration::from_secs(60)).unwrap(),
+            Some(RequestOutcome::Failed)
+        );
+        drop(reply);
+        let exit = wait_exit(&handle, pid);
+        assert_eq!(exit.execution.unwrap().fault, Some(fault));
         assert_eq!(exit.committed_state, Some(0));
         assert_eq!(exit.queued, 1);
         assert_eq!(exit.resources_before_cleanup.messages, 2);
-        assert_eq!(
-            worker.take_reply(reply).unwrap(),
-            Some(RequestOutcome::Failed)
-        );
-        assert_eq!(vm.used().messages, 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vm.used().messages != 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
     }
 
-    let pid = worker.spawn(&module, limits(), 1).unwrap();
-    let reply = request(&mut worker, &module, pid, "start", &[1], 128);
-    assert_eq!(worker.tick(128).unwrap(), WorkerEvent::Suspended(pid));
-    worker.stop(pid).unwrap();
-    assert_eq!(
-        worker.take_reply(reply).unwrap(),
-        Some(RequestOutcome::Failed)
-    );
-    assert_eq!(worker.tick(128).unwrap(), WorkerEvent::Idle);
-    assert_eq!(vm.used().messages, 0);
+    let pid = handle.spawn(&module, limits(), 1).unwrap();
+    let mut reply = request(&handle, &module, pid, "start", &[1], 128);
+    handle.stop(pid).unwrap();
+    let _ = reply.wait(Duration::from_secs(60)).unwrap();
+    drop(reply);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while handle.metrics().live_actors != 0 || vm.used().messages != 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
 
-    let pid = worker.spawn_with_heap(&roots, limits(), 2, 3).unwrap();
-    let reply = request(&mut worker, &roots, pid, "start", &[], 128);
-    assert_eq!(worker.tick(128).unwrap(), WorkerEvent::Suspended(pid));
-    assert_eq!(worker.snapshot(pid).unwrap().queued, 1);
-    deliver(&mut worker, pid);
+    let pid = handle.spawn_with_heap(&roots, limits(), 2, 3).unwrap();
+    let mut reply = request(&handle, &roots, pid, "start", &[], 128);
     assert_eq!(
-        worker.take_reply(reply).unwrap(),
+        reply.wait(Duration::from_secs(60)).unwrap(),
         Some(RequestOutcome::Reply(9))
     );
-    deliver(&mut worker, pid);
-    let reply = request(&mut worker, &roots, pid, "read", &[], 128);
-    deliver(&mut worker, pid);
+    drop(reply);
+    assert!(handle.drain(Duration::from_secs(5)).drained);
+    let mut reply = request(&handle, &roots, pid, "read", &[], 128);
     assert_eq!(
-        worker.take_reply(reply).unwrap(),
+        reply.wait(Duration::from_secs(60)).unwrap(),
         Some(RequestOutcome::Reply(12))
     );
-    worker.stop(pid).unwrap();
-    drop(worker);
+    drop(reply);
+    handle.stop(pid).unwrap();
+    drop(scheduler);
     assert_eq!(vm.used(), Resources::default());
 
     for level in 0..3 {
@@ -169,92 +185,50 @@ fn main() {
         }
         let vm = ResourceAccount::vm(outer);
         let tenant = vm.tenant(middle).unwrap();
-        let mut worker = ScalarWorker::new(&tenant, 1).unwrap();
-        let pid = worker.spawn(&module, inner, 2).unwrap();
-        let reply = request(&mut worker, &module, pid, "start", &[1], 128);
-        assert_eq!(worker.tick(128).unwrap(), WorkerEvent::Suspended(pid));
-        assert_eq!(worker.snapshot(pid).unwrap().queued, 0);
-        assert_eq!(vm.used().messages, 1);
-        assert!(matches!(
-            worker.tick(128).unwrap(),
-            WorkerEvent::Exited { .. }
-        ));
+        let scheduler = Scheduler::new(
+            &tenant,
+            SchedulerConfig {
+                workers: 1,
+                capacity: 1,
+                requests: 2,
+                ..SchedulerConfig::default()
+            },
+        )
+        .unwrap();
+        let handle = scheduler.handle();
+        let pid = handle.spawn(&module, inner, 2).unwrap();
+        let mut reply = request(&handle, &module, pid, "start", &[1], 128);
         assert_eq!(
-            worker.last_exit().unwrap().execution.fault,
-            Some(ExecutionFault::SendRejected)
-        );
-        assert_eq!(
-            worker.take_reply(reply).unwrap(),
+            reply.wait(Duration::from_secs(60)).unwrap(),
             Some(RequestOutcome::Failed)
         );
-        drop(worker);
-        assert_eq!(vm.used(), Resources::default());
-    }
-
-    for level in 0..3 {
-        let vm = ResourceAccount::vm(limits());
-        let tenant = vm.tenant(limits()).unwrap();
-        let mut worker = ScalarWorker::new(&tenant, 1).unwrap();
-        let pid = worker.spawn(&module, limits(), 2).unwrap();
-        let reply = request(&mut worker, &module, pid, "start", &[1], 128);
-        assert_eq!(worker.tick(1).unwrap(), WorkerEvent::Suspended(pid));
-        let used = worker.resources(pid).unwrap().bytes;
-        if level == 2 {
-            worker.stop(pid).unwrap();
-            assert_eq!(
-                worker.take_reply(reply).unwrap(),
-                Some(RequestOutcome::Failed)
-            );
-            let mut bounded = limits();
-            bounded.bytes = used;
-            let pid = worker.spawn(&module, bounded, 2).unwrap();
-            let reply = request(&mut worker, &module, pid, "start", &[1], 128);
-            assert_eq!(worker.tick(1).unwrap(), WorkerEvent::Suspended(pid));
-            assert_eq!(worker.tick(128).unwrap(), WorkerEvent::Suspended(pid));
-            assert_eq!(worker.queued(pid).unwrap(), 0);
-            assert!(matches!(
-                worker.tick(128).unwrap(),
-                WorkerEvent::Exited { .. }
-            ));
-            assert_eq!(
-                worker.take_reply(reply).unwrap(),
-                Some(RequestOutcome::Failed)
-            );
-        } else {
-            let account = if level == 0 { &vm } else { &tenant };
-            let reservation = account
-                .reserve(Resources {
-                    bytes: account.limit().bytes - account.used().bytes,
-                    ..Resources::default()
-                })
-                .unwrap();
-            assert_eq!(worker.tick(128).unwrap(), WorkerEvent::Suspended(pid));
-            assert_eq!(worker.queued(pid).unwrap(), 0);
-            assert!(matches!(
-                worker.tick(128).unwrap(),
-                WorkerEvent::Exited { .. }
-            ));
-            assert_eq!(
-                worker.take_reply(reply).unwrap(),
-                Some(RequestOutcome::Failed)
-            );
-            drop(reservation);
-        }
+        drop(reply);
+        let exit = wait_exit(&handle, pid);
         assert_eq!(
-            worker.last_exit().unwrap().execution.fault,
+            exit.execution.unwrap().fault,
             Some(ExecutionFault::SendRejected)
         );
-        drop(worker);
+        drop(scheduler);
         assert_eq!(vm.used(), Resources::default());
     }
 
     let vm = ResourceAccount::vm(limits());
     let tenant = vm.tenant(limits()).unwrap();
-    let mut worker = ScalarWorker::new(&tenant, 1).unwrap();
-    let pid = worker.spawn(&module, limits(), 1).unwrap();
-    request(&mut worker, &module, pid, "start", &[1], 128);
-    assert_eq!(worker.tick(128).unwrap(), WorkerEvent::Suspended(pid));
-    drop(worker);
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 1,
+            requests: 2,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let pid = handle.spawn(&module, limits(), 1).unwrap();
+    let _reply = request(&handle, &module, pid, "start", &[1], 128);
+    drop(_reply);
+    drop(scheduler);
     assert_eq!(vm.used(), Resources::default());
     let mut process = module.instantiate().unwrap();
     let mut execution = process

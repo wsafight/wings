@@ -2382,7 +2382,7 @@ fn reply_wake_fd_notifies_immediately_on_request_completion() {
 
     let mut fds = [-1; 2];
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-    handle.set_reply_wake_fd(fds[1]);
+    handle.set_reply_wake_fd_shard(0, fds[1]);
     let mut req = handle
         .request(pid, &get, &[], 64, Duration::from_secs(5))
         .unwrap();
@@ -2398,12 +2398,12 @@ fn reply_wake_fd_notifies_immediately_on_request_completion() {
         unsafe { libc::read(fds[0], std::ptr::from_mut(&mut byte).cast(), 1) },
         1
     );
-    handle.ack_reply_wake();
+    handle.ack_reply_wake_shard(0);
     assert_eq!(
         req.wait(Duration::ZERO).unwrap(),
         Some(RequestOutcome::Reply(0))
     );
-    handle.set_reply_wake_fd(-1);
+    handle.set_reply_wake_fd_shard(0, -1);
     unsafe {
         libc::close(fds[0]);
         libc::close(fds[1]);
@@ -2551,11 +2551,11 @@ fn indexed_timer_wheel_drains_single_target_across_bucket_overflow_and_ready_pre
     wheel.drain_for_target(pid_b, &mut drained_b);
     assert!(drained_b.is_empty());
 
-    let mut fired_seqs = Vec::new();
+    let mut fired = Vec::new();
     let far_future = base + Duration::from_millis(500);
-    while let Some(entry) = wheel.pop_due(far_future) {
-        fired_seqs.push(entry.0.seq);
-    }
+    wheel.pop_due_into(far_future, &mut fired);
+    let fired_seqs: Vec<_> = fired.iter().map(|entry| entry.0.seq).collect();
+    clear_timers(&mut fired);
     assert_eq!(fired_seqs, vec![1, 4, 6, 7]);
     assert_eq!(wheel.len(), 0);
     assert!(wheel.next_deadline().is_none());

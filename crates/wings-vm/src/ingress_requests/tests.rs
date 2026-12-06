@@ -499,7 +499,7 @@ fn non_scalar_finish_and_abandon_notify_reactor_wake_fd_immediately() {
     let table = ReplyTable::new(&tenant, 2).unwrap();
     let mut fds = [-1; 2];
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-    table.set_reactor_wake_fd(fds[1]);
+    table.set_reactor_wake_fd_shard(0, fds[1]);
 
     // 1. Slow-path `finish` (e.g. non-scalar string/list/record or Failed) wakes pipe.
     let (mut req1, pub1) = table
@@ -521,7 +521,7 @@ fn non_scalar_finish_and_abandon_notify_reactor_wake_fd_immediately() {
         unsafe { libc::read(fds[0], std::ptr::from_mut(&mut byte).cast(), 1) },
         1
     );
-    table.ack_reactor_wake();
+    table.ack_reactor_wake_shard(0);
     assert!(matches!(
         req1.try_take().unwrap(),
         Some(RequestOutcome::ReplyList(_))
@@ -541,10 +541,10 @@ fn non_scalar_finish_and_abandon_notify_reactor_wake_fd_immediately() {
         unsafe { libc::read(fds[0], std::ptr::from_mut(&mut byte).cast(), 1) },
         1
     );
-    table.ack_reactor_wake();
+    table.ack_reactor_wake_shard(0);
     assert_eq!(req2.try_take().unwrap(), Some(RequestOutcome::Failed));
 
-    table.set_reactor_wake_fd(-1);
+    table.set_reactor_wake_fd_shard(0, -1);
     unsafe {
         libc::close(fds[0]);
         libc::close(fds[1]);

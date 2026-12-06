@@ -2,8 +2,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use wings_vm::{
-    ExecutionFault, RequestOutcome, ResourceAccount, Resources, ScalarModule, ScalarWorker,
-    Scheduler, SchedulerConfig, SchedulerExitReason, WorkerEvent,
+    ExecutionFault, RequestOutcome, ResourceAccount, Resources, ScalarModule, Scheduler,
+    SchedulerConfig, SchedulerExitReason,
 };
 
 fn limits() -> Resources {
@@ -51,85 +51,6 @@ fn arguments(kind: bool, value: bool, mode: usize, same: bool) -> [i64; 6] {
         i64::from(mode == 3),
         i64::from(same),
     ]
-}
-
-fn single(
-    module: &ScalarModule,
-    tenant: &ResourceAccount,
-    kind: bool,
-    value: bool,
-    mode: usize,
-    same: bool,
-) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut worker = ScalarWorker::with_request_capacity(tenant, 2, 3).unwrap();
-    let owner = worker.spawn(module, limits(), 2).unwrap();
-    for name in ["completed_bool", "completed_unit"] {
-        let baseline = tenant.used();
-        assert!(
-            worker
-                .send(owner, &module.handler(name).unwrap(), &[1, 0, 0], 128)
-                .is_err()
-        );
-        assert_eq!(tenant.used(), baseline);
-    }
-    let request = worker
-        .request(
-            owner,
-            &module.handler("start").unwrap(),
-            &arguments(kind, value, mode, same),
-            4096,
-            remaining(deadline),
-        )
-        .unwrap();
-    loop {
-        remaining(deadline);
-        if worker.tick(1).unwrap() == WorkerEvent::Idle {
-            break;
-        }
-    }
-    let outcome = worker.take_reply(request).unwrap();
-    assert!(worker.take_reply(request).is_err());
-    if mode == 2 && !same && outcome == Some(RequestOutcome::Failed) {
-        let exit = worker.last_exit().unwrap();
-        assert_eq!(exit.pid, owner);
-        assert_eq!(exit.handler(), "start");
-        assert_eq!(exit.committed_state, Some(0));
-        assert_eq!(exit.execution.fault, Some(ExecutionFault::RequestRejected));
-        let child = worker.pids().find(|pid| *pid != owner).unwrap();
-        assert_eq!(worker.committed_state(child).unwrap(), 1);
-    } else if same && mode == 3 {
-        assert_eq!(outcome, Some(RequestOutcome::Reply(9)));
-        assert!(worker.committed_state(owner).is_err());
-        let exit = worker.last_exit().unwrap();
-        assert_eq!(exit.pid, owner);
-        assert_eq!(exit.committed_state, Some(9));
-        assert_eq!(exit.execution.fault, Some(ExecutionFault::DivisionByZero));
-    } else {
-        assert_eq!(outcome, Some(RequestOutcome::Reply(9)));
-        check(
-            worker.committed_state(owner).unwrap(),
-            kind,
-            value,
-            mode,
-            same,
-        );
-        if !same {
-            if mode == 3 {
-                let exit = worker.last_exit().unwrap();
-                assert_ne!(exit.pid, owner);
-                assert_eq!(exit.committed_state, Some(0));
-                assert_eq!(exit.execution.fault, Some(ExecutionFault::DivisionByZero));
-            } else {
-                let child = worker.pids().find(|pid| *pid != owner).unwrap();
-                assert_eq!(worker.committed_state(child).unwrap(), 1);
-            }
-        }
-    }
-    assert_eq!(tenant.used().requests, 0);
-    assert_eq!(tenant.used().messages, 0);
-    drop(worker);
-    remaining(deadline);
 }
 
 fn scheduled(
@@ -245,7 +166,6 @@ fn main() {
     for (kind, value) in [(true, false), (true, true), (false, false)] {
         for mode in 0..4 {
             for same in [false, true] {
-                single(&module, &tenant, kind, value, mode, same);
                 for workers in [1, 2] {
                     scheduled(&module, &tenant, workers, kind, value, mode, same);
                 }

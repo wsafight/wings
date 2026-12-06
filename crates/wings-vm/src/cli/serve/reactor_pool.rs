@@ -108,10 +108,7 @@ impl HandoffQueue {
     }
 
     pub(super) fn wake(&self) {
-        #[cfg(unix)]
         self.handle.notify_reactor_shard(self.shard);
-        #[cfg(not(unix))]
-        let _ = self.shard;
     }
 
     pub(super) fn drain_into(&self, out: &mut Vec<ReactorConn>) {

@@ -57,7 +57,7 @@ fn main() -> ExitCode {
 }
 
 fn read_source(path: &str) -> std::io::Result<String> {
-    const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+    use wings_syntax::MAX_SOURCE_BYTES;
     let mut bytes = Vec::new();
     fs::File::open(path)?
         .take((MAX_SOURCE_BYTES + 1) as u64)

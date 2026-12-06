@@ -34,7 +34,7 @@ pub(super) fn dispatch_tcp_frame(
         );
         return true;
     }
-    let trimmed = trim_ascii(&unconsumed[..frame_len]);
+    let trimmed = unconsumed[..frame_len].trim_ascii();
     if trimmed.is_empty() {
         conn.advance_read(frame_len);
         return true;

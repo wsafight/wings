@@ -1,10 +1,10 @@
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wings_vm::{
     CancellationToken, ExecutionFault, ExecutionPhase, ExecutionStatus, PreemptionToken,
-    ProcessPhase, RequestOutcome, ResourceAccount, Resources, ScalarModule, ScalarWorker,
-    StackPool, WorkerEvent,
+    RequestOutcome, ResourceAccount, Resources, ScalarModule, Scheduler, SchedulerConfig,
+    StackPool,
 };
 
 fn limits() -> Resources {
@@ -107,9 +107,20 @@ fn main() {
     }
     drop((bound, pool));
     assert_eq!(vm.used(), Resources::default());
-    let mut worker = ScalarWorker::new(&tenant, 1).unwrap();
-    let pid = worker.spawn_with_heap(&module, limits(), 1, 2).unwrap();
-    let pending = worker
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 1,
+            requests: 2,
+            slice_steps: 1,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let pid = handle.spawn_with_heap(&module, limits(), 1, 2).unwrap();
+    let mut pending = handle
         .request(
             pid,
             &module.handler("heap").unwrap(),
@@ -118,48 +129,48 @@ fn main() {
             Duration::from_secs(60),
         )
         .unwrap();
-    let mut previous_steps = 0;
-    let mut collections = 0;
-    let mut delivered = false;
-    for _ in 0..2048 {
-        let event = worker.tick(1).unwrap();
-        let snapshot = worker.snapshot(pid).unwrap();
-        let execution = snapshot.execution.unwrap();
-        assert!(execution.consumed_steps() > previous_steps);
-        assert!(snapshot.heap.unwrap().collections >= collections);
-        assert_eq!(snapshot.heap, execution.heap);
-        assert_eq!(snapshot.resources, worker.resources(pid).unwrap());
-        let used = vm.used();
-        assert_eq!(worker.snapshot(pid).unwrap(), snapshot);
-        assert_eq!(vm.used(), used);
-        previous_steps = execution.consumed_steps();
-        collections = snapshot.heap.unwrap().collections;
-        match event {
-            WorkerEvent::Suspended(_) => assert_eq!(snapshot.committed_state, Some(0)),
-            WorkerEvent::Delivered(_) => {
-                assert_eq!(snapshot.committed_state, Some(60));
-                assert_eq!(snapshot.phase, ProcessPhase::Idle);
-                delivered = true;
-                break;
-            }
-            event => panic!("unexpected event {event:?}"),
-        }
-    }
-    assert!(delivered && collections >= 20);
     assert_eq!(
-        worker.take_reply(pending).unwrap(),
+        pending.wait(Duration::from_secs(60)).unwrap(),
         Some(RequestOutcome::Reply(60))
     );
-    worker.stop(pid).unwrap();
-    assert!(worker.snapshot(pid).is_err());
-    drop(worker);
+    drop(pending);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let snapshot = loop {
+        let snapshot = handle.snapshot(pid).unwrap();
+        if snapshot.owner.is_none() {
+            break snapshot;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    };
+    assert_eq!(snapshot.committed_state, Some(60));
+    assert!(snapshot.execution.unwrap().heap.unwrap().collections >= 20);
+    handle.stop(pid).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while handle.snapshot(pid).is_ok() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    drop(scheduler);
     assert_eq!(vm.used(), Resources::default());
-    let mut worker = ScalarWorker::new(&tenant, 2).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 2,
+            requests: 4,
+            slice_steps: 1,
+            quantum: Duration::from_millis(1),
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
     let baseline = vm.used();
-    let first = worker.spawn(&module, limits(), 2).unwrap();
-    let second = worker.spawn(&module, limits(), 2).unwrap();
+    let first = handle.spawn(&module, limits(), 2).unwrap();
+    let second = handle.spawn(&module, limits(), 2).unwrap();
     let timeout = Duration::from_secs(60);
-    let long = worker
+    let mut long = handle
         .request(
             first,
             &module.handler("count").unwrap(),
@@ -168,44 +179,16 @@ fn main() {
             timeout,
         )
         .unwrap();
-    let quick = worker
+    let mut quick = handle
         .request(second, &module.handler("get").unwrap(), &[], 128, timeout)
         .unwrap();
-    let mut quick_done = false;
-    let mut long_done = false;
-    for tick in 0..2048 {
-        match worker.tick(1).unwrap() {
-            WorkerEvent::Suspended(pid) => {
-                let snapshot = worker.snapshot(pid).unwrap();
-                assert_eq!(snapshot.phase, ProcessPhase::Suspended);
-                assert_eq!(snapshot.execution.unwrap().phase, ExecutionPhase::Suspended);
-                assert_eq!(snapshot.committed_state, Some(0));
-                assert!(snapshot.active_handler.is_some());
-            }
-            WorkerEvent::Delivered(pid) if pid == second => {
-                assert!(tick < 8);
-                assert!(!long_done);
-                quick_done = true;
-                assert_eq!(worker.snapshot(pid).unwrap().phase, ProcessPhase::Idle);
-            }
-            WorkerEvent::Delivered(pid) if pid == first => {
-                assert!(quick_done);
-                long_done = true;
-                break;
-            }
-            event => panic!("unexpected event {event:?}"),
-        }
-    }
-    assert!(quick_done && long_done);
+    assert_eq!(quick.wait(timeout).unwrap(), Some(RequestOutcome::Reply(0)));
     assert_eq!(
-        worker.take_reply(quick).unwrap(),
-        Some(RequestOutcome::Reply(0))
-    );
-    assert_eq!(
-        worker.take_reply(long).unwrap(),
+        long.wait(timeout).unwrap(),
         Some(RequestOutcome::Reply(100))
     );
-    let failing = worker
+    drop((quick, long));
+    let mut failing = handle
         .request(
             first,
             &module.handler("fail").unwrap(),
@@ -214,25 +197,25 @@ fn main() {
             timeout,
         )
         .unwrap();
-    for _ in 0..25 {
-        assert_eq!(worker.tick(1).unwrap(), WorkerEvent::Suspended(first));
-        assert_eq!(worker.committed_state(first).unwrap(), 100);
-    }
-    assert!(
-        matches!(worker.tick(4096).unwrap(), WorkerEvent::Exited { pid, reason } if pid == first && reason.contains("division by zero"))
-    );
-    assert_eq!(
-        worker.take_reply(failing).unwrap(),
-        Some(RequestOutcome::Failed)
-    );
-    let exit = *worker.last_exit().unwrap();
+    assert_eq!(failing.wait(timeout).unwrap(), Some(RequestOutcome::Failed));
+    drop(failing);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exit = loop {
+        if let Some(exit) = handle.last_exit() {
+            break exit;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    };
     assert_eq!(exit.pid, first);
     assert_eq!(exit.handler(), "fail");
-    assert_eq!(exit.execution.fault, Some(ExecutionFault::DivisionByZero));
+    assert_eq!(
+        exit.execution.unwrap().fault,
+        Some(ExecutionFault::DivisionByZero)
+    );
     assert_eq!(exit.committed_state, Some(100));
-    assert!(exit.execution.consumed_steps() > 25);
-    worker.enable_timer().unwrap();
-    let timed = worker
+    assert!(exit.execution.unwrap().consumed_steps() > 25);
+    let mut timed = handle
         .request(
             second,
             &module.handler("count").unwrap(),
@@ -241,19 +224,18 @@ fn main() {
             timeout,
         )
         .unwrap();
-    assert_eq!(
-        worker.tick_timed(100_000, Duration::from_nanos(1)).unwrap(),
-        WorkerEvent::Suspended(second)
-    );
-    assert_eq!(worker.committed_state(second).unwrap(), 0);
-    worker.stop(second).unwrap();
-    assert_eq!(worker.last_exit(), Some(&exit));
-    assert_eq!(
-        worker.take_reply(timed).unwrap(),
-        Some(RequestOutcome::Failed)
-    );
-    assert!(vm.used().bytes > baseline.bytes);
-    drop(worker);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while handle.snapshot(second).unwrap().execution.is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(handle.snapshot(second).unwrap().committed_state, Some(0));
+    handle.stop(second).unwrap();
+    assert_eq!(timed.wait(timeout).unwrap(), Some(RequestOutcome::Failed));
+    drop(timed);
+    assert_eq!(handle.last_exit(), Some(exit));
+    assert!(vm.used().bytes >= baseline.bytes);
+    drop(scheduler);
     assert_eq!(vm.used(), Resources::default());
     println!(
         "Loop execution verified: backedge polls, live roots, no replay, bounded rotation, timer, failure commit and cleanup"

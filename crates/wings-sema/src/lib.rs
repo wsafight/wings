@@ -550,8 +550,6 @@ pub fn is_reserved_name(name: &str) -> bool {
             | "bytes"
             | "pid"
             | "req"
-            | "unit"
-            | "box"
             | "gc"
             | "send_after"
             | "monitor"

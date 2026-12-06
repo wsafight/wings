@@ -279,7 +279,8 @@ pub fn global_allocator_stats() -> NativeAllocatorStats {
     }
 }
 
-pub fn set_global_allocator_limit(limit_bytes: u64) {
+#[cfg(test)]
+fn set_global_allocator_limit(limit_bytes: u64) {
     ACTIVE_LIMIT.0.store(limit_bytes, Ordering::Release);
 }
 
@@ -288,6 +289,7 @@ impl WingsAllocator {
         Self
     }
 
+    #[cfg(test)]
     pub fn set_limit_bytes(&self, limit_bytes: u64) {
         set_global_allocator_limit(limit_bytes);
     }
