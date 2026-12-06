@@ -118,7 +118,19 @@ impl BytePayload {
         inline_length: usize,
         segments: Box<[SharedSegment]>,
     ) -> Result<Self, String> {
-        let shared_bytes: usize = segments.iter().map(|s| s.data.len()).sum();
+        // Bill each backing allocation once: several message fields may
+        // reference the same source buffer, and promotion hands out clones of
+        // one shared `Arc`, so summing segment lengths naively would charge
+        // the same bytes multiple times.
+        let mut unique: Vec<&Arc<[u8]>> = Vec::new();
+        let mut shared_bytes = 0usize;
+        for segment in segments.iter() {
+            if unique.iter().any(|seen| Arc::ptr_eq(seen, &segment.data)) {
+                continue;
+            }
+            shared_bytes += segment.data.len();
+            unique.push(&segment.data);
+        }
         let total = inline_length
             .checked_add(shared_bytes)
             .filter(|&n| n <= MAX_MESSAGE_BYTES)
