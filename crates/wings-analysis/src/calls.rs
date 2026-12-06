@@ -24,7 +24,7 @@
 /// every edge between distinct components points from a higher-numbered
 /// component to a lower-numbered one, so iterating components in emitted order
 /// visits callees before their callers.
-pub fn strongly_connected_components(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
+fn strongly_connected_components(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let n = edges.len();
     const UNVISITED: usize = usize::MAX;
     let mut index = vec![UNVISITED; n];

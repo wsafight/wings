@@ -130,121 +130,14 @@ pub struct Token {
     pub span: Span,
 }
 
-enum NestedStringKind {
-    Regular,
-    FString,
-    Bytes,
-}
-
-enum InterpFrame {
-    Brace,
-    String {
-        kind: NestedStringKind,
-        escaped: bool,
-    },
-}
-
-fn is_quote_prefix(text: &str, quote_offset: usize, prefix: u8) -> bool {
-    let bytes = text.as_bytes();
-    if quote_offset == 0 || bytes[quote_offset - 1] != prefix {
-        return false;
-    }
-    if quote_offset == 1 {
-        return true;
-    }
-    !text[..quote_offset - 1]
-        .chars()
-        .next_back()
-        .is_some_and(|ch| ch == '_' || ch.is_alphanumeric())
-}
-
-fn scan_string_body(
-    text: &str,
-    mut offset: usize,
-    is_fstring: bool,
-    allow_dollar_interp: bool,
-) -> (usize, bool) {
+fn scan_string_body(text: &str, mut offset: usize, is_fstring: bool) -> (usize, bool) {
     let bytes = text.as_bytes();
     let mut escaped = false;
-    let mut stack: Vec<InterpFrame> = Vec::new();
     while let Some(next) = text[offset..].chars().next() {
         if matches!(next, '\n' | '\r') {
             return (offset, false);
         }
         let step = next.len_utf8();
-        if let Some(top) = stack.last_mut() {
-            match top {
-                InterpFrame::String {
-                    kind,
-                    escaped: nested_esc,
-                } => {
-                    if *nested_esc {
-                        *nested_esc = false;
-                        offset += step;
-                    } else if next == '\\' {
-                        *nested_esc = true;
-                        offset += step;
-                    } else if next == '"' {
-                        stack.pop();
-                        offset += step;
-                    } else if matches!(kind, NestedStringKind::FString) && next == '{' {
-                        if bytes.get(offset + 1) == Some(&b'{') {
-                            offset += 2;
-                        } else if stack.len() < 64 {
-                            stack.push(InterpFrame::Brace);
-                            offset += 1;
-                        } else {
-                            return (offset, false);
-                        }
-                    } else if matches!(kind, NestedStringKind::Regular)
-                        && next == '$'
-                        && bytes.get(offset + 1) == Some(&b'{')
-                    {
-                        if stack.len() < 64 {
-                            stack.push(InterpFrame::Brace);
-                            offset += 2;
-                        } else {
-                            return (offset, false);
-                        }
-                    } else {
-                        offset += step;
-                    }
-                }
-                InterpFrame::Brace => {
-                    if next == '"' {
-                        if stack.len() < 64 {
-                            let kind = if is_quote_prefix(text, offset, b'f') {
-                                NestedStringKind::FString
-                            } else if is_quote_prefix(text, offset, b'b') {
-                                NestedStringKind::Bytes
-                            } else {
-                                NestedStringKind::Regular
-                            };
-                            stack.push(InterpFrame::String {
-                                kind,
-                                escaped: false,
-                            });
-                            offset += step;
-                        } else {
-                            return (offset, false);
-                        }
-                    } else if next == '{' {
-                        if stack.len() < 64 {
-                            stack.push(InterpFrame::Brace);
-                            offset += step;
-                        } else {
-                            return (offset, false);
-                        }
-                    } else if next == '}' {
-                        stack.pop();
-                        offset += step;
-                    } else {
-                        offset += step;
-                    }
-                }
-            }
-            continue;
-        }
         if escaped {
             escaped = false;
             offset += step;
@@ -256,21 +149,21 @@ fn scan_string_body(
             continue;
         }
         if next == '"' {
-            offset += step;
-            return (offset, true);
+            return (offset + step, true);
         }
         if is_fstring && next == '{' {
             if bytes.get(offset + 1) == Some(&b'{') {
                 offset += 2;
                 continue;
             }
-            stack.push(InterpFrame::Brace);
-            offset += 1;
-            continue;
-        }
-        if allow_dollar_interp && next == '$' && bytes.get(offset + 1) == Some(&b'{') {
-            stack.push(InterpFrame::Brace);
-            offset += 2;
+            let Some(close_brace) = crate::string::scan_brace_expr(text, offset + 1, true) else {
+                // Advance to line end so the unterminated f-string span covers the rest of the line.
+                let tail = text[offset..]
+                    .find(['\n', '\r'])
+                    .map_or(text.len(), |rel| offset + rel);
+                return (tail, false);
+            };
+            offset = close_brace + 1;
             continue;
         }
         offset += step;
@@ -295,7 +188,7 @@ pub fn lex(text: &str) -> (Vec<Token>, Vec<Diagnostic>) {
             }
             TokenKind::Whitespace
         } else if character == '"' {
-            let (end, closed) = scan_string_body(text, offset, false, true);
+            let (end, closed) = scan_string_body(text, offset, false);
             offset = end;
             if !closed && diagnostics.len() < MAX_DIAGNOSTICS {
                 diagnostics.push(Diagnostic::error(
@@ -308,7 +201,7 @@ pub fn lex(text: &str) -> (Vec<Token>, Vec<Diagnostic>) {
         } else if (character == 'b' || character == 'f') && bytes.get(offset) == Some(&b'"') {
             offset += 1;
             let is_fstring = character == 'f';
-            let (end, closed) = scan_string_body(text, offset, is_fstring, false);
+            let (end, closed) = scan_string_body(text, offset, is_fstring);
             offset = end;
             if !closed && diagnostics.len() < MAX_DIAGNOSTICS {
                 diagnostics.push(Diagnostic::error(
@@ -326,7 +219,7 @@ pub fn lex(text: &str) -> (Vec<Token>, Vec<Diagnostic>) {
             } else {
                 TokenKind::Bytes
             }
-        } else if character == '#' || (character == '/' && bytes.get(offset) == Some(&b'/')) {
+        } else if character == '/' && bytes.get(offset) == Some(&b'/') {
             while let Some(next) = text[offset..].chars().next() {
                 if next == '\n' {
                     break;

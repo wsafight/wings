@@ -512,13 +512,7 @@ fn send_after_self_and_receiver_forms_parse_with_delay_and_arguments() {
 }
 
 #[test]
-fn monitor_function_and_method_forms_parse_to_the_same_kind() {
-    let ExprKind::Monitor { target, handler } = expression("monitor(p, on_down)").kind else {
-        panic!("expected monitor")
-    };
-    assert!(matches!(target.kind, ExprKind::Name(_)));
-    assert_eq!(handler.text, "on_down");
-
+fn monitor_method_form_parses_target_and_handler() {
     let ExprKind::Monitor { target, handler } = expression("p.monitor(on_down)").kind else {
         panic!("expected monitor")
     };
@@ -527,10 +521,9 @@ fn monitor_function_and_method_forms_parse_to_the_same_kind() {
 }
 
 #[test]
-fn ask_accepts_positional_labeled_and_reordered_timeout_then_arguments() {
+fn ask_accepts_labeled_and_reordered_timeout_then_arguments() {
     for text in [
         "p.ask(compute(7), timeout: 500, then: on_done)",
-        "p.ask(compute(7), 500, on_done)",
         "p.ask(compute(7), then: on_done, timeout: 500)",
         "p.ask(compute, timeout: 500, then: on_done)",
     ] {
@@ -792,14 +785,14 @@ fn interpolated_string_parts_cover_fstring_dollar_and_escape_forms() {
     };
     assert_eq!(value, "plain");
 
-    // `\$` escapes the dollar and suppresses interpolation in plain strings.
-    let ExprKind::String(value) = expression(r#""\${not_a_hole}""#).kind else {
+    // Plain strings treat `${...}` as literal text (only `f"..."` interpolates).
+    let ExprKind::String(value) = expression(r#""${not_a_hole}""#).kind else {
         panic!("expected plain string")
     };
     assert_eq!(value, "${not_a_hole}");
 
     // Interpolated expressions can themselves be non-trivial expressions.
-    let ExprKind::InterpolatedString(parts) = expression(r#""total=${a + b * 2}""#).kind else {
+    let ExprKind::InterpolatedString(parts) = expression(r#"f"total={a + b * 2}""#).kind else {
         panic!("expected interpolation")
     };
     let InterpolatedPart::Expr(expr) = &parts[1] else {

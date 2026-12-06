@@ -32,8 +32,8 @@ fn empty_and_comment_only_documents_have_no_diagnostics_and_no_symbols() {
     for text in [
         "",
         "\n\n\n",
-        "# a hash comment\n",
-        "// a slash comment\n# mixed\n//bag",
+        "// a slash comment\n",
+        "// first\n// second\n//bag",
     ] {
         let mut srv = server();
         let responses = open(&mut srv, URI, 1, text);

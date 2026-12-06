@@ -123,7 +123,7 @@ fn lower_actor(
             .collect::<Result<Vec<_>, String>>()?;
         for (index, (name, ty)) in parameters.iter().enumerate() {
             let register = lowerer.push(*ty, Operation::Argument(index))?;
-            if name != "_" {
+            if !name.starts_with('$') {
                 lowerer.bindings.insert(name.clone(), register);
             }
         }
@@ -258,7 +258,7 @@ fn lower_actor(
             }
             let register =
                 lowerer.message_parameter(*ty, name, expanded, &mut parameters, &mut nodes)?;
-            if name != "_" {
+            if !name.starts_with('$') {
                 lowerer.bindings.insert(name.clone(), register);
             }
         }

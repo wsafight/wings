@@ -5,9 +5,9 @@ mod root_plan;
 pub const MAX_OPERATIONS: usize = 4096;
 pub const MAX_HANDLERS: usize = 128;
 pub const MAX_PARAMETERS: usize = 64;
-pub const MAX_FUNCTIONS: usize = 64;
-pub const MAX_TOTAL_OPERATIONS: usize = 65536;
-pub const MAX_LITERAL_BYTES: usize = 1 << 20;
+pub(crate) const MAX_FUNCTIONS: usize = 64;
+pub(crate) const MAX_TOTAL_OPERATIONS: usize = 65536;
+pub(crate) const MAX_LITERAL_BYTES: usize = 1 << 20;
 
 pub type Register = usize;
 

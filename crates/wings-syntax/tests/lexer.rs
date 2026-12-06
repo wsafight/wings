@@ -212,11 +212,10 @@ fn identifiers_accept_underscores_digits_and_unicode_letters() {
 }
 
 #[test]
-fn hash_and_slashslash_comments_run_to_end_of_line() {
+fn slashslash_comments_run_to_end_of_line() {
     for (text, expected) in [
-        ("# note", "# note"),
         ("// note", "// note"),
-        ("# 注释 😀 trailing", "# 注释 😀 trailing"),
+        ("// 注释 😀 trailing", "// 注释 😀 trailing"),
     ] {
         let (tokens, diagnostics) = lex(text);
         assert!(diagnostics.is_empty());
@@ -225,7 +224,7 @@ fn hash_and_slashslash_comments_run_to_end_of_line() {
         assert_eq!(tokens[1].kind, TokenKind::Eof);
     }
     // A comment stops before the newline, which remains whitespace.
-    let kinds = all_kinds("# a\nx");
+    let kinds = all_kinds("// a\nx");
     assert_eq!(
         kinds,
         vec![
@@ -294,8 +293,8 @@ fn string_token_spans_cover_interpolation_and_embedded_quotes() {
     for text in [
         r#""plain""#,
         r#""escaped \" quote""#,
-        r#""a ${b + c} d""#,
-        r#""nested ${f("in } ner")} done""#,
+        r#"f"a {b + c} d""#,
+        r#"f"nested {f("in } ner")} done""#,
         r#"f"deep {1 + {2}}""#,
     ] {
         let (tokens, diagnostics) = lex(text);
@@ -356,7 +355,7 @@ fn doubled_braces_do_not_open_interpolation_during_lexing() {
 
 #[test]
 fn token_stream_is_lossless_and_contiguous_for_mixed_input() {
-    let text = "actor P { state n = 1_000 # note\non get -> int { \"a${b}\" + 1 } }";
+    let text = "actor P { state n = 1_000 // note\non get -> int { f\"a{b}\" + 1 } }";
     let (tokens, diagnostics) = lex(text);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     let mut expected_start = 0;

@@ -293,19 +293,8 @@ impl Program {
                         }
                         _ => false,
                     };
-                    if !matches!(
-                        target.reply,
-                        Some(
-                            ValueType::Int
-                                | ValueType::Bool
-                                | ValueType::Unit
-                                | ValueType::ListRef
-                                | ValueType::BytesRef
-                                | ValueType::StringRef
-                                | ValueType::RecordRef(_)
-                                | ValueType::Pid
-                        )
-                    ) || !compatible_reply
+                    if !target.reply.is_some_and(ValueType::is_supported_reply)
+                        || !compatible_reply
                         || matches!(target.reply, Some(ValueType::RecordRef(index))
                             if wings_abi::expand_record_schema(&ext.records, index).is_err())
                         || target.parameters.len() != arguments.len()
@@ -337,19 +326,8 @@ impl Program {
                         .handlers
                         .get(*callback)
                         .ok_or("invalid request completion")?;
-                    if !matches!(
-                        target.reply,
-                        Some(
-                            ValueType::Int
-                                | ValueType::Bool
-                                | ValueType::Unit
-                                | ValueType::ListRef
-                                | ValueType::BytesRef
-                                | ValueType::StringRef
-                                | ValueType::RecordRef(_)
-                                | ValueType::Pid
-                        )
-                    ) || callback.completion_reply() != target.reply
+                    if !target.reply.is_some_and(ValueType::is_supported_reply)
+                        || callback.completion_reply() != target.reply
                         || matches!(target.reply, Some(ValueType::RecordRef(index))
                             if wings_abi::expand_record_schema(&self.records, index).is_err())
                         || target.parameters.len() != arguments.len()

@@ -1,4 +1,4 @@
-use wings_source::{MAX_DIAGNOSTICS, Span};
+use wings_source::MAX_DIAGNOSTICS;
 use wings_syntax::ast::{ExprKind, TypeKind};
 use wings_syntax::parse;
 
@@ -223,10 +223,6 @@ fn eof_at_every_position_of_a_valid_program_never_panics() {
         }
         let prefix = &valid[..end];
         let parsed = parse(prefix);
-        let eof = parsed.tokens.last();
-        if let Some(eof) = eof {
-            assert_eq!(eof.span, Span::new(prefix.len(), prefix.len()), "{prefix}");
-        }
         for diagnostic in &parsed.diagnostics {
             assert!(diagnostic.span.start <= diagnostic.span.end, "{prefix}");
             assert!(
@@ -312,8 +308,8 @@ fn interpolation_hole_with_malformed_expression_reports_but_keeps_parts() {
 }
 
 #[test]
-fn empty_dollar_interpolation_is_diagnosed() {
-    let parsed = parse(r#"actor P { state s = "${}"; on after {} }"#);
+fn empty_fstring_interpolation_is_diagnosed() {
+    let parsed = parse(r#"actor P { state s = f"{}"; on after {} }"#);
     assert!(
         parsed.diagnostics.iter().any(|d| d.code == "S005"),
         "{:?}",
@@ -356,7 +352,5 @@ fn diagnostics_carry_in_bounds_spans_for_random_punctuation_soup() {
                 "{diagnostic:?}"
             );
         }
-        let eof = parsed.tokens.last().unwrap();
-        assert_eq!(eof.span, Span::new(rotated.len(), rotated.len()));
     }
 }

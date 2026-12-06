@@ -39,5 +39,5 @@ actor Showcase {
     label
   }
 
-  on status -> str => "${label}|total=${total}"
+  on status -> str => f"{label}|total={total}"
 }

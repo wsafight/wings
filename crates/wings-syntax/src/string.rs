@@ -63,48 +63,117 @@ fn decode_segment(body: &str, collapse_double_braces: bool) -> Result<String, &'
     Ok(decoded)
 }
 
-pub(crate) fn split_interpolated(
+/// Scans an interpolation expression starting right after `{` until its
+/// matching `}`, respecting nested `{...}` blocks and nested `"..."`,
+/// `b"..."`, and `f"..."` literals up to 64 frames deep.
+///
+/// Returns the byte offset of the closing `}` within `text`, or `None` if
+/// unbalanced, nesting exceeds 64, or a newline is encountered when
+/// `stop_at_newline` is true.
+pub(crate) fn scan_brace_expr(
     text: &str,
-    token_start: usize,
-    is_fstring: bool,
-) -> Result<Option<Vec<RawSegment<'_>>>, (&'static str, Span)> {
-    let token_span = Span::new(token_start, token_start + text.len());
-    let (body, body_offset) = if is_fstring {
-        let Some(inner) = text.strip_prefix("f\"").and_then(|s| s.strip_suffix('"')) else {
-            return Err(("unterminated format string literal", token_span));
-        };
-        (inner, token_start + 2)
-    } else {
-        let Some(inner) = text.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
-            return Err(("unterminated string literal", token_span));
-        };
-        (inner, token_start + 1)
+    expr_start: usize,
+    stop_at_newline: bool,
+) -> Option<usize> {
+    enum NestedString {
+        Plain,
+        FString,
+    }
+    enum Frame {
+        Brace,
+        String { kind: NestedString, escaped: bool },
+    }
+    let bytes = text.as_bytes();
+    let is_f_prefix = |quote_offset: usize| -> bool {
+        if quote_offset <= expr_start || bytes[quote_offset - 1] != b'f' {
+            return false;
+        }
+        if quote_offset - 1 == expr_start {
+            return true;
+        }
+        let prev = text[expr_start..quote_offset - 1].chars().next_back();
+        !prev.is_some_and(|ch| ch == '_' || ch.is_alphanumeric())
     };
-
-    let bytes = body.as_bytes();
-    let mut has_interp = is_fstring;
-    if !is_fstring {
-        let mut idx = 0;
-        let mut esc = false;
-        while idx < bytes.len() {
-            let b = bytes[idx];
-            if esc {
-                esc = false;
-                idx += 1;
-            } else if b == b'\\' {
-                esc = true;
-                idx += 1;
-            } else if b == b'$' && bytes.get(idx + 1) == Some(&b'{') {
-                has_interp = true;
-                break;
-            } else {
-                idx += 1;
+    let mut stack = vec![Frame::Brace];
+    let mut offset = expr_start;
+    while let Some(top) = stack.last_mut() {
+        let ch = text[offset..].chars().next()?;
+        if stop_at_newline && matches!(ch, '\n' | '\r') {
+            return None;
+        }
+        let step = ch.len_utf8();
+        match top {
+            Frame::String { kind, escaped } => {
+                if *escaped {
+                    *escaped = false;
+                    offset += step;
+                } else if ch == '\\' {
+                    *escaped = true;
+                    offset += step;
+                } else if ch == '"' {
+                    stack.pop();
+                    offset += step;
+                } else if matches!(kind, NestedString::FString) && ch == '{' {
+                    if bytes.get(offset + 1) == Some(&b'{') {
+                        offset += 2;
+                    } else if stack.len() < 64 {
+                        stack.push(Frame::Brace);
+                        offset += 1;
+                    } else {
+                        return None;
+                    }
+                } else {
+                    offset += step;
+                }
+            }
+            Frame::Brace => {
+                if ch == '"' {
+                    if stack.len() < 64 {
+                        let kind = if is_f_prefix(offset) {
+                            NestedString::FString
+                        } else {
+                            NestedString::Plain
+                        };
+                        stack.push(Frame::String {
+                            kind,
+                            escaped: false,
+                        });
+                        offset += step;
+                    } else {
+                        return None;
+                    }
+                } else if ch == '{' {
+                    if stack.len() < 64 {
+                        stack.push(Frame::Brace);
+                        offset += step;
+                    } else {
+                        return None;
+                    }
+                } else if ch == '}' {
+                    stack.pop();
+                    if stack.is_empty() {
+                        return Some(offset);
+                    }
+                    offset += step;
+                } else {
+                    offset += step;
+                }
             }
         }
-        if !has_interp {
-            return Ok(None);
-        }
     }
+    None
+}
+
+pub(crate) fn split_fstring(
+    text: &str,
+    token_start: usize,
+) -> Result<Vec<RawSegment<'_>>, (&'static str, Span)> {
+    let token_span = Span::new(token_start, token_start + text.len());
+    let Some(body) = text.strip_prefix("f\"").and_then(|s| s.strip_suffix('"')) else {
+        return Err(("unterminated format string literal", token_span));
+    };
+    let body_offset = token_start + 2;
+    let bytes = body.as_bytes();
 
     let mut segments = Vec::new();
     let mut lit_start = 0usize;
@@ -122,135 +191,22 @@ pub(crate) fn split_interpolated(
             cursor += step;
             continue;
         }
-        let interp_open_len = if is_fstring && ch == '{' {
+        if ch == '{' {
             if bytes.get(cursor + 1) == Some(&b'{') {
                 cursor += 2;
                 continue;
             }
-            Some(1usize)
-        } else if !is_fstring && ch == '$' && bytes.get(cursor + 1) == Some(&b'{') {
-            Some(2usize)
-        } else {
-            None
-        };
-
-        if let Some(open_len) = interp_open_len {
             if cursor > lit_start {
-                let decoded = decode_segment(&body[lit_start..cursor], is_fstring)
+                let decoded = decode_segment(&body[lit_start..cursor], true)
                     .map_err(|msg| (msg, token_span))?;
                 if !decoded.is_empty() {
                     segments.push(RawSegment::Literal(decoded));
                 }
             }
-            let expr_start = cursor + open_len;
-            let mut expr_end = expr_start;
-            enum SplitStringKind {
-                Regular,
-                FString,
-                Bytes,
-            }
-            enum SplitFrame {
-                Brace,
-                String {
-                    kind: SplitStringKind,
-                    escaped: bool,
-                },
-            }
-            let is_quote_prefix = |quote_offset: usize, prefix: u8| -> bool {
-                if quote_offset <= expr_start || bytes[quote_offset - 1] != prefix {
-                    return false;
-                }
-                if quote_offset - 1 == expr_start {
-                    return true;
-                }
-                !body[expr_start..quote_offset - 1]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|ch| ch == '_' || ch.is_alphanumeric())
-            };
-            let mut stack = vec![SplitFrame::Brace];
-            while let Some(top) = stack.last_mut() {
-                let Some(c) = body[expr_end..].chars().next() else {
-                    break;
-                };
-                let c_len = c.len_utf8();
-                match top {
-                    SplitFrame::String {
-                        kind,
-                        escaped: str_esc,
-                    } => {
-                        if *str_esc {
-                            *str_esc = false;
-                            expr_end += c_len;
-                        } else if c == '\\' {
-                            *str_esc = true;
-                            expr_end += c_len;
-                        } else if c == '"' {
-                            stack.pop();
-                            expr_end += c_len;
-                        } else if matches!(kind, SplitStringKind::FString) && c == '{' {
-                            if bytes.get(expr_end + 1) == Some(&b'{') {
-                                expr_end += 2;
-                            } else if stack.len() < 64 {
-                                stack.push(SplitFrame::Brace);
-                                expr_end += 1;
-                            } else {
-                                break;
-                            }
-                        } else if matches!(kind, SplitStringKind::Regular)
-                            && c == '$'
-                            && bytes.get(expr_end + 1) == Some(&b'{')
-                        {
-                            if stack.len() < 64 {
-                                stack.push(SplitFrame::Brace);
-                                expr_end += 2;
-                            } else {
-                                break;
-                            }
-                        } else {
-                            expr_end += c_len;
-                        }
-                    }
-                    SplitFrame::Brace => {
-                        if c == '"' {
-                            if stack.len() < 64 {
-                                let kind = if is_quote_prefix(expr_end, b'f') {
-                                    SplitStringKind::FString
-                                } else if is_quote_prefix(expr_end, b'b') {
-                                    SplitStringKind::Bytes
-                                } else {
-                                    SplitStringKind::Regular
-                                };
-                                stack.push(SplitFrame::String {
-                                    kind,
-                                    escaped: false,
-                                });
-                                expr_end += c_len;
-                            } else {
-                                break;
-                            }
-                        } else if c == '{' {
-                            if stack.len() < 64 {
-                                stack.push(SplitFrame::Brace);
-                                expr_end += c_len;
-                            } else {
-                                break;
-                            }
-                        } else if c == '}' {
-                            stack.pop();
-                            if stack.is_empty() {
-                                break;
-                            }
-                            expr_end += c_len;
-                        } else {
-                            expr_end += c_len;
-                        }
-                    }
-                }
-            }
-            if !stack.is_empty() {
+            let expr_start = cursor + 1;
+            let Some(expr_end) = scan_brace_expr(body, expr_start, false) else {
                 return Err(("unclosed interpolation '{' in string literal", token_span));
-            }
+            };
             let expr_slice = &body[expr_start..expr_end];
             let abs_start = body_offset + expr_start;
             let abs_end = body_offset + expr_end;
@@ -273,14 +229,13 @@ pub(crate) fn split_interpolated(
     }
 
     if lit_start < body.len() {
-        let decoded =
-            decode_segment(&body[lit_start..], is_fstring).map_err(|msg| (msg, token_span))?;
+        let decoded = decode_segment(&body[lit_start..], true).map_err(|msg| (msg, token_span))?;
         if !decoded.is_empty() {
             segments.push(RawSegment::Literal(decoded));
         }
     }
 
-    Ok(Some(segments))
+    Ok(segments)
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {

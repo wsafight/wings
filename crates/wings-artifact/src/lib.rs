@@ -4,11 +4,11 @@ use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+pub use wings_abi::{MAX_NAME_BYTES, valid_name};
 use wings_abi::{SCALAR_ABI_VERSION, ValueType, host_target};
 
 mod preflight;
 
-pub const MAX_NAME_BYTES: usize = 256;
 pub const FORMAT_VERSION: u32 = 2;
 pub const BUNDLE_FORMAT_VERSION: u32 = 2;
 pub const MAX_BUNDLE_ACTORS: usize = 32;
@@ -283,10 +283,6 @@ fn manifest_file_size_with_limit(
         });
     }
     usize::try_from(metadata.len()).map_err(|error| error.to_string())
-}
-
-pub fn valid_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= MAX_NAME_BYTES && !name.chars().any(char::is_control)
 }
 
 #[cfg(test)]

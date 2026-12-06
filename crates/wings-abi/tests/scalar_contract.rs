@@ -175,7 +175,6 @@ fn integers_accept_the_entire_signed_scalar_range() {
 #[test]
 fn string_references_are_gc_roots_but_never_raw_scalar_values() {
     assert!(ValueType::StringRef.is_reference());
-    assert!(!ValueType::StringRef.is_capability());
     for value in [i64::MIN, -1, 0, 1, i64::MAX] {
         assert!(!ValueType::StringRef.accepts(value));
     }
@@ -318,7 +317,6 @@ fn scalar_status_codes_and_version_remain_wire_compatible() {
 #[test]
 fn bytes_have_no_scalar_encoding_and_operations_extend_without_layout_changes() {
     assert!(ValueType::BytesRef.is_reference());
-    assert!(!ValueType::BytesRef.is_capability());
     for value in [0, 1, -1, i64::MIN, i64::MAX] {
         assert!(!ValueType::BytesRef.accepts(value));
     }

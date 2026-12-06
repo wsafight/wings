@@ -28,15 +28,6 @@ pub enum Type {
     Unknown,
 }
 
-impl Type {
-    pub fn is_capability(&self) -> bool {
-        matches!(
-            self,
-            Self::Pid | Self::ActorPid(_) | Self::NullPid | Self::RequestId
-        )
-    }
-}
-
 impl std::fmt::Display for Type {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

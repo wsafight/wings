@@ -132,10 +132,12 @@ impl ValueType {
     pub fn is_supported_reply(self) -> bool {
         !matches!(self, Self::RequestId)
     }
+}
 
-    pub fn is_capability(self) -> bool {
-        matches!(self, Self::Pid | Self::RequestId)
-    }
+pub const MAX_NAME_BYTES: usize = 256;
+
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_NAME_BYTES && !name.chars().any(char::is_control)
 }
 
 /// Resolves the reply type a completion event carries: explicit record
@@ -281,9 +283,6 @@ pub fn validate_records(records: &[RecordSchema]) -> Result<(), String> {
     }
     let mut names = std::collections::HashSet::new();
     for (index, record) in records.iter().enumerate() {
-        let valid_name = |name: &str| {
-            !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
-        };
         if !valid_name(&record.name) || !names.insert(&record.name) || record.fields.len() > 8 {
             return Err("invalid or duplicate record schema name or field count".into());
         }

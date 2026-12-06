@@ -227,20 +227,10 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
         }
     }
 
-    fn parse_string_or_interp(&mut self, span: Span, is_fstring: bool) -> ExprKind {
+    fn parse_fstring(&mut self, span: Span) -> ExprKind {
         let raw = &self.text[span.start..span.end];
-        let segments = match crate::string::split_interpolated(raw, span.start, is_fstring) {
-            Ok(None) => match crate::string::decode(raw) {
-                Ok(value) => return ExprKind::String(value),
-                Err(message) => {
-                    if self.diagnostics.len() < MAX_DIAGNOSTICS {
-                        self.diagnostics
-                            .push(Diagnostic::error("S005", message, span));
-                    }
-                    return ExprKind::Error;
-                }
-            },
-            Ok(Some(segments)) => segments,
+        let segments = match crate::string::split_fstring(raw, span.start) {
+            Ok(segments) => segments,
             Err((message, err_span)) => {
                 if self.diagnostics.len() < MAX_DIAGNOSTICS {
                     self.diagnostics
@@ -420,11 +410,20 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
             }
             TokenKind::String => {
                 self.bump();
-                self.parse_string_or_interp(span, false)
+                match crate::string::decode(&self.text[span.start..span.end]) {
+                    Ok(value) => ExprKind::String(value),
+                    Err(message) => {
+                        if self.diagnostics.len() < MAX_DIAGNOSTICS {
+                            self.diagnostics
+                                .push(Diagnostic::error("S005", message, span));
+                        }
+                        ExprKind::Error
+                    }
+                }
             }
             TokenKind::FormatString => {
                 self.bump();
-                self.parse_string_or_interp(span, true)
+                self.parse_fstring(span)
             }
             TokenKind::Bytes => {
                 self.bump();
@@ -486,26 +485,6 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                             span: callee.span,
                         };
                         return self.send_after_call(self_expr, start);
-                    }
-                    if callee.text == "monitor" {
-                        self.bump(); // '('
-                        let target = self.expression(0, true, true);
-                        self.expect(TokenKind::Comma, "expected ',' after target in monitor");
-                        let handler = self.name();
-                        if self.at(TokenKind::Comma) {
-                            self.bump();
-                        }
-                        let close = self.expect(
-                            TokenKind::RightParen,
-                            "expected ')' after monitor arguments",
-                        );
-                        return Expr {
-                            kind: ExprKind::Monitor {
-                                target: Box::new(target),
-                                handler,
-                            },
-                            span: Span::new(start, close.end),
-                        };
                     }
                     let (arguments, close) = self.arguments();
                     span = Span::new(start, close.end);

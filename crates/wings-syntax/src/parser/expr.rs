@@ -103,12 +103,8 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                         self.expression(0, true, true);
                     }
                 }
-            } else if timeout.is_none() {
-                timeout = Some(self.expression(0, true, true));
-            } else if then.is_none() {
-                then = Some(self.name());
             } else {
-                self.error("unexpected extra argument in ask");
+                self.error("ask options must be named ('timeout:' or 'then:')");
                 self.expression(0, true, true);
             }
         }
