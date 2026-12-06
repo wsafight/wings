@@ -16,8 +16,9 @@ impl ReplySlot {
         if phase != PHASE_SCALAR_WRITING {
             return false;
         }
+        let mut backoff = crate::scheduler::locks::Backoff::new();
         loop {
-            std::hint::spin_loop();
+            backoff.snooze();
             let (cur_gen, cur_phase) =
                 unpack_generation_phase(self.gen_phase.load(Ordering::Acquire));
             debug_assert_eq!(cur_gen, generation);
