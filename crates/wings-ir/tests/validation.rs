@@ -1953,3 +1953,18 @@ fn arithmetic_faults_are_runtime_errors_not_ir_validation_errors() {
     program.handlers[0].function.reply = 3;
     program.validate().unwrap();
 }
+
+#[test]
+fn procedure_reference_argument_after_gc_point_is_rejected() {
+    let mut program = valid_program();
+    let mut procedure = identity_procedure(ValueType::RecordRef(0));
+    procedure.function.instructions = vec![
+        instruction(ValueType::Unit, Operation::Constant(0)),
+        instruction(ValueType::Unit, Operation::Collect),
+        instruction(ValueType::RecordRef(0), Operation::Argument(0)),
+    ];
+    procedure.function.state = 0;
+    procedure.function.reply = 2;
+    program.functions.push(procedure);
+    rejects(&program, "invalid scalar IR operand");
+}

@@ -54,12 +54,14 @@ pub fn build_app(programs: &[Program], directory: &Path) -> Result<(), String> {
     }
     let mut manifests = Vec::with_capacity(programs.len());
     let mut module = new_object_module()?;
+    let mut literal_pool = std::collections::HashMap::new();
     for (actor_index, program) in programs.iter().enumerate() {
         let manifest = compile_actor_into_module(
             &mut module,
             program,
             MAX_SCALAR_FRAME_BYTES,
             Some(actor_index),
+            &mut literal_pool,
         )?;
         manifests.push(manifest);
     }
@@ -100,7 +102,14 @@ pub fn build_with_frame_limit(
         return Err("scalar frame limit must be within 1..=65536 bytes".into());
     }
     let mut module = new_object_module()?;
-    let manifest = compile_actor_into_module(&mut module, program, max_frame_bytes, None)?;
+    let mut literal_pool = std::collections::HashMap::new();
+    let manifest = compile_actor_into_module(
+        &mut module,
+        program,
+        max_frame_bytes,
+        None,
+        &mut literal_pool,
+    )?;
     let manifest_bytes = manifest.encode()?;
     let bytes = module.finish().emit().map_err(|error| error.to_string())?;
     fs::create_dir(directory).map_err(|error| format!("create new artifact directory: {error}"))?;
@@ -145,8 +154,16 @@ fn link_object_to_library(directory: &Path, object_bytes: Vec<u8>) -> Result<(),
         .map_err(|error| error.to_string())?;
     let object_path = directory.join("program.o");
     fs::write(&object_path, object_bytes).map_err(|error| error.to_string())?;
-    let linker = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
-    let mut command = Command::new(linker);
+    let mut command = match std::env::var("CC") {
+        Ok(cc) => {
+            let mut parts = cc.split_whitespace();
+            let program = parts.next().unwrap_or("cc");
+            let mut cmd = Command::new(program);
+            cmd.args(parts);
+            cmd
+        }
+        Err(_) => Command::new("cc"),
+    };
     if cfg!(target_os = "macos") {
         command.arg("-dynamiclib");
     } else {
@@ -173,6 +190,7 @@ fn compile_actor_into_module(
     program: &Program,
     max_frame_bytes: u32,
     actor_index: Option<usize>,
+    literal_pool: &mut std::collections::HashMap<Vec<u8>, cranelift_module::DataId>,
 ) -> Result<Manifest, String> {
     program.validate()?;
     let manifest = Manifest {
@@ -219,7 +237,9 @@ fn compile_actor_into_module(
     }
     let optimized_procedures = inline::optimize_procedures(&program.functions);
     let mut procedure_frames = Vec::with_capacity(optimized_procedures.len());
+    let mut procedure_analyses = Vec::with_capacity(optimized_procedures.len());
     for (index, procedure) in optimized_procedures.iter().enumerate() {
+        let mut analysis = sra::RecordAnalysis::analyze(&procedure.function);
         let (_, entry_frame) = compile_procedure(
             module,
             &proc_symbol(index),
@@ -229,8 +249,11 @@ fn compile_actor_into_module(
             max_frame_bytes,
             procedures[index],
             &procedures,
+            literal_pool,
+            &mut analysis,
         )?;
         procedure_frames.push(entry_frame);
+        procedure_analyses.push(analysis);
     }
     let mut procedure_summaries = vec![DirectSummary::default(); optimized_procedures.len()];
     for _ in 0..optimized_procedures.len() {
@@ -241,6 +264,7 @@ fn compile_actor_into_module(
                 &procedure.function,
                 procedure_frames[index],
                 &procedure_summaries,
+                &procedure_analyses[index],
             );
             if summary != procedure_summaries[index] {
                 changed = true;
@@ -255,6 +279,7 @@ fn compile_actor_into_module(
     let mut inlined_initializer =
         inline::inline_small_leaf_calls(&program.initializer, &optimized_procedures);
     constfold::optimize_function(&mut inlined_initializer);
+    let mut init_analysis = sra::RecordAnalysis::analyze(&inlined_initializer);
     compile_function(
         module,
         &init_symbol,
@@ -263,6 +288,8 @@ fn compile_actor_into_module(
         Linkage::Export,
         None,
         &procedures,
+        literal_pool,
+        &mut init_analysis,
     )?;
     let mut direct_meta_bytes = Vec::with_capacity(program.handlers.len() * 16);
     for (index, handler) in program.handlers.iter().enumerate() {
@@ -273,6 +300,7 @@ fn compile_actor_into_module(
             Some(a) => bundle_handler_symbol(a, index),
             None => handler_symbol(index),
         };
+        let mut handler_analysis = sra::RecordAnalysis::analyze(&inlined_handler);
         let (_, entry_frame) = compile_function(
             module,
             &h_sym,
@@ -281,15 +309,21 @@ fn compile_actor_into_module(
             Linkage::Export,
             None,
             &procedures,
+            literal_pool,
+            &mut handler_analysis,
         )?;
-        let summary =
-            summarize_direct_function(&inlined_handler, entry_frame, &procedure_summaries);
+        let summary = summarize_direct_function(
+            &inlined_handler,
+            entry_frame,
+            &procedure_summaries,
+            &handler_analysis,
+        );
         if summary.eligible && !summary.uses_heap && !summary.uses_inline_effects {
             let d_sym = match actor_index {
                 Some(a) => bundle_direct_handler_symbol(a, index),
                 None => direct_handler_symbol(index),
             };
-            direct::try_compile_direct_scalar(module, &d_sym, &inlined_handler)?;
+            direct::try_compile_direct_scalar(module, &d_sym, &inlined_handler, &handler_analysis)?;
         }
         let (word0, word1) = summary.encode();
         direct_meta_bytes.extend_from_slice(&word0.to_ne_bytes());
@@ -321,6 +355,8 @@ fn compile_procedure(
     max_frame_bytes: u32,
     declared_id: FuncId,
     procedures: &[FuncId],
+    literal_pool: &mut std::collections::HashMap<Vec<u8>, cranelift_module::DataId>,
+    analysis: &mut sra::RecordAnalysis,
 ) -> Result<(FuncId, u32), String> {
     let (body, frame_bytes) = compile_body(
         module,
@@ -331,7 +367,11 @@ fn compile_procedure(
             arity,
         },
         max_frame_bytes,
-        procedures,
+        &mut body::BodyContext {
+            procedures,
+            literal_pool,
+            analysis,
+        },
     )?;
     let mut context = module.make_context();
     let pointer_type = module.target_config().pointer_type();
@@ -409,6 +449,7 @@ fn compile_procedure(
     Ok((declared_id, frame_bytes + ENTRY_STACK_MARGIN))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_function(
     module: &mut ObjectModule,
     name: &str,
@@ -417,11 +458,18 @@ fn compile_function(
     linkage: Linkage,
     declared_id: Option<FuncId>,
     procedures: &[FuncId],
+    literal_pool: &mut std::collections::HashMap<Vec<u8>, cranelift_module::DataId>,
+    analysis: &mut sra::RecordAnalysis,
 ) -> Result<(FuncId, u32), String> {
     let is_leaf_handler = !function
         .instructions
         .iter()
         .any(|inst| matches!(inst.operation, Operation::Call { .. }));
+    let mut body_ctx = body::BodyContext {
+        procedures,
+        literal_pool,
+        analysis,
+    };
     if is_leaf_handler
         && max_frame_bytes >= ENTRY_STACK_MARGIN
         && function.instructions.len() <= 256
@@ -435,7 +483,7 @@ fn compile_function(
                 declared_id,
             },
             ENTRY_STACK_MARGIN,
-            procedures,
+            &mut body_ctx,
         )? {
             return Ok((identifier, frame_bytes + ENTRY_STACK_MARGIN));
         }
@@ -450,7 +498,7 @@ fn compile_function(
             BodyKind::Handler
         },
         max_frame_bytes,
-        procedures,
+        &mut body_ctx,
     )?;
     let mut context = module.make_context();
     let pointer_type = module.target_config().pointer_type();

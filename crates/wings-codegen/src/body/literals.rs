@@ -1,14 +1,17 @@
 use super::*;
 use crate::emit::{BudgetVars, call_heap};
 use cranelift_codegen::ir::GlobalValue;
+use cranelift_module::DataId;
+use std::collections::HashMap;
 
 pub(super) fn declare_literals(
     module: &mut ObjectModule,
     func: &mut cranelift_codegen::ir::Function,
     function: &Function,
+    pool: &mut HashMap<Vec<u8>, DataId>,
 ) -> Result<Vec<Option<GlobalValue>>, String> {
     let mut literals = Vec::with_capacity(function.instructions.len());
-    let mut seen: std::collections::HashMap<&[u8], GlobalValue> = std::collections::HashMap::new();
+    let mut seen: HashMap<DataId, GlobalValue> = HashMap::new();
     for instruction in &function.instructions {
         let raw_bytes: Option<&[u8]> = match &instruction.operation {
             Operation::StringLiteral(value) => Some(value.as_bytes()),
@@ -17,8 +20,8 @@ pub(super) fn declare_literals(
             _ => None,
         };
         let literal = if let Some(bytes) = raw_bytes {
-            if let Some(&existing) = seen.get(bytes) {
-                Some(existing)
+            let data_id = if let Some(&existing_id) = pool.get(bytes) {
+                existing_id
             } else {
                 let identifier = module
                     .declare_anonymous_data(false, false)
@@ -32,10 +35,13 @@ pub(super) fn declare_literals(
                 module
                     .define_data(identifier, &data)
                     .map_err(|error| error.to_string())?;
-                let gv = module.declare_data_in_func(identifier, func);
-                seen.insert(bytes, gv);
-                Some(gv)
-            }
+                pool.insert(bytes.to_vec(), identifier);
+                identifier
+            };
+            let gv = *seen
+                .entry(data_id)
+                .or_insert_with(|| module.declare_data_in_func(data_id, func));
+            Some(gv)
         } else {
             None
         };

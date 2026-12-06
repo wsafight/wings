@@ -261,7 +261,7 @@ pub(super) fn run_fast_claim(
                     observer.record(pid, index);
                 }
                 let mapped = map_outcome(result);
-                if batch_step + 1 < max_batch && mapped.is_ok() {
+                if batch_step + 1 < max_batch && mapped.is_ok() && !timer.preemption_triggered() {
                     // Sibling pressure only counts actors queued for *this*
                     // worker; the global bit merely signals pending request
                     // completions and must not suppress batching.

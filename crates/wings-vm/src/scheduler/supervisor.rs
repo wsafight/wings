@@ -32,6 +32,7 @@ pub struct SchedulerSupervisorEvent {
 }
 
 struct ExitTicket {
+    published: AtomicBool,
     outcome: Mutex<ExitState>,
     _charge: Reservation,
 }
@@ -43,10 +44,11 @@ struct ExitState {
 
 pub(super) struct ExitPublisher {
     ticket: Arc<ExitTicket>,
+    signal: Arc<AtomicBool>,
 }
 
 impl ExitPublisher {
-    fn new(tenant: &ResourceAccount) -> Result<Self, String> {
+    fn new(tenant: &ResourceAccount, signal: Arc<AtomicBool>) -> Result<Self, String> {
         let charge = tenant.reserve(Resources {
             bytes: (std::mem::size_of::<ExitTicket>()
                 + 64usize.max(crate::native_sync::shared_bytes(1, 0))) as u64,
@@ -54,12 +56,14 @@ impl ExitPublisher {
         })?;
         Ok(Self {
             ticket: Arc::new(ExitTicket {
+                published: AtomicBool::new(false),
                 outcome: crate::native_sync::mutex(ExitState {
                     published: false,
                     termination: SchedulerTermination::Stopped,
                 }),
                 _charge: charge,
             }),
+            signal,
         })
     }
 
@@ -81,6 +85,9 @@ impl Drop for ExitPublisher {
             .unwrap_or_else(|error| error.into_inner());
         assert!(!outcome.published, "single termination publisher");
         outcome.published = true;
+        drop(outcome);
+        self.ticket.published.store(true, Ordering::Release);
+        self.signal.store(true, Ordering::Release);
     }
 }
 
@@ -89,6 +96,7 @@ pub struct SchedulerSupervisor {
     children: Box<[ChildSlot]>,
     free: Option<usize>,
     cursor: usize,
+    exit_signal: Arc<AtomicBool>,
     tenant: ResourceAccount,
     _charge: Reservation,
 }
@@ -134,6 +142,7 @@ impl SchedulerSupervisor {
             children,
             free: Some(0),
             cursor: 0,
+            exit_signal: Arc::new(AtomicBool::new(false)),
             tenant: tenant.clone(),
             _charge: charge,
         })
@@ -196,7 +205,7 @@ impl SchedulerSupervisor {
             ..Resources::default()
         })?;
         let history = RestartHistory::new(policy)?;
-        let publisher = ExitPublisher::new(&self.tenant)?;
+        let publisher = ExitPublisher::new(&self.tenant, Arc::clone(&self.exit_signal))?;
         let ticket = publisher.ticket.clone();
         let pid = self.scheduler.handle.spawn_with_options(
             module,
@@ -274,12 +283,18 @@ impl SchedulerSupervisor {
     }
 
     pub fn poll(&mut self) -> Option<SchedulerSupervisorEvent> {
+        if !self.exit_signal.swap(false, Ordering::AcqRel) {
+            return None;
+        }
         for _ in 0..self.children.len() {
             let index = self.cursor;
             self.cursor = (self.cursor + 1) % self.children.len();
             let Some(child) = self.children[index].child.as_ref() else {
                 continue;
             };
+            if !child.ticket.published.load(Ordering::Acquire) {
+                continue;
+            }
             let outcome = child
                 .ticket
                 .outcome
@@ -305,20 +320,23 @@ impl SchedulerSupervisor {
                     SchedulerRestartStatus::IntensityExceeded
                 }
                 SchedulerTermination::Failed(_) => {
-                    let replacement = ExitPublisher::new(&self.tenant).and_then(|publisher| {
-                        let ticket = publisher.ticket.clone();
-                        self.scheduler
-                            .handle
-                            .spawn_with_options(
-                                &child.module,
-                                child.limits,
-                                child.mailbox,
-                                child.heap,
-                                None,
-                                Some(publisher),
-                            )
-                            .map(|pid| (pid, ticket))
-                    });
+                    let replacement =
+                        ExitPublisher::new(&self.tenant, Arc::clone(&self.exit_signal)).and_then(
+                            |publisher| {
+                                let ticket = publisher.ticket.clone();
+                                self.scheduler
+                                    .handle
+                                    .spawn_with_options(
+                                        &child.module,
+                                        child.limits,
+                                        child.mailbox,
+                                        child.heap,
+                                        None,
+                                        Some(publisher),
+                                    )
+                                    .map(|pid| (pid, ticket))
+                            },
+                        );
                     match replacement {
                         Ok((pid, ticket)) => {
                             child.pid = pid;
@@ -334,6 +352,8 @@ impl SchedulerSupervisor {
             if self.children[index].child.is_none() {
                 self.release_slot(index);
             }
+            // Re-arm so callers keep draining any additional exited children.
+            self.exit_signal.store(true, Ordering::Release);
             return Some(SchedulerSupervisorEvent {
                 child: identity,
                 pid,
@@ -377,7 +397,8 @@ mod tests {
                         limits
                     })
                     .unwrap();
-                let publisher = ExitPublisher::new(&tenant);
+                let signal = Arc::new(AtomicBool::new(false));
+                let publisher = ExitPublisher::new(&tenant, Arc::clone(&signal));
                 if remaining < cost {
                     assert!(publisher.is_err());
                 } else {

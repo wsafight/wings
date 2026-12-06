@@ -43,6 +43,7 @@ pub(super) fn summarize_direct_function(
     function: &Function,
     own_frame_bytes: u32,
     callees: &[DirectSummary],
+    analysis: &RecordAnalysis,
 ) -> DirectSummary {
     let mut base_steps = 1u64;
     let mut uses_heap = false;
@@ -50,7 +51,6 @@ pub(super) fn summarize_direct_function(
     let mut state_byte_copies = 0u64;
     let mut record_allocs = 0u64;
     let mut max_callee_stack = 0u32;
-    let analysis = RecordAnalysis::analyze(function);
     for (index, instruction) in function.instructions.iter().enumerate() {
         if analysis.is_no_op_heap(index) {
             let Some(next) = base_steps.checked_add(1) else {
@@ -196,8 +196,8 @@ pub(super) fn try_compile_direct_scalar(
     module: &mut ObjectModule,
     symbol: &str,
     function: &Function,
+    analysis: &RecordAnalysis,
 ) -> Result<bool, String> {
-    let analysis = RecordAnalysis::analyze(function);
     let pure_scalar_dag = function
         .instructions
         .iter()

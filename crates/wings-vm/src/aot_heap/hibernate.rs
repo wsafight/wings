@@ -123,10 +123,10 @@ impl AotHeap {
             return Ok(false);
         }
         self.heap.clear_hibernate_needed();
-        let mut reclaimed = self.release_idle_caches();
+        let mut reclaimed = false;
         let live_floor = usize::from(self.committed.is_some());
         if self.heap.stats().allocated > live_floor || self.heap.is_expanded() {
-            self.roots.replace(&[self.committed]);
+            self.roots.try_replace(&[self.committed])?;
             let collect_result = self.heap.collect(&self.roots);
             self.roots.replace(&[]);
             let stats = collect_result?;
@@ -138,6 +138,9 @@ impl AotHeap {
                 reclaimed = true;
             }
             self.heap.drop_worklist();
+        }
+        if self.release_idle_caches() {
+            reclaimed = true;
         }
         Ok(reclaimed)
     }

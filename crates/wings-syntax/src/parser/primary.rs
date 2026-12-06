@@ -115,7 +115,11 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                 match crate::string::decode(&self.text[span.start..span.end]) {
                     Ok(s) => MatchPattern::String(s, span),
                     Err(msg) => {
-                        if self.diagnostics.len() < MAX_DIAGNOSTICS {
+                        let already_reported = self
+                            .diagnostics
+                            .iter()
+                            .any(|d| d.code == "S005" && d.span == span);
+                        if !already_reported && self.diagnostics.len() < MAX_DIAGNOSTICS {
                             self.diagnostics.push(Diagnostic::error("S005", msg, span));
                         }
                         MatchPattern::Wildcard(span)
@@ -232,7 +236,11 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
         let segments = match crate::string::split_fstring(raw, span.start) {
             Ok(segments) => segments,
             Err((message, err_span)) => {
-                if self.diagnostics.len() < MAX_DIAGNOSTICS {
+                let already_reported = self
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "S005" && d.span == err_span);
+                if !already_reported && self.diagnostics.len() < MAX_DIAGNOSTICS {
                     self.diagnostics
                         .push(Diagnostic::error("S005", message, err_span));
                 }
@@ -413,7 +421,11 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                 match crate::string::decode(&self.text[span.start..span.end]) {
                     Ok(value) => ExprKind::String(value),
                     Err(message) => {
-                        if self.diagnostics.len() < MAX_DIAGNOSTICS {
+                        let already_reported = self
+                            .diagnostics
+                            .iter()
+                            .any(|d| d.code == "S005" && d.span == span);
+                        if !already_reported && self.diagnostics.len() < MAX_DIAGNOSTICS {
                             self.diagnostics
                                 .push(Diagnostic::error("S005", message, span));
                         }
@@ -430,7 +442,11 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                 match crate::string::decode_bytes(&self.text[span.start..span.end]) {
                     Ok(bytes) => ExprKind::Bytes(bytes),
                     Err(message) => {
-                        if self.diagnostics.len() < MAX_DIAGNOSTICS {
+                        let already_reported = self
+                            .diagnostics
+                            .iter()
+                            .any(|d| d.code == "S005" && d.span == span);
+                        if !already_reported && self.diagnostics.len() < MAX_DIAGNOSTICS {
                             self.diagnostics
                                 .push(Diagnostic::error("S005", message, span));
                         }
