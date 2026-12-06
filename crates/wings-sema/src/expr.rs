@@ -119,6 +119,10 @@ impl Checker {
                 }
                 let mut seen = HashSet::new();
                 for (field_name, field_val) in fields {
+                    if field_name.span == field_val.span {
+                        self.shorthand_spans
+                            .insert((field_val.span.start, field_val.span.end));
+                    }
                     let val_ty = self.expression(field_val, scope);
                     if !seen.insert(field_name.text.clone()) {
                         self.error(
@@ -417,17 +421,50 @@ impl Checker {
                 then_branch,
                 else_branch,
             } => {
-                let condition_type = self.expression(condition, scope);
-                self.require(&condition_type, &Type::Bool, condition.span);
-                let then_type = self.block(then_branch, &mut scope.clone());
-                if let Some(else_block) = else_branch {
-                    let else_type = self.block(else_block, &mut scope.clone());
-                    self.join_branch_types(&then_type, &else_type, else_block.span)
-                } else {
-                    if then_type != Type::RequestId {
-                        self.require(&then_type, &Type::Unit, then_branch.span);
+                // Iteratively walk `else if` chains so valid >64-branch chains
+                // folded by the parser do not trip `MAX_EXPR_DEPTH`.
+                let mut cur_cond = condition;
+                let mut cur_then = then_branch;
+                let mut cur_else = else_branch;
+                let mut branch_types: Vec<(Type, Span)> = Vec::new();
+                loop {
+                    let condition_type = self.expression(cur_cond, scope);
+                    self.require(&condition_type, &Type::Bool, cur_cond.span);
+                    let then_type = self.block(cur_then, &mut scope.clone());
+                    branch_types.push((then_type, cur_then.span));
+                    let Some(else_block) = cur_else else {
+                        let (last_ty, last_span) = branch_types.pop().unwrap();
+                        if last_ty != Type::RequestId {
+                            self.require(&last_ty, &Type::Unit, last_span);
+                        }
+                        let mut acc = Type::Unit;
+                        for (ty, span) in branch_types.into_iter().rev() {
+                            acc = self.join_branch_types(&ty, &acc, span);
+                        }
+                        break acc;
+                    };
+                    if else_block.statements.is_empty() {
+                        if let Some(tail) = &else_block.tail {
+                            if let ExprKind::If {
+                                condition: next_cond,
+                                then_branch: next_then,
+                                else_branch: next_else,
+                            } = &tail.kind
+                            {
+                                cur_cond = next_cond;
+                                cur_then = next_then;
+                                cur_else = next_else;
+                                continue;
+                            }
+                        }
                     }
-                    Type::Unit
+                    let mut acc = self.block(else_block, &mut scope.clone());
+                    let mut acc_span = else_block.span;
+                    for (ty, span) in branch_types.into_iter().rev() {
+                        acc = self.join_branch_types(&ty, &acc, acc_span);
+                        acc_span = span;
+                    }
+                    break acc;
                 }
             }
             ExprKind::Match { scrutinee, arms } => {

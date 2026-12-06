@@ -54,6 +54,7 @@ impl State {
                     inner.refresh_slot_bits(local_idx);
                 }
             }
+            let mut to_enqueue = Vec::new();
             for local_idx in candidates {
                 let Some(pending) = inner.slots[local_idx].pending.as_ref() else {
                     continue;
@@ -111,7 +112,7 @@ impl State {
                             .completions_pending
                             .fetch_sub(1, Ordering::AcqRel);
                         inner.retire_local(local_idx);
-                        wake = wake.combine(self.enqueue(owner));
+                        to_enqueue.push(owner);
                     }
                     Some(mut returned) => {
                         let restored_charge = returned
@@ -132,6 +133,10 @@ impl State {
                 }
             }
             requests.sync_shard_counts(shard, &inner);
+            drop(inner);
+            for owner in to_enqueue {
+                wake = wake.combine(self.enqueue(owner));
+            }
         }
         wake
     }

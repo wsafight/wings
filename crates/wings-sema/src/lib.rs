@@ -57,6 +57,7 @@ pub fn analyze(text: &str) -> Analysis {
         effects_allowed: false,
         in_state_initializer: false,
         structs: HashMap::new(),
+        shorthand_spans: HashSet::new(),
         expr_depth: 0,
     };
     let mut actor_names = HashMap::new();
@@ -521,11 +522,16 @@ pub fn analyze(text: &str) -> Analysis {
         }
     }
 
+    checker
+        .references
+        .sort_by_key(|r| (r.span.start, r.span.end));
+
     Analysis {
         parsed,
         diagnostics: checker.diagnostics,
         symbols: checker.symbols,
         references: checker.references,
+        shorthand_spans: checker.shorthand_spans,
         actor_states,
         actor_tables,
         target_actors: checker.target_actors,
@@ -535,7 +541,7 @@ pub fn analyze(text: &str) -> Analysis {
 // Lexer keywords (`wings_syntax::KEYWORDS`) never scan as identifiers, so
 // only the semantic reservations live here: built-in type spellings and
 // effect builtin names.
-fn is_reserved_name(name: &str) -> bool {
+pub fn is_reserved_name(name: &str) -> bool {
     matches!(
         name,
         "int"
@@ -572,5 +578,6 @@ struct Checker {
     effects_allowed: bool,
     in_state_initializer: bool,
     structs: StructMap,
+    shorthand_spans: HashSet<(usize, usize)>,
     expr_depth: usize,
 }

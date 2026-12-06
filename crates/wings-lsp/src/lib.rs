@@ -211,7 +211,11 @@ impl Server {
                                 .analysis
                                 .references
                                 .iter()
-                                .find(|r| r.symbol == sym_idx && r.span.contains(offset))
+                                .find(|r| {
+                                    r.symbol == sym_idx
+                                        && (r.span.contains(offset)
+                                            || (r.span.start < r.span.end && r.span.end == offset))
+                                })
                                 .map_or(symbol.span, |r| r.span);
                             Some(json!({
                                 "range": range(&document.source, hit_span),
@@ -224,7 +228,7 @@ impl Server {
                             return vec![error(id, -32602, "expected newName string")];
                         };
                         if !wings_syntax::is_valid_identifier(new_name)
-                            || is_reserved_sema_name(new_name)
+                            || wings_sema::is_reserved_name(new_name)
                         {
                             return vec![error(
                                 id,
@@ -235,6 +239,12 @@ impl Server {
                         match find_symbol_index(&document.analysis, offset) {
                             Some(sym_idx) => {
                                 let mut edits = Vec::new();
+                                let symbol_name = document
+                                    .analysis
+                                    .symbols
+                                    .get(sym_idx)
+                                    .map(|symbol| symbol.name.as_str())
+                                    .unwrap_or("");
                                 if let Some(symbol) = document.analysis.symbols.get(sym_idx) {
                                     edits.push(json!({
                                         "range": range(&document.source, symbol.span),
@@ -243,9 +253,18 @@ impl Server {
                                 }
                                 for reference in &document.analysis.references {
                                     if reference.symbol == sym_idx {
+                                        let replacement = if document
+                                            .analysis
+                                            .shorthand_spans
+                                            .contains(&(reference.span.start, reference.span.end))
+                                        {
+                                            format!("{symbol_name}: {new_name}")
+                                        } else {
+                                            new_name.to_string()
+                                        };
                                         edits.push(json!({
                                             "range": range(&document.source, reference.span),
-                                            "newText": new_name,
+                                            "newText": replacement,
                                         }));
                                     }
                                 }
@@ -401,24 +420,6 @@ impl Server {
         };
         Some((uri, document, document.source.offset(position)?))
     }
-}
-
-fn is_reserved_sema_name(name: &str) -> bool {
-    matches!(
-        name,
-        "int"
-            | "bool"
-            | "str"
-            | "bytes"
-            | "pid"
-            | "req"
-            | "unit"
-            | "box"
-            | "gc"
-            | "send_after"
-            | "monitor"
-            | "hostcall"
-    )
 }
 
 fn range(source: &SourceFile, span: Span) -> Value {

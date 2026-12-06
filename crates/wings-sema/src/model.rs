@@ -158,6 +158,7 @@ pub struct Analysis {
     pub diagnostics: Vec<Diagnostic>,
     pub symbols: Vec<Symbol>,
     pub references: Vec<Reference>,
+    pub shorthand_spans: std::collections::HashSet<(usize, usize)>,
     pub actor_states: Vec<Vec<(String, Type)>>,
     pub actor_tables: Vec<ActorTables>,
     pub target_actors: HashMap<(usize, usize), String>,
@@ -165,12 +166,12 @@ pub struct Analysis {
 
 impl Analysis {
     pub fn symbol_at(&self, offset: usize) -> Option<&Symbol> {
-        if let Some(reference) = self
-            .references
-            .iter()
-            .find(|reference| reference.span.contains(offset))
-        {
-            return self.symbols.get(reference.symbol);
+        let idx = self.references.partition_point(|r| r.span.start <= offset);
+        if idx > 0 {
+            let reference = &self.references[idx - 1];
+            if reference.span.contains(offset) {
+                return self.symbols.get(reference.symbol);
+            }
         }
         self.symbols
             .iter()

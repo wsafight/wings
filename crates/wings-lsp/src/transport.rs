@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 
 use serde_json::Value;
 
@@ -58,8 +58,14 @@ pub fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Value>> {
         }
     }
     let length = length.ok_or_else(|| invalid("missing Content-Length"))?;
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body)?;
+    let mut body = Vec::new();
+    let read = reader.by_ref().take(length as u64).read_to_end(&mut body)?;
+    if read != length {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated LSP message body",
+        ));
+    }
     serde_json::from_slice(&body).map(Some).map_err(invalid)
 }
 

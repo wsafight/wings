@@ -666,3 +666,12 @@ fn json_scratch_rejects_oversized_object_fields() {
         .expect("object with >256 fields must be rejected");
     assert!(err.contains("field limit"), "unexpected error: {err}");
 }
+
+#[test]
+fn connection_header_parses_comma_separated_tokens() {
+    let lines =
+        "Host: localhost\r\nConnection: Upgrade, close\r\nContent-Length: 4\r\n".split("\r\n");
+    let (content_len, close_conn) = scan_http_request_headers(lines, false).unwrap();
+    assert_eq!(content_len, 4);
+    assert!(close_conn);
+}

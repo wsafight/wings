@@ -486,11 +486,26 @@ impl RecordHeap {
         if !is_leaf {
             return;
         }
-        for idx in 0..self.slots.len() {
-            if idx != keep_idx && self.slots[idx].occupied {
-                self.reclaim_slot_to_spares(idx);
-                if self.allocated <= 1 {
-                    break;
+        let total_words = self.free_bits.len();
+        let total_slots = self.slots.len();
+        for word_index in 0..total_words {
+            let base = word_index * 64;
+            let count = total_slots.saturating_sub(base).min(64);
+            let valid_mask = if count == 64 {
+                u64::MAX
+            } else {
+                (1u64 << count) - 1
+            };
+            let mut occupied = (!self.free_bits.as_slice()[word_index]) & valid_mask;
+            while occupied != 0 {
+                let bit = occupied.trailing_zeros() as usize;
+                occupied &= occupied - 1;
+                let idx = base + bit;
+                if idx != keep_idx && self.slots[idx].occupied {
+                    self.reclaim_slot_to_spares(idx);
+                    if self.allocated <= 1 {
+                        return;
+                    }
                 }
             }
         }

@@ -33,6 +33,7 @@ mod emit_heap_reuse;
 mod emit_string;
 mod inline;
 mod sra;
+mod sra_alias;
 
 use body::{BodyKind, compile_body};
 use direct::{DirectSummary, summarize_direct_function};
@@ -241,10 +242,7 @@ fn compile_actor_into_module(
                 procedure_frames[index],
                 &procedure_summaries,
             );
-            if summary.eligible != procedure_summaries[index].eligible
-                || summary.base_steps != procedure_summaries[index].base_steps
-                || summary.max_stack_bytes != procedure_summaries[index].max_stack_bytes
-            {
+            if summary != procedure_summaries[index] {
                 changed = true;
             }
             next.push(summary);
@@ -428,7 +426,7 @@ fn compile_function(
         && max_frame_bytes >= ENTRY_STACK_MARGIN
         && function.instructions.len() <= 256
     {
-        let (identifier, frame_bytes) = compile_body(
+        if let Some((identifier, frame_bytes)) = body::try_compile_inline_body(
             module,
             name,
             function,
@@ -438,8 +436,9 @@ fn compile_function(
             },
             ENTRY_STACK_MARGIN,
             procedures,
-        )?;
-        return Ok((identifier, frame_bytes + ENTRY_STACK_MARGIN));
+        )? {
+            return Ok((identifier, frame_bytes + ENTRY_STACK_MARGIN));
+        }
     }
     let (body, frame_bytes) = compile_body(
         module,

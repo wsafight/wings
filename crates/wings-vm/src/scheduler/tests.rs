@@ -1318,6 +1318,8 @@ fn ready_queues_preserve_fifo_uniqueness_removal_and_generation_reuse() {
         .map(|_| handle.spawn(&module, limits, 1).unwrap())
         .collect();
     let mut state = handle.shared.lock();
+    let original_queues =
+        std::mem::replace(&mut state.run_queues, ready::RunQueues::new(2).unwrap());
     for pid in &pids {
         let message = envelope(
             state.actor(handle.shared.identity, *pid).unwrap(),
@@ -1381,10 +1383,10 @@ fn ready_queues_preserve_fifo_uniqueness_removal_and_generation_reuse() {
     }
     state.enqueue(replacement);
     assert_eq!(state.pop_ready(0), Some(2));
-    handle.shared.run_queues.set_active(0, 1);
+    state.run_queues.set_active(0, 1);
     state.enqueue(replacement);
     assert_eq!(state.pop_ready(1), Some(2));
-    handle.shared.run_queues.set_active(0, 0);
+    state.run_queues.set_active(0, 0);
     {
         let actor = state
             .actor_mut(handle.shared.identity, replacement)
@@ -1394,6 +1396,7 @@ fn ready_queues_preserve_fifo_uniqueness_removal_and_generation_reuse() {
     }
     state.enqueue(replacement);
     assert_eq!(state.pop_ready(1), None);
+    state.run_queues = original_queues;
     drop(state);
     drop((scheduler, handle, tenant));
     assert_eq!(vm.used(), Resources::default());
@@ -3031,6 +3034,69 @@ fn stale_ready_delivery_generation_does_not_clobber_reused_slot_and_stopping_own
         let r1 = state.retire(handle.shared.identity, owner).unwrap();
         let r2 = state.retire(handle.shared.identity, target).unwrap();
         drop((r1, r2));
+    }
+
+    drop((handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn push_admitted_returns_envelope_when_mailbox_is_full() {
+    let limits = Resources {
+        bytes: 64 << 20,
+        processes: 32,
+        messages: 64,
+        requests: 16,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 8,
+            requests: 8,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let module = module();
+    let pid = handle.spawn(&module, limits, 8).unwrap();
+    let handler = module.handler("Drop").unwrap();
+
+    {
+        let mut state = handle.shared.lock();
+        let actor = state.actor(handle.shared.identity, pid).unwrap();
+        let ring_len = actor.mailbox.inner.ring_len as usize;
+        let mut envelopes = Vec::with_capacity(ring_len + 1);
+        for _ in 0..=ring_len {
+            envelopes.push(
+                envelope_checked(
+                    actor,
+                    &handler,
+                    &[],
+                    100,
+                    ListPayload::default(),
+                    BytePayload::default(),
+                    false,
+                    Reply::NONE,
+                )
+                .unwrap(),
+            );
+        }
+        let overflow = envelopes.pop().unwrap();
+        for msg in envelopes {
+            assert!(actor.mailbox.push_checked(msg).is_ok());
+        }
+        assert_eq!(
+            actor.mailbox.push_checked(overflow),
+            Err(crate::VmError::MailboxFull)
+        );
+
+        let retired = state.retire(handle.shared.identity, pid).unwrap();
+        retired.mailbox.retire_clear();
+        drop(retired);
     }
 
     drop((handle, scheduler, module, tenant));

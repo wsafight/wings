@@ -469,13 +469,28 @@ impl SchedulerHandle {
         self.shared.run_queues.draining.load(Ordering::Acquire)
     }
 
+    fn has_queued_messages(&self) -> bool {
+        if self.shared.slot_pool.live_count() == 0 || self.shared.tenant.used().messages == 0 {
+            return false;
+        }
+        self.shared.slot_pool.any_live_slot(|slot| {
+            let generation = self.shared.slot_pool.generation(slot);
+            self.shared.fast_slots.get(slot).is_some_and(|entry| {
+                entry
+                    .with_mailbox(generation, self.shared.fast_slot_contention(), |mailbox| {
+                        mailbox.count() > 0
+                    })
+                    .unwrap_or(false)
+            })
+        })
+    }
+
     pub fn drain(&self, timeout: Duration) -> crate::DrainReport {
         self.begin_drain();
         let started = Instant::now();
         let deadline = started.checked_add(timeout);
         loop {
-            let snapshot = self.metrics();
-            if snapshot.active_actors == 0 && snapshot.queued_messages == 0 {
+            if self.shared.run_queues.total_active() == 0 && !self.has_queued_messages() {
                 return crate::DrainReport {
                     drained: true,
                     elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
@@ -484,8 +499,9 @@ impl SchedulerHandle {
                 };
             }
             if deadline.is_none_or(|limit| Instant::now() >= limit) {
+                let snapshot = self.metrics();
                 return crate::DrainReport {
-                    drained: false,
+                    drained: snapshot.active_actors == 0 && snapshot.queued_messages == 0,
                     elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
                     remaining_active: snapshot.active_actors,
                     remaining_queued: snapshot.queued_messages,

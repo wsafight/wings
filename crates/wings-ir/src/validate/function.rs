@@ -399,8 +399,8 @@ impl Function {
                         valid
                     }
                 }
-                Operation::While(condition) => {
-                    let Some(Region::Loop(_, _, tested)) = branches.last_mut() else {
+                Operation::While(condition, ref exit_values) => {
+                    let Some(Region::Loop(_, phi_types, tested)) = branches.last_mut() else {
                         return Err("while without matching loop".into());
                     };
                     if *tested {
@@ -409,6 +409,11 @@ impl Function {
                     *tested = true;
                     instruction.ty == ValueType::Unit
                         && types.get(condition) == Some(&ValueType::Bool)
+                        && exit_values.len() == phi_types.len()
+                        && exit_values
+                            .iter()
+                            .zip(phi_types.iter())
+                            .all(|(&reg, &ty)| types.get(reg) == Some(&ty))
                 }
                 Operation::EndLoop(ref values) => {
                     let Some(Region::Loop(start, phi_types, true)) = branches.pop() else {
@@ -434,7 +439,7 @@ impl Function {
             types.push(instruction.ty);
             available.push(!matches!(
                 instruction.operation,
-                Operation::If(_) | Operation::Else(_) | Operation::While(_)
+                Operation::If(_) | Operation::Else(_) | Operation::While(_, _)
             ));
         }
         if !expected_phis.is_empty() {
@@ -463,9 +468,8 @@ impl Function {
 
 pub fn operands(operation: &Operation) -> impl Iterator<Item = Register> + '_ {
     let (fixed, extra): (_, &[Register]) = match *operation {
-        Operation::Negate(value) | Operation::If(value) | Operation::While(value) => {
-            ([Some(value), None], &[])
-        }
+        Operation::Negate(value) | Operation::If(value) => ([Some(value), None], &[]),
+        Operation::While(value, ref exit_values) => ([Some(value), None], exit_values.as_slice()),
         Operation::HeadInt(value)
         | Operation::TailInts(value)
         | Operation::IsEmptyInts(value)

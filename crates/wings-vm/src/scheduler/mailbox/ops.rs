@@ -21,7 +21,7 @@ impl SharedMailbox {
                 match self.inner.tail.compare_exchange_weak(
                     pos,
                     pos + 1,
-                    Ordering::Relaxed,
+                    Ordering::Release,
                     Ordering::Relaxed,
                 ) {
                     Ok(_) => break Some(pos),
@@ -128,7 +128,9 @@ impl SharedMailbox {
     /// Atomically admits and enqueues one envelope; returns it back when the
     /// mailbox has no free (unreserved) slot left.
     pub(in crate::scheduler) fn push_admitted(&self, message: Envelope) -> Option<Envelope> {
-        let pos = self.reserve_position()?;
+        let Some(pos) = self.reserve_position() else {
+            return Some(message);
+        };
         unsafe {
             self.publish_position(pos, message);
         }

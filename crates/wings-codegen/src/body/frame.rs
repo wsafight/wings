@@ -250,6 +250,32 @@ pub(super) fn finalize_function(
     Ok((identifier, frame_bytes))
 }
 
+/// Compiles `context` and defines `identifier` only when its stack frame fits
+/// within `max_frame_bytes`. Returns `Ok(None)` without defining `identifier`
+/// when the frame exceeds the inline margin so the caller can fall back to the
+/// trampoline + `LeafHandler` path.
+pub(super) fn try_finalize_inline_function(
+    module: &mut ObjectModule,
+    identifier: FuncId,
+    context: &mut cranelift_codegen::Context,
+    max_frame_bytes: u32,
+) -> Result<Option<(FuncId, u32)>, String> {
+    let mut ctrl_plane = cranelift_codegen::control::ControlPlane::default();
+    let compiled = context
+        .compile(module.isa(), &mut ctrl_plane)
+        .map_err(|error| format!("{error:?}"))?;
+    let frame_bytes = compiled.frame_size;
+    if frame_bytes > max_frame_bytes {
+        module.clear_context(context);
+        return Ok(None);
+    }
+    module
+        .define_function(identifier, context)
+        .map_err(|error| error.to_string())?;
+    module.clear_context(context);
+    Ok(Some((identifier, frame_bytes)))
+}
+
 pub(super) fn configure_body_signature(
     signature: &mut cranelift_codegen::ir::Signature,
     kind: BodyKind,

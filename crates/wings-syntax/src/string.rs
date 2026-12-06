@@ -144,10 +144,30 @@ pub(crate) fn split_interpolated(
             }
             let expr_start = cursor + open_len;
             let mut expr_end = expr_start;
+            enum SplitStringKind {
+                Regular,
+                FString,
+                Bytes,
+            }
             enum SplitFrame {
                 Brace,
-                String { is_fstring: bool, escaped: bool },
+                String {
+                    kind: SplitStringKind,
+                    escaped: bool,
+                },
             }
+            let is_quote_prefix = |quote_offset: usize, prefix: u8| -> bool {
+                if quote_offset <= expr_start || bytes[quote_offset - 1] != prefix {
+                    return false;
+                }
+                if quote_offset - 1 == expr_start {
+                    return true;
+                }
+                !body[expr_start..quote_offset - 1]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| ch == '_' || ch.is_alphanumeric())
+            };
             let mut stack = vec![SplitFrame::Brace];
             while let Some(top) = stack.last_mut() {
                 let Some(c) = body[expr_end..].chars().next() else {
@@ -156,7 +176,7 @@ pub(crate) fn split_interpolated(
                 let c_len = c.len_utf8();
                 match top {
                     SplitFrame::String {
-                        is_fstring: nested_f,
+                        kind,
                         escaped: str_esc,
                     } => {
                         if *str_esc {
@@ -168,7 +188,7 @@ pub(crate) fn split_interpolated(
                         } else if c == '"' {
                             stack.pop();
                             expr_end += c_len;
-                        } else if *nested_f && c == '{' {
+                        } else if matches!(kind, SplitStringKind::FString) && c == '{' {
                             if bytes.get(expr_end + 1) == Some(&b'{') {
                                 expr_end += 2;
                             } else if stack.len() < 64 {
@@ -177,7 +197,10 @@ pub(crate) fn split_interpolated(
                             } else {
                                 break;
                             }
-                        } else if !*nested_f && c == '$' && bytes.get(expr_end + 1) == Some(&b'{') {
+                        } else if matches!(kind, SplitStringKind::Regular)
+                            && c == '$'
+                            && bytes.get(expr_end + 1) == Some(&b'{')
+                        {
                             if stack.len() < 64 {
                                 stack.push(SplitFrame::Brace);
                                 expr_end += 2;
@@ -191,13 +214,15 @@ pub(crate) fn split_interpolated(
                     SplitFrame::Brace => {
                         if c == '"' {
                             if stack.len() < 64 {
-                                let nested_f = expr_end > expr_start
-                                    && bytes[expr_end - 1] == b'f'
-                                    && (expr_end - 1 == expr_start
-                                        || !(bytes[expr_end - 2].is_ascii_alphanumeric()
-                                            || bytes[expr_end - 2] == b'_'));
+                                let kind = if is_quote_prefix(expr_end, b'f') {
+                                    SplitStringKind::FString
+                                } else if is_quote_prefix(expr_end, b'b') {
+                                    SplitStringKind::Bytes
+                                } else {
+                                    SplitStringKind::Regular
+                                };
                                 stack.push(SplitFrame::String {
-                                    is_fstring: nested_f,
+                                    kind,
                                     escaped: false,
                                 });
                                 expr_end += c_len;

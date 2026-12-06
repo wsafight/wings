@@ -10,7 +10,7 @@ use wings_ir::{Function, Operation};
 use crate::emit::{ScalarParams, emit_pure_scalar, is_pure_scalar};
 use crate::sra::RecordAnalysis;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct DirectSummary {
     pub(super) eligible: bool,
     pub(super) uses_heap: bool,
@@ -257,19 +257,31 @@ pub(super) fn try_compile_direct_scalar(
     builder.ins().jump(exit, &[cancel_status]);
 
     builder.switch_to_block(check_budget);
+    let has_branches = function
+        .instructions
+        .iter()
+        .any(|inst| matches!(inst.operation, Operation::If(_)));
     let total_steps = (function.instructions.len() + 1) as i64;
     let budget = builder
         .ins()
         .load(types::I64, MemFlags::new(), io_ptr, budget_offset);
-    let has_budget = builder
-        .ins()
-        .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, budget, total_steps);
     let body_block = builder.create_block();
     let exhausted_block = builder.create_block();
     builder.set_cold_block(exhausted_block);
-    builder
-        .ins()
-        .brif(has_budget, body_block, &[], exhausted_block, &[]);
+    if has_branches {
+        let has_any = builder.ins().icmp_imm(IntCC::NotEqual, budget, 0);
+        builder
+            .ins()
+            .brif(has_any, body_block, &[], exhausted_block, &[]);
+    } else {
+        let has_budget =
+            builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, budget, total_steps);
+        builder
+            .ins()
+            .brif(has_budget, body_block, &[], exhausted_block, &[]);
+    }
 
     builder.switch_to_block(exhausted_block);
     let zero = builder.ins().iconst(types::I64, 0);
@@ -393,6 +405,18 @@ pub(super) fn try_compile_direct_scalar(
                 builder.switch_to_block(fault_exit);
                 let fault_status = builder.block_params(fault_exit)[0];
                 let next_budget = builder.ins().iadd_imm(rem_budget, -(segment_steps + 1));
+                if has_branches {
+                    let consumed = builder.ins().isub(budget, next_budget);
+                    let enough =
+                        builder
+                            .ins()
+                            .icmp(IntCC::UnsignedGreaterThanOrEqual, budget, consumed);
+                    let commit_fault = builder.create_block();
+                    builder
+                        .ins()
+                        .brif(enough, commit_fault, &[], exhausted_block, &[]);
+                    builder.switch_to_block(commit_fault);
+                }
                 builder
                     .ins()
                     .store(MemFlags::new(), next_budget, io_ptr, budget_offset);
@@ -410,6 +434,17 @@ pub(super) fn try_compile_direct_scalar(
     }
 
     let remaining = builder.ins().iadd_imm(rem_budget, -(segment_steps + 1));
+    if has_branches {
+        let consumed = builder.ins().isub(budget, remaining);
+        let enough = builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, budget, consumed);
+        let commit_ok = builder.create_block();
+        builder
+            .ins()
+            .brif(enough, commit_ok, &[], exhausted_block, &[]);
+        builder.switch_to_block(commit_ok);
+    }
     builder
         .ins()
         .store(MemFlags::new(), remaining, io_ptr, budget_offset);

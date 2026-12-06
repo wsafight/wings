@@ -119,13 +119,14 @@ pub(crate) fn fold_constants(function: &mut Function) {
 /// yield identical register vectors. Returns `true` if any branch was pruned.
 pub(crate) fn prune_constant_branches(function: &mut Function) -> bool {
     let len = function.instructions.len();
+    let bounds = compute_branch_bounds(function);
     let mut has_candidate = false;
-    for index in 0..len {
+    for (index, &branch_bounds) in bounds.iter().enumerate() {
         if let Operation::If(cond) = function.instructions[index].operation {
             if matches!(
                 function.instructions[cond].operation,
                 Operation::Constant(_)
-            ) || is_trivial_identical_branch(function, index)
+            ) || is_trivial_identical_branch(function, index, branch_bounds)
             {
                 has_candidate = true;
                 break;
@@ -145,11 +146,11 @@ pub(crate) fn prune_constant_branches(function: &mut Function) -> bool {
         if let Operation::If(cond) = function.instructions[index].operation {
             let taken = match function.instructions[cond].operation {
                 Operation::Constant(value) => Some(value != 0),
-                _ if is_trivial_identical_branch(function, index) => Some(true),
+                _ if is_trivial_identical_branch(function, index, bounds[index]) => Some(true),
                 _ => None,
             };
             if let Some(take_then) = taken {
-                if let Some((else_idx, endif_idx)) = find_branch_bounds(function, index) {
+                if let Some((else_idx, endif_idx)) = bounds[index] {
                     let Operation::Else(ref then_values) =
                         function.instructions[else_idx].operation
                     else {
@@ -212,29 +213,36 @@ pub(crate) fn prune_constant_branches(function: &mut Function) -> bool {
     pruned
 }
 
-fn find_branch_bounds(function: &Function, if_idx: usize) -> Option<(usize, usize)> {
-    let mut depth = 0usize;
-    let mut else_idx = None;
-    for (idx, inst) in function.instructions.iter().enumerate().skip(if_idx + 1) {
+fn compute_branch_bounds(function: &Function) -> Vec<Option<(usize, usize)>> {
+    let mut bounds = vec![None; function.instructions.len()];
+    let mut stack: Vec<(usize, Option<usize>)> = Vec::new();
+    for (idx, inst) in function.instructions.iter().enumerate() {
         match inst.operation {
-            Operation::If(_) => depth += 1,
-            Operation::Else(_) if depth == 0 && else_idx.is_none() => {
-                else_idx = Some(idx);
+            Operation::If(_) => stack.push((idx, None)),
+            Operation::Else(_) => {
+                if let Some((_, else_slot)) = stack.last_mut() {
+                    if else_slot.is_none() {
+                        *else_slot = Some(idx);
+                    }
+                }
             }
             Operation::EndIf(_) => {
-                if depth == 0 {
-                    return else_idx.map(|e| (e, idx));
+                if let Some((if_idx, Some(else_idx))) = stack.pop() {
+                    bounds[if_idx] = Some((else_idx, idx));
                 }
-                depth -= 1;
             }
             _ => {}
         }
     }
-    None
+    bounds
 }
 
-fn is_trivial_identical_branch(function: &Function, if_idx: usize) -> bool {
-    let Some((else_idx, endif_idx)) = find_branch_bounds(function, if_idx) else {
+fn is_trivial_identical_branch(
+    function: &Function,
+    if_idx: usize,
+    bounds: Option<(usize, usize)>,
+) -> bool {
+    let Some((else_idx, endif_idx)) = bounds else {
         return false;
     };
     if else_idx != if_idx + 1 || endif_idx != else_idx + 1 {

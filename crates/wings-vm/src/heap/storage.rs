@@ -68,6 +68,9 @@ impl SlotExtraHandle {
 }
 
 pub(super) fn try_box<T>(value: T) -> Result<Box<T>, &'static str> {
+    const {
+        assert!(std::mem::size_of::<T>() > 0);
+    }
     let pointer = unsafe { alloc(Layout::new::<T>()) }.cast::<T>();
     if pointer.is_null() {
         return Err("heap side storage allocation failed");
@@ -283,6 +286,7 @@ impl BufferStorage {
                 let charged = buffer.charged_bytes();
                 pool.entries.push(Some(first));
                 pool.entries.push(Some(buffer.into_stored()));
+                pool.live = 2;
                 *self = Self::Pool(pool);
                 Ok((1, charged))
             }
@@ -338,6 +342,7 @@ impl BufferStorage {
 pub(super) struct BufferPool {
     entries: Vec<Option<StoredBuffer>>,
     free: Vec<u32>,
+    live: usize,
 }
 
 impl BufferPool {
@@ -345,30 +350,30 @@ impl BufferPool {
         try_box(Self {
             entries: Vec::new(),
             free: Vec::new(),
+            live: 0,
         })
     }
 
     #[inline]
     pub(super) fn live_count(&self) -> usize {
-        self.entries.len() - self.free.len()
+        self.live
     }
 
     #[inline]
     pub(super) fn is_empty(&self) -> bool {
-        self.entries.len() == self.free.len()
+        self.live == 0
     }
 
     #[inline]
     pub(super) fn has_spare(&self) -> bool {
-        let live = self.entries.len() - self.free.len();
-        self.entries.capacity() > live || self.free.capacity() > 0
+        self.entries.capacity() > self.live || self.free.capacity() > 0
     }
 
     /// Compacts live buffer entries down to exact capacity `live`, remapping
     /// `SlotExtraHandle::buffer` indices. Returns `true` when empty so the
     /// caller can drop the pool entirely.
     pub(super) fn compact(&mut self, slots: &mut [Slot]) -> bool {
-        let live = self.entries.len() - self.free.len();
+        let live = self.live;
         if live == 0 {
             return true;
         }
@@ -412,6 +417,7 @@ impl BufferPool {
         let charged = buffer.charged_bytes();
         if let Some(index) = self.free.pop() {
             self.entries[index as usize] = Some(buffer.into_stored());
+            self.live += 1;
             return Ok((index, charged));
         }
         let index = u32::try_from(self.entries.len())
@@ -420,12 +426,14 @@ impl BufferPool {
             .try_reserve(1)
             .map_err(|error| error.to_string())?;
         self.entries.push(Some(buffer.into_stored()));
+        self.live += 1;
         Ok((index, charged))
     }
 
     #[inline]
     pub(super) fn remove(&mut self, index: u32) -> Option<StoredBuffer> {
         let removed = self.entries.get_mut(index as usize)?.take()?;
+        self.live -= 1;
         if self.free.try_reserve(1).is_ok() {
             self.free.push(index);
         }

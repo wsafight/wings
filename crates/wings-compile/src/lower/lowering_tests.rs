@@ -411,7 +411,10 @@ fn chained_logical_operators_produce_nested_branch_regions() {
     let function = &handler(&program, "t").function;
     assert_eq!(count(function, |op| matches!(op, Operation::If(_))), 2);
     assert_eq!(count(function, |op| matches!(op, Operation::EndIf(_))), 2);
-    assert_eq!(count(function, |op| matches!(op, Operation::While(_))), 0);
+    assert_eq!(
+        count(function, |op| matches!(op, Operation::While(_, _))),
+        0
+    );
 }
 
 #[test]
@@ -1085,7 +1088,7 @@ fn while_loop_lowers_to_loop_while_endloop_region() {
     );
     let function = &handler(&program, "t").function;
     let loop_pos = positions(function, |op| matches!(op, Operation::Loop(_)));
-    let while_pos = positions(function, |op| matches!(op, Operation::While(_)));
+    let while_pos = positions(function, |op| matches!(op, Operation::While(_, _)));
     let end_pos = positions(function, |op| matches!(op, Operation::EndLoop(_)));
     assert_eq!(loop_pos.len(), 1);
     assert_eq!(while_pos.len(), 1);
@@ -2311,4 +2314,33 @@ fn block_local_binding_does_not_leak_and_preserves_outer_mutation() {
         "#,
     );
     program.validate().unwrap();
+}
+
+#[test]
+fn while_condition_mutation_flows_into_loop_exit_phis() {
+    let program = lower_ok(
+        r#"
+        actor P {
+            on f() -> int {
+                let x = 0
+                while if x < 3 { x = x + 1; true } else { x = 99; false } {
+                    let _ = x
+                }
+                x
+            }
+        }
+        "#,
+    );
+    program.validate().unwrap();
+    let func = &program.handlers[0].function;
+    let loop_idx = positions(func, |op| matches!(op, Operation::Loop(_)))[0];
+    let while_idx = positions(func, |op| matches!(op, Operation::While(_, _)))[0];
+    let Operation::While(_, ref exit_vals) = func.instructions[while_idx].operation else {
+        panic!("expected Operation::While");
+    };
+    assert_eq!(exit_vals.len(), 1);
+    assert_ne!(
+        exit_vals[0], loop_idx,
+        "exit phi must capture post-condition value, not loop header phi"
+    );
 }

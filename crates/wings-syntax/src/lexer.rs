@@ -130,20 +130,32 @@ pub struct Token {
     pub span: Span,
 }
 
-enum InterpFrame {
-    Brace,
-    String { is_fstring: bool, escaped: bool },
+enum NestedStringKind {
+    Regular,
+    FString,
+    Bytes,
 }
 
-fn is_fstring_prefix(bytes: &[u8], quote_offset: usize) -> bool {
-    if quote_offset == 0 || bytes[quote_offset - 1] != b'f' {
+enum InterpFrame {
+    Brace,
+    String {
+        kind: NestedStringKind,
+        escaped: bool,
+    },
+}
+
+fn is_quote_prefix(text: &str, quote_offset: usize, prefix: u8) -> bool {
+    let bytes = text.as_bytes();
+    if quote_offset == 0 || bytes[quote_offset - 1] != prefix {
         return false;
     }
     if quote_offset == 1 {
         return true;
     }
-    let prev = bytes[quote_offset - 2];
-    !(prev.is_ascii_alphanumeric() || prev == b'_')
+    !text[..quote_offset - 1]
+        .chars()
+        .next_back()
+        .is_some_and(|ch| ch == '_' || ch.is_alphanumeric())
 }
 
 fn scan_string_body(
@@ -163,7 +175,7 @@ fn scan_string_body(
         if let Some(top) = stack.last_mut() {
             match top {
                 InterpFrame::String {
-                    is_fstring: nested_f,
+                    kind,
                     escaped: nested_esc,
                 } => {
                     if *nested_esc {
@@ -175,7 +187,7 @@ fn scan_string_body(
                     } else if next == '"' {
                         stack.pop();
                         offset += step;
-                    } else if *nested_f && next == '{' {
+                    } else if matches!(kind, NestedStringKind::FString) && next == '{' {
                         if bytes.get(offset + 1) == Some(&b'{') {
                             offset += 2;
                         } else if stack.len() < 64 {
@@ -184,7 +196,10 @@ fn scan_string_body(
                         } else {
                             return (offset, false);
                         }
-                    } else if !*nested_f && next == '$' && bytes.get(offset + 1) == Some(&b'{') {
+                    } else if matches!(kind, NestedStringKind::Regular)
+                        && next == '$'
+                        && bytes.get(offset + 1) == Some(&b'{')
+                    {
                         if stack.len() < 64 {
                             stack.push(InterpFrame::Brace);
                             offset += 2;
@@ -198,9 +213,15 @@ fn scan_string_body(
                 InterpFrame::Brace => {
                     if next == '"' {
                         if stack.len() < 64 {
-                            let nested_f = is_fstring_prefix(bytes, offset);
+                            let kind = if is_quote_prefix(text, offset, b'f') {
+                                NestedStringKind::FString
+                            } else if is_quote_prefix(text, offset, b'b') {
+                                NestedStringKind::Bytes
+                            } else {
+                                NestedStringKind::Regular
+                            };
                             stack.push(InterpFrame::String {
-                                is_fstring: nested_f,
+                                kind,
                                 escaped: false,
                             });
                             offset += step;

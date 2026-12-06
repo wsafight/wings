@@ -32,6 +32,29 @@ pub(super) fn compile_body(
     max_frame_bytes: u32,
     procedures: &[FuncId],
 ) -> Result<(FuncId, u32), String> {
+    compile_body_inner(module, name, function, kind, max_frame_bytes, procedures)?
+        .ok_or_else(|| format!("scalar stack frame for {name} exceeded limit {max_frame_bytes}"))
+}
+
+pub(super) fn try_compile_inline_body(
+    module: &mut ObjectModule,
+    name: &str,
+    function: &Function,
+    kind: BodyKind,
+    max_frame_bytes: u32,
+    procedures: &[FuncId],
+) -> Result<Option<(FuncId, u32)>, String> {
+    compile_body_inner(module, name, function, kind, max_frame_bytes, procedures)
+}
+
+fn compile_body_inner(
+    module: &mut ObjectModule,
+    name: &str,
+    function: &Function,
+    kind: BodyKind,
+    max_frame_bytes: u32,
+    procedures: &[FuncId],
+) -> Result<Option<(FuncId, u32)>, String> {
     let mut context = module.make_context();
     let pointer_type = module.target_config().pointer_type();
     frame::configure_body_signature(&mut context.func.signature, kind, pointer_type);
@@ -350,17 +373,13 @@ pub(super) fn compile_body(
                 exit,
             )?,
             Operation::Loop(_) => builder.ins().iconst(types::I64, 0),
-            Operation::While(condition) => {
-                let (_, after, header_index, arity) =
-                    *loops.last().ok_or("missing validated loop")?;
+            Operation::While(condition, ref exit_values) => {
+                let (_, after, _, _) = *loops.last().ok_or("missing validated loop")?;
                 let body = builder.create_block();
-                builder.ins().brif(
-                    registers[condition],
-                    body,
-                    &[],
-                    after,
-                    &registers[header_index..header_index + arity],
-                );
+                let exit_args: Vec<Value> = exit_values.iter().map(|&reg| registers[reg]).collect();
+                builder
+                    .ins()
+                    .brif(registers[condition], body, &[], after, &exit_args);
                 builder.switch_to_block(body);
                 builder.ins().iconst(types::I64, 0)
             }
@@ -573,5 +592,9 @@ pub(super) fn compile_body(
         budget,
         block_terminated,
     );
-    frame::finalize_function(module, identifier, &mut context, name, max_frame_bytes)
+    if matches!(kind, BodyKind::InlineLeafHandler { .. }) {
+        frame::try_finalize_inline_function(module, identifier, &mut context, max_frame_bytes)
+    } else {
+        frame::finalize_function(module, identifier, &mut context, name, max_frame_bytes).map(Some)
+    }
 }

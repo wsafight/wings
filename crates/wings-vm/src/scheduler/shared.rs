@@ -248,7 +248,7 @@ impl Shared {
                         let inserted_at_head = self.run_queues.publish_earlier_timer(deadline);
                         if effect.timeout_ms == 0 {
                             drain_timers_after = true;
-                        } else if inserted_at_head && effect.timeout_ms <= 1 {
+                        } else if inserted_at_head && effect.timeout_ms < 50 {
                             wake = state.wake_all_parked();
                         }
                         return Ok(0);
