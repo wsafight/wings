@@ -1,88 +1,83 @@
-use super::http::parse_http_rpc_route;
-use super::reactor::{
-    PendingResponse, REACTOR_BUFFER_SHRINK_THRESHOLD, REACTOR_READ_CHUNK, ReactorConn,
-};
+use super::reactor::{PendingResponse, REACTOR_READ_CHUNK, ReactorBuffers, ReactorConn};
 use super::rpc::{RpcSubmission, submit_rpc};
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_tcp_frame(
+    shard: u8,
     conn: &mut ReactorConn,
     adapter: &cli::Adapter,
     entry: Option<(&ScalarModule, SchedulerPid)>,
     handle: &SchedulerHandle,
     max_steps: u64,
-    scratch_out: &mut Vec<u8>,
+    bufs: &mut ReactorBuffers,
 ) -> bool {
-    let Some(newline_pos) = conn.read_buf.iter().position(|&b| b == b'\n') else {
+    let unconsumed = &conn.read_buf[conn.read_pos..];
+    let Some(newline_rel) = unconsumed.iter().position(|&b| b == b'\n') else {
         return true;
     };
-    let line: Vec<u8> = conn.read_buf.drain(..=newline_pos).collect();
-    let trimmed = trim_ascii(&line);
+    let frame_len = newline_rel + 1;
+    let trimmed = trim_ascii(&unconsumed[..frame_len]);
     if trimmed.is_empty() {
+        conn.advance_read(frame_len);
         return true;
     }
-    scratch_out.clear();
-    let rpc: RpcEnvelope = match serde_json::from_slice(trimmed) {
-        Ok(rpc) => rpc,
-        Err(err) => {
-            conn.queue_rpc_error(
-                ServeProtocol::Tcp,
-                &RpcError::BadRequest(err.to_string()),
-                false,
-            );
-            return true;
-        }
+    bufs.out.clear();
+    let outcome = match bufs.json.parse_envelope(trimmed) {
+        Err(err) => Err(RpcError::BadRequest(err)),
+        Ok((view, msg_name, args)) => match entry {
+            None => Err(RpcError::UnknownHandler(msg_name.to_string())),
+            Some((entry_module, entry_pid)) => submit_rpc(
+                &conn.account,
+                adapter,
+                entry_module,
+                entry_pid,
+                handle,
+                max_steps,
+                view,
+                msg_name,
+                args,
+                &mut bufs.byte_args,
+                &mut bufs.out,
+            ),
+        },
     };
-    let Some((entry_module, entry_pid)) = entry else {
-        conn.queue_rpc_error(
-            ServeProtocol::Tcp,
-            &RpcError::UnknownHandler(rpc.message),
-            false,
-        );
-        return true;
-    };
-    match submit_rpc(
-        &conn.account,
-        adapter,
-        entry_module,
-        entry_pid,
-        handle,
-        max_steps,
-        &rpc.message,
-        &rpc.args,
-        scratch_out,
-    ) {
-        Ok(RpcSubmission::Immediate) => conn.write_buf.extend_from_slice(scratch_out),
+    conn.advance_read(frame_len);
+    match outcome {
+        Ok(RpcSubmission::Immediate) => conn.write_buf.extend_from_slice(&bufs.out),
         Ok(RpcSubmission::Pending {
             request,
             reply_type,
         }) => {
+            request.bind_reactor_shard(shard);
             conn.pending = Some(PendingResponse {
                 request,
                 reply_type,
                 http_close: false,
             });
         }
-        Err(err) => conn.queue_rpc_error(ServeProtocol::Tcp, &err, false),
+        Err(err) => conn.queue_rpc_error(ServeProtocol::Tcp, &err, false, &mut bufs.out),
     }
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_http_frame(
+    shard: u8,
     conn: &mut ReactorConn,
     adapter: &cli::Adapter,
     entry: Option<(&ScalarModule, SchedulerPid)>,
     handle: &SchedulerHandle,
     max_steps: u64,
-    scratch_out: &mut Vec<u8>,
+    bufs: &mut ReactorBuffers,
 ) -> bool {
-    let Some(header_end) = conn
-        .read_buf
+    let unconsumed = &conn.read_buf[conn.read_pos..];
+    let Some(header_end) = unconsumed
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map(|pos| pos + 4)
     else {
-        if conn.read_buf.len() > MAX_HTTP_HEADERS_BYTES {
+        if unconsumed.len() > MAX_HTTP_HEADERS_BYTES {
             conn.queue_http_json(
                 400,
                 "Bad Request",
@@ -92,23 +87,20 @@ pub(super) fn dispatch_http_frame(
         }
         return true;
     };
-    let header_str = match std::str::from_utf8(&conn.read_buf[..header_end]) {
-        Ok(s) => s,
-        Err(_) => {
-            conn.queue_http_json(
-                400,
-                "Bad Request",
-                b"{\"error\":\"invalid UTF-8 HTTP headers\"}\n",
-                true,
-            );
-            return true;
-        }
+    let Ok(header_str) = std::str::from_utf8(&unconsumed[..header_end]) else {
+        conn.queue_http_json(
+            400,
+            "Bad Request",
+            b"{\"error\":\"invalid UTF-8 HTTP headers\"}\n",
+            true,
+        );
+        return true;
     };
     let mut lines = header_str.split("\r\n");
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_string();
-    let raw_target = parts.next().unwrap_or("").to_string();
+    let method = parts.next().unwrap_or("");
+    let raw_target = parts.next().unwrap_or("");
     let version = parts.next().unwrap_or("");
     if method.is_empty() || raw_target.is_empty() || !version.starts_with("HTTP/1.") {
         conn.queue_http_json(
@@ -165,14 +157,15 @@ pub(super) fn dispatch_http_frame(
         }
     }
     let total_len = header_end + content_length;
-    if conn.read_buf.len() < total_len {
+    if unconsumed.len() < total_len {
         return true;
     }
-    let body: Vec<u8> = conn.read_buf[header_end..total_len].to_vec();
-    conn.read_buf.drain(..total_len);
-    let path = raw_target.split('?').next().unwrap_or(&raw_target);
+    let path = raw_target.split('?').next().unwrap_or(raw_target);
+    let is_get = method == "GET";
+    let is_post = method == "POST";
 
-    if method == "GET" && path == "/healthz" {
+    if is_get && path == "/healthz" {
+        conn.advance_read(total_len);
         if handle.is_draining() {
             conn.queue_http_json(
                 503,
@@ -185,75 +178,89 @@ pub(super) fn dispatch_http_frame(
         }
         return true;
     }
-    if method == "GET" && path == "/metrics" {
-        scratch_out.clear();
-        let _ = serde_json::to_writer(&mut *scratch_out, &handle.metrics());
-        scratch_out.push(b'\n');
-        conn.queue_http_json(200, "OK", scratch_out, close_conn);
+    if is_get && path == "/metrics" {
+        conn.advance_read(total_len);
+        bufs.out.clear();
+        let _ = serde_json::to_writer(&mut bufs.out, &handle.metrics());
+        bufs.out.push(b'\n');
+        conn.queue_http_json(200, "OK", &bufs.out, close_conn);
         return true;
     }
-    if method == "GET" && path == "/metrics/prometheus" {
+    if is_get && path == "/metrics/prometheus" {
+        conn.advance_read(total_len);
         let text = handle.metrics().to_prometheus_text();
         conn.queue_http_text(200, "OK", text.as_bytes(), close_conn);
         return true;
     }
-    if method == "GET" && path == "/faults" {
-        scratch_out.clear();
-        let _ = serde_json::to_writer(&mut *scratch_out, &handle.recent_faults());
-        scratch_out.push(b'\n');
-        conn.queue_http_json(200, "OK", scratch_out, close_conn);
+    if is_get && path == "/faults" {
+        conn.advance_read(total_len);
+        bufs.out.clear();
+        let _ = serde_json::to_writer(&mut bufs.out, &handle.recent_faults());
+        bufs.out.push(b'\n');
+        conn.queue_http_json(200, "OK", &bufs.out, close_conn);
         return true;
     }
-    if method != "POST" {
+    if !is_post {
+        conn.advance_read(total_len);
         conn.queue_http_json(404, "Not Found", b"{\"error\":\"not_found\"}\n", close_conn);
         return true;
     }
-    match parse_http_rpc_route(path, &body) {
-        Err(RouteError::NotFound) => {
-            conn.queue_http_json(404, "Not Found", b"{\"error\":\"not_found\"}\n", close_conn);
-        }
-        Err(RouteError::BadRequest(err)) => {
-            scratch_out.clear();
-            let _ = serde_json::to_writer(&mut *scratch_out, &ErrorResponse { error: &err });
-            scratch_out.push(b'\n');
-            conn.queue_http_json(400, "Bad Request", scratch_out, close_conn);
-        }
-        Ok((msg_name, args)) => {
-            let Some((entry_module, entry_pid)) = entry else {
-                conn.queue_rpc_error(
-                    ServeProtocol::Http,
-                    &RpcError::UnknownHandler(msg_name),
-                    close_conn,
-                );
-                return true;
-            };
-            scratch_out.clear();
-            match submit_rpc(
+
+    let body = &unconsumed[header_end..total_len];
+    enum PostResult {
+        NotFound,
+        BadRoute(String),
+        Submitted(Result<RpcSubmission, RpcError>),
+    }
+    bufs.out.clear();
+    let post_res = match bufs.json.parse_http_route(path, body) {
+        Err(RouteError::NotFound) => PostResult::NotFound,
+        Err(RouteError::BadRequest(err)) => PostResult::BadRoute(err),
+        Ok((view, msg_name, args)) => match entry {
+            None => PostResult::Submitted(Err(RpcError::UnknownHandler(msg_name.to_string()))),
+            Some((entry_module, entry_pid)) => PostResult::Submitted(submit_rpc(
                 &conn.account,
                 adapter,
                 entry_module,
                 entry_pid,
                 handle,
                 max_steps,
-                &msg_name,
-                &args,
-                scratch_out,
-            ) {
-                Ok(RpcSubmission::Immediate) => {
-                    conn.queue_http_json(200, "OK", scratch_out, close_conn);
-                }
-                Ok(RpcSubmission::Pending {
-                    request,
-                    reply_type,
-                }) => {
-                    conn.pending = Some(PendingResponse {
-                        request,
-                        reply_type,
-                        http_close: close_conn,
-                    });
-                }
-                Err(err) => conn.queue_rpc_error(ServeProtocol::Http, &err, close_conn),
-            }
+                view,
+                msg_name,
+                args,
+                &mut bufs.byte_args,
+                &mut bufs.out,
+            )),
+        },
+    };
+    conn.advance_read(total_len);
+
+    match post_res {
+        PostResult::NotFound => {
+            conn.queue_http_json(404, "Not Found", b"{\"error\":\"not_found\"}\n", close_conn);
+        }
+        PostResult::BadRoute(err) => {
+            bufs.out.clear();
+            let _ = serde_json::to_writer(&mut bufs.out, &ErrorResponse { error: &err });
+            bufs.out.push(b'\n');
+            conn.queue_http_json(400, "Bad Request", &bufs.out, close_conn);
+        }
+        PostResult::Submitted(Ok(RpcSubmission::Immediate)) => {
+            conn.queue_http_json(200, "OK", &bufs.out, close_conn);
+        }
+        PostResult::Submitted(Ok(RpcSubmission::Pending {
+            request,
+            reply_type,
+        })) => {
+            request.bind_reactor_shard(shard);
+            conn.pending = Some(PendingResponse {
+                request,
+                reply_type,
+                http_close: close_conn,
+            });
+        }
+        PostResult::Submitted(Err(err)) => {
+            conn.queue_rpc_error(ServeProtocol::Http, &err, close_conn, &mut bufs.out);
         }
     }
     true
@@ -261,25 +268,26 @@ pub(super) fn dispatch_http_frame(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn drain_buffered_frames(
+    shard: u8,
     protocol: ServeProtocol,
     conn: &mut ReactorConn,
     adapter: &cli::Adapter,
     entry: Option<(&ScalarModule, SchedulerPid)>,
     handle: &SchedulerHandle,
     max_steps: u64,
-    scratch_out: &mut Vec<u8>,
+    bufs: &mut ReactorBuffers,
 ) -> bool {
     while conn.pending.is_none() && !conn.close_after_write && !conn.has_write_pending() {
-        let before = conn.read_buf.len();
+        let before = conn.unconsumed_len();
         if before == 0 {
             break;
         }
         let ok = match protocol {
             ServeProtocol::Tcp => {
-                dispatch_tcp_frame(conn, adapter, entry, handle, max_steps, scratch_out)
+                dispatch_tcp_frame(shard, conn, adapter, entry, handle, max_steps, bufs)
             }
             ServeProtocol::Http => {
-                dispatch_http_frame(conn, adapter, entry, handle, max_steps, scratch_out)
+                dispatch_http_frame(shard, conn, adapter, entry, handle, max_steps, bufs)
             }
         };
         if !ok {
@@ -288,18 +296,17 @@ pub(super) fn drain_buffered_frames(
         if conn.has_write_pending() && !conn.flush_write() {
             return false;
         }
-        if conn.read_buf.len() == before {
+        if conn.unconsumed_len() == before {
             break;
         }
     }
-    if conn.read_buf.is_empty() && conn.read_buf.capacity() > REACTOR_BUFFER_SHRINK_THRESHOLD {
-        conn.read_buf.shrink_to(REACTOR_BUFFER_SHRINK_THRESHOLD);
-    }
+    conn.compact_read_buf();
     true
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_readable(
+    shard: u8,
     protocol: ServeProtocol,
     conn: &mut ReactorConn,
     read_tmp: &mut [u8; REACTOR_READ_CHUNK],
@@ -307,7 +314,7 @@ pub(super) fn handle_readable(
     entry: Option<(&ScalarModule, SchedulerPid)>,
     handle: &SchedulerHandle,
     max_steps: u64,
-    scratch_out: &mut Vec<u8>,
+    bufs: &mut ReactorBuffers,
 ) -> bool {
     let max_read = match protocol {
         ServeProtocol::Tcp => MAX_LINE_BYTES,
@@ -321,7 +328,7 @@ pub(super) fn handle_readable(
             }
             Ok(n) => {
                 conn.last_activity = Instant::now();
-                if conn.read_buf.len() + n > max_read {
+                if conn.unconsumed_len() + n > max_read {
                     if matches!(protocol, ServeProtocol::Http) {
                         conn.queue_http_json(
                             400,
@@ -341,13 +348,7 @@ pub(super) fn handle_readable(
         }
     }
     if !drain_buffered_frames(
-        protocol,
-        conn,
-        adapter,
-        entry,
-        handle,
-        max_steps,
-        scratch_out,
+        shard, protocol, conn, adapter, entry, handle, max_steps, bufs,
     ) {
         return false;
     }

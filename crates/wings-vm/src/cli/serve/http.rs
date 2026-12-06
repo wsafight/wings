@@ -20,6 +20,8 @@ pub(super) fn handle_http_connection(
     let (mut headers_buf, _hdr_charge) = reserve_vec(account, MAX_HTTP_HEADERS_BYTES)?;
     let (mut body_buf, _body_charge) = reserve_vec(account, MAX_HTTP_BODY_BYTES)?;
     let (mut out, _out_charge) = reserve_vec(account, MAX_RESPONSE_BYTES)?;
+    let mut json_scratch = json_arena::JsonScratch::default();
+    let mut byte_args = Vec::new();
     loop {
         headers_buf.clear();
         match read_http_headers(&mut reader, &mut headers_buf) {
@@ -166,51 +168,8 @@ pub(super) fn handle_http_connection(
             }
             continue;
         }
-        let parsed_rpc: Result<(String, Vec<Value>), RouteError> = if path == "/" {
-            serde_json::from_slice::<RpcEnvelope>(&body_buf)
-                .map(|rpc| (rpc.message, rpc.args))
-                .map_err(|e| RouteError::BadRequest(e.to_string()))
-        } else {
-            let handler_name = path.trim_start_matches('/');
-            if handler_name.is_empty() || handler_name.contains('/') {
-                Err(RouteError::NotFound)
-            } else {
-                let trimmed = trim_ascii(&body_buf);
-                if trimmed.is_empty() {
-                    Ok((handler_name.to_string(), Vec::new()))
-                } else if trimmed.first() == Some(&b'[') {
-                    serde_json::from_slice::<Vec<Value>>(trimmed)
-                        .map(|args| (handler_name.to_string(), args))
-                        .map_err(|e| RouteError::BadRequest(e.to_string()))
-                } else {
-                    serde_json::from_slice::<Value>(trimmed)
-                        .map_err(|e| RouteError::BadRequest(e.to_string()))
-                        .and_then(|val| match val {
-                            Value::Object(mut map)
-                                if map.len() == 1
-                                    && map.get("args").is_some_and(Value::is_array) =>
-                            {
-                                let arr = match map.remove("args") {
-                                    Some(Value::Array(items)) => items,
-                                    _ => unreachable!(),
-                                };
-                                Ok((handler_name.to_string(), arr))
-                            }
-                            Value::Object(map) if map.is_empty() => {
-                                Ok((handler_name.to_string(), Vec::new()))
-                            }
-                            Value::Object(map) => {
-                                Ok((handler_name.to_string(), vec![Value::Object(map)]))
-                            }
-                            _ => Err(RouteError::BadRequest(
-                                "expected JSON array or object body".into(),
-                            )),
-                        })
-                }
-            }
-        };
         out.clear();
-        match parsed_rpc {
+        match json_scratch.parse_http_route(path, &body_buf) {
             Err(RouteError::NotFound) => {
                 write_http_response(
                     &mut writer,
@@ -225,7 +184,7 @@ pub(super) fn handle_http_connection(
                 out.push(b'\n');
                 write_http_response(&mut writer, 400, "Bad Request", &out, close_conn)?;
             }
-            Ok((msg_name, args)) => {
+            Ok((view, msg_name, args)) => {
                 match execute_rpc(
                     account,
                     &adapter,
@@ -233,8 +192,10 @@ pub(super) fn handle_http_connection(
                     entry_pid,
                     handle,
                     max_steps,
-                    &msg_name,
-                    &args,
+                    view,
+                    msg_name,
+                    args,
+                    &mut byte_args,
                     &mut out,
                 ) {
                     Ok(()) => {
@@ -256,48 +217,6 @@ pub(super) fn handle_http_connection(
         }
     }
     Ok(())
-}
-
-pub(super) fn parse_http_rpc_route(
-    path: &str,
-    body: &[u8],
-) -> Result<(String, Vec<Value>), RouteError> {
-    if path == "/" {
-        return serde_json::from_slice::<RpcEnvelope>(body)
-            .map(|rpc| (rpc.message, rpc.args))
-            .map_err(|e| RouteError::BadRequest(e.to_string()));
-    }
-    let handler_name = path.trim_start_matches('/');
-    if handler_name.is_empty() || handler_name.contains('/') {
-        return Err(RouteError::NotFound);
-    }
-    let trimmed = trim_ascii(body);
-    if trimmed.is_empty() {
-        Ok((handler_name.to_string(), Vec::new()))
-    } else if trimmed.first() == Some(&b'[') {
-        serde_json::from_slice::<Vec<Value>>(trimmed)
-            .map(|args| (handler_name.to_string(), args))
-            .map_err(|e| RouteError::BadRequest(e.to_string()))
-    } else {
-        serde_json::from_slice::<Value>(trimmed)
-            .map_err(|e| RouteError::BadRequest(e.to_string()))
-            .and_then(|val| match val {
-                Value::Object(mut map)
-                    if map.len() == 1 && map.get("args").is_some_and(Value::is_array) =>
-                {
-                    let arr = match map.remove("args") {
-                        Some(Value::Array(items)) => items,
-                        _ => unreachable!(),
-                    };
-                    Ok((handler_name.to_string(), arr))
-                }
-                Value::Object(map) if map.is_empty() => Ok((handler_name.to_string(), Vec::new())),
-                Value::Object(map) => Ok((handler_name.to_string(), vec![Value::Object(map)])),
-                _ => Err(RouteError::BadRequest(
-                    "expected JSON array or object body".into(),
-                )),
-            })
-    }
 }
 
 pub(super) fn append_http_response(

@@ -5,6 +5,22 @@ impl IngressRequest {
         self.reply_type
     }
 
+    #[cfg(unix)]
+    #[inline]
+    pub fn bind_reactor_shard(&self, shard: u8) {
+        if !self.active || usize::from(shard) >= MAX_REACTOR_SHARDS {
+            return;
+        }
+        let slot_ref = &self.table.slots[self.slot];
+        slot_ref.reactor_shard.store(shard, Ordering::SeqCst);
+        // Dekker pair with `phase.store(READY, SeqCst)` / `notify_slot`: if the
+        // worker published the reply before `reactor_shard` became visible,
+        // trigger the targeted shard wake immediately so the reactor never sleeps.
+        if slot_ref.is_ready(Ordering::SeqCst) {
+            self.table.notify_reactor_shard(usize::from(shard));
+        }
+    }
+
     #[inline]
     fn retire_scalar_ready(&self) -> i64 {
         let slot_ref = &self.table.slots[self.slot];

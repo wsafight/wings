@@ -1,6 +1,11 @@
 use super::*;
 
 impl SchedulerHandle {
+    #[inline]
+    pub fn worker_count(&self) -> usize {
+        self.shared.config.workers
+    }
+
     #[cfg(unix)]
     pub fn set_reply_wake_fd(&self, fd: i32) {
         self.shared.replies.set_reactor_wake_fd(fd);
@@ -9,6 +14,16 @@ impl SchedulerHandle {
     #[cfg(unix)]
     pub fn ack_reply_wake(&self) {
         self.shared.replies.ack_reactor_wake();
+    }
+
+    #[cfg(unix)]
+    pub fn set_reply_wake_fd_shard(&self, shard: usize, fd: i32) {
+        self.shared.replies.set_reactor_wake_fd_shard(shard, fd);
+    }
+
+    #[cfg(unix)]
+    pub fn ack_reply_wake_shard(&self, shard: usize) {
+        self.shared.replies.ack_reactor_wake_shard(shard);
     }
 
     pub fn register_modules(&self, modules: &[ScalarModule]) -> Result<(), String> {
