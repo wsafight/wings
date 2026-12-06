@@ -418,6 +418,11 @@ pub const fn encode_capability(instance: u64, slot: u32, generation: u32) -> Opt
     Some(raw as i64)
 }
 
+/// Encodes a request capability, folding the 64-bit slot generation into the
+/// 32 bits the capability word carries. Validation inside the runtime compares
+/// the full 64-bit generation, so a generation at or above 2^32 would mint a
+/// capability that can never match again; the runtime retires request slots at
+/// that boundary instead, keeping every issued capability resolvable.
 pub const fn encode_request_capability(instance: u64, slot: u32, generation: u64) -> Option<i64> {
     if slot >= MAX_CAPABILITY_SLOTS || generation == 0 {
         return None;

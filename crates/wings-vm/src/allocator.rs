@@ -14,10 +14,14 @@ pub struct NativeAllocatorStats {
 
 /// Global Rust heap ledger and optional hard-ceiling enforcement wrapper over [`System`].
 ///
-/// Tracks exact requested [`Layout`] bytes alongside size-class-rounded usable bytes
-/// (`usable_bytes - requested_bytes = fragmentation_bytes`) using deterministic
-/// layout-only size-class rounding so `alloc`, `realloc`, and `dealloc` stay symmetric
-/// without touching freed pointers.
+/// Tracks exact requested [`Layout`] bytes alongside *measured* allocator-usable bytes
+/// (`usable_bytes - requested_bytes = fragmentation_bytes`). Where the platform libc
+/// exposes block-size introspection (`malloc_usable_size` on Linux/Android,
+/// `malloc_size` on macOS), every charge measures the actual block it pays for, so
+/// over-aligned and huge allocations stop deviating from the size-class heuristic;
+/// other targets fall back to deterministic layout-only rounding. Either way charges
+/// are symmetric per pointer: `dealloc` re-measures the same live block before freeing
+/// it, so the ledger settles exactly with zero estimation error accumulation.
 ///
 /// Hot-path `alloc`/`dealloc` calls accumulate deltas in thread-local storage and
 /// flush in 64 KiB batches so normal allocations execute zero global atomic RMWs.
@@ -51,6 +55,43 @@ pub const fn allocator_usable_size(layout: Layout) -> usize {
         None => min_bytes,
     }
 }
+
+/// Measures the allocator-reported usable size of a live block. Must only be
+/// called with a non-null pointer returned by `System` that has not been freed
+/// or reallocated yet, which is exactly what every charge site guarantees.
+/// Accounting is symmetric per pointer rather than per layout, so the ledger
+/// never depends on how size classes round at all on these platforms.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[inline]
+unsafe fn measured_usable_size(ptr: *mut u8) -> u64 {
+    unsafe { libc::malloc_usable_size(ptr.cast()) as u64 }
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+unsafe fn measured_usable_size(ptr: *mut u8) -> u64 {
+    unsafe { libc::malloc_size(ptr.cast()) as u64 }
+}
+
+/// Usable bytes charged for one live block. Platforms with allocator
+/// introspection measure the block itself; the rest fall back to the
+/// deterministic size-class estimate so charges stay symmetric per layout.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[inline]
+unsafe fn usable_size_of(ptr: *mut u8, _layout: Layout) -> u64 {
+    unsafe { measured_usable_size(ptr) }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+#[inline]
+unsafe fn usable_size_of(_ptr: *mut u8, layout: Layout) -> u64 {
+    allocator_usable_size(layout) as u64
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+const MEASURED: bool = false;
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+const MEASURED: bool = true;
 
 // Keep the read-mostly hard limit isolated on its own cache line so hot-path
 // `alloc` loads stay in MESI Shared state even while other threads flush deltas.
@@ -272,16 +313,29 @@ impl WingsAllocator {
 }
 
 unsafe impl GlobalAlloc for WingsAllocator {
+    // Charges are admitted against the size-class estimate *before* the system
+    // allocator runs so a hard-limit rejection never pays for a syscall, then
+    // corrected to the measured block size afterwards. The correction bypasses
+    // limit admission, but it only ever adjusts by the estimator's error on a
+    // block the admission already accepted, so steady-state enforcement and
+    // the settled ledger are both exact.
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let req = layout.size() as u64;
-        let usable = allocator_usable_size(layout) as u64;
-        if !self.try_reserve(req, usable) {
+        let estimate = allocator_usable_size(layout) as u64;
+        if !self.try_reserve(req, estimate) {
             return std::ptr::null_mut();
         }
         let ptr = unsafe { System.alloc(layout) };
         if ptr.is_null() {
-            self.release(req, usable);
+            self.release(req, estimate);
+            return ptr;
+        }
+        if MEASURED {
+            let actual = unsafe { usable_size_of(ptr, layout) };
+            if actual != estimate {
+                active_add(0, actual as i64 - estimate as i64);
+            }
         }
         ptr
     }
@@ -289,13 +343,20 @@ unsafe impl GlobalAlloc for WingsAllocator {
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         let req = layout.size() as u64;
-        let usable = allocator_usable_size(layout) as u64;
-        if !self.try_reserve(req, usable) {
+        let estimate = allocator_usable_size(layout) as u64;
+        if !self.try_reserve(req, estimate) {
             return std::ptr::null_mut();
         }
         let ptr = unsafe { System.alloc_zeroed(layout) };
         if ptr.is_null() {
-            self.release(req, usable);
+            self.release(req, estimate);
+            return ptr;
+        }
+        if MEASURED {
+            let actual = unsafe { usable_size_of(ptr, layout) };
+            if actual != estimate {
+                active_add(0, actual as i64 - estimate as i64);
+            }
         }
         ptr
     }
@@ -306,38 +367,52 @@ unsafe impl GlobalAlloc for WingsAllocator {
             return std::ptr::null_mut();
         };
         let old_req = old_layout.size() as u64;
-        let old_usable = allocator_usable_size(old_layout) as u64;
-        let new_req = new_layout.size() as u64;
-        let new_usable = allocator_usable_size(new_layout) as u64;
-        if new_usable > old_usable {
-            let add_req = new_req.saturating_sub(old_req);
-            let add_usable = new_usable - old_usable;
-            if !self.try_reserve(add_req, add_usable) {
-                return std::ptr::null_mut();
-            }
-            let resized = unsafe { System.realloc(ptr, old_layout, new_size) };
-            if resized.is_null() {
-                self.release(add_req, add_usable);
-            } else if new_req < old_req {
-                let sub_req = old_req - new_req;
-                active_add(-(sub_req as i64), 0);
-            }
-            resized
+        let new_req = new_size as u64;
+        // The old block is still live here, so measuring it is exact regardless
+        // of platform. Growth admission must happen before the realloc because
+        // a successful realloc cannot be undone; growth is predicted with the
+        // size-class estimate of the new layout and corrected after measuring
+        // the resized block, while shrinkage needs no admission at all.
+        let old_usable = if MEASURED {
+            unsafe { usable_size_of(ptr, old_layout) }
         } else {
-            let resized = unsafe { System.realloc(ptr, old_layout, new_size) };
-            if !resized.is_null() {
-                let req_delta = new_req as i64 - old_req as i64;
-                let usable_delta = -((old_usable - new_usable) as i64);
-                active_add(req_delta, usable_delta);
-            }
-            resized
+            allocator_usable_size(old_layout) as u64
+        };
+        let estimate = allocator_usable_size(new_layout) as u64;
+        let growth = estimate.saturating_sub(old_usable);
+        let admitted = growth > 0 && self.try_reserve(new_req.saturating_sub(old_req), growth);
+        if growth > 0 && !admitted {
+            return std::ptr::null_mut();
         }
+        let resized = unsafe { System.realloc(ptr, old_layout, new_size) };
+        if resized.is_null() {
+            if admitted {
+                self.release(new_req.saturating_sub(old_req), growth);
+            }
+            return resized;
+        }
+        let new_usable = if MEASURED {
+            unsafe { usable_size_of(resized, new_layout) }
+        } else {
+            estimate
+        };
+        let req_delta = new_req as i64 - old_req as i64;
+        let usable_delta = new_usable as i64 - old_usable as i64;
+        if admitted {
+            let req_correction = req_delta - new_req.saturating_sub(old_req) as i64;
+            active_add(req_correction, usable_delta - growth as i64);
+        } else {
+            active_add(req_delta, usable_delta);
+        }
+        resized
     }
 
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         let req = layout.size() as u64;
-        let usable = allocator_usable_size(layout) as u64;
+        // Measure before freeing: the charge is symmetric per pointer, so the
+        // ledger settles exactly no matter how size classes round.
+        let usable = unsafe { usable_size_of(ptr, layout) };
         unsafe { System.dealloc(ptr, layout) };
         self.release(req, usable);
     }
@@ -361,33 +436,43 @@ mod tests {
         assert_eq!(allocator_usable_size(layout), 32);
         let ptr = unsafe { alloc.alloc(layout) };
         assert!(!ptr.is_null());
+        let first_usable = unsafe { usable_size_of(ptr, layout) };
+        assert!(first_usable >= 24);
         let stats = alloc.stats();
         assert_eq!(stats.requested_bytes, before.requested_bytes + 24);
-        assert_eq!(stats.usable_bytes, before.usable_bytes + 32);
-        assert_eq!(stats.fragmentation_bytes, before.fragmentation_bytes + 8);
+        assert_eq!(stats.usable_bytes, before.usable_bytes + first_usable);
+        assert_eq!(
+            stats.fragmentation_bytes,
+            before.fragmentation_bytes + (first_usable - 24)
+        );
         assert!(stats.peak_usable_bytes >= stats.usable_bytes);
 
-        alloc.set_limit_bytes(before.usable_bytes + 48);
+        alloc.set_limit_bytes(before.usable_bytes + first_usable + 1);
         let denied = unsafe { alloc.alloc(Layout::from_size_align(32, 8).unwrap()) };
         assert!(denied.is_null());
         assert_eq!(
             alloc.stats().rejected_allocations,
             before.rejected_allocations + 1
         );
-        assert_eq!(alloc.stats().usable_bytes, before.usable_bytes + 32);
+        assert_eq!(
+            alloc.stats().usable_bytes,
+            before.usable_bytes + first_usable
+        );
 
         alloc.set_limit_bytes(0);
         let grown = unsafe { alloc.realloc(ptr, layout, 100) };
         assert!(!grown.is_null());
+        let grown_layout = Layout::from_size_align(100, 8).unwrap();
+        let grown_usable = unsafe { usable_size_of(grown, grown_layout) };
+        assert!(grown_usable >= 100);
         let after_grow = alloc.stats();
         assert_eq!(after_grow.requested_bytes, before.requested_bytes + 100);
-        assert_eq!(after_grow.usable_bytes, before.usable_bytes + 112);
+        assert_eq!(after_grow.usable_bytes, before.usable_bytes + grown_usable);
         assert_eq!(
             after_grow.fragmentation_bytes,
-            before.fragmentation_bytes + 12
+            before.fragmentation_bytes + (grown_usable - 100)
         );
 
-        let grown_layout = Layout::from_size_align(100, 8).unwrap();
         unsafe { alloc.dealloc(grown, grown_layout) };
         let final_stats = alloc.stats();
         assert_eq!(final_stats.requested_bytes, before.requested_bytes);
@@ -403,16 +488,16 @@ mod tests {
         // Real cross-thread ownership transfer: allocate here, free on a
         // consumer thread, and confirm the ledger settles exactly.
         let layout = Layout::from_size_align(8192, 16).unwrap();
-        let usable = allocator_usable_size(layout) as u64;
-        let ptrs: Vec<*mut u8> = (0..8)
+        let ptrs: Vec<(*mut u8, u64)> = (0..8)
             .map(|_| unsafe {
                 let ptr = alloc.alloc(layout);
                 assert!(!ptr.is_null());
-                ptr
+                (ptr, usable_size_of(ptr, layout))
             })
             .collect();
+        let usable_total: u64 = ptrs.iter().map(|&(_, usable)| usable).sum();
         let before = alloc.stats();
-        let moved: Vec<usize> = ptrs.iter().map(|ptr| *ptr as usize).collect();
+        let moved: Vec<usize> = ptrs.iter().map(|&(ptr, _)| ptr as usize).collect();
         std::thread::spawn(move || {
             for ptr in moved {
                 unsafe { alloc.dealloc(ptr as *mut u8, layout) };
@@ -422,7 +507,7 @@ mod tests {
         .unwrap();
         let settled = alloc.stats();
         assert_eq!(settled.requested_bytes, before.requested_bytes - 8 * 8192);
-        assert_eq!(settled.usable_bytes, before.usable_bytes - 8 * usable);
+        assert_eq!(settled.usable_bytes, before.usable_bytes - usable_total);
 
         // Direct probe of the pathological ordering: a consumer's large
         // negative flush lands while the producer's positive delta is still

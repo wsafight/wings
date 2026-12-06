@@ -286,7 +286,9 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                         cursor: 0,
                         expression_nodes: self.expression_nodes,
                         expression_depth: self.expression_depth,
+                        expression_limit_reported: self.expression_limit_reported,
                         block_depth: self.block_depth,
+                        bracket_depth: 0,
                         diagnostics: Vec::new(),
                     };
                     let expr = sub.expression(0, true, true);
@@ -294,6 +296,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                         sub.error_at("unexpected tokens after interpolated expression", hole_span);
                     }
                     self.expression_nodes = sub.expression_nodes;
+                    self.expression_limit_reported |= sub.expression_limit_reported;
                     for diag in sub.diagnostics {
                         if self.diagnostics.len() < MAX_DIAGNOSTICS {
                             self.diagnostics.push(diag);

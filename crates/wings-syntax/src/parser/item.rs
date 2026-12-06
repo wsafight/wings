@@ -194,6 +194,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
         };
         self.expect(TokenKind::Equal, "expected '=' before initial state");
         self.expression_nodes = 0;
+        self.expression_limit_reported = false;
         let default = self.expression(0, false, true);
         self.separator();
         State { name, ty, default }
@@ -228,6 +229,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
         if self.at(TokenKind::FatArrow) {
             let arrow = self.bump();
             self.expression_nodes = 0;
+            self.expression_limit_reported = false;
             if self.at(TokenKind::LeftBrace) {
                 return self.block();
             }

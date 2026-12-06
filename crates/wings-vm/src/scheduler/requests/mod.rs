@@ -496,6 +496,74 @@ pub(super) fn retire_request(slot: &mut RequestSlot) {
         !pending.publisher && pending.completion.is_none() && !pending.delivering
     }) {
         slot.pending.take();
-        slot.generation = slot.generation.checked_add(1).unwrap_or(0);
+        // Capabilities fold the 64-bit generation into 32 bits while internal
+        // validation compares the full value, so a generation of 2^32 or
+        // higher would mint dead-on-arrival capabilities whose requests could
+        // never complete. Retiring the slot at the fold boundary keeps every
+        // issued capability resolvable, converting an otherwise unbounded
+        // stall into honest capacity exhaustion after ~2^32 uses of one slot.
+        match slot.generation.checked_add(1) {
+            Some(next) if next < (1u64 << 32) => slot.generation = next,
+            _ => slot.generation = 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::{RequestSlot, retire_request};
+    use crate::ResourceAccount;
+    use crate::scheduler::envelope::Pending;
+    use crate::{Reservation, Resources, SchedulerPid};
+
+    fn pending(account: &ResourceAccount) -> Pending {
+        Pending {
+            owner: SchedulerPid {
+                scheduler: 1,
+                slot: 0,
+                generation: 1,
+            },
+            target: SchedulerPid {
+                scheduler: 1,
+                slot: 1,
+                generation: 1,
+            },
+            capability: 1,
+            deadline: Instant::now(),
+            outcome: None,
+            publisher: false,
+            delivering: false,
+            owner_retired: false,
+            completion: None,
+            _charge: Reservation::from_raw_bytes(account, 8),
+        }
+    }
+
+    #[test]
+    fn fold_boundary_retires_the_slot_permanently() {
+        let limit = Resources {
+            bytes: 1 << 20,
+            processes: 2,
+            messages: 2,
+            requests: 2,
+        };
+        let account = ResourceAccount::vm(limit);
+        for (start, expected) in [
+            (1u64, 2u64),
+            ((1u64 << 32) - 2, (1u64 << 32) - 1),
+            ((1u64 << 32) - 1, 0),
+            (1u64 << 32, 0),
+            (u64::MAX, 0),
+        ] {
+            let mut slot = RequestSlot {
+                generation: start,
+                pending: Some(pending(&account)),
+            };
+            retire_request(&mut slot);
+            assert!(slot.pending.is_none());
+            assert_eq!(slot.generation, expected, "generation {start}");
+        }
     }
 }

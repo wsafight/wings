@@ -89,6 +89,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
             }
             let previous = self.cursor;
             self.expression_nodes = 0;
+            self.expression_limit_reported = false;
             if self.at(TokenKind::While) {
                 self.bump();
                 let condition = self.expression(0, true, false);

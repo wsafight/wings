@@ -597,6 +597,60 @@ fn expression_work_limit_recovers_and_resets_for_following_handler() {
 }
 
 #[test]
+fn expression_limit_recovery_consumes_the_poisoned_tail_without_cascading() {
+    // A 300-term infix chain exceeds the 256-node budget mid-expression. The
+    // remaining terms must be consumed by recovery rather than re-parsed as
+    // phantom statements, so the parse reports exactly one diagnostic.
+    let long = std::iter::repeat_n("1", 300)
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let parsed = parse(&format!(
+        "actor P {{ state n = 0; on huge -> int {{ {long} }} }}"
+    ));
+    assert_eq!(
+        parsed
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "S003")
+            .count(),
+        1,
+        "{:?}",
+        parsed.diagnostics
+    );
+
+    // Multiline tails inside parentheses are part of the same expression:
+    // recovery must consume across the newlines inside the brackets without
+    // touching the enclosing closing parenthesis or the handler brace.
+    let spread = std::iter::repeat_n("1", 300)
+        .collect::<Vec<_>>()
+        .join("\n  + ");
+    let parsed = parse(&format!(
+        "actor P {{ state n = 0; on huge -> int {{ f({spread}) }} on next -> int {{ 1 }} }}"
+    ));
+    assert_eq!(
+        parsed
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "S003")
+            .count(),
+        1,
+        "{:?}",
+        parsed.diagnostics
+    );
+    assert_eq!(parsed.program.actors[0].handlers.len(), 2);
+    assert_eq!(
+        shape(
+            parsed.program.actors[0].handlers[1]
+                .body
+                .tail
+                .as_ref()
+                .unwrap()
+        ),
+        "1"
+    );
+}
+
+#[test]
 fn trivia_and_empty_input_are_valid_empty_programs() {
     for text in ["", " \r\n\t", "# 注释 😀\n", "// line comment\n"] {
         let parsed = parse(text);

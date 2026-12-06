@@ -298,9 +298,6 @@ impl RecordAnalysis {
         let mut recent_dead: Option<usize> = None;
 
         for (index, donor_slot) in donors.iter_mut().enumerate() {
-            if self.is_no_op_heap(index) {
-                continue;
-            }
             let op = &function.instructions[index].operation;
             if matches!(
                 op,
@@ -314,6 +311,32 @@ impl RecordAnalysis {
                     | Operation::Call { .. }
             ) {
                 recent_dead = None;
+                continue;
+            }
+
+            // Death-read detection runs before the no-op skip: CSE/SRA
+            // forwarding replaces the *load*, not the consumption, so a
+            // forwarded read is still the exact point where its source
+            // register dies and becomes a reuse donor.
+            if let Operation::RecordField { value, .. }
+            | Operation::HeadInt(value)
+            | Operation::TailInts(value)
+            | Operation::IsEmptyInts(value) = *op
+            {
+                let cand = resolve(&self.forwarded, value);
+                if matches!(
+                    function.instructions[cand].ty,
+                    wings_abi::ValueType::RecordRef(_) | wings_abi::ValueType::ListRef
+                ) && !self.elided[cand]
+                    && !plan.at[index + 1].contains(&cand)
+                    && function.state != cand
+                    && function.reply != cand
+                {
+                    recent_dead = Some(cand);
+                }
+            }
+
+            if self.is_no_op_heap(index) {
                 continue;
             }
 
@@ -346,24 +369,6 @@ impl RecordAnalysis {
                         *donor_slot = Some(donor);
                         recent_dead = None;
                     }
-                }
-            }
-
-            if let Operation::RecordField { value, .. }
-            | Operation::HeadInt(value)
-            | Operation::TailInts(value)
-            | Operation::IsEmptyInts(value) = *op
-            {
-                let cand = resolve(&self.forwarded, value);
-                if matches!(
-                    function.instructions[cand].ty,
-                    wings_abi::ValueType::RecordRef(_) | wings_abi::ValueType::ListRef
-                ) && !self.elided[cand]
-                    && !plan.at[index + 1].contains(&cand)
-                    && function.state != cand
-                    && function.reply != cand
-                {
-                    recent_dead = Some(cand);
                 }
             }
         }
@@ -1186,5 +1191,43 @@ mod tests {
         alias_analysis.rewrite_root_plan(&aliased_fn, &mut alias_plan);
         let alias_donors = alias_analysis.compute_reuse_donors(&aliased_fn, &alias_plan);
         assert_eq!(alias_donors[7], None);
+    }
+
+    #[test]
+    fn forwarded_death_read_still_donates_its_source() {
+        // b1 (reg 3) is the CSE survivor and b2 (reg 4) forwards to it; the
+        // forwarding replaces the load but not the consumption, so reg 4 is
+        // still where `r` (reg 0) dies and the trailing RecordNew may reuse
+        // its slot.
+        let function = Function {
+            instructions: vec![
+                inst(ValueType::RecordRef(0), Operation::Argument(0)), // 0: r
+                inst(ValueType::Int, Operation::Constant(1)),          // 1
+                inst(ValueType::Int, Operation::Constant(2)),          // 2
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 0, field: 0 },
+                ), // 3: b1 (CSE survivor)
+                inst(
+                    ValueType::Int,
+                    Operation::RecordField { value: 0, field: 0 },
+                ), // 4: b2 -> forwarded, r dies here
+                inst(
+                    ValueType::RecordRef(0),
+                    Operation::RecordNew {
+                        schema: 0,
+                        arguments: vec![1, 2],
+                    },
+                ), // 5: reuses 0
+            ],
+            state: 5,
+            reply: 5,
+        };
+        let analysis = RecordAnalysis::analyze(&function);
+        assert_eq!(analysis.forwarded[4], Some(3));
+        let mut plan = function.root_plan();
+        analysis.rewrite_root_plan(&function, &mut plan);
+        let donors = analysis.compute_reuse_donors(&function, &plan);
+        assert_eq!(donors[5], Some(0));
     }
 }
