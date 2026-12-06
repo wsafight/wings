@@ -5,9 +5,7 @@ mod runtime;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use dispatch::ScheduledTimer;
 
 use crate::host_values::HostMessage;
 use crate::ingress::IngressReceiver;
@@ -19,6 +17,10 @@ use crate::{
     MessageValue, PreemptionToken, Reservation, ResourceAccount, ResourceLevel, Resources,
     ScalarModule, ScalarTask, StackPool,
 };
+use std::collections::BinaryHeap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 static NEXT_WORKER: AtomicU64 = AtomicU64::new(1);
 const MAX_PROCESSES: usize = 256;
@@ -144,8 +146,17 @@ pub struct ScalarWorker {
     identity: u64,
     slots: Box<[ProcessSlot]>,
     requests: Box<[RequestSlot]>,
-    timers: Option<Box<ScheduledTimer>>,
-    timer_count: usize,
+    /// `request_active` tracks slots holding a pending request so the
+    /// expire/completion/cleanup passes iterate only occupied slots instead
+    /// of the whole table; `request_free` tracks claimable slots, which also
+    /// excludes generation-0 slots retired after u32 wrap.
+    request_active: Box<[u64]>,
+    request_free: Box<[u64]>,
+    /// Min-heap by `(deadline, seq)` — implemented through the inverted `Ord`
+    /// on `ScheduledTimer` since `BinaryHeap` is a max-heap. Insertion order
+    /// among equal deadlines matches the old sorted-list FIFO tie-breaking.
+    timer_heap: BinaryHeap<Box<ScheduledTimer>>,
+    timer_seq: u64,
     monitors: Option<Box<MonitorEntry>>,
     monitor_count: usize,
     recent_exits: [(i64, i64); 32],
@@ -160,21 +171,10 @@ pub struct ScalarWorker {
 
 impl Drop for ScalarWorker {
     fn drop(&mut self) {
-        while let Some(mut node) = self.timers.take() {
-            self.timers = node.next.take();
-        }
         while let Some(mut node) = self.monitors.take() {
             self.monitors = node.next.take();
         }
     }
-}
-
-struct ScheduledTimer {
-    target: Pid,
-    deadline: Instant,
-    message: Message,
-    _node_charge: Reservation,
-    next: Option<Box<ScheduledTimer>>,
 }
 
 struct MonitorEntry {
@@ -267,9 +267,12 @@ impl ScalarWorker {
         if !(1..=MAX_PROCESSES).contains(&request_capacity) {
             return Err("scalar worker requires 1..=256 request slots".into());
         }
+        let request_words = request_capacity.div_ceil(64);
         let bytes = std::mem::size_of::<Self>()
             + capacity * std::mem::size_of::<ProcessSlot>()
-            + request_capacity * std::mem::size_of::<RequestSlot>();
+            + request_capacity * std::mem::size_of::<RequestSlot>()
+            + 2 * request_words * std::mem::size_of::<u64>()
+            + MAX_TIMERS * std::mem::size_of::<Box<ScheduledTimer>>();
         let charge = tenant.reserve(Resources {
             bytes: bytes as u64,
             ..Resources::default()
@@ -297,6 +300,25 @@ impl ScalarWorker {
             generation: 1,
             pending: None,
         })?;
+        let request_active = storage(request_words, || 0u64)?;
+        let mut word_index = 0usize;
+        let request_free = storage(request_words, || {
+            let start = word_index * 64;
+            word_index += 1;
+            let count = request_capacity.saturating_sub(start).min(64);
+            if count == 64 {
+                u64::MAX
+            } else {
+                (1u64 << count) - 1
+            }
+        })?;
+        let mut timer_heap = BinaryHeap::new();
+        timer_heap
+            .try_reserve_exact(MAX_TIMERS)
+            .map_err(|error| error.to_string())?;
+        if timer_heap.capacity() != MAX_TIMERS {
+            return Err("allocator changed worker timer heap capacity".into());
+        }
         let pool = StackPool::new_accounted(tenant, capacity, 2.min(capacity))?;
         Ok(Self {
             idle_wait: None,
@@ -305,8 +327,10 @@ impl ScalarWorker {
             identity,
             slots,
             requests,
-            timers: None,
-            timer_count: 0,
+            request_active,
+            request_free,
+            timer_heap,
+            timer_seq: 0,
             monitors: None,
             monitor_count: 0,
             recent_exits: [(0, 0); 32],
@@ -376,16 +400,11 @@ impl ScalarWorker {
             return Ok(WorkerWait::Deadline);
         }
         let mut earliest_timer: Option<Instant> = None;
-        let mut timer_ref = self.timers.as_deref();
-        while let Some(node) = timer_ref {
-            earliest_timer =
-                Some(earliest_timer.map_or(node.deadline, |cur| cur.min(node.deadline)));
-            timer_ref = node.next.as_deref();
+        if let Some(node) = self.timer_heap.peek() {
+            earliest_timer = Some(node.deadline);
         }
-        let deadline = self
-            .requests
-            .iter()
-            .filter_map(|slot| slot.pending.as_ref())
+        let deadline = Self::active_request_slots(&self.request_active)
+            .filter_map(|index| self.requests[index].pending.as_ref())
             .filter(|pending| pending.outcome.is_none())
             .map(|pending| pending.deadline)
             .chain(earliest_timer)
@@ -498,17 +517,6 @@ impl ScalarWorker {
         let result = self.tick(slice_steps);
         self.timer.as_ref().expect("enabled worker timer").disarm();
         result
-    }
-}
-
-fn retire_request(slot: &mut RequestSlot) {
-    if slot
-        .pending
-        .as_ref()
-        .is_some_and(|pending| pending.result_taken && !pending.publisher)
-    {
-        slot.pending.take();
-        slot.generation = slot.generation.checked_add(1).unwrap_or(0);
     }
 }
 

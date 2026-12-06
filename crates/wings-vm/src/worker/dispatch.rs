@@ -1,5 +1,112 @@
 use super::*;
 
+pub(super) struct ScheduledTimer {
+    pub(super) target: Pid,
+    pub(super) deadline: Instant,
+    pub(super) seq: u64,
+    pub(super) message: Message,
+    pub(super) _node_charge: Reservation,
+}
+
+impl PartialEq for ScheduledTimer {
+    fn eq(&self, other: &Self) -> bool {
+        (self.deadline, self.seq) == (other.deadline, other.seq)
+    }
+}
+
+impl Eq for ScheduledTimer {}
+
+impl PartialOrd for ScheduledTimer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ScheduledTimer {
+    // Inverted: the earliest `(deadline, seq)` compares greatest so
+    // `BinaryHeap::peek/pop` yield the next timer to fire.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        std::cmp::Reverse((self.deadline, self.seq))
+            .cmp(&std::cmp::Reverse((other.deadline, other.seq)))
+    }
+}
+
+impl ScalarWorker {
+    /// Ascending indices of request slots currently holding a pending request.
+    /// The word snapshot is copied up front (capacity ≤ 256 ⇒ at most four
+    /// words), so callers may retire slots while iterating; each index is
+    /// re-validated before use.
+    pub(super) fn active_request_slots(bitmap: &[u64]) -> impl Iterator<Item = usize> + use<> {
+        let mut words = [0u64; 4];
+        let count = bitmap.len().min(words.len());
+        words[..count].copy_from_slice(&bitmap[..count]);
+        (0..count).flat_map(move |word_index| {
+            let mut bits = words[word_index];
+            std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(word_index * 64 + bit)
+            })
+        })
+    }
+
+    pub(super) fn set_active_bit(&mut self, index: usize) {
+        self.request_active[index >> 6] |= 1u64 << (index & 63);
+    }
+
+    pub(super) fn clear_active_bit(&mut self, index: usize) {
+        self.request_active[index >> 6] &= !(1u64 << (index & 63));
+    }
+
+    /// First claimable slot index, or `None` when the table is full. The
+    /// lookup is non-destructive: the caller marks the slot only once the
+    /// request is actually installed, so a failed enqueue can never leak the
+    /// free bit (the worker is single-threaded, so no other claim can race
+    /// in between).
+    pub(super) fn peek_free_request_slot(&self) -> Option<usize> {
+        for (word, &bits) in self.request_free.iter().enumerate() {
+            if bits == 0 {
+                continue;
+            }
+            let bit = bits.trailing_zeros() as usize;
+            let index = word * 64 + bit;
+            if index >= self.requests.len() {
+                continue;
+            }
+            return Some(index);
+        }
+        None
+    }
+
+    pub(super) fn mark_request_claimed(&mut self, index: usize) {
+        self.request_free[index >> 6] &= !(1u64 << (index & 63));
+        self.set_active_bit(index);
+    }
+
+    /// Releases the slot once both the publisher and the consumer side are
+    /// done with it, freeing it for reuse unless the generation wrapped to
+    /// the permanent-retirement value 0.
+    pub(super) fn retire_request_at(&mut self, index: usize) {
+        let slot = &mut self.requests[index];
+        if slot
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.result_taken && !pending.publisher)
+        {
+            slot.pending.take();
+            slot.generation = slot.generation.checked_add(1).unwrap_or(0);
+            let generation = slot.generation;
+            self.clear_active_bit(index);
+            if generation != 0 {
+                self.request_free[index >> 6] |= 1u64 << (index & 63);
+            }
+        }
+    }
+}
+
 impl ScalarWorker {
     pub(super) fn pending(&self, request: RequestId) -> Result<&PendingRequest, String> {
         if request.worker != self.identity {
@@ -33,15 +140,15 @@ impl ScalarWorker {
             if let Some(pending) = slot.pending.as_mut() {
                 pending.publisher = false;
             }
-            retire_request(slot);
+            self.retire_request_at(request.slot as usize);
         }
     }
 
     pub(super) fn expire_requests(&mut self) -> bool {
         let now = Instant::now();
         let mut expired = false;
-        for slot in &mut self.requests {
-            if let Some(pending) = &mut slot.pending {
+        for index in Self::active_request_slots(&self.request_active) {
+            if let Some(pending) = &mut self.requests[index].pending {
                 if pending.outcome.is_none() && pending.deadline <= now {
                     pending.outcome = Some(RequestOutcome::TimedOut);
                     expired = true;
@@ -94,9 +201,7 @@ impl ScalarWorker {
             return Err(crate::VmError::InvalidHandler);
         }
         let index = self
-            .requests
-            .iter()
-            .position(|slot| slot.pending.is_none() && slot.generation != 0)
+            .peek_free_request_slot()
             .ok_or(crate::VmError::RequestTableFull)?;
         let generation = self.requests[index].generation;
         let capability =
@@ -152,36 +257,31 @@ impl ScalarWorker {
             publisher: true,
             _charge: charge,
         });
+        self.mark_request_claimed(index);
         Ok(capability)
     }
 
     pub(super) fn flush_timers(&mut self) -> bool {
         let now = Instant::now();
         let mut fired = false;
-        let mut pending = self.timers.take();
-        let mut kept_head: Option<Box<ScheduledTimer>> = None;
-        let mut kept_tail = &mut kept_head;
-        while let Some(mut node) = pending {
+        let mut blocked: Vec<Box<ScheduledTimer>> = Vec::new();
+        while let Some(node) = self.timer_heap.peek() {
             if node.deadline > now {
-                *kept_tail = Some(node);
                 break;
             }
-            pending = node.next.take();
+            let node = self.timer_heap.pop().expect("peeked timer");
             let target = node.target;
             let can_deliver = match self.actor(target) {
                 Ok(actor) => actor.mailbox.count < actor.mailbox.slots.len(),
                 Err(_) => {
-                    self.timer_count -= 1;
                     drop(node);
                     continue;
                 }
             };
             if !can_deliver {
-                let slot = kept_tail.insert(node);
-                kept_tail = &mut slot.next;
+                blocked.push(node);
                 continue;
             }
-            self.timer_count -= 1;
             let Ok(actor) = self.actor_mut(target) else {
                 continue;
             };
@@ -190,7 +290,12 @@ impl ScalarWorker {
             actor.mailbox.count += 1;
             fired = true;
         }
-        self.timers = kept_head;
+        for node in blocked {
+            // Re-push after the drain: ordering is restored by the heap's
+            // `(deadline, seq)` key, so blocked timers keep their place
+            // without head-of-line blocking deliverable ones.
+            self.timer_heap.push(node);
+        }
         fired
     }
 
@@ -246,7 +351,7 @@ impl ScalarWorker {
     }
 
     pub(super) fn flush_completions(&mut self) {
-        for index in 0..self.requests.len() {
+        for index in Self::active_request_slots(&self.request_active) {
             let Some(pending) = self.requests[index].pending.as_ref() else {
                 continue;
             };
@@ -270,7 +375,7 @@ impl ScalarWorker {
                 continue;
             };
             pending.result_taken = true;
-            retire_request(&mut self.requests[index]);
+            self.retire_request_at(index);
             let mut arguments = [0; MAX_ARGUMENTS];
             let mut lists = ListPayload::default();
             let mut bytes = BytePayload::default();

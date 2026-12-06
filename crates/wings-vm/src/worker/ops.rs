@@ -97,11 +97,7 @@ impl ScalarWorker {
             .checked_add(timeout)
             .ok_or("request deadline is out of range")?;
         let actor = self.actor(pid)?;
-        let index = self
-            .requests
-            .iter()
-            .position(|slot| slot.pending.is_none() && slot.generation != 0)
-            .ok_or("request_table_full")?;
+        let index = self.peek_free_request_slot().ok_or("request_table_full")?;
         let request = RequestId {
             worker: self.identity,
             slot: index as u32,
@@ -121,6 +117,7 @@ impl ScalarWorker {
             publisher: true,
             _charge: charge,
         });
+        self.mark_request_claimed(index);
         Ok(request)
     }
 
@@ -155,11 +152,7 @@ impl ScalarWorker {
             .checked_add(timeout)
             .ok_or("request deadline is out of range")?;
         let message = self.host_message(pid, handler, values, true)?;
-        let index = self
-            .requests
-            .iter()
-            .position(|slot| slot.pending.is_none() && slot.generation != 0)
-            .ok_or("request_table_full")?;
+        let index = self.peek_free_request_slot().ok_or("request_table_full")?;
         let request = RequestId {
             worker: self.identity,
             slot: index as u32,
@@ -187,6 +180,7 @@ impl ScalarWorker {
             publisher: true,
             _charge: charge,
         });
+        self.mark_request_claimed(index);
         Ok(request)
     }
 
@@ -220,12 +214,12 @@ impl ScalarWorker {
         }
         let outcome = self.pending(request)?.outcome.clone();
         if outcome.is_some() {
-            let slot = &mut self.requests[request.slot as usize];
-            slot.pending
+            self.requests[request.slot as usize]
+                .pending
                 .as_mut()
                 .expect("validated request")
                 .result_taken = true;
-            retire_request(slot);
+            self.retire_request_at(request.slot as usize);
         }
         Ok(outcome)
     }

@@ -242,7 +242,7 @@ impl ScalarWorker {
         lists: &ListPayload,
         bytes: BytePayload,
     ) -> Result<(), crate::VmError> {
-        if !(0..=86_400_000).contains(&delay_ms) || self.timer_count >= MAX_TIMERS {
+        if !(0..=86_400_000).contains(&delay_ms) || self.timer_heap.len() >= MAX_TIMERS {
             return Err(crate::VmError::InvalidArguments(
                 "invalid timer delay or capacity",
             ));
@@ -263,25 +263,17 @@ impl ScalarWorker {
         let message = self.prepare_message_payload_checked(
             target, handler, arguments, budget, None, true, false, lists, bytes,
         )?;
-        let mut cursor = &mut self.timers;
-        while cursor
-            .as_ref()
-            .is_some_and(|existing| existing.deadline <= deadline)
-        {
-            match cursor {
-                Some(node) => cursor = &mut node.next,
-                None => break,
-            }
-        }
-        let next = cursor.take();
-        *cursor = Some(Box::new(ScheduledTimer {
+        let seq = self.timer_seq;
+        self.timer_seq = self.timer_seq.wrapping_add(1);
+        // Capacity was reserved for MAX_TIMERS entries at construction and the
+        // length check above bounds the heap, so this push never allocates.
+        self.timer_heap.push(Box::new(ScheduledTimer {
             target,
             deadline,
+            seq,
             message,
             _node_charge: node_charge,
-            next,
         }));
-        self.timer_count += 1;
         if delay_ms == 0 {
             self.flush_timers();
         }

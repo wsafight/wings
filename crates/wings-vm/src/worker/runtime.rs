@@ -369,20 +369,7 @@ impl ScalarWorker {
         let pid = self.pid(index);
         if let Some(dead_capability) = self.slots[index].actor.as_ref().map(|a| a.capability) {
             self.record_exit(dead_capability, exit_reason);
-            let mut pending_timers = self.timers.take();
-            let mut kept_timers: Option<Box<ScheduledTimer>> = None;
-            let mut kept_timers_tail = &mut kept_timers;
-            while let Some(mut node) = pending_timers {
-                pending_timers = node.next.take();
-                if node.target == pid {
-                    self.timer_count -= 1;
-                    drop(node);
-                } else {
-                    let slot = kept_timers_tail.insert(node);
-                    kept_timers_tail = &mut slot.next;
-                }
-            }
-            self.timers = kept_timers;
+            self.timer_heap.retain(|node| node.target != pid);
 
             let mut pending_monitors = self.monitors.take();
             let mut kept_monitors: Option<Box<MonitorEntry>> = None;
@@ -402,7 +389,8 @@ impl ScalarWorker {
             }
             self.monitors = kept_monitors;
         }
-        for slot in &mut self.requests {
+        for request_index in Self::active_request_slots(&self.request_active) {
+            let slot = &mut self.requests[request_index];
             if let Some(pending) = &mut slot.pending {
                 if pending
                     .completion
@@ -423,7 +411,7 @@ impl ScalarWorker {
                     }
                 }
             }
-            retire_request(slot);
+            self.retire_request_at(request_index);
         }
         self.slots[index].actor.take();
         self.slots[index].generation = self.slots[index].generation.checked_add(1).unwrap_or(0);
