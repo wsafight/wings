@@ -6,11 +6,19 @@ use super::super::*;
 use super::{ReadyDelivery, RequestHub};
 use crate::RequestOutcome;
 
+/// Builds the completion envelope for a finished request.
+///
+/// Construction is infallible: whenever the reply payload cannot be copied
+/// (schema mismatch, oversized expansion, or allocation failure) the envelope
+/// degrades to an empty `status = 3` failure notification — the same shape a
+/// `Failed` outcome already produces. Deferring construction instead would
+/// retry forever while the owner stays memory-constrained, pinning the
+/// request slot and its reserved charge without any path to completion.
 pub(in crate::scheduler) fn build_completion_envelope(
     capability: i64,
     outcome: RequestOutcome,
     completion: Completion,
-) -> Result<Envelope, Completion> {
+) -> Envelope {
     let mut lists = ListPayload::default();
     let mut bytes = BytePayload::default();
     let mut arguments = [0i64; 64];
@@ -38,9 +46,11 @@ pub(in crate::scheduler) fn build_completion_envelope(
             RequestOutcome::ReplyList(value) => {
                 let length = value.as_slice().len();
                 if lists.values.try_extend(value.as_slice()).is_err() {
-                    return Err(completion);
+                    lists = ListPayload::default();
+                    (3, ListPayload::encode(0, 0))
+                } else {
+                    (0, ListPayload::encode(0, length))
                 }
-                (0, ListPayload::encode(0, length))
             }
             RequestOutcome::ReplyBytes(value) => {
                 let length = value.as_slice().len();
@@ -59,9 +69,8 @@ pub(in crate::scheduler) fn build_completion_envelope(
         };
         arguments[..3].copy_from_slice(&[capability, status, value]);
     }
-    let Ok(message_arguments) = MessageArguments::try_from_slice(&arguments[..count]) else {
-        return Err(completion);
-    };
+    let message_arguments = MessageArguments::try_from_slice(&arguments[..count])
+        .expect("validated completion parameter count");
     if completion.handler.schema().completion_reply() == Some(wings_abi::ValueType::ListRef) {
         lists.mask = 4;
     }
@@ -78,7 +87,7 @@ pub(in crate::scheduler) fn build_completion_envelope(
     let fast_eligible = envelope_fast_eligible(&completion.handler, &lists, &bytes);
     let (charge_bytes, charge_msg, charge_gated) =
         crate::resources::EnvelopeCharge::from_reservation(completion.charge).into_raw();
-    Ok(Envelope::from_parts(
+    Envelope::from_parts(
         completion.handler.index as u16,
         fast_eligible,
         message_arguments.as_slice(),
@@ -89,7 +98,7 @@ pub(in crate::scheduler) fn build_completion_envelope(
         charge_msg,
         charge_gated,
     )
-    .expect("completion envelope"))
+    .expect("completion envelope")
 }
 
 impl RequestHub {
@@ -393,20 +402,7 @@ impl Shared {
         let owner_account = item.completion.owner_account.clone();
         let handler = item.completion.handler.clone();
         let max_steps = item.completion.max_steps;
-        let message =
-            match build_completion_envelope(item.capability, item.outcome, item.completion) {
-                Ok(msg) => msg,
-                Err(comp) => {
-                    if self
-                        .requests
-                        .defer_fast_delivery(item.global_index, item.generation, comp)
-                        .is_ok()
-                    {
-                        self.flag_deferred_request();
-                    }
-                    return;
-                }
-            };
+        let message = build_completion_envelope(item.capability, item.outcome, item.completion);
 
         let mut pending_msg = Some(message);
         let pushed = if self.identity == item.owner.scheduler
