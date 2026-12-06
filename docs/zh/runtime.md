@@ -32,7 +32,7 @@
 - **受管故障隔离**：算术溢出、除零、切片越界、步数耗尽、堆配额耗尽或栈帧超限均捕获为 `ExecutionFault`，回滚本次未提交的候选状态，记录 `last_exit` 诊断快照，不影响同 VM 其他 Actor。
 - **语言级 `monitor` 与宿主级 `Supervisor`**：
   - Actor 可通过 `child_pid.monitor(callback)` 订阅目标退出事件，在语言层编写有状态的按需重建逻辑（见 [`examples/session-service.wings`](../../examples/session-service.wings)）。
-  - 宿主 API 同时提供 `ScalarSupervisor` 与 `SchedulerSupervisor`，支持带滚动时间窗重启强度上限的 `one-for-one` 自动重启。
+  - 宿主 API 同时提供 `SchedulerSupervisor`，支持带滚动时间窗重启强度上限的 `one-for-one` 自动重启。
 
 ## 三级资源准入与外部服务入口
 

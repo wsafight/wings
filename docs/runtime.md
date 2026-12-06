@@ -32,7 +32,7 @@
 - **Managed Fault Containment**: Integer overflow, division by zero, slice bounds violations, step exhaustion, heap quota errors, and stack-limit faults trap into `ExecutionFault`, roll back uncommitted state mutations, record a `last_exit` diagnostic snapshot, and leave peer actors unaffected.
 - **Language-Level `monitor` & Host `Supervisor`**:
   - Actors subscribe to child exit notifications via `child_pid.monitor(callback)` to implement stateful recovery policies in `wings-lang` (see [`examples/session-service.wings`](../examples/session-service.wings)).
-  - Host Rust APIs also provide `ScalarSupervisor` and `SchedulerSupervisor` for `one-for-one` restarts bounded by sliding-window restart intensity limits.
+  - Host Rust APIs also provide `SchedulerSupervisor` for `one-for-one` restarts bounded by sliding-window restart intensity limits.
 
 ## Three-Level Resource Ledger & Network Serving
 
