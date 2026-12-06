@@ -1,3 +1,5 @@
+use crate::message_values::SharedSegment;
+
 use super::*;
 
 pub(crate) unsafe fn export_lists(
@@ -42,44 +44,205 @@ pub(crate) unsafe fn export_bytes(
     unsafe { export_buffers(context, arguments, mask, 0) }
 }
 
-unsafe fn try_export_shared_buffer(
-    context: &mut ScalarContext,
-    pointer: *mut AotHeap,
-    encoded: i64,
+pub(super) fn message_buffer_meta(
+    heap: &AotHeap,
+    reference: HeapRef,
     is_string: bool,
-    mask: u64,
+) -> Result<(&[u8], Option<u32>), u32> {
+    if is_string {
+        let (bytes, chars) = heap
+            .heap
+            .string_view(reference)
+            .map_err(|_| STATUS_INVALID_ROOT)?;
+        Ok((bytes, Some(chars as u32)))
+    } else {
+        let bytes = heap
+            .heap
+            .bytes(reference)
+            .map_err(|_| STATUS_INVALID_ROOT)?;
+        Ok((bytes, None))
+    }
+}
+
+pub(super) unsafe fn export_heap_buffers(
+    context: &mut ScalarContext,
+    arguments: &mut [i64],
+    refs: &[Option<HeapRef>],
+    bytes_mask: u64,
     string_mask: u64,
-) -> Result<Option<(BytePayload, usize)>, u32> {
-    let heap = unsafe { pointer.as_mut() }.ok_or(STATUS_INVALID_ROOT)?;
-    let reference = heap
-        .heap
-        .import_reference(encoded as u64)
-        .map_err(|_| STATUS_INVALID_ROOT)?;
-    let Some(shared) = heap.share_bytes_for_transfer(reference, is_string)? else {
-        return Ok(None);
-    };
-    let shared_len = shared.len();
-    if shared_len > MAX_MESSAGE_BYTES {
-        return Err(wings_abi::STATUS_SEND_REJECTED);
+    overflow_status: u32,
+) -> Result<BytePayload, u32> {
+    let mask = bytes_mask | string_mask;
+    if mask == 0 {
+        return Ok(BytePayload::default());
     }
-    let mut remaining_chunks = shared_len.div_ceil(256);
-    while remaining_chunks > 0 {
-        let granted = crate::execution::runtime_checkpoint_batch(context, remaining_chunks)?;
-        remaining_chunks = remaining_chunks.saturating_sub(granted);
+    let pointer = context.heap_data.cast::<AotHeap>();
+    let mut lengths = [0usize; 64];
+    let mut char_lens = [None; 64];
+    let mut total_bytes = 0usize;
+
+    for (index, slot_ref) in refs.iter().enumerate() {
+        if (mask & (1u64 << index)) == 0 {
+            continue;
+        }
+        crate::execution::runtime_checkpoint(context, true)?;
+        let reference = slot_ref.ok_or(STATUS_INVALID_ROOT)?;
+        let is_string = (string_mask & (1u64 << index)) != 0;
+        let heap = unsafe { pointer.as_ref() }.ok_or(STATUS_INVALID_ROOT)?;
+        let (slice, chars) = message_buffer_meta(heap, reference, is_string)?;
+        total_bytes = total_bytes
+            .checked_add(slice.len())
+            .filter(|&sum| sum <= MAX_MESSAGE_BYTES)
+            .ok_or(overflow_status)?;
+        lengths[index] = slice.len();
+        char_lens[index] = chars;
     }
-    let heap = unsafe { pointer.as_mut() }.ok_or(STATUS_INVALID_ROOT)?;
-    let account = heap.account.clone();
-    let payload =
-        match BytePayload::from_shared(&account, mask, string_mask, std::sync::Arc::clone(&shared))
-        {
-            Ok(payload) => payload,
+
+    // Attempt zero-copy `Arc<[u8]>` promotion for every field `>= SHARED_BYTES_THRESHOLD`.
+    let mut shared_mask = 0u64;
+    let mut shared_segs: Vec<SharedSegment> = Vec::new();
+    let mut inline_length = 0usize;
+
+    for (index, slot_ref) in refs.iter().enumerate() {
+        let bit = 1u64 << index;
+        if (mask & bit) == 0 {
+            continue;
+        }
+        let len = lengths[index];
+        let is_string = (string_mask & bit) != 0;
+        if len >= crate::heap::SHARED_BYTES_THRESHOLD {
+            let reference = slot_ref.expect("validated buffer ref");
+            let promoted = unsafe { pointer.as_mut() }
+                .ok_or(STATUS_INVALID_ROOT)?
+                .share_bytes_for_transfer(reference, is_string)?;
+            if let Some(shared) = promoted {
+                let mut rem = shared.len().div_ceil(256);
+                while rem > 0 {
+                    let granted = crate::execution::runtime_checkpoint_batch(context, rem)?;
+                    rem = rem.saturating_sub(granted);
+                }
+                if shared_segs.try_reserve(1).is_err() {
+                    return Err(STATUS_HEAP_EXHAUSTED);
+                }
+                shared_segs.push(SharedSegment {
+                    data: shared,
+                    char_len: char_lens[index],
+                });
+                shared_mask |= bit;
+                continue;
+            }
+        }
+        inline_length += len;
+    }
+
+    let account = unsafe { &*pointer }.account.clone();
+    if shared_mask.count_ones() == 1 && inline_length == 0 {
+        let seg = shared_segs.pop().expect("single shared segment");
+        let shared_len = seg.data.len();
+        let payload = match BytePayload::from_shared_with_meta(
+            &account,
+            mask,
+            string_mask,
+            shared_mask,
+            std::sync::Arc::clone(&seg.data),
+            seg.char_len,
+        ) {
+            Ok(p) => p,
             Err(_) => {
-                heap.heap.drop_spare_buffer();
-                BytePayload::from_shared(&account, mask, string_mask, shared)
+                unsafe { &mut *pointer }.heap.drop_spare_buffer();
+                BytePayload::from_shared_with_meta(
+                    &account,
+                    mask,
+                    string_mask,
+                    shared_mask,
+                    seg.data,
+                    seg.char_len,
+                )
+                .map_err(|_| STATUS_HEAP_EXHAUSTED)?
+            }
+        };
+        for (index, argument) in arguments.iter_mut().enumerate() {
+            let bit = 1u64 << index;
+            if (mask & bit) != 0 {
+                *argument = ListPayload::encode(
+                    0,
+                    if (shared_mask & bit) != 0 {
+                        shared_len
+                    } else {
+                        0
+                    },
+                );
+            }
+        }
+        return Ok(payload);
+    }
+
+    let mut payload = if shared_mask != 0 {
+        let boxed = shared_segs.into_boxed_slice();
+        match BytePayload::from_mixed_segments(
+            &account,
+            mask,
+            string_mask,
+            shared_mask,
+            inline_length,
+            boxed.clone(),
+        ) {
+            Ok(p) => p,
+            Err(_) => {
+                unsafe { &mut *pointer }.heap.drop_spare_buffer();
+                BytePayload::from_mixed_segments(
+                    &account,
+                    mask,
+                    string_mask,
+                    shared_mask,
+                    inline_length,
+                    boxed,
+                )
+                .map_err(|_| STATUS_HEAP_EXHAUSTED)?
+            }
+        }
+    } else {
+        let mut p = match BytePayload::new(&account, mask, inline_length) {
+            Ok(p) => p,
+            Err(_) => {
+                unsafe { &mut *pointer }.heap.drop_spare_buffer();
+                BytePayload::new(&account, mask, inline_length)
                     .map_err(|_| STATUS_HEAP_EXHAUSTED)?
             }
         };
-    Ok(Some((payload, shared_len)))
+        p.string_mask = string_mask;
+        p.validated_utf8_mask = string_mask;
+        p
+    };
+
+    for (index, argument) in arguments.iter_mut().enumerate() {
+        let bit = 1u64 << index;
+        if (mask & bit) == 0 {
+            continue;
+        }
+        let len = lengths[index];
+        if (shared_mask & bit) != 0 {
+            *argument = ListPayload::encode(0, len);
+            continue;
+        }
+        let reference = refs[index].expect("validated inline ref");
+        let is_string = (string_mask & bit) != 0;
+        let start = payload.data.len();
+        let mut offset = 0;
+        while offset < len {
+            let batch_chunks =
+                crate::execution::runtime_checkpoint_batch(context, (len - offset).div_ceil(256))?;
+            let end = offset
+                .saturating_add(batch_chunks.saturating_mul(256))
+                .min(len);
+            let heap = unsafe { pointer.as_ref() }.ok_or(STATUS_INVALID_ROOT)?;
+            let (bytes, _) = message_buffer_meta(heap, reference, is_string)?;
+            payload.data.extend_from_slice(&bytes[offset..end]);
+            offset = end;
+        }
+        *argument = ListPayload::encode(start, len);
+    }
+    Ok(payload)
 }
 
 pub(crate) unsafe fn export_buffers(
@@ -90,8 +253,8 @@ pub(crate) unsafe fn export_buffers(
 ) -> Result<BytePayload, u32> {
     let mask = bytes_mask | string_mask;
     if arguments.len() > 64
-        || bytes_mask & string_mask != 0
-        || (arguments.len() < 64 && mask >> arguments.len() != 0)
+        || (bytes_mask & string_mask) != 0
+        || (arguments.len() < 64 && (mask >> arguments.len()) != 0)
     {
         return Err(STATUS_INVALID_CONTROL);
     }
@@ -99,122 +262,29 @@ pub(crate) unsafe fn export_buffers(
         return Ok(BytePayload::default());
     }
     let pointer = context.heap_data.cast::<AotHeap>();
-    if mask.count_ones() == 1 {
-        let index = mask.trailing_zeros() as usize;
-        crate::execution::runtime_checkpoint(context, true)?;
-        let is_string = string_mask & (1u64 << index) != 0;
-        if let Some((payload, shared_len)) = unsafe {
-            try_export_shared_buffer(
-                context,
-                pointer,
-                arguments[index],
-                is_string,
-                mask,
-                string_mask,
-            )?
-        } {
-            arguments[index] = ListPayload::encode(0, shared_len);
-            return Ok(payload);
-        }
-    }
-    let mut length = 0usize;
-    let mut non_empty_count = 0usize;
-    let mut single_non_empty_index = 0usize;
-    for (index, argument) in arguments.iter().enumerate() {
-        if mask & (1u64 << index) != 0 {
-            crate::execution::runtime_checkpoint(context, true)?;
-            let heap = unsafe { pointer.as_ref() }.ok_or(STATUS_INVALID_ROOT)?;
-            let reference = heap
-                .heap
-                .import_reference(*argument as u64)
-                .map_err(|_| STATUS_INVALID_ROOT)?;
-            let bytes = message_buffer(heap, reference, string_mask & (1u64 << index) != 0)?;
-            if !bytes.is_empty() {
-                non_empty_count += 1;
-                single_non_empty_index = index;
+    let mut refs = [None; 64];
+    {
+        let heap = unsafe { pointer.as_ref() }.ok_or(STATUS_INVALID_ROOT)?;
+        for (index, &arg) in arguments.iter().enumerate() {
+            if (mask & (1u64 << index)) != 0 {
+                let reference = heap
+                    .heap
+                    .import_reference(arg as u64)
+                    .map_err(|_| STATUS_INVALID_ROOT)?;
+                refs[index] = Some(reference);
             }
-            length = length
-                .checked_add(bytes.len())
-                .filter(|total| *total <= MAX_MESSAGE_BYTES)
-                .ok_or(wings_abi::STATUS_SEND_REJECTED)?;
         }
     }
-    if non_empty_count == 1 && length >= crate::heap::SHARED_BYTES_THRESHOLD {
-        let is_string = string_mask & (1u64 << single_non_empty_index) != 0;
-        if let Some((payload, shared_len)) = unsafe {
-            try_export_shared_buffer(
-                context,
-                pointer,
-                arguments[single_non_empty_index],
-                is_string,
-                mask,
-                string_mask,
-            )?
-        } {
-            for (index, argument) in arguments.iter_mut().enumerate() {
-                if mask & (1u64 << index) != 0 {
-                    *argument = ListPayload::encode(
-                        0,
-                        if index == single_non_empty_index {
-                            shared_len
-                        } else {
-                            0
-                        },
-                    );
-                }
-            }
-            return Ok(payload);
-        }
+    unsafe {
+        export_heap_buffers(
+            context,
+            arguments,
+            &refs[..arguments.len()],
+            bytes_mask,
+            string_mask,
+            wings_abi::STATUS_SEND_REJECTED,
+        )
     }
-    let account = unsafe { &*pointer }.account.clone();
-    let mut payload = match BytePayload::new(&account, mask, length) {
-        Ok(payload) => payload,
-        Err(_) => {
-            unsafe { &mut *pointer }.heap.drop_spare_buffer();
-            BytePayload::new(&account, mask, length).map_err(|_| STATUS_HEAP_EXHAUSTED)?
-        }
-    };
-    payload.string_mask = string_mask;
-    for (index, argument) in arguments.iter_mut().enumerate() {
-        if mask & (1u64 << index) == 0 {
-            continue;
-        }
-        let reference = unsafe { &*pointer }
-            .heap
-            .import_reference(*argument as u64)
-            .map_err(|_| STATUS_INVALID_ROOT)?;
-        let is_string = string_mask & (1u64 << index) != 0;
-        let length = message_buffer(unsafe { &*pointer }, reference, is_string)?.len();
-        let start = payload.data.len();
-        let mut offset = 0;
-        while offset < length {
-            let batch_chunks = crate::execution::runtime_checkpoint_batch(
-                context,
-                (length - offset).div_ceil(256),
-            )?;
-            let end = offset
-                .saturating_add(batch_chunks.saturating_mul(256))
-                .min(length);
-            let bytes = message_buffer(unsafe { &*pointer }, reference, is_string)?;
-            payload.data.extend_from_slice(&bytes[offset..end]);
-            offset = end;
-        }
-        *argument = ListPayload::encode(start, length);
-    }
-    Ok(payload)
-}
-
-pub(super) fn message_buffer(
-    heap: &AotHeap,
-    reference: HeapRef,
-    string: bool,
-) -> Result<&[u8], u32> {
-    if string {
-        heap.heap.string_bytes(reference)
-    } else {
-        heap.heap.bytes(reference)
-    }
-    .map_err(|_| STATUS_INVALID_ROOT)
 }
 
 unsafe fn import_bytes(context: &mut ScalarContext, data: &[u8]) -> Result<u64, u32> {
@@ -253,13 +323,66 @@ unsafe fn import_bytes(context: &mut ScalarContext, data: &[u8]) -> Result<u64, 
     Err(STATUS_HEAP_EXHAUSTED)
 }
 
+unsafe fn import_validated_string(context: &mut ScalarContext, data: &[u8]) -> Result<u64, u32> {
+    let pointer = context.heap_data.cast::<AotHeap>();
+    let mut buffer = unsafe { ops::acquire_managed_buffer(context, data.len()) }?;
+    let mut offset = 0;
+    while offset < data.len() {
+        let batch_chunks = crate::execution::runtime_checkpoint_batch(
+            context,
+            (data.len() - offset).div_ceil(256),
+        )?;
+        let end = offset
+            .saturating_add(batch_chunks.saturating_mul(256))
+            .min(data.len());
+        buffer.as_mut_vec().extend_from_slice(&data[offset..end]);
+        offset = end;
+    }
+    let char_len = if data.is_ascii() {
+        data.len()
+    } else {
+        // SAFETY: `validated_utf8_mask` is set exclusively from already-validated
+        // managed `STRING_LAYOUT` slots or Rust `&str` host inputs.
+        debug_assert!(std::str::from_utf8(data).is_ok());
+        unsafe { std::str::from_utf8_unchecked(data) }
+            .chars()
+            .count()
+    };
+    let mut buffer = Some(buffer);
+    for attempt in 0..2 {
+        let mut cursor = 0;
+        loop {
+            crate::execution::runtime_checkpoint(context, true)?;
+            match unsafe { &mut *pointer }.heap.allocate_string_chunk(
+                &mut buffer,
+                char_len,
+                &mut cursor,
+            ) {
+                Ok(Some(reference)) => return Ok(reference.encoded()),
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+        if attempt == 0 {
+            unsafe { collect_managed(context) }?;
+        }
+    }
+    Err(STATUS_HEAP_EXHAUSTED)
+}
+
 unsafe fn import_shared_bytes(
     context: &mut ScalarContext,
     shared: std::sync::Arc<[u8]>,
     is_string: bool,
+    cached_chars: Option<usize>,
 ) -> Result<u64, u32> {
     let char_len = if is_string {
-        super::strings::count_utf8_slice(&shared).ok_or(wings_abi::STATUS_INVALID_STRING)?
+        match cached_chars {
+            Some(c) => c,
+            None => {
+                super::strings::count_utf8_slice(&shared).ok_or(wings_abi::STATUS_INVALID_STRING)?
+            }
+        }
     } else {
         0
     };
@@ -331,20 +454,29 @@ pub(crate) unsafe fn import_arguments(
         }
         crate::execution::runtime_checkpoint(context, true)?;
         if bytes.mask & bit != 0 {
-            let (start, length) = ListPayload::segment(*argument);
             let is_string = bytes.string_mask & bit != 0;
-            let encoded = if let Some(shared) = bytes
-                .shared
-                .as_ref()
-                .filter(|shared| start == 0 && length == shared.len())
-            {
-                unsafe { import_shared_bytes(context, std::sync::Arc::clone(shared), is_string) }?
+            let encoded = if let Some((shared, cached_chars)) = bytes.shared_entry_at(index) {
+                unsafe {
+                    import_shared_bytes(
+                        context,
+                        std::sync::Arc::clone(shared),
+                        is_string,
+                        cached_chars,
+                    )
+                }?
             } else {
-                let data = &bytes.as_slice()[start..start + length];
+                let data = bytes.segment_slice(index, *argument);
                 if is_string {
-                    unsafe {
-                        string_literal(context, [data.as_ptr() as usize as i64, length as i64, 0])
-                    }?
+                    if (bytes.validated_utf8_mask & bit) != 0 {
+                        unsafe { import_validated_string(context, data) }?
+                    } else {
+                        unsafe {
+                            string_literal(
+                                context,
+                                [data.as_ptr() as usize as i64, data.len() as i64, 0],
+                            )
+                        }?
+                    }
                 } else {
                     unsafe { import_bytes(context, data) }?
                 }

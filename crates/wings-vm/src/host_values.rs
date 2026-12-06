@@ -136,6 +136,7 @@ impl HostMessage {
                     let start = message.bytes.data.len();
                     message.bytes.data.extend_from_slice(text.as_bytes());
                     message.bytes.string_mask |= 1u64 << index;
+                    message.bytes.validated_utf8_mask |= 1u64 << index;
                     ListPayload::encode(start, text.len())
                 }
             };
