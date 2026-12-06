@@ -538,6 +538,7 @@ dependencies = [
  "cranelift-native",
  "cranelift-object",
  "wings-abi",
+ "wings-analysis",
  "wings-artifact",
  "wings-ir",
 ]

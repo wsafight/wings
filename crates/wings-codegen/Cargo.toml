@@ -11,6 +11,7 @@ publish.workspace = true
 
 [dependencies]
 wings-abi.workspace = true
+wings-analysis.workspace = true
 wings-ir.workspace = true
 wings-artifact.workspace = true
 cranelift-codegen.workspace = true

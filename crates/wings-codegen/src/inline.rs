@@ -63,32 +63,28 @@ fn procedure_chain_roots(procedures: &[Procedure]) -> (Vec<usize>, Vec<usize>) {
         .iter()
         .map(|proc| proc.function.root_plan().capacity)
         .collect();
-    let mut chain = own.clone();
-    for _ in 0..procedures.len() {
-        let mut changed = false;
-        for (idx, proc) in procedures.iter().enumerate() {
-            let mut max_callee = 0usize;
+    let adjacency: Vec<Vec<usize>> = procedures
+        .iter()
+        .map(|proc| {
+            let mut edges = Vec::new();
             for inst in &proc.function.instructions {
                 if let Operation::Call {
                     function: callee_idx,
                     ..
                 } = inst.operation
                 {
-                    if callee_idx < procedures.len() && callee_idx != idx {
-                        max_callee = max_callee.max(chain[callee_idx]);
+                    if callee_idx < procedures.len() {
+                        edges.push(callee_idx);
                     }
                 }
             }
-            let updated = own[idx].saturating_add(max_callee).min(MAX_SHADOW_ROOTS);
-            if updated > chain[idx] {
-                chain[idx] = updated;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+            edges
+        })
+        .collect();
+    let chain = wings_analysis::calls::acyclic_chain_costs(&adjacency, &own)
+        .into_iter()
+        .map(|cost| cost.min(MAX_SHADOW_ROOTS))
+        .collect();
     (own, chain)
 }
 
@@ -204,7 +200,7 @@ fn is_inlineable_leaf(function: &Function) -> bool {
             Operation::Call { .. }
                 | Operation::State
                 | Operation::Loop(_)
-                | Operation::While(_)
+                | Operation::While(_, _)
                 | Operation::EndLoop(_)
         )
     })
@@ -227,7 +223,7 @@ pub(crate) fn remap_operation(operation: &Operation, map: &[usize]) -> Operation
         Operation::Else(ref values) => Operation::Else(remap_vec(values, map)),
         Operation::EndIf(ref values) => Operation::EndIf(remap_vec(values, map)),
         Operation::Loop(ref values) => Operation::Loop(remap_vec(values, map)),
-        Operation::While(cond) => Operation::While(map[cond]),
+        Operation::While(cond, ref values) => Operation::While(map[cond], remap_vec(values, map)),
         Operation::EndLoop(ref values) => Operation::EndLoop(remap_vec(values, map)),
         Operation::PhiValue(index) => Operation::PhiValue(index),
         Operation::EmptyInts => Operation::EmptyInts,

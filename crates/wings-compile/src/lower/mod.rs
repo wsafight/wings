@@ -469,7 +469,7 @@ impl Lowerer<'_> {
             let dummy = self.push(ValueType::Unit, Operation::Constant(0))?;
             let header = self.push(ValueType::Unit, Operation::Loop(vec![dummy]))?;
             let cond = emit_cond(self)?;
-            self.push(ValueType::Unit, Operation::While(cond))?;
+            self.push(ValueType::Unit, Operation::While(cond, vec![header]))?;
             emit_body(self)?;
             self.push(ValueType::Unit, Operation::EndLoop(vec![header]))?;
             self.bindings = outer;
@@ -490,7 +490,8 @@ impl Lowerer<'_> {
         }
 
         let cond = emit_cond(self)?;
-        self.push(ValueType::Unit, Operation::While(cond))?;
+        let exit_vals: Vec<Register> = carried_keys.iter().map(|k| self.bindings[k]).collect();
+        self.push(ValueType::Unit, Operation::While(cond, exit_vals))?;
         emit_body(self)?;
 
         let next_vals: Vec<Register> = carried_keys.iter().map(|k| self.bindings[k]).collect();

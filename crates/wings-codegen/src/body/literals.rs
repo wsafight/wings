@@ -8,6 +8,7 @@ pub(super) fn declare_literals(
     function: &Function,
 ) -> Result<Vec<Option<GlobalValue>>, String> {
     let mut literals = Vec::with_capacity(function.instructions.len());
+    let mut seen: std::collections::HashMap<&[u8], GlobalValue> = std::collections::HashMap::new();
     for instruction in &function.instructions {
         let raw_bytes: Option<&[u8]> = match &instruction.operation {
             Operation::StringLiteral(value) => Some(value.as_bytes()),
@@ -16,19 +17,25 @@ pub(super) fn declare_literals(
             _ => None,
         };
         let literal = if let Some(bytes) = raw_bytes {
-            let identifier = module
-                .declare_anonymous_data(false, false)
-                .map_err(|error| error.to_string())?;
-            let mut data = DataDescription::new();
-            data.define(if bytes.is_empty() {
-                vec![0].into_boxed_slice()
+            if let Some(&existing) = seen.get(bytes) {
+                Some(existing)
             } else {
-                bytes.into()
-            });
-            module
-                .define_data(identifier, &data)
-                .map_err(|error| error.to_string())?;
-            Some(module.declare_data_in_func(identifier, func))
+                let identifier = module
+                    .declare_anonymous_data(false, false)
+                    .map_err(|error| error.to_string())?;
+                let mut data = DataDescription::new();
+                data.define(if bytes.is_empty() {
+                    vec![0].into_boxed_slice()
+                } else {
+                    bytes.into()
+                });
+                module
+                    .define_data(identifier, &data)
+                    .map_err(|error| error.to_string())?;
+                let gv = module.declare_data_in_func(identifier, func);
+                seen.insert(bytes, gv);
+                Some(gv)
+            }
         } else {
             None
         };

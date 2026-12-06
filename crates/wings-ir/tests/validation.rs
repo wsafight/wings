@@ -969,7 +969,7 @@ fn nested_record_merges_restore_path_roots_within_loops() {
         instruction(ValueType::RecordRef(0), record_int(0)),
         instruction(ValueType::Int, Operation::Loop(vec![0])),
         instruction(ValueType::Bool, Operation::Constant(1)),
-        instruction(ValueType::Unit, Operation::While(3)),
+        instruction(ValueType::Unit, Operation::While(3, vec![2])),
         instruction(ValueType::Unit, Operation::If(3)),
         instruction(ValueType::RecordRef(0), record_int(2)),
         instruction(ValueType::Unit, Operation::If(3)),
@@ -1012,7 +1012,7 @@ fn zero_exit_loop_defines_the_after_value_without_rooting_it_at_the_backedge() {
         instruction(ValueType::Int, Operation::Argument(0)),
         instruction(ValueType::RecordRef(0), Operation::Loop(vec![0])),
         instruction(ValueType::Bool, Operation::Constant(0)),
-        instruction(ValueType::Unit, Operation::While(3)),
+        instruction(ValueType::Unit, Operation::While(3, vec![2])),
         instruction(ValueType::RecordRef(0), Operation::EndLoop(vec![2])),
         instruction(ValueType::Unit, Operation::Collect),
         instruction(ValueType::Int, read_int(5)),
@@ -1184,7 +1184,7 @@ fn loop_structure_types_scope_and_extended_reference_lifetimes_are_validated() {
             instruction(ValueType::RecordRef(0), record_int(0)),
             instruction(ValueType::Int, Operation::Loop(vec![0])),
             instruction(ValueType::Bool, Operation::Constant(1)),
-            instruction(ValueType::Unit, Operation::While(3)),
+            instruction(ValueType::Unit, Operation::While(3, vec![2])),
             instruction(ValueType::Int, read_int(1)),
             instruction(ValueType::Int, Operation::EndLoop(vec![5])),
         ];
@@ -1204,7 +1204,7 @@ fn loop_structure_types_scope_and_extended_reference_lifetimes_are_validated() {
         ),
         (
             2,
-            instruction(ValueType::Unit, Operation::While(3)),
+            instruction(ValueType::Unit, Operation::While(3, vec![2])),
             "operand, type",
         ),
         (
@@ -1224,7 +1224,7 @@ fn loop_structure_types_scope_and_extended_reference_lifetimes_are_validated() {
         ),
         (
             5,
-            instruction(ValueType::Unit, Operation::While(3)),
+            instruction(ValueType::Unit, Operation::While(3, vec![2])),
             "duplicate while",
         ),
         (
@@ -1263,9 +1263,10 @@ fn loop_structure_types_scope_and_extended_reference_lifetimes_are_validated() {
     function
         .instructions
         .insert(5, instruction(ValueType::Int, Operation::Loop(vec![2])));
-    function
-        .instructions
-        .insert(6, instruction(ValueType::Unit, Operation::While(3)));
+    function.instructions.insert(
+        6,
+        instruction(ValueType::Unit, Operation::While(3, vec![5])),
+    );
     function
         .instructions
         .insert(8, instruction(ValueType::Int, Operation::EndLoop(vec![7])));
@@ -1288,9 +1289,10 @@ fn loop_structure_types_scope_and_extended_reference_lifetimes_are_validated() {
                 .instructions
                 .push(instruction(ValueType::Int, Operation::Loop(vec![value])));
             value = function.instructions.len() - 1;
-            function
-                .instructions
-                .push(instruction(ValueType::Unit, Operation::While(1)));
+            function.instructions.push(instruction(
+                ValueType::Unit,
+                Operation::While(1, vec![value]),
+            ));
         }
         for _ in 0..depth {
             function
@@ -1325,7 +1327,7 @@ fn reference_loop_headers_replace_initial_roots_and_keep_zero_exit_values() {
         instruction(ValueType::RecordRef(0), record_int(1)),
         instruction(ValueType::RecordRef(0), Operation::Loop(vec![2])),
         instruction(ValueType::Bool, Operation::Constant(0)),
-        instruction(ValueType::Unit, Operation::While(4)),
+        instruction(ValueType::Unit, Operation::While(4, vec![3])),
         instruction(ValueType::RecordRef(0), record_int(1)),
         instruction(ValueType::RecordRef(0), Operation::EndLoop(vec![6])),
         instruction(ValueType::Int, read_int(7)),

@@ -1,3 +1,4 @@
+use crate::sra_alias::{compute_alias_classes, resolve};
 use wings_ir::{Function, Operation, RootPlan, operands};
 
 /// Intraprocedural record forwarding and non-escaping record scalar replacement.
@@ -401,7 +402,7 @@ impl RecordAnalysis {
             if matches!(
                 op,
                 Operation::Loop(_)
-                    | Operation::While(_)
+                    | Operation::While(_, _)
                     | Operation::EndLoop(_)
                     | Operation::If(_)
                     | Operation::Else(_)
@@ -423,10 +424,19 @@ impl RecordAnalysis {
             | Operation::IsEmptyInts(value) = *op
             {
                 let cand = resolve(&self.forwarded, value);
-                if matches!(
-                    function.instructions[cand].ty,
-                    wings_abi::ValueType::RecordRef(_) | wings_abi::ValueType::ListRef
-                ) && !self.elided[cand]
+                let reusable_shape = match &function.instructions[cand].operation {
+                    Operation::EmptyInts => false,
+                    Operation::RecordNew { arguments, .. } => {
+                        arguments.len() <= wings_abi::HEAP_SLOT_INLINE_FIELDS
+                    }
+                    _ => true,
+                };
+                if reusable_shape
+                    && matches!(
+                        function.instructions[cand].ty,
+                        wings_abi::ValueType::RecordRef(_) | wings_abi::ValueType::ListRef
+                    )
+                    && !self.elided[cand]
                     && plan.at[index + 1].binary_search(&cand).is_err()
                     && function.state != cand
                     && function.reply != cand
@@ -473,29 +483,25 @@ impl RecordAnalysis {
                         recent_dead = None;
                     }
                 }
-            } else if matches!(
-                op,
-                Operation::Collect
-                    | Operation::RecordNew { .. }
-                    | Operation::BytesLiteral(_)
-                    | Operation::StringLiteral(_)
-                    | Operation::FillBytes(_, _)
-                    | Operation::ReplaceByte(_)
-                    | Operation::ReplaceI64Be(_)
-                    | Operation::StringFromBytes(_)
-                    | Operation::StringBytes(_)
-                    | Operation::StringSlice(_)
-                    | Operation::ConcatStrings(_, _)
-                    | Operation::FormatString { .. }
-                    | Operation::IntToString(_)
-                    | Operation::BoolToString(_)
-                    | Operation::SendActor { .. }
-                    | Operation::SendAfterActor { .. }
-                    | Operation::RequestActor { .. }
-                    | Operation::SpawnActor { .. }
-                    | Operation::Monitor { .. }
-                    | Operation::Hostcall { .. }
-            ) {
+            } else if op.is_effect()
+                || matches!(
+                    op,
+                    Operation::Collect
+                        | Operation::RecordNew { .. }
+                        | Operation::BytesLiteral(_)
+                        | Operation::StringLiteral(_)
+                        | Operation::FillBytes(_, _)
+                        | Operation::ReplaceByte(_)
+                        | Operation::ReplaceI64Be(_)
+                        | Operation::StringFromBytes(_)
+                        | Operation::StringBytes(_)
+                        | Operation::StringSlice(_)
+                        | Operation::ConcatStrings(_, _)
+                        | Operation::FormatString { .. }
+                        | Operation::IntToString(_)
+                        | Operation::BoolToString(_)
+                )
+            {
                 // Any intervening runtime allocation, GC, or effect may reclaim
                 // the dead donor slot before the next inline allocation.
                 recent_dead = None;
@@ -503,103 +509,6 @@ impl RecordAnalysis {
         }
         donors
     }
-}
-
-fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
-    while parent[x] != x {
-        parent[x] = parent[parent[x]];
-        x = parent[x];
-    }
-    x
-}
-
-fn uf_union(parent: &mut [usize], a: usize, b: usize) {
-    let ra = uf_find(parent, a);
-    let rb = uf_find(parent, b);
-    if ra != rb {
-        parent[ra.max(rb)] = ra.min(rb);
-    }
-}
-
-/// Builds phi-copy alias classes: registers linked by merge copies may hold
-/// the same heap object at runtime. `Loop`/`EndLoop` inputs and loop-exit phis
-/// `endloop..endloop + arity` merge into the loop-header phi registers
-/// `header..header + arity`; `Else`/`EndIf` inputs merge into
-/// `endif..endif + arity`. Loop-exit registers must be merged because on zero
-/// iterations (or unmodified iterations) the exit handle aliases the pre-loop
-/// initial value, which may still be live after the loop.
-fn compute_alias_classes(function: &Function, forwarded: &[Option<usize>]) -> Vec<usize> {
-    let len = function.instructions.len();
-    let mut parent: Vec<usize> = (0..len).collect();
-    enum Region {
-        Loop { header: usize, arity: usize },
-        Branch { else_values: Option<Vec<usize>> },
-    }
-    let mut regions: Vec<Region> = Vec::new();
-    for (index, instruction) in function.instructions.iter().enumerate() {
-        match instruction.operation {
-            Operation::Loop(ref initials) => {
-                let arity = initials.len();
-                for (slot, &input) in initials.iter().enumerate() {
-                    if index + slot < len && input < len {
-                        uf_union(&mut parent, index + slot, resolve(forwarded, input));
-                    }
-                }
-                regions.push(Region::Loop {
-                    header: index,
-                    arity,
-                });
-            }
-            Operation::EndLoop(ref values) => {
-                if let Some(Region::Loop { header, arity }) = regions.pop() {
-                    for (slot, &input) in values.iter().enumerate().take(arity) {
-                        if header + slot < len && input < len {
-                            uf_union(&mut parent, header + slot, resolve(forwarded, input));
-                        }
-                        if index + slot < len && header + slot < len {
-                            uf_union(&mut parent, index + slot, header + slot);
-                        }
-                    }
-                }
-            }
-            Operation::If(_) => {
-                regions.push(Region::Branch { else_values: None });
-            }
-            Operation::Else(ref values) => {
-                if let Some(Region::Branch { else_values }) = regions.last_mut() {
-                    *else_values = Some(values.clone());
-                }
-            }
-            Operation::EndIf(ref values) => {
-                if let Some(Region::Branch { else_values }) = regions.pop() {
-                    for (slot, &input) in values.iter().enumerate() {
-                        if index + slot < len && input < len {
-                            uf_union(&mut parent, index + slot, resolve(forwarded, input));
-                        }
-                    }
-                    if let Some(else_values) = else_values {
-                        for (slot, &input) in else_values.iter().enumerate().take(values.len()) {
-                            if index + slot < len && input < len {
-                                uf_union(&mut parent, index + slot, resolve(forwarded, input));
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    for index in 0..len {
-        uf_find(&mut parent, index);
-    }
-    parent
-}
-
-fn resolve(forwarded: &[Option<usize>], mut reg: usize) -> usize {
-    while let Some(next) = forwarded[reg] {
-        reg = next;
-    }
-    reg
 }
 
 #[cfg(test)]
@@ -1003,7 +912,7 @@ mod tests {
                 inst(ValueType::Int, Operation::Constant(0)),
                 inst(ValueType::Int, Operation::Loop(vec![2])),
                 inst(ValueType::Bool, Operation::Constant(1)),
-                inst(ValueType::Unit, Operation::While(4)),
+                inst(ValueType::Unit, Operation::While(4, vec![3])),
                 // First read of field 1 inside the loop.
                 inst(
                     ValueType::Int,
@@ -1245,7 +1154,7 @@ mod tests {
                     ValueType::Bool,
                     Operation::Compare(wings_ir::Comparison::Less, 3, 1),
                 ), // 5
-                inst(ValueType::Unit, Operation::While(5)),    // 6
+                inst(ValueType::Unit, Operation::While(5, vec![3, 4])), // 6
                 inst(
                     ValueType::Int,
                     Operation::RecordField { value: 4, field: 0 },
@@ -1410,7 +1319,7 @@ mod tests {
                 inst(ValueType::Bool, Operation::Argument(0)), // 0: cond
                 inst(ValueType::BytesRef, Operation::Argument(1)), // 1: x
                 inst(ValueType::BytesRef, Operation::Loop(vec![1])), // 2: header phi
-                inst(ValueType::Unit, Operation::While(0)),    // 3: exit check
+                inst(ValueType::Unit, Operation::While(0, vec![2])), // 3: exit check
                 inst(ValueType::BytesRef, Operation::EndLoop(vec![2])), // 4: x_exit
                 inst(ValueType::Int, Operation::Constant(0)),  // 5: offset
                 inst(ValueType::Int, Operation::Constant(42)), // 6: byte

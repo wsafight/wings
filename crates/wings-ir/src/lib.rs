@@ -151,7 +151,7 @@ pub enum Operation {
     Else(Vec<Register>),
     EndIf(Vec<Register>),
     Loop(Vec<Register>),
-    While(Register),
+    While(Register, Vec<Register>),
     EndLoop(Vec<Register>),
     PhiValue(usize),
 }
