@@ -32,13 +32,13 @@ fn main() -> ExitCode {
     let analysis = wings_compile::check(&text);
     if analysis.diagnostics.is_empty() {
         if is_build {
-            if let Err(error) = wings_compile::build(&text, Path::new(&arguments[3])) {
+            if let Err(error) = wings_compile::build(&analysis, Path::new(&arguments[3])) {
                 eprintln!("{path}: build failed: {error}");
                 return ExitCode::FAILURE;
             }
             println!("{}: scalar AOT artifact built", arguments[3]);
         } else if is_build_app {
-            if let Err(error) = wings_compile::build_app(&text, Path::new(&arguments[3])) {
+            if let Err(error) = wings_compile::build_app(&analysis, Path::new(&arguments[3])) {
                 eprintln!("{path}: build-app failed: {error}");
                 return ExitCode::FAILURE;
             }

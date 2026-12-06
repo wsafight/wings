@@ -11,8 +11,6 @@ use wings_syntax::ast::{
     Statement, StructDecl, TypeExpr, TypeKind,
 };
 
-use crate::check;
-
 mod assigned;
 mod effects;
 mod expr;
@@ -28,30 +26,28 @@ use schema::{
     build_external_actors, collect_actor_records, resolve_value_type, sema_type_to_value_type,
 };
 
-pub fn lower(text: &str) -> Result<Program, String> {
-    let analysis = check(text);
+pub fn lower(analysis: &Analysis) -> Result<Program, String> {
     if !analysis.diagnostics.is_empty() {
-        return Err(crate::render_diagnostics("<source>", text, &analysis));
+        return Err("lowering requires a diagnostic-free analysis".into());
     }
     if analysis.parsed.program.actors.len() != 1 {
         return Err("scalar AOT requires exactly one actor per source file".into());
     }
-    lower_actor(&analysis, 0, &[])
+    lower_actor(analysis, 0, &[])
 }
 
-pub fn lower_app(text: &str) -> Result<Vec<Program>, String> {
-    let analysis = check(text);
+pub fn lower_app(analysis: &Analysis) -> Result<Vec<Program>, String> {
     if !analysis.diagnostics.is_empty() {
-        return Err(crate::render_diagnostics("<source>", text, &analysis));
+        return Err("lowering requires a diagnostic-free analysis".into());
     }
     let count = analysis.parsed.program.actors.len();
     if !(1..=32).contains(&count) {
         return Err("application bundle requires 1..=32 actors".into());
     }
-    let external_actors = build_external_actors(&analysis)?;
+    let external_actors = build_external_actors(analysis)?;
     let mut programs = Vec::with_capacity(count);
     for idx in 0..count {
-        programs.push(lower_actor(&analysis, idx, &external_actors)?);
+        programs.push(lower_actor(analysis, idx, &external_actors)?);
     }
     Ok(programs)
 }
@@ -546,10 +542,11 @@ impl Lowerer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::check;
 
     #[test]
     fn named_message_parameters_expand_to_typed_leaves_and_rebuild_independent_records() {
-        let program = lower(
+        let program = lower(&check(
             r#"
             actor P {
                 struct Empty {}
@@ -572,7 +569,7 @@ mod tests {
                 on ask_it { let _ = self.ask(query(make()), timeout: 1_000, then: done) }
             }
             "#,
-        )
+        ))
         .unwrap();
         for index in [0, 2] {
             assert_eq!(
@@ -612,7 +609,7 @@ mod tests {
 
     #[test]
     fn multi_state_and_loops_and_deep_assign_validate_cleanly() {
-        let program = lower(
+        let program = lower(&check(
             r#"
             actor Demo {
                 struct Inner { count: int, label: str }
@@ -642,7 +639,7 @@ mod tests {
                 on read_only -> int => count
             }
             "#,
-        )
+        ))
         .unwrap();
         program.validate().unwrap();
         assert_eq!(program.records.len(), 3); // Inner, Outer, $State
@@ -663,7 +660,11 @@ mod tests {
             "actor A { state count = 0 } actor B { state count = 0 }",
         ] {
             assert!(check(source).diagnostics.is_empty());
-            assert!(lower(source).unwrap_err().contains("exactly one actor"));
+            assert!(
+                lower(&check(source))
+                    .unwrap_err()
+                    .contains("exactly one actor")
+            );
         }
     }
 
@@ -674,7 +675,7 @@ mod tests {
             "0;".repeat(MAX_OPERATIONS - 2)
         );
         assert!(check(&source).diagnostics.is_empty());
-        let program = lower(&source).unwrap();
+        let program = lower(&check(&source)).unwrap();
         assert_eq!(
             program.handlers[0].function.instructions.len(),
             MAX_OPERATIONS
@@ -685,7 +686,7 @@ mod tests {
         );
         assert!(check(&source).diagnostics.is_empty());
         assert!(
-            lower(&source)
+            lower(&check(&source))
                 .unwrap_err()
                 .contains("exceeds 4096 operations")
         );

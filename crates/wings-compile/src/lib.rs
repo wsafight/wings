@@ -9,20 +9,23 @@ pub fn check(text: &str) -> Analysis {
     analyze(text)
 }
 
-pub fn build(text: &str, directory: &Path) -> Result<(), String> {
-    wings_codegen::build(&lower::lower(text)?, directory)
+/// Builds from an already-completed [`Analysis`] so callers that ran [`check`]
+/// never pay for a second lex+parse+sema pass. Dirty analyses are rejected by
+/// the lowering layer instead of being silently re-checked.
+pub fn build(analysis: &Analysis, directory: &Path) -> Result<(), String> {
+    wings_codegen::build(&lower::lower(analysis)?, directory)
 }
 
-pub fn build_app(text: &str, directory: &Path) -> Result<(), String> {
-    wings_codegen::build_app(&lower::lower_app(text)?, directory)
+pub fn build_app(analysis: &Analysis, directory: &Path) -> Result<(), String> {
+    wings_codegen::build_app(&lower::lower_app(analysis)?, directory)
 }
 
 pub fn build_with_frame_limit(
-    text: &str,
+    analysis: &Analysis,
     directory: &Path,
     max_frame_bytes: u32,
 ) -> Result<(), String> {
-    wings_codegen::build_with_frame_limit(&lower::lower(text)?, directory, max_frame_bytes)
+    wings_codegen::build_with_frame_limit(&lower::lower(analysis)?, directory, max_frame_bytes)
 }
 
 pub fn render_diagnostics(path: &str, text: &str, analysis: &Analysis) -> String {

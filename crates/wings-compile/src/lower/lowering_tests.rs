@@ -2,6 +2,7 @@
 //! frontend pipeline and inspects the resulting `wings-ir` instruction stream.
 
 use super::*;
+use crate::check;
 
 fn handler<'a>(program: &'a Program, name: &str) -> &'a Handler {
     program
@@ -44,7 +45,7 @@ fn lower_ok(source: &str) -> Program {
         "unexpected diagnostics: {:?}\nsource:\n{source}",
         analysis.diagnostics
     );
-    lower(source).expect("lowering failed")
+    lower(&analysis).expect("lowering failed")
 }
 
 // ---------------------------------------------------------------- literals
@@ -2102,7 +2103,7 @@ fn lower_app_produces_one_program_per_actor_with_external_metadata() {
             }
         }
     "#;
-    let programs = lower_app(source).unwrap();
+    let programs = lower_app(&check(source)).unwrap();
     assert_eq!(programs.len(), 2);
     assert_eq!(programs[0].name, "Worker");
     assert_eq!(programs[1].name, "Main");
@@ -2149,7 +2150,7 @@ fn lower_app_cross_actor_sends_use_send_actor_and_send_after_actor() {
             }
         }
     "#;
-    let programs = lower_app(source).unwrap();
+    let programs = lower_app(&check(source)).unwrap();
     let boot = &handler(&programs[1], "boot").function;
     assert_eq!(
         count(boot, |op| matches!(op, Operation::SendActor { .. })),
@@ -2176,7 +2177,7 @@ fn lower_app_self_spawn_within_bundle_still_uses_spawn_self() {
             }
         }
     "#;
-    let programs = lower_app(source).unwrap();
+    let programs = lower_app(&check(source)).unwrap();
     let boot = &handler(&programs[1], "boot").function;
     assert_eq!(count(boot, |op| matches!(op, Operation::SpawnSelf)), 1);
     assert_eq!(count(boot, |op| matches!(op, Operation::SpawnActor(_))), 0);
@@ -2184,7 +2185,7 @@ fn lower_app_self_spawn_within_bundle_still_uses_spawn_self() {
 
 #[test]
 fn lower_app_rejects_actor_counts_outside_one_to_thirty_two() {
-    assert!(lower_app("").unwrap_err().contains("1..=32 actors"));
+    assert!(lower_app(&check("")).unwrap_err().contains("1..=32 actors"));
     let actors: String = (0..33)
         .map(|index| format!("actor A{index} {{ on x {{}} }}\n"))
         .collect();
@@ -2194,13 +2195,13 @@ fn lower_app_rejects_actor_counts_outside_one_to_thirty_two() {
         "{:?}",
         analysis.diagnostics
     );
-    assert!(lower_app(&actors).unwrap_err().contains("1..=32 actors"));
+    assert!(lower_app(&analysis).unwrap_err().contains("1..=32 actors"));
 }
 
 // ---------------------------------------------------------------- robustness
 
 #[test]
-fn lowering_frontend_errors_surface_rendered_diagnostics_not_panics() {
+fn lowering_refuses_dirty_analyses_instead_of_rechecking() {
     for source in [
         "actor P { state count: int = false }",
         "actor P { state n = 0 on t -> int { unknown_variable } }",
@@ -2211,11 +2212,11 @@ fn lowering_frontend_errors_surface_rendered_diagnostics_not_panics() {
         "actor P {",
         "not valid wings source at all",
     ] {
-        let result = lower(source);
+        let result = lower(&check(source));
         let error = result.unwrap_err();
         assert!(
-            error.contains("error["),
-            "expected rendered diagnostics for {source:?}, got: {error}"
+            error.contains("diagnostic-free"),
+            "expected the analysis contract error for {source:?}, got: {error}"
         );
     }
 }
@@ -2226,8 +2227,10 @@ fn lowering_rejects_cross_actor_spawn_in_single_file_mode() {
     // no external actor table, so unknown spawn targets cannot resolve. The
     // frontend rejects unknown actors first, so exercise the public error path
     // through `build`-level lowering instead: multi-actor sources are refused.
-    let error =
-        lower("actor A { state n = 0 on x {} } actor B { state n = 0 on x {} }").unwrap_err();
+    let error = lower(&check(
+        "actor A { state n = 0 on x {} } actor B { state n = 0 on x {} }",
+    ))
+    .unwrap_err();
     assert!(error.contains("exactly one actor"), "{error}");
 }
 
