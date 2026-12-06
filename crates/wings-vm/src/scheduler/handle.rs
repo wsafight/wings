@@ -238,7 +238,6 @@ impl SchedulerHandle {
                 capability_grant: None,
                 termination,
                 charge_bytes,
-                owned_monitors: 0,
                 heap_records,
                 stopping: false,
             })

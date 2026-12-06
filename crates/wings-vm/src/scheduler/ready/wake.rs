@@ -202,7 +202,7 @@ impl WakeSignal {
 
 impl State {
     pub(in crate::scheduler) fn global_signal_needed(&self) -> bool {
-        self.closed || self.requests.has_ready_completions() || self.pending_monitors.is_some()
+        self.closed || self.requests.has_ready_completions() || self.monitors.has_pending()
     }
 
     pub(in crate::scheduler) fn wake_all_parked(&self) -> WakeSignal {

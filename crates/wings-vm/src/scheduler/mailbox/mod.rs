@@ -121,6 +121,7 @@ pub(super) struct SharedMailboxInner {
     pub(super) active_or_queued: AtomicBool,
     pub(super) stopping: AtomicBool,
     pub(super) retired: AtomicBool,
+    pub(super) has_scheduled_timer: AtomicBool,
     pub(super) last_worker_hint: AtomicUsize,
     // Intrusive next pointer owned by the `WorkerRunQueue` overflow list while
     // this mailbox is queued; guarded by that queue's spin lock.
@@ -337,6 +338,7 @@ impl SharedMailbox {
                 active_or_queued: AtomicBool::new(false),
                 stopping: AtomicBool::new(false),
                 retired: AtomicBool::new(false),
+                has_scheduled_timer: AtomicBool::new(false),
                 last_worker_hint: AtomicUsize::new(usize::MAX),
                 next_ready: AtomicPtr::new(std::ptr::null_mut()),
                 _align_exec: Align64,
