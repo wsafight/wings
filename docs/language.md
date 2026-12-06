@@ -137,6 +137,11 @@ actor SessionManager {
 - **Multiple `state` Bindings**: Each `actor` may declare up to 8 state fields (with type inference from initializers). Assignments during a handler mutate candidate state only; **state updates and replies commit atomically only on normal handler return**, preserving prior committed state on arithmetic faults, quota exhaustion, or budget cancellation.
 - **Statements & Expressions**: Statements separate via newlines or `;`; supports `let` bindings, nested struct field updates, `if / else if / else`, `while` loops, pipe expressions `x |> fn_call(arg)`, and compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`, `++=`).
 - **Managed Functions & Bounded Recursion**: Actor-local `fn` items operate on parameters, local bindings, and sibling `fn` calls (without implicitly mutating actor `state`), supporting both direct and mutual recursion. Every call validates remaining native stack space and execution step budgets while maintaining exact cross-frame GC roots.
+- **Field Shorthand**: `Point { x, y, ..base }` reads the in-scope `x` and `y` bindings and takes other fields from `base`.
+- **Duration Literals**: `10ms`, `2s`, `1m`, and `1h` are checked `int` constants in milliseconds. They can be used wherever an `int` is expected, including timer and request timeouts.
+- **List Iteration**: `for item in items { ... }` traverses an immutable `[int]` with loop safepoints and without allocating an iterator.
+- **Managed Failure**: `fail()` and `fail("message")` have type `()`. They currently raise a managed divide-by-zero fault, leaving committed state and already-dispatched effects intact. The optional message is evaluated but not included in diagnostics.
+- **Editor Rename**: `wings-lsp` requires a diagnostic-free file and rejects edits that introduce errors or change which declaration a reference resolves to. Renaming a value used in field shorthand expands it to `field: new_name`.
 
 ## Messaging, Timers & Monitoring
 
@@ -156,9 +161,9 @@ actor SessionManager {
 
 ---
 
-## Next-Stage Syntax Evolution Design (`0.1` Plan, Not Yet Implemented)
+## Next-Stage Syntax Evolution Design (`0.1` Plan)
 
-> **Status Note**: This section specifies the planned `0.1` syntax evolution for `wings-lang`. **None of the features below are implemented in the compiler or runtime yet**; the sections above describe the currently verified `0.0.x` subset enforced in CI.
+> **Status Note**: The sections above describe current `0.0.x` behavior. The sections below describe remaining work and extensions to that behavior.
 
 ### Design Principles & Non-Goals
 
@@ -171,14 +176,7 @@ actor SessionManager {
 
 #### Phase 1: Ergonomic Foundation (Frontend / IR / LSP)
 
-Removes recurring boilerplate and fragile idioms without changing the managed C ABI or VM heap layout:
-
-| Feature | Syntax Example | Semantics & Compile-Time Rules |
-|---|---|---|
-| `struct` field shorthand | `SessionStatus { alive, turns, ..prev }` | Omits `: name` when a field matches a binding of the same name in scope; orthogonal to `..base` functional updates |
-| Duration literals | `10ms`, `500ms`, `2s`, `1m` | Folded at compile time into checked `int` millisecond constants for `send_after`, `.ask(..., timeout: ...)`, and `supervisor` windows; zero runtime cost |
-| Managed fault primitive `fail` | `fail("invalid prompt")` | Replaces `let _ = 1 / 0`; has never type `!` (valid in any expression branch), rolls back uncommitted `state`, keeps already-sent effects, and attaches a bounded diagnostic string |
-| List iteration `for` | `for item in items { ... }` | Read-only traversal over immutable lists; lowered in frontend/IR to a safepoint-checked `while` loop with zero iterator heap allocation |
+Field shorthand, duration literals, and list `for` are implemented. The remaining work is to give `fail` a never type (`!`) so it can appear in value-producing branches, and attach a bounded diagnostic to its managed fault.
 
 #### Phase 2: Type-Safety Leap (ADTs, Exhaustive Matching & No Magic Numbers)
 
@@ -195,7 +193,7 @@ Eliminates ad-hoc boolean flags and raw `status == 0` / `reason != 0` integer co
      ```
    - Bounded by schema and field limits aligned with `struct`; stored on the managed heap as tagged fixed-layout records so the exact GC scans active reference fields by tag.
 2. **Exhaustive `match` Expressions**:
-   - Pattern destructuring and binding over `enum`, `T?`, `bool`, and `int` with mandatory compile-time exhaustiveness and reachability checking:
+   - Extends existing `match` to destructure `enum` and `T?`, with compile-time exhaustiveness and reachability checks:
      ```wings
      match res {
        Reply.Ok(text) => { turns += 1; last_reply = text }
@@ -371,7 +369,7 @@ All phases strictly preserve the acyclic workspace graph (`wings-lsp` never depe
 
 | Phase | Target Milestone | Primary Crates | Core Acceptance Criteria |
 |---|---|---|---|
-| Phase 1 | `0.1-alpha` | `wings-syntax`, `wings-sema`, `wings-ir`, `wings-lsp` | End-to-end tests and LSP completion/diagnostics for field shorthand, duration literals, `fail`, and `for` with zero extra runtime allocations |
+| Phase 1 | `0.1-alpha` | Frontend, compiler and runtime | `fail` works in value-producing branches and reports a bounded diagnostic; preserve state rollback and already-dispatched effects |
 | Phase 2 | `0.1-beta` | Full compiler pipeline + `wings-abi`, `wings-vm` | Exact GC root verification for `enum` payloads, static exhaustiveness checks for `match`, and migration of existing examples to `Reply<T>` / `ExitReason` |
 | Phase 3 | M1 | `wings-source`, `wings-syntax`, `wings-sema`, `wings-compile`, `wings-lsp` | Topological multi-file `import`/`pub` compilation, import-cycle rejection, cross-file LSP diagnostics, and `build-app` multi-file bundling |
 | Phase 4 | M2 | Full compiler pipeline + `wings-abi`, `wings-vm` | Quota-checked parameterized `spawn`, bounded restart verification for declarative `supervisor` trees, and exact GC / cross-message codec for `[T]` |
