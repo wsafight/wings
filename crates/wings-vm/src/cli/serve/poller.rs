@@ -235,7 +235,10 @@ mod imp {
                 )
             };
             if ready < 0 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                // Keep pending changes on EINTR so the interrupted registration
+                // is retried on the next wait; clear them on non-EINTR errors
+                // (e.g. EBADF) so a bad change cannot spin the reactor forever.
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
                     self.changes.clear();
                 }
                 return;

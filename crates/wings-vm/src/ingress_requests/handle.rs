@@ -248,6 +248,7 @@ impl IngressRequest {
         if let Some(thread) = thread {
             thread.unpark();
         }
+        self.table.notify_reactor_wake(self.slot);
         Ok(())
     }
 }
