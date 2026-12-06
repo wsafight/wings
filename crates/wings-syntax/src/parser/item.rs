@@ -133,6 +133,16 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                         kind: TypeKind::ActorPid(actor),
                         span: Span::new(start, end),
                     }
+                } else if ident.text == "Reply" && self.at(TokenKind::Less) {
+                    self.bump();
+                    let inner = self.parse_type_at(depth + 1);
+                    let end = self
+                        .expect(TokenKind::Greater, "expected '>' after type in Reply<T>")
+                        .end;
+                    TypeExpr {
+                        kind: TypeKind::Reply(Box::new(inner)),
+                        span: Span::new(start, end),
+                    }
                 } else {
                     let span = ident.span;
                     TypeExpr {

@@ -45,7 +45,7 @@ fn struct_messages_and_replies_preserve_nominal_completion_types() {
           on store(value: A) { n = value.text.len() }
           on start { self ! store(A { text: "中" }) }
           on read(value: A) -> int => value.text.len()
-          on reply done(id: req, status: int, result: int) {}
+          on reply done(id: req, result: Reply<int>) {}
           on ask_it { let _ = self.ask(read(A("😀")), timeout: 1_000, then: done) }
         }
         "#,
@@ -56,7 +56,7 @@ fn struct_messages_and_replies_preserve_nominal_completion_types() {
           struct A {}
           state n = 0
           on read -> A => A {}
-          on reply done(id: req, status: int, result: A) {}
+          on reply done(id: req, result: Reply<A>) {}
           on ask_it { let _ = self.ask(read, timeout: 1_000, then: done) }
         }
         "#,
@@ -64,7 +64,7 @@ fn struct_messages_and_replies_preserve_nominal_completion_types() {
     for source in [
         "actor P { struct A {} struct B {} state n = 0; on store(value: A) {} on start { self ! store(B {}) } }",
         "actor P { struct A {} struct B {} state n = 0; on read -> A => B {} }",
-        "actor P { struct A {} struct B {} state n = 0; on read -> A => A {} on reply done(id: req, status: int, result: B) {} on ask_it { let _ = self.ask(read, timeout: 1_000, then: done) } }",
+        "actor P { struct A {} struct B {} state n = 0; on read -> A => A {} on reply done(id: req, result: Reply<B>) {} on ask_it { let _ = self.ask(read, timeout: 1_000, then: done) } }",
     ] {
         assert!(!analyze(source).diagnostics.is_empty(), "{source}");
     }
@@ -177,7 +177,7 @@ fn send_ask_and_process_capabilities_enforce_handler_protocols_and_scopes() {
         ),
     ] {
         let src = format!(
-            "actor P {{ state n = 0; on test_it {{ {body}; () }} on add(v: int) {{ n = v }} on read -> int => n; on reply done(id: req, status: int, val: int) {{}} }}"
+            "actor P {{ state n = 0; on test_it {{ {body}; () }} on add(v: int) {{ n = v }} on read -> int => n; on reply done(id: req, val: Reply<int>) {{}} }}"
         );
         assert_error(&src, code, fragment);
     }
@@ -189,14 +189,14 @@ fn send_ask_and_process_capabilities_enforce_handler_protocols_and_scopes() {
         "actor P { fn create() -> pid => spawn() }",
         "actor P { fn cancel_it(id: req) => id.cancel() }",
         "actor P { fn delay_it() { send_after(10, add) } on add {} }",
-        "actor P { fn watch_it(p: pid) { p.monitor(down) } on down(p: pid, r: int) {} }",
+        "actor P { fn watch_it(p: pid) { p.monitor(down) } on down(p: pid, r: ExitReason) {} }",
     ] {
         assert_error(src, "T018", "handlers");
     }
 
     for src in [
         "actor P { on test_it(value: req) {} }",
-        "actor P { on test_it -> req { self.ask(read, timeout: 10, then: done) } on read -> int => 1; on reply done(id: req, status: int, val: int) {} }",
+        "actor P { on test_it -> req { self.ask(read, timeout: 10, then: done) } on read -> int => 1; on reply done(id: req, val: Reply<int>) {} }",
     ] {
         assert_error(src, "T011", "not supported");
     }
@@ -226,14 +226,14 @@ fn send_ask_and_process_capabilities_enforce_handler_protocols_and_scopes() {
             w.send_after(10, ping(1))
             let _ = w.ask(bind(self), timeout: 100, then: on_bound)
           }
-          on on_down(dead: pid<Worker>, reason: int) {
+          on on_down(dead: pid<Worker>, reason: ExitReason) {
             if let w = worker {
               if dead == w {
                 worker = null
               }
             }
           }
-          on reply on_bound(id: req, status: int, w: pid) {}
+          on reply on_bound(id: req, w: Reply<pid>) {}
         }
         "#,
     );
@@ -495,9 +495,10 @@ fn recursion_forward_functions_and_multi_actor_protocols_typecheck() {
             acc
           }
 
-          on reply on_eval(id: req, status: int, out: Outcome) {
-            if status == 0 {
-              acc += out.score
+          on reply on_eval(id: req, res: Reply<Outcome>) {
+            match res {
+              Reply::Ok(out) => { acc += out.score }
+              _ => {}
             }
           }
         }

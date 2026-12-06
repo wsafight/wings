@@ -1,59 +1,5 @@
+use super::builtin_enums::{covers_all_cases, pattern_case};
 use super::*;
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum PatternCase<'pattern> {
-    Fallback,
-    Null,
-    NonNull,
-    Integer(i64),
-    Boolean(bool),
-    String(&'pattern str),
-    EmptyList,
-    NonemptyList,
-    EnumVariant(&'pattern str),
-}
-
-fn pattern_case<'pattern>(
-    pattern: &'pattern MatchPattern,
-    scrutinee_ty: &Type,
-) -> PatternCase<'pattern> {
-    match pattern {
-        MatchPattern::Wildcard(_) => PatternCase::Fallback,
-        MatchPattern::Binding(_) => {
-            if matches!(scrutinee_ty, Type::Optional(_)) {
-                PatternCase::NonNull
-            } else {
-                PatternCase::Fallback
-            }
-        }
-        MatchPattern::Null(_) => PatternCase::Null,
-        MatchPattern::Integer(value, _) => PatternCase::Integer(*value),
-        MatchPattern::Boolean(value, _) => PatternCase::Boolean(*value),
-        MatchPattern::String(value, _) => PatternCase::String(value),
-        MatchPattern::EmptyList(_) => PatternCase::EmptyList,
-        MatchPattern::ConsList { .. } => PatternCase::NonemptyList,
-        MatchPattern::EnumVariant { variant, .. } => PatternCase::EnumVariant(&variant.text),
-    }
-}
-
-fn covers_all_cases(cases: &HashSet<PatternCase<'_>>, ty: &Type, enums: &EnumMap) -> bool {
-    use PatternCase::*;
-
-    cases.contains(&Fallback)
-        || match ty {
-            Type::Bool => cases.contains(&Boolean(true)) && cases.contains(&Boolean(false)),
-            Type::IntList => cases.contains(&EmptyList) && cases.contains(&NonemptyList),
-            Type::Optional(_) => cases.contains(&Null) && cases.contains(&NonNull),
-            Type::Enum(name) => enums.get(name).is_some_and(|entry| {
-                !entry.variants.is_empty()
-                    && entry
-                        .variants
-                        .iter()
-                        .all(|v| cases.contains(&EnumVariant(&v.name)))
-            }),
-            _ => false,
-        }
-}
 
 impl Checker {
     pub(super) fn check_assign_target(
@@ -251,7 +197,7 @@ impl Checker {
             .map_or(Type::Unit, |tail| self.expression(tail, scope))
     }
 
-    fn bind_pattern_name(
+    pub(super) fn bind_pattern_name(
         &mut self,
         binding: &Name,
         ty: Type,
@@ -287,6 +233,8 @@ impl Checker {
                 | Type::String
                 | Type::IntList
                 | Type::Enum(_)
+                | Type::ExitReason
+                | Type::Reply(_)
                 | Type::Optional(_)
                 | Type::Null
                 | Type::Pid
@@ -399,27 +347,38 @@ impl Checker {
                     args,
                     span: pat_span,
                 } => {
-                    let expected_enum = Type::Enum(enum_name.text.clone());
-                    self.require(&expected_enum, &scrutinee_ty, *pat_span);
-                    if let Some(entry) = self.enums.get(&enum_name.text).cloned() {
-                        self.references.push(Reference {
-                            span: enum_name.span,
-                            symbol: entry.symbol,
-                        });
-                        if let Some(&vsym) = entry.variant_symbols.get(&variant.text) {
+                    if self.check_builtin_enum_pattern(
+                        enum_name,
+                        variant,
+                        args,
+                        *pat_span,
+                        &scrutinee_ty,
+                        arm.body.span,
+                        &mut arm_scope,
+                    ) {
+                        // handled as built-in enum
+                    } else {
+                        let expected_enum = Type::Enum(enum_name.text.clone());
+                        self.require(&expected_enum, &scrutinee_ty, *pat_span);
+                        if let Some(entry) = self.enums.get(&enum_name.text).cloned() {
                             self.references.push(Reference {
-                                span: variant.span,
-                                symbol: vsym,
+                                span: enum_name.span,
+                                symbol: entry.symbol,
                             });
-                        }
-                        if let Some(var_schema) =
-                            entry.variants.iter().find(|v| v.name == variant.text)
-                        {
-                            let mut seen_bindings = HashSet::new();
-                            match (&var_schema.fields, args) {
-                                (EnumVariantFieldsSchema::Unit, EnumPatternArgs::Unit) => {}
-                                (EnumVariantFieldsSchema::Unit, _) => {
-                                    self.error(
+                            if let Some(&vsym) = entry.variant_symbols.get(&variant.text) {
+                                self.references.push(Reference {
+                                    span: variant.span,
+                                    symbol: vsym,
+                                });
+                            }
+                            if let Some(var_schema) =
+                                entry.variants.iter().find(|v| v.name == variant.text)
+                            {
+                                let mut seen_bindings = HashSet::new();
+                                match (&var_schema.fields, args) {
+                                    (EnumVariantFieldsSchema::Unit, EnumPatternArgs::Unit) => {}
+                                    (EnumVariantFieldsSchema::Unit, _) => {
+                                        self.error(
                                         "T013",
                                         format!(
                                             "unit enum variant '{}::{}' has no fields to destructure",
@@ -427,13 +386,13 @@ impl Checker {
                                         ),
                                         *pat_span,
                                     );
-                                }
-                                (
-                                    EnumVariantFieldsSchema::Tuple(types),
-                                    EnumPatternArgs::Tuple(bindings),
-                                ) => {
-                                    if bindings.len() != types.len() {
-                                        self.error(
+                                    }
+                                    (
+                                        EnumVariantFieldsSchema::Tuple(types),
+                                        EnumPatternArgs::Tuple(bindings),
+                                    ) => {
+                                        if bindings.len() != types.len() {
+                                            self.error(
                                             "T013",
                                             format!(
                                                 "enum variant '{}::{}' expects {} binding(s), found {}",
@@ -444,23 +403,23 @@ impl Checker {
                                             ),
                                             *pat_span,
                                         );
+                                        }
+                                        for (binding, ty) in bindings.iter().zip(types) {
+                                            self.bind_pattern_name(
+                                                binding,
+                                                ty.clone(),
+                                                arm.body.span,
+                                                &mut seen_bindings,
+                                                &mut arm_scope,
+                                            );
+                                        }
                                     }
-                                    for (binding, ty) in bindings.iter().zip(types) {
-                                        self.bind_pattern_name(
-                                            binding,
-                                            ty.clone(),
-                                            arm.body.span,
-                                            &mut seen_bindings,
-                                            &mut arm_scope,
-                                        );
-                                    }
-                                }
-                                (
-                                    EnumVariantFieldsSchema::Named(fields),
-                                    EnumPatternArgs::Tuple(bindings),
-                                ) => {
-                                    if bindings.len() != fields.len() {
-                                        self.error(
+                                    (
+                                        EnumVariantFieldsSchema::Named(fields),
+                                        EnumPatternArgs::Tuple(bindings),
+                                    ) => {
+                                        if bindings.len() != fields.len() {
+                                            self.error(
                                             "T013",
                                             format!(
                                                 "enum variant '{}::{}' expects {} binding(s), found {}",
@@ -471,33 +430,8 @@ impl Checker {
                                             ),
                                             *pat_span,
                                         );
-                                    }
-                                    for (binding, (_, ty)) in bindings.iter().zip(fields) {
-                                        self.bind_pattern_name(
-                                            binding,
-                                            ty.clone(),
-                                            arm.body.span,
-                                            &mut seen_bindings,
-                                            &mut arm_scope,
-                                        );
-                                    }
-                                }
-                                (
-                                    EnumVariantFieldsSchema::Named(fields),
-                                    EnumPatternArgs::Named(field_bindings),
-                                ) => {
-                                    let mut seen_fields = HashSet::new();
-                                    for (field, binding) in field_bindings {
-                                        if !seen_fields.insert(field.text.clone()) {
-                                            self.error(
-                                                "T004",
-                                                format!("duplicate pattern field '{}'", field.text),
-                                                field.span,
-                                            );
                                         }
-                                        if let Some((_, ty)) =
-                                            fields.iter().find(|(n, _)| n == &field.text)
-                                        {
+                                        for (binding, (_, ty)) in bindings.iter().zip(fields) {
                                             self.bind_pattern_name(
                                                 binding,
                                                 ty.clone(),
@@ -505,57 +439,86 @@ impl Checker {
                                                 &mut seen_bindings,
                                                 &mut arm_scope,
                                             );
-                                        } else {
-                                            self.error(
-                                                "T019",
-                                                format!(
-                                                    "unknown field '{}' on variant '{}::{}'",
-                                                    field.text, enum_name.text, variant.text
-                                                ),
-                                                field.span,
-                                            );
                                         }
                                     }
-                                    for (fname, _) in fields {
-                                        if !seen_fields.contains(fname) {
-                                            self.error(
-                                                "T019",
-                                                format!(
-                                                    "missing field '{}' in pattern '{}::{}'",
-                                                    fname, enum_name.text, variant.text
-                                                ),
-                                                *pat_span,
-                                            );
+                                    (
+                                        EnumVariantFieldsSchema::Named(fields),
+                                        EnumPatternArgs::Named(field_bindings),
+                                    ) => {
+                                        let mut seen_fields = HashSet::new();
+                                        for (field, binding) in field_bindings {
+                                            if !seen_fields.insert(field.text.clone()) {
+                                                self.error(
+                                                    "T004",
+                                                    format!(
+                                                        "duplicate pattern field '{}'",
+                                                        field.text
+                                                    ),
+                                                    field.span,
+                                                );
+                                            }
+                                            if let Some((_, ty)) =
+                                                fields.iter().find(|(n, _)| n == &field.text)
+                                            {
+                                                self.bind_pattern_name(
+                                                    binding,
+                                                    ty.clone(),
+                                                    arm.body.span,
+                                                    &mut seen_bindings,
+                                                    &mut arm_scope,
+                                                );
+                                            } else {
+                                                self.error(
+                                                    "T019",
+                                                    format!(
+                                                        "unknown field '{}' on variant '{}::{}'",
+                                                        field.text, enum_name.text, variant.text
+                                                    ),
+                                                    field.span,
+                                                );
+                                            }
+                                        }
+                                        for (fname, _) in fields {
+                                            if !seen_fields.contains(fname) {
+                                                self.error(
+                                                    "T019",
+                                                    format!(
+                                                        "missing field '{}' in pattern '{}::{}'",
+                                                        fname, enum_name.text, variant.text
+                                                    ),
+                                                    *pat_span,
+                                                );
+                                            }
                                         }
                                     }
+                                    _ => {
+                                        self.error(
+                                            "T013",
+                                            format!(
+                                                "pattern shape does not match variant '{}::{}'",
+                                                enum_name.text, variant.text
+                                            ),
+                                            *pat_span,
+                                        );
+                                    }
                                 }
-                                _ => {
-                                    self.error(
-                                        "T013",
-                                        format!(
-                                            "pattern shape does not match variant '{}::{}'",
-                                            enum_name.text, variant.text
-                                        ),
-                                        *pat_span,
-                                    );
-                                }
+                            } else {
+                                self.error(
+                                    "T012",
+                                    format!(
+                                        "unknown variant '{}' on enum '{}'",
+                                        variant.text, enum_name.text
+                                    ),
+                                    variant.span,
+                                );
                             }
-                        } else {
+                        } else if !enum_name.text.is_empty() {
                             self.error(
                                 "T012",
-                                format!(
-                                    "unknown variant '{}' on enum '{}'",
-                                    variant.text, enum_name.text
-                                ),
-                                variant.span,
+                                format!("unknown enum '{}'", enum_name.text),
+                                enum_name.span,
                             );
                         }
-                    } else if !enum_name.text.is_empty() {
-                        self.error(
-                            "T012",
-                            format!("unknown enum '{}'", enum_name.text),
-                            enum_name.span,
-                        );
                     }
                 }
             }

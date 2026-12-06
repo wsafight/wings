@@ -46,8 +46,12 @@ actor Text {
   }
 
   on count_text(value: str) -> int { gc(); text = value; value.len() }
-  on reply text_done(id: req, status: int, value: int) {
-    text = bytes::fill(if status == 0 { value } else { 0 }, 97).to_str();
+  on reply text_done(id: req, res: Reply<int>) {
+    let n = match res {
+      Reply::Ok(value) => value,
+      _ => 0,
+    }
+    text = bytes::fill(n, 97).to_str();
   }
 
   on over_text { let value = bytes::fill(32769, 97).to_str(); self ! pair_text(value, value); }

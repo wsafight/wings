@@ -88,7 +88,7 @@ fn build_lowers_explicitly_discarded_requests_in_unit_blocks() {
             }
             on directly { self.ask(work, timeout: 10ms, then: done); }
             on work -> int { 2 }
-            on reply done(_: req, _: int, _: int) {}
+            on reply done(_: req, _: Reply<int>) {}
             on choose(ready: bool, retry: bool) -> int {
                 if ready { 1 } else if retry { 2 } else { 3 }
             }
@@ -613,7 +613,12 @@ fn check_accepts_nullable_pid_state_and_messaging_matrix() {
       fn is_even(v: int) -> bool => if v == 0 { true } else { !is_even(v - 1) }
 
       on add(v: int) { count += v }
-      on reply done(id: req, status: int, value: int) { count += value }
+      on reply done(id: req, res: Reply<int>) {
+        match res {
+          Reply::Ok(value) => { count += value }
+          _ => {}
+        }
+      }
 
       on boot -> int {
         let child = spawn(Matrix)
@@ -632,7 +637,12 @@ fn check_accepts_nullable_pid_state_and_messaging_matrix() {
       }
 
       on twice_it(v: int) -> int { twice(v) }
-      on on_down(dead: pid, reason: int) { count = reason }
+      on on_down(dead: pid, reason: ExitReason) {
+        count = match reason {
+          ExitReason::Normal => 0,
+          _ => 1,
+        }
+      }
     }
     "#;
     let analysis = check(source);
@@ -835,4 +845,24 @@ fn optional_types_if_let_and_coalesce_build_cleanly() {
     let artifact = directory.artifact();
     build(&check(source), &artifact).unwrap();
     assert!(artifact.join("manifest.json").is_file());
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
+#[test]
+fn session_service_with_typed_reply_and_exit_reason_builds_bundle() {
+    let directory = Directory::new();
+    let app_source = include_str!("../../../examples/session-service.wings");
+    let source = directory.source(app_source);
+    let bundle = directory.artifact();
+    let output = cli(&[
+        OsStr::new("build-app"),
+        source.as_os_str(),
+        OsStr::new("-o"),
+        bundle.as_os_str(),
+    ]);
+    assert_exit(&output, 0);
+    assert!(bundle.join("bundle.json").is_file());
 }

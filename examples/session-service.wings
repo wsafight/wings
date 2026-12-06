@@ -60,23 +60,33 @@ actor SessionManager {
     ticks += 1
   }
 
-  on reply on_attached(id: req, status: int, who: pid) {
+  on reply on_attached(id: req, res: Reply<pid>) {
     if let w = worker {
-      if status == 0 && who == w {
-        bound_ok = true
-        w ! ping_parent
+      match res {
+        Reply::Ok(who) => {
+          if who == w {
+            bound_ok = true
+            w ! ping_parent
+          }
+        }
+        _ => {}
       }
     }
   }
 
-  on on_worker_down(dead: pid<SessionWorker>, reason: int) {
+  on on_worker_down(dead: pid<SessionWorker>, reason: ExitReason) {
     if let w = worker {
-      if dead == w && reason != 0 {
-        restarts += 1
-        let next = spawn(SessionWorker)
-        worker = next
-        next.monitor(on_worker_down)
-        next.ask(attach(self), timeout: 500ms, then: on_attached);
+      if dead == w {
+        match reason {
+          ExitReason::Normal => {}
+          _ => {
+            restarts += 1
+            let next = spawn(SessionWorker)
+            worker = next
+            next.monitor(on_worker_down)
+            next.ask(attach(self), timeout: 500ms, then: on_attached);
+          }
+        }
       }
     }
   }
@@ -90,12 +100,16 @@ actor SessionManager {
     }
   }
 
-  on reply on_step_done(id: req, status: int, text: str) {
-    if status == 0 {
-      turns += 1
-      last_reply = text
-    } else {
-      last_reply = f"err:{status}"
+  on reply on_step_done(id: req, res: Reply<str>) {
+    match res {
+      Reply::Ok(text) => {
+        turns += 1
+        last_reply = text
+      }
+      Reply::Timeout => { last_reply = "err:timeout" }
+      Reply::Cancelled => { last_reply = "err:cancelled" }
+      Reply::Dead => { last_reply = "err:dead" }
+      Reply::Failed(_) => { last_reply = "err:failed" }
     }
   }
 

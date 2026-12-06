@@ -324,7 +324,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
             }
             TokenKind::Bang => {
                 self.bump();
-                let value = self.expression(8, multiline, allow_struct_init);
+                let value = self.expression(9, multiline, allow_struct_init);
                 span = Span::new(start, value.span.end);
                 ExprKind::Not(Box::new(value))
             }
@@ -335,7 +335,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                     span = Span::new(start, number.end);
                     self.integer(&format!("-{}", &self.text[number.start..number.end]), span)
                 } else {
-                    let value = self.expression(8, multiline, allow_struct_init);
+                    let value = self.expression(9, multiline, allow_struct_init);
                     span = Span::new(start, value.span.end);
                     ExprKind::Negate(Box::new(value))
                 }

@@ -491,6 +491,8 @@ impl Checker {
                                 ty,
                                 Type::Struct(_)
                                     | Type::Enum(_)
+                                    | Type::ExitReason
+                                    | Type::Reply(_)
                                     | Type::IntList
                                     | Type::Bytes
                                     | Type::RequestId

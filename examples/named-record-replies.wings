@@ -59,16 +59,18 @@ actor NamedRecordReplies {
     count
   }
 
-  on reply done(id: req, status: int, result: Result) {
+  on reply done(id: req, res: Reply<Result>) {
     gc()
-    count = if status == 0 {
-      result.key + result.detail.label.len() + result.detail.values.head() +
-        result.detail.bytes.at(0) + result.detail.saved.value +
-        if result.detail.accepted { 1 } else { 0 }
-    } else if empty_score(result) == 0 {
-      -status
-    } else {
-      -100 - status
+    count = match res {
+      Reply::Ok(result) => {
+        result.key + result.detail.label.len() + result.detail.values.head() +
+          result.detail.bytes.at(0) + result.detail.saved.value +
+          if result.detail.accepted { 1 } else { 0 }
+      }
+      Reply::Timeout => -1,
+      Reply::Cancelled => -2,
+      Reply::Failed(_) => -3,
+      Reply::Dead => -4,
     }
   }
 

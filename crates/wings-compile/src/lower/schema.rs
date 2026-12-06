@@ -27,6 +27,44 @@ pub(super) fn value_type_key(ty: ValueType) -> String {
     }
 }
 
+pub(super) fn ensure_exit_reason_record(
+    records: &mut Vec<wings_abi::RecordSchema>,
+) -> Result<u16, String> {
+    if let Some(pos) = records.iter().position(|r| r.name == "ExitReason") {
+        return Ok(pos as u16);
+    }
+    let schema = u16::try_from(records.len()).map_err(|_| "record schema index overflow")?;
+    records.push(wings_abi::RecordSchema {
+        name: "ExitReason".into(),
+        fields: vec![
+            ("$tag".to_owned(), ValueType::Int),
+            ("$p0".to_owned(), ValueType::StringRef),
+        ],
+    });
+    Ok(schema)
+}
+
+pub(super) fn ensure_reply_record(
+    inner: ValueType,
+    records: &mut Vec<wings_abi::RecordSchema>,
+) -> Result<u16, String> {
+    let exit_schema = ensure_exit_reason_record(records)?;
+    let name = format!("$Reply${}", value_type_key(inner));
+    if let Some(pos) = records.iter().position(|r| r.name == name) {
+        return Ok(pos as u16);
+    }
+    let schema = u16::try_from(records.len()).map_err(|_| "record schema index overflow")?;
+    records.push(wings_abi::RecordSchema {
+        name,
+        fields: vec![
+            ("$tag".to_owned(), ValueType::Int),
+            ("$p0".to_owned(), inner),
+            ("$p1".to_owned(), ValueType::RecordRef(exit_schema)),
+        ],
+    });
+    Ok(schema)
+}
+
 pub(super) fn ensure_opt_record(
     inner: ValueType,
     records: &mut Vec<wings_abi::RecordSchema>,
@@ -179,16 +217,39 @@ pub(super) fn build_external_actors(analysis: &Analysis) -> Result<Vec<ExternalA
         let (mut records, _, mut opt_schemas) = collect_actor_types(tables)?;
         let mut handlers = Vec::with_capacity(tables.handlers.len());
         for (handler, signature) in actor.handlers.iter().zip(&tables.handlers) {
-            let source_params: Vec<(String, ValueType)> = signature
-                .parameters
-                .iter()
-                .map(|(name, ty)| {
-                    Ok((
-                        name.clone(),
-                        sema_type_to_value_type_mut(ty, &mut records, &mut opt_schemas)?,
-                    ))
-                })
-                .collect::<Result<_, String>>()?;
+            let is_monitor = analysis
+                .monitor_handlers
+                .contains(&(actor.name.text.clone(), handler.name.text.clone()));
+            let source_params: Vec<(String, ValueType)> =
+                if signature.is_reply && signature.parameters.len() == 2 {
+                    if let Type::Reply(inner) = &signature.parameters[1].1 {
+                        let inner_vty =
+                            sema_type_to_value_type_mut(inner, &mut records, &mut opt_schemas)?;
+                        vec![
+                            (signature.parameters[0].0.clone(), ValueType::RequestId),
+                            ("$status".to_owned(), ValueType::Int),
+                            (signature.parameters[1].0.clone(), inner_vty),
+                        ]
+                    } else {
+                        return Err("on reply handler requires Reply<T> second parameter".into());
+                    }
+                } else if is_monitor && signature.parameters.len() == 2 {
+                    vec![
+                        (signature.parameters[0].0.clone(), ValueType::Pid),
+                        ("$reason_code".to_owned(), ValueType::Int),
+                    ]
+                } else {
+                    signature
+                        .parameters
+                        .iter()
+                        .map(|(name, ty)| {
+                            Ok((
+                                name.clone(),
+                                sema_type_to_value_type_mut(ty, &mut records, &mut opt_schemas)?,
+                            ))
+                        })
+                        .collect::<Result<_, String>>()?
+                };
             let expanded = source_params
                 .iter()
                 .any(|(_, ty)| matches!(ty, ValueType::RecordRef(_)));
@@ -239,6 +300,13 @@ pub(super) fn sema_type_to_value_type_mut(
         Type::String => Ok(ValueType::StringRef),
         Type::Pid | Type::ActorPid(_) | Type::Null => Ok(ValueType::Pid),
         Type::RequestId => Ok(ValueType::RequestId),
+        Type::ExitReason => Ok(ValueType::RecordRef(ensure_exit_reason_record(records)?)),
+        Type::Reply(inner) => {
+            let inner_vty = sema_type_to_value_type_mut(inner, records, opt_schemas)?;
+            Ok(ValueType::RecordRef(ensure_reply_record(
+                inner_vty, records,
+            )?))
+        }
         Type::Optional(inner) => {
             if matches!(inner.as_ref(), Type::Pid | Type::ActorPid(_)) {
                 Ok(ValueType::Pid)

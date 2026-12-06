@@ -1066,7 +1066,7 @@ fn builtin_and_contextual_names_only_apply_in_their_own_positions() {
           on request(timeout: int, then: int) {
             self.ask(reply, timeout: timeout + then, then: done);
           }
-          on reply done(_: req, _: int, _: int) {}
+          on reply done(_: req, _: Reply<int>) {}
         }
         "#,
     );
@@ -1273,14 +1273,14 @@ fn on_reply_signatures_are_strictly_validated() {
     );
     // on reply handlers cannot declare a reply type
     assert_error(
-        "actor P { on reply done(id: req, status: int, value: int) -> int => 1 }",
+        "actor P { on reply done(id: req, res: Reply<int>) -> int => 1 }",
         "T018",
         "cannot return a reply value",
     );
     // valid variations of the payload type
     for payload in ["int", "bool", "()", "[int]", "bytes", "str", "pid"] {
         checked(&format!(
-            "actor P {{ on reply done(id: req, status: int, value: {payload}) {{}} }}"
+            "actor P {{ on reply done(id: req, res: Reply<{payload}>) {{}} }}"
         ));
     }
 }
@@ -1345,9 +1345,7 @@ fn message_struct_expansion_is_bounded() {
     );
     // oversized struct completion payloads are rejected
     assert_error(
-        &format!(
-            "{inner} {outer8} actor P {{ on reply done(id: req, status: int, v: Outer8) {{}} }}"
-        ),
+        &format!("{inner} {outer8} actor P {{ on reply done(id: req, v: Reply<Outer8>) {{}} }}"),
         "T011",
         "struct completion expansion exceeds 64 total nodes",
     );
@@ -1392,12 +1390,12 @@ fn spawn_send_ask_monitor_and_send_after_are_handler_only() {
         "only supported in handlers",
     );
     assert_error(
-        "actor P { fn f() { let id = self.ask(read, timeout: 1, then: done) } on read -> int => 1 on reply done(id: req, status: int, value: int) {} on ping {} }",
+        "actor P { fn f() { let id = self.ask(read, timeout: 1, then: done) } on read -> int => 1 on reply done(id: req, res: Reply<int>) {} on ping {} }",
         "T018",
         "only supported in handlers",
     );
     assert_error(
-        "actor P { fn f() { self.monitor(down) } on down(dead: pid, reason: int) {} on ping {} }",
+        "actor P { fn f() { self.monitor(down) } on down(dead: pid, reason: ExitReason) {} on ping {} }",
         "T018",
         "only supported in handlers",
     );
@@ -1414,8 +1412,8 @@ fn spawn_send_ask_monitor_and_send_after_are_handler_only() {
           }
           on ping {}
           on read -> int => 1
-          on down(dead: pid, reason: int) {}
-          on reply done(id: req, status: int, value: int) {}
+          on down(dead: pid, reason: ExitReason) {}
+          on reply done(id: req, res: Reply<int>) {}
         }
         "#,
     );
@@ -1487,7 +1485,7 @@ fn send_after_validates_delay_and_handler_shape() {
     );
     // send_after cannot target reply completion handlers
     assert_error(
-        "actor P { on start { send_after(10, done) } on read -> int => 1 on reply done(id: req, status: int, value: int) {} }",
+        "actor P { on start { send_after(10, done) } on read -> int => 1 on reply done(id: req, res: Reply<int>) {} }",
         "T018",
         "cannot be scheduled",
     );
@@ -1526,13 +1524,13 @@ fn monitor_validates_target_and_handler_shape() {
             let child = spawn()
             child.monitor(on_down)
           }
-          on on_down(dead: pid, reason: int) {}
+          on on_down(dead: pid, reason: ExitReason) {}
         }
         "#,
     );
     // target must be a pid
     assert_error(
-        "actor P { on start { 1.monitor(on_down) } on on_down(dead: pid, reason: int) {} }",
+        "actor P { on start { 1.monitor(on_down) } on on_down(dead: pid, reason: ExitReason) {} }",
         "T005",
         "expected pid",
     );
@@ -1549,19 +1547,19 @@ fn monitor_validates_target_and_handler_shape() {
         "monitor handler must be",
     );
     assert_error(
-        "actor P { on start { self.monitor(on_down) } on on_down(dead: pid, reason: int) -> int => 1 }",
+        "actor P { on start { self.monitor(on_down) } on on_down(dead: pid, reason: ExitReason) -> int => 1 }",
         "T018",
         "monitor handler must be",
     );
-    // reason parameter must be an int
+    // reason parameter must be an ExitReason
     assert_error(
         "actor P { on start { self.monitor(on_down) } on on_down(dead: pid, reason: str) {} }",
         "T005",
-        "expected int",
+        "expected ExitReason",
     );
     // a reply completion handler cannot be a monitor target handler
     assert_error(
-        "actor P { on start { self.monitor(done) } on reply done(id: req, status: int, value: int) {} }",
+        "actor P { on start { self.monitor(done) } on reply done(id: req, res: Reply<int>) {} }",
         "T018",
         "monitor handler must be",
     );
@@ -1578,7 +1576,7 @@ fn monitor_typed_targets_match_handler_first_parameter() {
             let w = spawn(W)
             w.monitor(on_down)
           }
-          on on_down(dead: pid<W>, reason: int) {}
+          on on_down(dead: pid<W>, reason: ExitReason) {}
         }
         "#,
     );
@@ -1592,7 +1590,7 @@ fn monitor_typed_targets_match_handler_first_parameter() {
             let w = spawn(W)
             w.monitor(on_down)
           }
-          on on_down(dead: pid<X>, reason: int) {}
+          on on_down(dead: pid<X>, reason: ExitReason) {}
         }
         "#,
         "T005",
@@ -1604,19 +1602,19 @@ fn monitor_typed_targets_match_handler_first_parameter() {
 fn ask_validates_message_and_completion_shapes() {
     // unknown request message
     assert_error(
-        "actor P { on start { let id = self.ask(missing, timeout: 10, then: done) } on read -> int => 1 on reply done(id: req, status: int, value: int) {} }",
+        "actor P { on start { let id = self.ask(missing, timeout: 10, then: done) } on read -> int => 1 on reply done(id: req, res: Reply<int>) {} }",
         "T018",
         "unknown request message 'missing'",
     );
     // ask argument count and types are checked
     assert_error(
-        "actor P { on start { let id = self.ask(read(1), timeout: 10, then: done) } on read -> int => 1 on reply done(id: req, status: int, value: int) {} }",
+        "actor P { on start { let id = self.ask(read(1), timeout: 10, then: done) } on read -> int => 1 on reply done(id: req, res: Reply<int>) {} }",
         "T013",
         "expects 0 argument(s), found 1",
     );
     // completion payload type must match the request reply type
     assert_error(
-        "actor P { on start { let id = self.ask(read, timeout: 10, then: done) } on read -> int => 1 on reply done(id: req, status: int, value: str) {} }",
+        "actor P { on start { let id = self.ask(read, timeout: 10, then: done) } on read -> int => 1 on reply done(id: req, res: Reply<str>) {} }",
         "T005",
         "expected str, found int",
     );
@@ -1627,7 +1625,7 @@ fn ask_validates_message_and_completion_shapes() {
             let id = self.ask(read, timeout: 10, then: done)
           }
           on read -> int => 1
-          on reply done(id: req, status: int, value: int) {}
+          on reply done(id: req, res: Reply<int>) {}
         }
         "#,
     );
@@ -1637,7 +1635,7 @@ fn ask_validates_message_and_completion_shapes() {
 fn ask_requires_reply_handlers_and_reply_completions() {
     // asking a one-way handler is rejected
     assert_error(
-        "actor P { on start { let id = self.ask(cast_it, timeout: 10, then: done) } on cast_it {} on reply done(id: req, status: int, value: int) {} }",
+        "actor P { on start { let id = self.ask(cast_it, timeout: 10, then: done) } on cast_it {} on reply done(id: req, res: Reply<int>) {} }",
         "T018",
         "requires a handler that returns",
     );
@@ -1663,7 +1661,7 @@ fn ask_requires_reply_handlers_and_reply_completions() {
             id.cancel()
           }
           on read -> int => 1
-          on reply done(id: req, status: int, value: int) {}
+          on reply done(id: req, res: Reply<int>) {}
         }
         "#,
     );
@@ -1861,7 +1859,7 @@ fn wildcard_state_bindings_are_rejected() {
         actor P {
           fn take(_: int, x: int) -> int => x
           on ping(_: int, _: bool) { let _ = take(1, 2) }
-          on reply done(_: req, _: int, value: int) {}
+          on reply done(_: req, value: Reply<int>) {}
         }
         "#,
     );
@@ -1974,7 +1972,7 @@ fn bare_pids_cannot_be_messaged_or_narrowed() {
             let id = target.ask(read, timeout: 10, then: done)
           }
           on read -> int => 1
-          on reply done(id: req, status: int, value: int) {}
+          on reply done(id: req, res: Reply<int>) {}
         }
         "#,
         "T018",
@@ -1990,7 +1988,7 @@ fn bare_pids_cannot_be_messaged_or_narrowed() {
             target.monitor(down)
             if saved == target {}
           }
-          on down(dead: pid, reason: int) {}
+          on down(dead: pid, reason: ExitReason) {}
         }
         "#,
     );
@@ -2165,7 +2163,7 @@ fn handlers_and_states_share_no_namespace_with_functions() {
         "duplicate name 'ping'",
     );
     assert_error(
-        "actor P { on ping {} on reply ping(id: req, status: int, value: int) {} }",
+        "actor P { on ping {} on reply ping(id: req, res: Reply<int>) {} }",
         "T004",
         "duplicate name 'ping'",
     );
@@ -2642,14 +2640,14 @@ fn unit_blocks_require_explicit_discard_of_request_results() {
     for source in [
         r#"actor P {
             on read -> int => 1
-            on reply done(id: req, status: int, value: int) {}
+            on reply done(id: req, res: Reply<int>) {}
             on go(a: bool, b: bool) {
                 if a { self.ask(read, timeout: 10, then: done); } else if b { () }
             }
         }"#,
         r#"actor P {
             on read -> int => 1
-            on reply done(id: req, status: int, value: int) {}
+            on reply done(id: req, res: Reply<int>) {}
             on go(a: bool, b: bool) {
                 if a { () } else if b { self.ask(read, timeout: 10, then: done); }
             }
@@ -2867,5 +2865,84 @@ fn optional_types_if_let_coalesce_and_match_binding() {
         "actor P { on f(x: int) -> int { if let y = x { y } else { 0 } } }",
         "T005",
         "'if let' requires an optional type 'T?'",
+    );
+}
+
+#[test]
+fn typed_reply_and_exit_reason_exhaustive_matching() {
+    checked(
+        r#"
+        actor Worker {
+          on work(x: int) -> str => f"v={x}"
+        }
+
+        actor Supervisor {
+          state last = "init"
+
+          on go {
+            let w = spawn(Worker)
+            w.monitor(on_down)
+            w.ask(work(7), timeout: 100ms, then: on_done);
+          }
+
+          on reply on_done(id: req, res: Reply<str>) {
+            last = match res {
+              Reply::Ok(text) => text,
+              Reply::Timeout => "timeout",
+              Reply::Dead => "dead",
+              Reply::Cancelled => "cancelled",
+              Reply::Failed(reason) => match reason {
+                ExitReason::Normal => "normal",
+                ExitReason::Fault(msg) => f"fault:{msg}",
+                ExitReason::OutOfMemory => "oom",
+                ExitReason::BudgetExceeded => "budget",
+                ExitReason::Killed => "killed",
+              },
+            }
+          }
+
+          on on_down(dead: pid<Worker>, reason: ExitReason) {
+            match reason {
+              ExitReason::Normal => {}
+              ExitReason::Fault(msg) => { last = msg }
+              ExitReason::OutOfMemory => { last = "oom" }
+              ExitReason::BudgetExceeded => { last = "budget" }
+              ExitReason::Killed => { last = "killed" }
+            }
+          }
+        }
+        "#,
+    );
+
+    // Non-exhaustive Reply<T> match rejected
+    assert_error(
+        r#"
+        actor P {
+          on reply done(id: req, res: Reply<int>) {
+            let _ = match res {
+              Reply::Ok(v) => v,
+              Reply::Timeout => 0,
+            }
+          }
+        }
+        "#,
+        "T005",
+        "non-exhaustive match",
+    );
+
+    // Non-exhaustive ExitReason match rejected
+    assert_error(
+        r#"
+        actor P {
+          on down(dead: pid, reason: ExitReason) {
+            let _ = match reason {
+              ExitReason::Normal => 0,
+              ExitReason::Fault(_) => 1,
+            }
+          }
+        }
+        "#,
+        "T005",
+        "non-exhaustive match",
     );
 }

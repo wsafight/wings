@@ -114,7 +114,7 @@ fn request_and_reply_handlers_share_definitions_and_hover() {
     ] {
         let mut typed_server = server();
         let text = format!(
-            "actor P {{ state n = 0; on start {{ let id = self.ask(get_val, timeout: 1_000, then: done); id.cancel() }} on get_val -> {ty} => {literal}; on reply done(id: req, status: int, value: {ty}) {{ let saved = value }} }}"
+            "actor P {{ state n = 0; on start {{ let id = self.ask(get_val, timeout: 1_000, then: done); id.cancel() }} on get_val -> {ty} => {literal}; on reply done(id: req, res: Reply<{ty}>) {{ match res {{ Reply::Ok(value) => {{ let saved = value }}, _ => {{}} }} }} }}"
         );
         assert_eq!(
             open(&mut typed_server, URI, 1, &text)[0]["params"]["diagnostics"],
@@ -138,7 +138,7 @@ fn request_and_reply_handlers_share_definitions_and_hover() {
         );
 
         let mut mismatch_server = server();
-        let mismatched = text.replace(&format!("value: {ty}"), "value: int");
+        let mismatched = text.replace(&format!("Reply<{ty}>"), "Reply<int>");
         let diagnostics = open(&mut mismatch_server, URI, 1, &mismatched);
         assert!(
             diagnostics[0]["params"]["diagnostics"]

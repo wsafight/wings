@@ -154,7 +154,7 @@ fn unknown_items_inside_actor_are_skipped_until_boundary() {
     assert!(
         parsed.diagnostics.iter().any(|d| d
             .message
-            .contains("expected 'struct', 'state', 'fn' or 'on'")),
+            .contains("expected 'struct', 'enum', 'state', 'fn' or 'on'")),
         "{:?}",
         parsed.diagnostics
     );

@@ -69,14 +69,18 @@ impl Lowerer<'_> {
             MatchPattern::EnumVariant {
                 enum_name, variant, ..
             } => {
-                let tag_val = {
-                    let layout = self.enum_layout(&enum_name.text)?;
-                    layout
-                        .variants
-                        .iter()
-                        .find(|v| v.name == variant.text)
-                        .ok_or("unknown enum variant in match")?
-                        .tag
+                let tag_val = match enum_name.text.as_str() {
+                    "ExitReason" => builtin_enums::exit_reason_tag(&variant.text)?,
+                    "Reply" => builtin_enums::reply_tag(&variant.text)?,
+                    _ => {
+                        let layout = self.enum_layout(&enum_name.text)?;
+                        layout
+                            .variants
+                            .iter()
+                            .find(|v| v.name == variant.text)
+                            .ok_or("unknown enum variant in match")?
+                            .tag
+                    }
                 };
                 let actual_tag = self.push(
                     ValueType::Int,
@@ -141,6 +145,48 @@ impl Lowerer<'_> {
             ..
         } = &arm.pattern
         {
+            if matches!(enum_name.text.as_str(), "ExitReason" | "Reply") {
+                let ValueType::RecordRef(schema_idx) = self.instructions[scrutinee].ty else {
+                    return Err("expected builtin enum record".into());
+                };
+                let mut saved: Option<(String, Option<Register>)> = None;
+                if let wings_syntax::ast::EnumPatternArgs::Tuple(bindings) = args {
+                    if let Some(binding) = bindings.first() {
+                        if binding.text != "_" && !binding.text.is_empty() {
+                            let field_idx = match (enum_name.text.as_str(), variant.text.as_str()) {
+                                ("ExitReason", "Fault") | ("Reply", "Ok") => 1,
+                                ("Reply", "Failed") => 2,
+                                _ => {
+                                    return Err("unexpected binding on unit builtin variant".into());
+                                }
+                            };
+                            let field_ty =
+                                self.records[usize::from(schema_idx)].fields[field_idx].1;
+                            saved = Some((
+                                binding.text.clone(),
+                                self.bindings.get(&binding.text).copied(),
+                            ));
+                            let extracted = self.push(
+                                field_ty,
+                                Operation::RecordField {
+                                    value: scrutinee,
+                                    field: field_idx,
+                                },
+                            )?;
+                            self.bindings.insert(binding.text.clone(), extracted);
+                        }
+                    }
+                }
+                let res = self.block(&arm.body)?;
+                if let Some((name, prev)) = saved {
+                    if let Some(reg) = prev {
+                        self.bindings.insert(name, reg);
+                    } else {
+                        self.bindings.remove(&name);
+                    }
+                }
+                return Ok(res);
+            }
             let variant_fields = {
                 let layout = self.enum_layout(&enum_name.text)?;
                 layout

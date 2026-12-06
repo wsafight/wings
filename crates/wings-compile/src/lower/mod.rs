@@ -12,9 +12,11 @@ use wings_syntax::ast::{
 };
 
 mod assigned;
+mod builtin_enums;
 mod effects;
 mod enum_ops;
 mod expr;
+mod format;
 mod match_ops;
 mod schema;
 mod stmt;
@@ -219,17 +221,19 @@ fn lower_actor(
         if signature.parameters.len() > 64 {
             return Err("too many parameters: message exceeds 64 source parameters".into());
         }
-        let source_parameters = signature
-            .parameters
-            .iter()
-            .enumerate()
-            .map(|(index, (name, ty))| {
-                Ok((
-                    positional_parameter_name(name, index),
-                    sema_type_to_value_type_mut(ty, &mut records, &mut opt_schemas)?,
-                ))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+        let is_monitor = analysis
+            .monitor_handlers
+            .contains(&(actor.name.text.clone(), handler.name.text.clone()));
+        let builtin_enums::HandlerParamBridge {
+            source_parameters,
+            reply_bridge,
+            monitor_bridge,
+        } = builtin_enums::resolve_handler_params(
+            signature,
+            is_monitor,
+            &mut records,
+            &mut opt_schemas,
+        )?;
         let reply_ty = signature
             .reply
             .as_ref()
@@ -289,14 +293,29 @@ fn lower_actor(
 
         let mut parameters = Vec::new();
         let mut nodes = 0;
+        let mut param_regs = Vec::with_capacity(source_parameters.len());
         for (index, (name, ty)) in source_parameters.iter().enumerate() {
             if completion.is_some() && index == 2 {
                 nodes = 0;
             }
             let register =
                 lowerer.message_parameter(*ty, name, expanded, &mut parameters, &mut nodes)?;
+            param_regs.push(register);
             if !name.starts_with('$') {
                 lowerer.bindings.insert(name.clone(), register);
+            }
+        }
+        if let Some((res_name, inner_vty)) = reply_bridge {
+            let synth =
+                lowerer.synthesize_reply_from_status(param_regs[1], param_regs[2], inner_vty)?;
+            if !res_name.starts_with('$') {
+                lowerer.bindings.insert(res_name, synth);
+            }
+        }
+        if let Some(reason_name) = monitor_bridge {
+            let synth = lowerer.synthesize_exit_reason_from_code(param_regs[1])?;
+            if !reason_name.starts_with('$') {
+                lowerer.bindings.insert(reason_name, synth);
             }
         }
 

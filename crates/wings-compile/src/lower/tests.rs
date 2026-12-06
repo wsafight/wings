@@ -22,7 +22,7 @@ fn named_message_parameters_expand_to_typed_leaves_and_rebuild_independent_recor
             on store(value: B) { gc(); n = value.a.text.len() }
             on start { self ! store(make()) }
             on query(value: B) -> int { value.saved.value; 1 }
-            on reply done(id: req, status: int, result: int) {}
+            on reply done(id: req, result: Reply<int>) {}
             on ask_it { let _ = self.ask(query(make()), timeout: 1_000, then: done) }
         }
         "#,

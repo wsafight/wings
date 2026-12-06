@@ -2,6 +2,9 @@ use super::*;
 
 impl Checker {
     pub(super) fn check_path_expr(&mut self, namespace: &Name, member: &Name, span: Span) -> Type {
+        if let Some(ty) = self.check_builtin_enum_path(namespace, member, span) {
+            return ty;
+        }
         if let Some(entry) = self.enums.get(&namespace.text).cloned() {
             self.references.push(Reference {
                 span: namespace.span,
@@ -75,6 +78,11 @@ impl Checker {
             .iter()
             .map(|arg| self.expression(arg, scope))
             .collect();
+        if let Some(ty) =
+            self.check_builtin_enum_call(namespace, method, arguments, &arg_types, span)
+        {
+            return ty;
+        }
         if let Some(entry) = self.enums.get(&namespace.text).cloned() {
             self.references.push(Reference {
                 span: namespace.span,

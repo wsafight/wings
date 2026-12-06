@@ -16,8 +16,14 @@ actor RequestEvents {
     count = count + value;
     count / if fail { 0 } else { 1 }
   }
-  on reply completed(id: req, status: int, value: int) {
-    count = status * 100 + value
+  on reply completed(id: req, res: Reply<int>) {
+    count = match res {
+      Reply::Ok(value) => value,
+      Reply::Timeout => 100,
+      Reply::Cancelled => 200,
+      Reply::Failed(_) => 300,
+      Reply::Dead => 400,
+    }
   }
   on add(value: int) { count = count + value }
   on read -> int { count }

@@ -18,6 +18,7 @@ pub enum TypeKind {
     Unit,
     List(Box<TypeExpr>),
     ActorPid(Name),
+    Reply(Box<TypeExpr>),
     Optional(Box<TypeExpr>),
     Error,
 }

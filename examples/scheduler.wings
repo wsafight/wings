@@ -22,8 +22,14 @@ actor SchedulerDemo {
     saved.head() + items.head()
   }
 
-  on reply completed(id: req, status: int, value: int) {
-    saved = [if status == 0 { value } else { -100 - status }]
+  on reply completed(id: req, res: Reply<int>) {
+    saved = [match res {
+      Reply::Ok(value) => value,
+      Reply::Timeout => -101,
+      Reply::Cancelled => -102,
+      Reply::Failed(_) => -103,
+      Reply::Dead => -104,
+    }]
   }
 
   on read -> int { gc(); if saved.is_empty() { -1 } else { saved.head() } }

@@ -257,7 +257,7 @@ fn whitespace_runs_coalesce_into_single_tokens() {
 
 #[test]
 fn invalid_characters_report_s001_but_lexing_continues() {
-    for character in ['@', '?', '~', '^', '$', '`'] {
+    for character in ['@', '~', '^', '$', '`'] {
         let text = format!("a {character} b");
         let (tokens, diagnostics) = lex(&text);
         assert_eq!(diagnostics.len(), 1, "{character}");

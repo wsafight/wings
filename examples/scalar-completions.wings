@@ -24,13 +24,25 @@ actor ScalarCompletions {
     ()
   }
 
-  on reply completed_bool(id: req, status: int, value: bool) {
-    count = status * 1000 + if value { 11 } else { 7 }
+  on reply completed_bool(id: req, res: Reply<bool>) {
+    count = match res {
+      Reply::Ok(value) => if value { 11 } else { 7 },
+      Reply::Timeout => 1007,
+      Reply::Cancelled => 2007,
+      Reply::Failed(_) => 3007,
+      Reply::Dead => 4007,
+    }
     self ! add(10000)
   }
 
-  on reply completed_unit(id: req, status: int, value: ()) {
-    count = status * 1000 + 13
+  on reply completed_unit(id: req, res: Reply<()>) {
+    count = match res {
+      Reply::Ok(_) => 13,
+      Reply::Timeout => 1013,
+      Reply::Cancelled => 2013,
+      Reply::Failed(_) => 3013,
+      Reply::Dead => 4013,
+    }
     self ! add(10000)
   }
 

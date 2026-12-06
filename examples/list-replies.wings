@@ -49,9 +49,15 @@ actor ListReplies {
     9
   }
 
-  on reply done(id: req, status: int, result: [int]) {
+  on reply done(id: req, res: Reply<[int]>) {
     gc()
-    values = [status, ..result]
+    values = match res {
+      Reply::Ok(result) => [0, ..result],
+      Reply::Timeout => [1],
+      Reply::Cancelled => [2],
+      Reply::Failed(_) => [3],
+      Reply::Dead => [4],
+    }
     gc()
     self ! mark
   }

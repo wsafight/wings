@@ -7,6 +7,7 @@ use wings_syntax::ast::{
 };
 use wings_syntax::parse;
 
+mod builtin_enums;
 mod decl;
 mod expr;
 mod expr_effects;
@@ -51,6 +52,7 @@ pub fn analyze(text: &str) -> Analysis {
         actor_enums: HashMap::new(),
         target_actors: HashMap::new(),
         optional_expr_types: HashMap::new(),
+        monitor_handlers: HashSet::new(),
         current_actor: String::new(),
         functions: HashMap::new(),
         current_call_targets: Vec::new(),
@@ -139,55 +141,7 @@ pub fn analyze(text: &str) -> Analysis {
                 .map(|ty| (checker.resolve_type(ty), ty.span));
 
             if handler.is_reply {
-                if let Some((_, span)) = &reply {
-                    checker.error(
-                        "T018",
-                        "'on reply' completion handlers cannot return a reply value",
-                        *span,
-                    );
-                }
-                let valid_sig = parameters.len() == 3
-                    && parameters[0].1 == Type::RequestId
-                    && parameters[1].1 == Type::Int
-                    && matches!(
-                        parameters[2].1,
-                        Type::Int
-                            | Type::Bool
-                            | Type::Unit
-                            | Type::IntList
-                            | Type::Bytes
-                            | Type::String
-                            | Type::Struct(_)
-                            | Type::Enum(_)
-                            | Type::Optional(_)
-                            | Type::Pid
-                            | Type::ActorPid(_)
-                    );
-                if !valid_sig {
-                    checker.error(
-                        "T018",
-                        "'on reply' requires (id: req, status: int, value: <reply_type>)",
-                        handler.name.span,
-                    );
-                } else if matches!(
-                    &parameters[2].1,
-                    Type::Struct(name) if !checker.expandable_struct(name)
-                ) {
-                    checker.error(
-                        "T011",
-                        "struct completion expansion exceeds 64 total nodes",
-                        parameters[2].2,
-                    );
-                } else if matches!(
-                    &parameters[2].1,
-                    Type::Enum(name) if !checker.expandable_enum(name)
-                ) {
-                    checker.error(
-                        "T011",
-                        "enum completion expansion exceeds 64 total nodes",
-                        parameters[2].2,
-                    );
-                }
+                checker.validate_reply_handler(handler.name.span, &parameters, reply.as_ref());
             } else {
                 for (_, ty, span) in &parameters {
                     if *ty == Type::RequestId {
@@ -552,6 +506,7 @@ pub fn analyze(text: &str) -> Analysis {
         actor_tables,
         target_actors: checker.target_actors,
         optional_expr_types: checker.optional_expr_types,
+        monitor_handlers: checker.monitor_handlers,
     }
 }
 
@@ -582,6 +537,7 @@ struct Checker {
     actor_enums: HashMap<String, EnumMap>,
     target_actors: HashMap<(usize, usize), String>,
     optional_expr_types: HashMap<(usize, usize), Type>,
+    monitor_handlers: HashSet<(String, String)>,
     current_actor: String,
     functions: HashMap<String, (usize, usize)>,
     current_call_targets: Vec<usize>,

@@ -37,8 +37,14 @@ actor NamedMessages {
     self.ask(query(value), timeout: 1000, then: done);
     count
   }
-  on reply done(id: req, status: int, value: int) {
-    count = if status == 0 { value } else { -1000 - status }
+  on reply done(id: req, res: Reply<int>) {
+    count = match res {
+      Reply::Ok(value) => value,
+      Reply::Timeout => -1001,
+      Reply::Cancelled => -1002,
+      Reply::Failed(_) => -1003,
+      Reply::Dead => -1004,
+    }
   }
   on empty_value(value: Empty) { count = count + 1 }
   on empty_message -> int { self ! empty_value(Empty()); count }

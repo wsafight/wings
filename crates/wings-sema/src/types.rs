@@ -7,9 +7,13 @@ pub const BUILTIN_TYPES: &[(&str, Type)] = &[
     ("bytes", Type::Bytes),
     ("pid", Type::Pid),
     ("req", Type::RequestId),
+    ("ExitReason", Type::ExitReason),
 ];
 
-fn builtin_type(name: &str) -> Option<Type> {
+pub(super) fn builtin_type(name: &str) -> Option<Type> {
+    if name == "Reply" {
+        return Some(Type::Reply(Box::new(Type::Unknown)));
+    }
     BUILTIN_TYPES
         .iter()
         .find(|(spelling, _)| *spelling == name)
@@ -81,172 +85,11 @@ impl Checker {
         self.structs.insert(decl.name.text.clone(), (sym, fields));
     }
 
-    pub(super) fn register_enum_decl(
-        &mut self,
-        decl: &wings_syntax::ast::EnumDecl,
-        scope_span: Span,
-    ) {
-        if !decl.name.text.is_empty() && !is_pascal_case(&decl.name.text) {
-            self.error("T020", "enum names must use PascalCase", decl.name.span);
-        }
-        if self.structs.contains_key(&decl.name.text)
-            || self.enums.contains_key(&decl.name.text)
-            || self.actor_symbols.contains_key(&decl.name.text)
-            || builtin_type(&decl.name.text).is_some()
-        {
-            self.error(
-                "T004",
-                format!("duplicate or reserved enum name '{}'", decl.name.text),
-                decl.name.span,
-            );
-            return;
-        }
-        if decl.variants.is_empty() {
-            self.error("T019", "enum must declare at least one variant", decl.span);
-        } else if decl.variants.len() > 16 {
-            self.error("T019", "enum variant count exceeds 16", decl.span);
-        }
-
-        let enum_ty = Type::Enum(decl.name.text.clone());
-        let sym = self.symbols.len();
-        self.symbols.push(Symbol {
-            name: decl.name.text.clone(),
-            kind: SymbolKind::Enum,
-            ty: enum_ty.clone(),
-            span: decl.name.span,
-            scope: scope_span,
-        });
-
-        let mut variant_names = HashSet::new();
-        let mut variants = Vec::with_capacity(decl.variants.len());
-        let mut variant_syms = HashMap::new();
-        // Track maximum count per distinct payload field type across variants
-        // so the merged tagged record layout stays within the 8-field limit
-        // (1 tag field + up to 7 merged payload slots).
-        let mut merged_type_counts: Vec<(Type, usize)> = Vec::new();
-
-        for variant in &decl.variants {
-            if !variant.name.text.is_empty() && !is_pascal_case(&variant.name.text) {
-                self.error(
-                    "T020",
-                    "enum variant names must use PascalCase",
-                    variant.name.span,
-                );
-            }
-            if !variant_names.insert(variant.name.text.clone()) {
-                self.error("T004", "duplicate enum variant", variant.name.span);
-            }
-            let mut variant_type_counts: Vec<(Type, usize)> = Vec::new();
-            let fields_schema = match &variant.fields {
-                wings_syntax::ast::EnumVariantFields::Unit => EnumVariantFieldsSchema::Unit,
-                wings_syntax::ast::EnumVariantFields::Tuple(types) => {
-                    if types.len() > 7 {
-                        self.error("T019", "enum variant field count exceeds 7", variant.span);
-                    }
-                    let mut resolved = Vec::with_capacity(types.len());
-                    for ty_expr in types {
-                        let ty = self.resolve_type(ty_expr);
-                        if ty == Type::RequestId {
-                            self.error(
-                                "T019",
-                                "request capabilities (req) cannot be stored in enum variants",
-                                ty_expr.span,
-                            );
-                        }
-                        if let Some((_, c)) = variant_type_counts.iter_mut().find(|(t, _)| *t == ty)
-                        {
-                            *c += 1;
-                        } else {
-                            variant_type_counts.push((ty.clone(), 1));
-                        }
-                        resolved.push(ty);
-                    }
-                    EnumVariantFieldsSchema::Tuple(resolved)
-                }
-                wings_syntax::ast::EnumVariantFields::Named(params) => {
-                    if params.len() > 7 {
-                        self.error("T019", "enum variant field count exceeds 7", variant.span);
-                    }
-                    let mut field_names = HashSet::new();
-                    let mut resolved = Vec::with_capacity(params.len());
-                    for field in params {
-                        if !field.name.text.is_empty() && !is_snake_case(&field.name.text) {
-                            self.error(
-                                "T020",
-                                "enum variant field names must use snake_case",
-                                field.name.span,
-                            );
-                        }
-                        if !field_names.insert(field.name.text.clone()) {
-                            self.error("T004", "duplicate enum variant field", field.name.span);
-                        }
-                        let ty = self.resolve_type(&field.ty);
-                        if ty == Type::RequestId {
-                            self.error(
-                                "T019",
-                                "request capabilities (req) cannot be stored in enum variants",
-                                field.ty.span,
-                            );
-                        }
-                        if let Some((_, c)) = variant_type_counts.iter_mut().find(|(t, _)| *t == ty)
-                        {
-                            *c += 1;
-                        } else {
-                            variant_type_counts.push((ty.clone(), 1));
-                        }
-                        resolved.push((field.name.text.clone(), ty));
-                    }
-                    EnumVariantFieldsSchema::Named(resolved)
-                }
-            };
-
-            for (ty, count) in variant_type_counts {
-                if let Some((_, max_c)) = merged_type_counts.iter_mut().find(|(t, _)| *t == ty) {
-                    *max_c = (*max_c).max(count);
-                } else {
-                    merged_type_counts.push((ty, count));
-                }
-            }
-
-            let vsym = self.symbols.len();
-            self.symbols.push(Symbol {
-                name: format!("{}::{}", decl.name.text, variant.name.text),
-                kind: SymbolKind::EnumVariant,
-                ty: enum_ty.clone(),
-                span: variant.name.span,
-                scope: scope_span,
-            });
-            variant_syms.insert(variant.name.text.clone(), vsym);
-            variants.push(EnumVariantSchema {
-                name: variant.name.text.clone(),
-                fields: fields_schema,
-            });
-        }
-
-        let total_payload_slots: usize = merged_type_counts.iter().map(|(_, c)| *c).sum();
-        if total_payload_slots > 7 {
-            self.error(
-                "T019",
-                "enum merged payload slots exceed 7 (8 fields total including discriminant tag)",
-                decl.span,
-            );
-        }
-
-        self.enums.insert(
-            decl.name.text.clone(),
-            EnumEntry {
-                symbol: sym,
-                variant_symbols: variant_syms,
-                variants,
-            },
-        );
-    }
-
     pub(super) fn check_cross_actor_struct(&mut self, target_actor: &str, ty: &Type, span: Span) {
         if target_actor == self.current_actor {
             return;
         }
-        if let Type::Optional(inner) = ty {
+        if let Type::Optional(inner) | Type::Reply(inner) = ty {
             self.check_cross_actor_struct(target_actor, inner, span);
             return;
         }
@@ -388,6 +231,15 @@ impl Checker {
                         }
                     }
                 }
+                Type::ExitReason => {
+                    *nodes += 2;
+                }
+                Type::Reply(inner) => {
+                    *nodes += 4;
+                    if !visit(structs, enums, inner, nodes) {
+                        return false;
+                    }
+                }
                 Type::Optional(inner) => {
                     if !matches!(inner.as_ref(), Type::Pid | Type::ActorPid(_)) {
                         // 2-field tagged record: (present: bool, value: T)
@@ -463,6 +315,19 @@ impl Checker {
                         name.span,
                     );
                     Type::Unknown
+                }
+            }
+            TypeKind::Reply(inner_expr) => {
+                let inner = self.resolve_type(inner_expr);
+                if matches!(inner, Type::RequestId | Type::Never) {
+                    self.error(
+                        "T002",
+                        format!("type '{inner}' cannot be inside Reply<T>"),
+                        ty_expr.span,
+                    );
+                    Type::Unknown
+                } else {
+                    Type::Reply(Box::new(inner))
                 }
             }
             TypeKind::Optional(inner_expr) => {
@@ -541,6 +406,7 @@ impl Checker {
             (Type::ActorPid(_), Type::Pid) => true,
             (Type::Null, Type::Optional(_)) => true,
             (Type::Optional(a), Type::Optional(b)) => self.types_compatible(a, b),
+            (Type::Reply(a), Type::Reply(b)) => self.types_compatible(a, b),
             (a, Type::Optional(inner)) => self.types_compatible(a, inner),
             _ => false,
         }
@@ -573,6 +439,9 @@ impl Checker {
             }
             (Type::Optional(a), Type::Optional(b)) => {
                 Type::Optional(Box::new(self.join_branch_types(a, b, span)))
+            }
+            (Type::Reply(a), Type::Reply(b)) => {
+                Type::Reply(Box::new(self.join_branch_types(a, b, span)))
             }
             (Type::Optional(a), b) if self.types_compatible(b, a) => first.clone(),
             (a, Type::Optional(b)) if self.types_compatible(a, b) => second.clone(),
