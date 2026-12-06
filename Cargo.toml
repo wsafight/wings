@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/wings-source",
+    "crates/wings-analysis",
     "crates/wings-syntax",
     "crates/wings-sema",
     "crates/wings-compile",
@@ -24,6 +25,7 @@ publish = ["crates-io"]
 
 [workspace.dependencies]
 wings-source = { version = "0.0.3", path = "crates/wings-source" }
+wings-analysis = { version = "0.0.3", path = "crates/wings-analysis" }
 wings-syntax = { version = "0.0.3", path = "crates/wings-syntax" }
 wings-sema = { version = "0.0.3", path = "crates/wings-sema" }
 wings-abi = { version = "0.0.3", path = "crates/wings-abi" }

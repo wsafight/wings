@@ -10,6 +10,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-wings-abi.workspace = true
+wings-analysis.workspace = true
 wings-source.workspace = true
 wings-syntax.workspace = true

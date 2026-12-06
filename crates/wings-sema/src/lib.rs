@@ -33,7 +33,7 @@ fn check_static_function_depths(edges: &[Vec<usize>]) -> Vec<usize> {
     // recursive leaf with "reaches a cycle", skipping the depth check for
     // arbitrarily long acyclic chains that merely end in recursion.
     let weights = vec![1usize; edges.len()];
-    wings_abi::calls::acyclic_chain_costs(edges, &weights)
+    wings_analysis::calls::acyclic_chain_costs(edges, &weights)
 }
 
 pub fn analyze(text: &str) -> Analysis {

@@ -3,8 +3,6 @@ use std::sync::atomic::AtomicU32;
 
 use serde::{Deserialize, Serialize};
 
-pub mod calls;
-
 pub const SCALAR_ABI_VERSION: u32 = 32;
 pub const CONTROL_CANCELLED: u32 = 1;
 pub const CONTROL_YIELD_REQUESTED: u32 = 2;

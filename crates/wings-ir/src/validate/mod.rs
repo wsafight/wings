@@ -453,8 +453,8 @@ fn compute_static_call_paths(edges: &[Vec<usize>], own_roots: &[usize]) -> Vec<(
     // merely reaches recursion as unverifiable instead let an arbitrarily
     // deep acyclic prefix skip both static limits.
     let unit_weights = vec![1usize; edges.len()];
-    let depths = wings_abi::calls::acyclic_chain_costs(edges, &unit_weights);
-    let roots = wings_abi::calls::acyclic_chain_costs(edges, own_roots);
+    let depths = wings_analysis::calls::acyclic_chain_costs(edges, &unit_weights);
+    let roots = wings_analysis::calls::acyclic_chain_costs(edges, own_roots);
     depths.into_iter().zip(roots).collect()
 }
 

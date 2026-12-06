@@ -31,11 +31,12 @@ Workspace 固定拆分为 10 个包，按依赖方向严格单向组织，不把
 | Crate | 形态 | 职责边界 | 隔离约束 |
 |---|---|---|---|
 | `wings-source` | lib | 源文件标识、UTF-8 字节跨度、UTF-16 行列转换、诊断结构 | 零外部重依赖 |
+| `wings-analysis` | lib | 跨工具链层共享的零依赖静态分析辅助（基于 SCC 缩点的调用链成本核算） | 无依赖 |
 | `wings-syntax` | lib | 无损词法分析、容错递归下降解析（含 64 层表达式嵌套深度防护）、AST 定义 | 仅依赖 `wings-source` |
 | `wings-sema` | lib | 符号解析、类型推导与检查、Actor/Struct/消息协议校验 | 不依赖 IR、Cranelift 或 LSP 协议 |
 | `wings-lsp` | bin + lib | 基于 stdio 的 JSON-RPC 语言服务器（诊断、悬停、跳转、引用查找、文档符号、重命名、补全） | **严禁依赖** `wings-ir`、`wings-codegen`、`wings-vm` |
 | `wings-abi` | lib | 受管 C ABI 布局（`ScalarContext`、`EffectRequest`、`ShadowFrame`）、状态码与类型元数据 | 仅共享契约，不含编译器或运行时逻辑 |
-| `wings-ir` | lib | 结构化受管 IR、栈帧/步数校验、基于内部 CFG 的反向活跃引用根计算 | 仅依赖 `wings-abi` |
+| `wings-ir` | lib | 结构化受管 IR、栈帧/步数校验、基于内部 CFG 的反向活跃引用根计算 | 仅依赖 `wings-abi` 与 `wings-analysis` |
 | `wings-artifact` | lib | 单模块 `manifest.json` 与多模块应用包 `bundle.json` 的有界读写与校验 | 仅依赖 `wings-abi`、`serde` |
 | `wings-codegen` | lib | IR 到 Cranelift 机器码生成、超块步数合并、safepoint/shadow stack 插桩与系统链接 | 隔离重型 Cranelift 依赖 |
 | `wings-compile` | bin + lib | 前端到后端编排、HIR 降级（`lower`）、`check` / `build` / `build-app` 命令 | 编译期工具链入口 |
