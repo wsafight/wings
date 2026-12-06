@@ -123,7 +123,6 @@ pub(super) struct SharedMailboxInner {
     pub(super) stopping: AtomicBool,
     pub(super) retired: AtomicBool,
     pub(super) has_scheduled_timer: AtomicBool,
-    pub(super) last_worker_hint: AtomicUsize,
     // Intrusive next pointer owned by the `WorkerRunQueue` overflow list while
     // this mailbox is queued; guarded by that queue's spin lock.
     pub(in crate::scheduler) next_ready: AtomicPtr<SharedMailboxInner>,
@@ -342,7 +341,6 @@ impl SharedMailbox {
                 stopping: AtomicBool::new(false),
                 retired: AtomicBool::new(false),
                 has_scheduled_timer: AtomicBool::new(false),
-                last_worker_hint: AtomicUsize::new(usize::MAX),
                 next_ready: AtomicPtr::new(std::ptr::null_mut()),
                 _align_exec: Align64,
                 exec_locked: AtomicBool::new(false),
@@ -430,17 +428,6 @@ impl SharedMailbox {
         self.inner.active_or_queued.load(Ordering::Acquire)
     }
 
-    #[inline]
-    pub(super) fn last_worker_hint(&self) -> Option<usize> {
-        let worker = self.inner.last_worker_hint.load(Ordering::Relaxed);
-        (worker != usize::MAX).then_some(worker)
-    }
-
-    #[inline]
-    pub(super) fn set_last_worker_hint(&self, worker: usize) {
-        self.inner.last_worker_hint.store(worker, Ordering::Relaxed);
-    }
-
     pub(super) fn is_stopping(&self) -> bool {
         self.inner.stopping.load(Ordering::Acquire)
     }
@@ -505,10 +492,16 @@ impl SharedMailbox {
         self.inner.active_or_queued.store(active, Ordering::Release);
     }
 
+    /// Control-plane enqueue admission, called under `exec_lock`: atomically
+    /// claims the `active_or_queued` transition so a racing fast-path producer
+    /// that already won the same transition (and is about to validate-push
+    /// under this lock) cannot double-link the mailbox into a run queue.
     pub(super) fn mark_enqueued_if_nonempty(&self) -> bool {
         if !self.inner.stopping.load(Ordering::Acquire) && self.count() > 0 {
-            self.inner.active_or_queued.store(true, Ordering::Release);
-            true
+            self.inner
+                .active_or_queued
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
         } else {
             false
         }

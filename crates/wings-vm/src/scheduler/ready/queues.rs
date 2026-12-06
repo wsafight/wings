@@ -371,17 +371,37 @@ impl RunQueues {
     pub(in crate::scheduler) fn enqueue_fast_pushed(&self, mailbox: SharedMailbox) {
         if self.closed.load(Ordering::Acquire) || mailbox.is_retired() || mailbox.is_stopping() {
             let exec = mailbox.exec_lock();
-            if exec.owner.is_none() {
+            if exec.owner.is_none() && !exec.queued {
                 mailbox.set_active_or_queued(false);
             }
             return;
         }
         // `try_push_fast` exclusively won the `active_or_queued: false -> true`
-        // transition, so no other producer or worker owns or is enqueueing this
-        // actor. Skip `exec_lock()` on the fast path and route using the atomic
-        // `last_worker_hint`; `try_acquire_mailbox` still validates
-        // `retired`/`stopping`/`closed` under `exec_lock` before execution.
-        let last_worker = mailbox.last_worker_hint();
+        // transition, but that atomic does not synchronize with the
+        // control-plane `exec.queued` marker a `State::enqueue` /
+        // `finish_enqueue` push sets, nor with a concurrent ownership change.
+        // Without coordinating on `exec_lock` here the same mailbox node can be
+        // linked into a run queue twice (once by this winner, once by the
+        // control plane or a worker release) — corrupting the intrusive
+        // `next_ready` list. Validate and mark under `exec_lock` so the
+        // queueing transition is exactly-once across every enqueue path.
+        let (last_worker, proceed) = {
+            let mut exec = mailbox.exec_lock();
+            if self.closed.load(Ordering::Acquire)
+                || exec.retired
+                || mailbox.is_stopping()
+                || exec.queued
+                || exec.owner.is_some()
+            {
+                if exec.owner.is_none() && !exec.queued && !exec.retired && !mailbox.is_stopping() {
+                    mailbox.set_active_or_queued(false);
+                }
+                return;
+            }
+            exec.queued = true;
+            (exec.last_worker, true)
+        };
+        debug_assert!(proceed);
         let slot_index = mailbox.inner.pid.slot as usize;
         let worker = self.select_worker(slot_index, last_worker);
         self.push_and_wake(worker, mailbox);
@@ -397,12 +417,28 @@ impl RunQueues {
     ) {
         if self.closed.load(Ordering::Acquire) || mailbox.is_retired() || mailbox.is_stopping() {
             let exec = mailbox.exec_lock();
-            if exec.owner.is_none() {
+            if exec.owner.is_none() && !exec.queued {
                 mailbox.set_active_or_queued(false);
             }
             return;
         }
-        let last_worker = mailbox.last_worker_hint();
+        let (last_worker, proceed) = {
+            let mut exec = mailbox.exec_lock();
+            if self.closed.load(Ordering::Acquire)
+                || exec.retired
+                || mailbox.is_stopping()
+                || exec.queued
+                || exec.owner.is_some()
+            {
+                if exec.owner.is_none() && !exec.queued && !exec.retired && !mailbox.is_stopping() {
+                    mailbox.set_active_or_queued(false);
+                }
+                return;
+            }
+            exec.queued = true;
+            (exec.last_worker, true)
+        };
+        debug_assert!(proceed);
         let slot_index = mailbox.inner.pid.slot as usize;
         let worker = self.select_worker(slot_index, last_worker);
         if worker == origin_worker {
@@ -490,7 +526,6 @@ impl RunQueues {
                 exec.migrations += 1;
             }
             exec.last_worker = Some(worker);
-            mailbox.set_last_worker_hint(worker);
         }
         let image = exec.image.take().expect("unowned actor image");
         drop(exec);

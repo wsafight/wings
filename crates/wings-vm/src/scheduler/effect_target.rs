@@ -172,7 +172,7 @@ impl Shared {
             }
         }
         if !deferred.is_empty() {
-            self.timers.requeue_deferred(deferred);
+            self.timers.requeue_deferred(deferred, now);
         }
         self.publish_next_deadline();
     }

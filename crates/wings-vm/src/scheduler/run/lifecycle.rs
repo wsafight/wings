@@ -151,7 +151,12 @@ pub(super) fn rollback_failed_start(shared: &Shared, index: usize, claim: Claim)
         exec.owner = None;
         exec.image = Some(claim.image);
     }
-    actor.mailbox.restore(claim.message);
+    // A prechecked-direct pop never incremented `claimed`, so rolling it back
+    // must not decrement the counter either — otherwise `claimed` wraps to
+    // `usize::MAX` and every future push reads the mailbox as permanently full.
+    actor
+        .mailbox
+        .restore(claim.message, !claim.prechecked_direct);
     let mut closed_termination = if closed {
         actor.termination.take()
     } else {
