@@ -83,6 +83,17 @@ pub struct Block {
     pub span: Span,
 }
 
+impl Block {
+    pub fn sole_if_expression(&self) -> Option<&Expr> {
+        if !self.statements.is_empty() {
+            return None;
+        }
+        self.tail
+            .as_deref()
+            .filter(|tail| matches!(tail.kind, ExprKind::If { .. }))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AssignTarget {
     pub base: Name,

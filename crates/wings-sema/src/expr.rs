@@ -440,20 +440,20 @@ impl Checker {
                         }
                         break Type::Unit;
                     };
-                    if else_block.statements.is_empty() {
-                        if let Some(tail) = &else_block.tail {
-                            if let ExprKind::If {
+                    if let Some(Expr {
+                        kind:
+                            ExprKind::If {
                                 condition: next_cond,
                                 then_branch: next_then,
                                 else_branch: next_else,
-                            } = &tail.kind
-                            {
-                                cur_cond = next_cond;
-                                cur_then = next_then;
-                                cur_else = next_else;
-                                continue;
-                            }
-                        }
+                            },
+                        ..
+                    }) = else_block.sole_if_expression()
+                    {
+                        cur_cond = next_cond;
+                        cur_then = next_then;
+                        cur_else = next_else;
+                        continue;
                     }
                     let mut acc = self.block(else_block, &mut scope.clone());
                     let mut acc_span = else_block.span;

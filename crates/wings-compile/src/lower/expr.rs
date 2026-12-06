@@ -317,13 +317,20 @@ impl Lowerer<'_> {
                     .into_iter()
                     .filter(|k| self.bindings.contains_key(k))
                     .collect();
-                let has_else = else_branch.is_some();
+                let mut final_else = else_branch.as_ref();
+                while let Some(Expr {
+                    kind: ExprKind::If { else_branch, .. },
+                    ..
+                }) = final_else.and_then(Block::sole_if_expression)
+                {
+                    final_else = else_branch.as_ref();
+                }
                 self.lower_branch_with(
                     cond,
                     &mutated_keys,
                     |this| {
                         let reg = this.block(then_branch)?;
-                        if has_else {
+                        if final_else.is_some() {
                             Ok(reg)
                         } else {
                             this.push(ValueType::Unit, Operation::Constant(0))
