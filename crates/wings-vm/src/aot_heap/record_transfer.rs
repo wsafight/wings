@@ -1,4 +1,3 @@
-use super::transfer::message_buffer;
 use super::*;
 
 pub(crate) unsafe fn export_record_reply(
@@ -62,7 +61,7 @@ pub(crate) unsafe fn export_record_reply(
 
     let mut bytes_mask = 0;
     let mut string_mask = 0;
-    let mut byte_count = 0usize;
+    let mut refs = [None; 64];
     for (index, ty) in expansion.fields[..count].iter().enumerate() {
         if !matches!(
             ty,
@@ -70,106 +69,25 @@ pub(crate) unsafe fn export_record_reply(
         ) {
             continue;
         }
-        crate::execution::runtime_checkpoint(context, true)?;
         let heap = unsafe { pointer.as_ref() }.ok_or(STATUS_INVALID_ROOT)?;
         let reference = heap.typed_reference(*ty, references[index] as i64)?;
-        let is_string = *ty == wings_abi::ValueType::StringRef;
-        let length = message_buffer(heap, reference, is_string)?.len();
-        byte_count = byte_count
-            .checked_add(length)
-            .filter(|total| *total <= MAX_MESSAGE_BYTES)
-            .ok_or(STATUS_REPLY_REJECTED)?;
-        bytes_mask |= 1u64 << index;
-        if is_string {
+        refs[index] = Some(reference);
+        if *ty == wings_abi::ValueType::StringRef {
             string_mask |= 1u64 << index;
+        } else {
+            bytes_mask |= 1u64 << index;
         }
     }
-    let mut bytes = if bytes_mask == 0 {
-        BytePayload::default()
-    } else if bytes_mask.count_ones() == 1 {
-        let index = bytes_mask.trailing_zeros() as usize;
-        let is_string = string_mask & (1u64 << index) != 0;
-        let heap = unsafe { pointer.as_mut() }.ok_or(STATUS_INVALID_ROOT)?;
-        let reference = heap.typed_reference(expansion.fields[index], references[index] as i64)?;
-        let shared = heap.share_bytes_for_transfer(reference, is_string)?;
-        if let Some(shared) = shared {
-            let shared_len = shared.len();
-            let mut remaining_chunks = shared_len.div_ceil(256);
-            while remaining_chunks > 0 {
-                let granted =
-                    crate::execution::runtime_checkpoint_batch(context, remaining_chunks)?;
-                remaining_chunks = remaining_chunks.saturating_sub(granted);
-            }
-            let payload = match BytePayload::from_shared(
-                &account,
-                bytes_mask,
-                string_mask,
-                std::sync::Arc::clone(&shared),
-            ) {
-                Ok(payload) => payload,
-                Err(_) => {
-                    unsafe { &mut *pointer }.heap.drop_spare_buffer();
-                    BytePayload::from_shared(&account, bytes_mask, string_mask, shared)
-                        .map_err(|_| STATUS_HEAP_EXHAUSTED)?
-                }
-            };
-            arguments[index] = ListPayload::encode(0, shared_len);
-            let host_payload = crate::host_values::HostMessage {
-                arguments,
-                count,
-                lists,
-                bytes: payload,
-            };
-            return RecordReply::from_parts(lease, host_payload).map_err(|_| STATUS_INVALID_ROOT);
-        }
-        let mut payload = match BytePayload::new(&account, bytes_mask, byte_count) {
-            Ok(payload) => payload,
-            Err(_) => {
-                unsafe { &mut *pointer }.heap.drop_spare_buffer();
-                BytePayload::new(&account, bytes_mask, byte_count)
-                    .map_err(|_| STATUS_HEAP_EXHAUSTED)?
-            }
-        };
-        payload.string_mask = string_mask;
-        payload
-    } else {
-        let mut payload = match BytePayload::new(&account, bytes_mask, byte_count) {
-            Ok(payload) => payload,
-            Err(_) => {
-                unsafe { &mut *pointer }.heap.drop_spare_buffer();
-                BytePayload::new(&account, bytes_mask, byte_count)
-                    .map_err(|_| STATUS_HEAP_EXHAUSTED)?
-            }
-        };
-        payload.string_mask = string_mask;
-        payload
-    };
-    for (index, ty) in expansion.fields[..count].iter().enumerate() {
-        if bytes_mask & (1u64 << index) == 0 {
-            continue;
-        }
-        let is_string = *ty == wings_abi::ValueType::StringRef;
-        let heap = unsafe { pointer.as_ref() }.ok_or(STATUS_INVALID_ROOT)?;
-        let reference = heap.typed_reference(*ty, references[index] as i64)?;
-        let length = message_buffer(heap, reference, is_string)?.len();
-        let start = bytes.data.len();
-        let mut offset = 0;
-        while offset < length {
-            let batch_chunks = crate::execution::runtime_checkpoint_batch(
-                context,
-                (length - offset).div_ceil(256),
-            )?;
-            let end = offset
-                .saturating_add(batch_chunks.saturating_mul(256))
-                .min(length);
-            let heap = unsafe { pointer.as_ref() }.ok_or(STATUS_INVALID_ROOT)?;
-            let reference = heap.typed_reference(*ty, references[index] as i64)?;
-            let source = message_buffer(heap, reference, is_string)?;
-            bytes.data.extend_from_slice(&source[offset..end]);
-            offset = end;
-        }
-        arguments[index] = ListPayload::encode(start, length);
-    }
+    let bytes = unsafe {
+        super::transfer::export_heap_buffers(
+            context,
+            &mut arguments[..count],
+            &refs[..count],
+            bytes_mask,
+            string_mask,
+            STATUS_REPLY_REJECTED,
+        )
+    }?;
     let payload = crate::host_values::HostMessage {
         arguments,
         count,

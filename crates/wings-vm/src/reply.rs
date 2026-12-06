@@ -39,6 +39,7 @@ pub struct BytesReply {
 
 struct ByteContents {
     bytes: crate::heap::ByteStorage,
+    char_len: Option<u32>,
     _storage: Reservation,
     _control: Reservation,
 }
@@ -61,6 +62,7 @@ impl BytesReply {
             ..Resources::default()
         })?;
         let storage = payload.take_charge().ok_or("unaccounted byte reply")?;
+        let char_len = payload.shared_char_len;
         let bytes = match payload.shared {
             Some(shared) => crate::heap::ByteStorage::Shared(shared),
             None => crate::heap::ByteStorage::Owned(payload.data),
@@ -68,10 +70,21 @@ impl BytesReply {
         Ok(Self {
             inner: Arc::new(ByteContents {
                 bytes,
+                char_len,
                 _storage: storage,
                 _control: control,
             }),
         })
+    }
+
+    #[inline]
+    pub(crate) fn shared_entry(&self) -> Option<(&Arc<[u8]>, Option<usize>)> {
+        match &self.inner.bytes {
+            crate::heap::ByteStorage::Shared(arc) => {
+                Some((arc, self.inner.char_len.map(|n| n as usize)))
+            }
+            crate::heap::ByteStorage::Owned(_) => None,
+        }
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -137,6 +150,7 @@ impl StringReply {
             offset += length;
         }
         payload.string_mask = 0;
+        payload.validated_utf8_mask = 0;
         Ok(Self {
             bytes: BytesReply::from_payload(account, payload).map_err(|_| STATUS_HEAP_EXHAUSTED)?,
         })
@@ -157,6 +171,7 @@ impl StringReply {
             "validated string payload must contain valid UTF-8"
         );
         payload.string_mask = 0;
+        payload.validated_utf8_mask = 0;
         Ok(Self {
             bytes: BytesReply::from_payload(account, payload).map_err(|_| STATUS_HEAP_EXHAUSTED)?,
         })

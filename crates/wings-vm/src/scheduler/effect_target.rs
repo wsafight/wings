@@ -14,12 +14,10 @@ impl Shared {
         {
             return Err(wings_abi::STATUS_INVALID_CONTROL);
         }
-        let raw = effect.bytes.as_slice();
-        let (cap_start, cap_len) = ListPayload::segment(args[0]);
-        let (pay_start, pay_len) = ListPayload::segment(args[1]);
-        let capability = std::str::from_utf8(&raw[cap_start..cap_start + cap_len])
-            .map_err(|_| wings_abi::STATUS_INVALID_STRING)?;
-        let payload = &raw[pay_start..pay_start + pay_len];
+        let cap_raw = effect.bytes.segment_slice(0, args[0]);
+        let payload = effect.bytes.segment_slice(1, args[1]);
+        let capability =
+            std::str::from_utf8(cap_raw).map_err(|_| wings_abi::STATUS_INVALID_STRING)?;
         let (account, grant) = {
             let state = self.lock();
             if state.closed {

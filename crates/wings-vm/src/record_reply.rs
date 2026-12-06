@@ -132,12 +132,25 @@ impl RecordReply {
         self.inner.payload.bytes.as_slice()
     }
 
+    #[inline]
+    pub(crate) fn payload_bytes(&self) -> &BytePayload {
+        &self.inner.payload.bytes
+    }
+
     pub(crate) fn bytes_mask(&self) -> u64 {
         self.inner.payload.bytes.mask
     }
 
     pub(crate) fn string_mask(&self) -> u64 {
         self.inner.payload.bytes.string_mask
+    }
+
+    pub(crate) fn shared_mask(&self) -> u64 {
+        self.inner.payload.bytes.shared_mask
+    }
+
+    pub(crate) fn validated_utf8_mask(&self) -> u64 {
+        self.inner.payload.bytes.validated_utf8_mask
     }
 
     pub(crate) fn completion(
@@ -231,13 +244,11 @@ impl<'reply> Iterator for RecordReplyValues<'reply> {
                 return Some(MessageValue::IntList(values));
             }
             ValueType::BytesRef => {
-                let (start, length) = ListPayload::segment(encoded);
-                let values = &self.reply.bytes()[start..start + length];
+                let values = self.reply.inner.payload.bytes.segment_slice(index, encoded);
                 return Some(MessageValue::Bytes(values));
             }
             ValueType::StringRef => {
-                let (start, length) = ListPayload::segment(encoded);
-                let values = &self.reply.bytes()[start..start + length];
+                let values = self.reply.inner.payload.bytes.segment_slice(index, encoded);
                 let text = std::str::from_utf8(values).ok()?;
                 return Some(MessageValue::String(text));
             }
@@ -271,9 +282,8 @@ impl PartialEq for RecordReply {
                             == other.inner.payload.lists.values[rs..rs + rl]
                     }
                     ValueType::BytesRef | ValueType::StringRef => {
-                        let (ls, ll) = ListPayload::segment(left);
-                        let (rs, rl) = ListPayload::segment(right);
-                        self.bytes()[ls..ls + ll] == other.bytes()[rs..rs + rl]
+                        self.inner.payload.bytes.segment_slice(idx, left)
+                            == other.inner.payload.bytes.segment_slice(idx, right)
                     }
                     ValueType::RecordRef(_) | ValueType::RequestId => false,
                 }
