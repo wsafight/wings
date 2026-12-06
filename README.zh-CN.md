@@ -26,7 +26,7 @@ Wings 用 Rust 实现运行时，通过 Cranelift 将 `wings-lang` 业务代码 
 环境要求：Rust `1.85+`，以及系统 C 链接器（`cc`，可通过环境变量 `CC` 指定）。可直接从 crates.io 安装命令行工具：
 
 ```sh
-cargo install wings-compile wings-vm wings-lsp --version 0.0.3 --locked
+cargo install wings-compile wings-vm wings-lsp --version 0.0.4 --locked
 ```
 
 ### 1. 检查与单 Actor 运行
@@ -77,7 +77,7 @@ For English documentation, see **[README.md](README.md)** and `docs/`.
 | 文档 | English | 说明 |
 |---|---|---|
 | [产品定位](docs/zh/product.md) | [Product Positioning](docs/product.md) | 性能与内存目标、适用场景、与 BEAM / Tokio / Wasmtime 的取舍对照 |
-| [架构设计](docs/zh/architecture.md) | [Architecture](docs/architecture.md) | 10 个 Workspace Crate 边界、Cranelift AOT 管线、受管 C ABI 与精确 GC |
+| [架构设计](docs/zh/architecture.md) | [Architecture](docs/architecture.md) | 11 个 Workspace Crate 边界、Cranelift AOT 管线、受管 C ABI 与精确 GC |
 | [语言设计](docs/zh/language.md) | [Language Design](docs/language.md) | `wings-lang` 语法、类型系统、异步消息、定时器与监控语义 |
 | [运行时](docs/zh/runtime.md) | [Runtime](docs/runtime.md) | 微进程表示、栈池、无锁邮箱、M:N 调度器、三级资源准入与网络服务入口 |
 | [评测与验收](docs/zh/evaluation.md) | [Evaluation](docs/evaluation.md) | BEAM 对照基准、双平台 CI 结果与优化实验纪律 |

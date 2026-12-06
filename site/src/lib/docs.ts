@@ -88,7 +88,7 @@ export const DOC_ITEMS_BY_LOCALE: Record<Locale, DocMeta[]> = {
       summary:
         'Apache-2.0 licensing, daily incremental CI, manual pre-release gates, topological publish order, and release history.',
       sourceFile: 'docs/publishing.md',
-      keywords: ['crates.io', 'cargo publish', 'release', '0.0.3', 'apache-2.0', 'msrv'],
+      keywords: ['crates.io', 'cargo publish', 'release', '0.0.4', 'apache-2.0', 'msrv'],
     },
   ],
   zh: [
@@ -160,7 +160,7 @@ export const DOC_ITEMS_BY_LOCALE: Record<Locale, DocMeta[]> = {
       shortTitle: '包发布',
       summary: 'Apache-2.0 许可、日常增量 CI、手动发布前门禁、10 个 Crate 拓扑发布顺序与发布记录。',
       sourceFile: 'docs/zh/publishing.md',
-      keywords: ['发布', 'crates.io', 'cargo', '0.0.3', '许可证', 'msrv'],
+      keywords: ['发布', 'crates.io', 'cargo', '0.0.4', '许可证', 'msrv'],
     },
   ],
 };

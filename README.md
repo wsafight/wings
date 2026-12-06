@@ -26,7 +26,7 @@ Wings implements its runtime in Rust and compiles `wings-lang` business logic ah
 Prerequisites: Rust `1.85+` and a system C linker (`cc`, overridable via `CC`). Install the CLI toolchain directly from crates.io:
 
 ```sh
-cargo install wings-compile wings-vm wings-lsp --version 0.0.3 --locked
+cargo install wings-compile wings-vm wings-lsp --version 0.0.4 --locked
 ```
 
 ### 1. Static Check & Single-Actor Execution
@@ -77,7 +77,7 @@ Routine CI uses the same incremental scheduler. Full dual-platform, MSRV, and AO
 | Document | 中文文档 | Summary |
 |---|---|---|
 | [Product Positioning](docs/product.md) | [产品定位](docs/zh/product.md) | Performance & memory targets, target workloads, and trade-offs vs. BEAM / Tokio / Wasmtime |
-| [Architecture](docs/architecture.md) | [架构设计](docs/zh/architecture.md) | 10-crate workspace isolation, Cranelift AOT pipeline, managed C ABI, and precise GC |
+| [Architecture](docs/architecture.md) | [架构设计](docs/zh/architecture.md) | 11-crate workspace isolation, Cranelift AOT pipeline, managed C ABI, and precise GC |
 | [Language Design](docs/language.md) | [语言设计](docs/zh/language.md) | `wings-lang` syntax, immutable value types, async messaging, timers, and monitors |
 | [Runtime](docs/runtime.md) | [运行时](docs/zh/runtime.md) | Microprocess layout, stack pooling, lock-free mailboxes, M:N preemption, and 3-level quotas |
 | [Evaluation & Acceptance](docs/evaluation.md) | [评测与验收](docs/zh/evaluation.md) | Paired BEAM benchmarks, dual-platform CI results, and optimization discipline |
