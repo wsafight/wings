@@ -180,9 +180,19 @@ pub(super) fn rollback_failed_start(shared: &Shared, index: usize, claim: Claim)
         detached.reclaim(shared.fast_slot_contention());
     }
     if let Some(mut retired) = retired {
+        let had_timers = retired
+            .actor
+            .mailbox
+            .inner
+            .has_scheduled_timer
+            .load(Ordering::Acquire);
         retired.actor.mailbox.retire_clear();
-        shared.timers.drain_for_target(pid, &mut retired.timers);
-        shared.publish_next_deadline();
+        if had_timers {
+            shared.timers.drain_for_target(pid, &mut retired.timers);
+            if !retired.timers.is_empty() {
+                shared.publish_next_deadline();
+            }
+        }
         clear_timers(&mut retired.timers);
         clear_monitors(&mut retired.monitors);
         drop(retired.actor);
@@ -508,9 +518,19 @@ pub(super) fn finish_process(
         detached.reclaim(shared.fast_slot_contention());
     }
     if let Some(mut retired) = retired {
+        let had_timers = retired
+            .actor
+            .mailbox
+            .inner
+            .has_scheduled_timer
+            .load(Ordering::Acquire);
         retired.actor.mailbox.retire_clear();
-        shared.timers.drain_for_target(pid, &mut retired.timers);
-        shared.publish_next_deadline();
+        if had_timers {
+            shared.timers.drain_for_target(pid, &mut retired.timers);
+            if !retired.timers.is_empty() {
+                shared.publish_next_deadline();
+            }
+        }
         clear_timers(&mut retired.timers);
         clear_monitors(&mut retired.monitors);
         drop(retired.actor);

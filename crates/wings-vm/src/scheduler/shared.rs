@@ -91,7 +91,7 @@ impl Shared {
                 wings_abi::EFFECT_MONITOR => {
                     if !effect.arguments.is_empty()
                         || effect.target <= 0
-                        || state.monitor_count >= MAX_MONITORS
+                        || state.monitors.count() >= MAX_MONITORS
                     {
                         return Err(crate::VmError::InvalidArguments(
                             "invalid monitor target or capacity",
@@ -122,7 +122,7 @@ impl Shared {
                         Some(state.lookup_recent_exit(effect.target).unwrap_or(-1))
                     };
                     let fast_eligible = handler.fast_meta().fast_scalar();
-                    let mut entry = Box::new(MonitorEntry {
+                    let entry = Box::new(MonitorEntry {
                         owner: pid,
                         target_capability: effect.target,
                         handler_index: handler.index,
@@ -133,19 +133,10 @@ impl Shared {
                         _node_charge: node_charge,
                         next: None,
                     });
-                    if let Some(target_pid) = live_target {
-                        let target_slot = &mut state.slots[target_pid.slot as usize];
-                        entry.next = target_slot.monitors.take();
-                        target_slot.monitors = Some(entry);
-                        if let Some(owner_actor) = state.slots[pid.slot as usize].actor.as_mut() {
-                            owner_actor.owned_monitors += 1;
-                        }
-                    } else {
-                        let head = &mut state.pending_monitors;
-                        entry.next = head.take();
-                        *head = Some(entry);
+                    {
+                        let st = &mut *state;
+                        st.monitors.insert(&mut st.slots, entry, live_target);
                     }
-                    state.monitor_count += 1;
                     if reason.is_some() {
                         wake = state.maintain(self.identity);
                     }
@@ -250,6 +241,11 @@ impl Shared {
                                 return Err(err);
                             }
                         };
+                        target_actor
+                            .mailbox
+                            .inner
+                            .has_scheduled_timer
+                            .store(true, Ordering::Release);
                         let (inserted_at_head, _next_deadline) = self.timers.push_admitted(
                             target,
                             deadline,
@@ -554,6 +550,10 @@ impl Shared {
                     self.timers.release_slot();
                     return Err(());
                 };
+                mailbox
+                    .inner
+                    .has_scheduled_timer
+                    .store(true, Ordering::Release);
                 Ok(self.timers.push_admitted(
                     target,
                     deadline,

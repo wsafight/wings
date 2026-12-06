@@ -109,68 +109,9 @@ impl State {
         self.release_slot(pid.slot as usize);
         self.requests.retire_actor(pid, Instant::now());
         let retired_timers = Vec::new();
-        let mut retired_monitors: Option<Box<MonitorEntry>> = None;
-        let mut remaining_owned = actor.owned_monitors;
-        // O(watchers_of_pid): only visit monitors attached to this exiting slot.
-        let mut watchers = self.slots[pid.slot as usize].monitors.take();
-        let mut pending_monitors = self.pending_monitors.take();
-        while let Some(mut node) = watchers {
-            watchers = node.next.take();
-            if node.owner == pid {
-                self.monitor_count -= 1;
-                remaining_owned = remaining_owned.saturating_sub(1);
-                node.next = retired_monitors;
-                retired_monitors = Some(node);
-            } else {
-                if let Some(watcher_actor) = self
-                    .slots
-                    .get_mut(node.owner.slot as usize)
-                    .and_then(|s| s.actor.as_mut())
-                {
-                    watcher_actor.owned_monitors = watcher_actor.owned_monitors.saturating_sub(1);
-                }
-                node.reason = Some(exit_reason);
-                node.next = pending_monitors;
-                pending_monitors = Some(node);
-            }
-        }
-        self.pending_monitors = pending_monitors;
-        // Only scan other slots if this exiting actor actually owned live monitors.
-        if remaining_owned > 0 {
-            for target_slot in self.slots.iter_mut() {
-                if remaining_owned == 0 {
-                    break;
-                }
-                let mut mon_cursor = &mut target_slot.monitors;
-                while mon_cursor.is_some() {
-                    if mon_cursor.as_ref().expect("monitor node").owner == pid {
-                        let mut removed = mon_cursor.take().expect("removed monitor");
-                        *mon_cursor = removed.next.take();
-                        self.monitor_count -= 1;
-                        remaining_owned = remaining_owned.saturating_sub(1);
-                        removed.next = retired_monitors;
-                        retired_monitors = Some(removed);
-                        if remaining_owned == 0 {
-                            break;
-                        }
-                    } else {
-                        mon_cursor = &mut mon_cursor.as_mut().expect("monitor node").next;
-                    }
-                }
-            }
-        }
-        let mut pending_cursor = &mut self.pending_monitors;
-        while pending_cursor.is_some() {
-            if pending_cursor.as_ref().expect("pending monitor").owner == pid {
-                let mut removed = pending_cursor.take().expect("removed pending monitor");
-                *pending_cursor = removed.next.take();
-                self.monitor_count -= 1;
-                removed.next = retired_monitors;
-                retired_monitors = Some(removed);
-            } else {
-                pending_cursor = &mut pending_cursor.as_mut().expect("pending monitor").next;
-            }
-        }
+        let retired_monitors = self
+            .monitors
+            .on_actor_retire(&mut self.slots, pid, exit_reason);
         Some(RetiredActor {
             actor,
             timers: retired_timers,
@@ -192,65 +133,10 @@ impl State {
 
     pub(super) fn maintain(&mut self, identity: u64) -> WakeSignal {
         let now = Instant::now();
-        if !self.requests.has_maintain_work(now) && self.pending_monitors.is_none() {
+        if !self.requests.has_maintain_work(now) && !self.monitors.has_pending() {
             return WakeSignal::NONE;
         }
-        let mut wake = WakeSignal::NONE;
-        {
-            let mut pending = self.pending_monitors.take();
-            let mut kept_head: Option<Box<MonitorEntry>> = None;
-            let mut kept_tail = &mut kept_head;
-            while let Some(mut entry) = pending {
-                pending = entry.next.take();
-                let Some(reason) = entry.reason else {
-                    let slot = kept_tail.insert(entry);
-                    kept_tail = &mut slot.next;
-                    continue;
-                };
-                let owner = entry.owner;
-                let can_deliver = match self.actor(identity, owner) {
-                    Ok(actor) => {
-                        !actor.stopping && actor.mailbox.count() < actor.mailbox.capacity()
-                    }
-                    Err(_) => {
-                        self.monitor_count -= 1;
-                        drop(entry);
-                        continue;
-                    }
-                };
-                if !can_deliver {
-                    let slot = kept_tail.insert(entry);
-                    kept_tail = &mut slot.next;
-                    continue;
-                }
-                let (charge_bytes, charge_msg, charge_gated) = entry.envelope_charge.into_raw();
-                let message = Envelope::from_parts(
-                    entry.handler_index as u16,
-                    entry.fast_eligible,
-                    &[entry.target_capability, reason],
-                    entry.max_steps,
-                    None,
-                    Reply::NONE,
-                    charge_bytes,
-                    charge_msg,
-                    charge_gated,
-                )
-                .expect("monitor inline envelope");
-                let owner_actor = self.actor_mut(identity, owner).expect("monitor owner");
-                match owner_actor.mailbox.push_admitted(message) {
-                    None => {
-                        self.monitor_count -= 1;
-                        wake = wake.combine(self.enqueue(owner));
-                    }
-                    Some(mut message) => {
-                        entry.envelope_charge = message.take_charge_handle(owner_actor.account());
-                        let slot = kept_tail.insert(entry);
-                        kept_tail = &mut slot.next;
-                    }
-                }
-            }
-            self.pending_monitors = kept_head;
-        }
+        let wake = self.deliver_pending_monitors(identity);
         wake.combine(self.maintain_requests(identity, now))
     }
 

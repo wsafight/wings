@@ -2464,3 +2464,180 @@ fn segmented_mailbox_allocates_segments_lazily() {
     drop((req, handle, scheduler, module, tenant));
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn indexed_timer_wheel_drains_single_target_across_bucket_overflow_and_ready_preserving_fifo() {
+    let limits = Resources {
+        bytes: 8 << 20,
+        processes: 8,
+        messages: 128,
+        requests: 16,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let proc_account = tenant.process_accounted(limits).unwrap();
+    let replies = ReplyTable::new(&tenant, 4).unwrap();
+
+    let mut wheel = timing_wheel::TimerWheel::new();
+    let base = Instant::now();
+    let pid_a = SchedulerPid {
+        scheduler: 1,
+        slot: 0,
+        generation: 1,
+    };
+    let pid_b = SchedulerPid {
+        scheduler: 1,
+        slot: 1,
+        generation: 1,
+    };
+    let pid_c = SchedulerPid {
+        scheduler: 1,
+        slot: 2,
+        generation: 1,
+    };
+
+    let make_entry = |target: SchedulerPid, offset_ms: u64, seq: u64| {
+        let charge_bytes = proc_account
+            .reserve_envelope_raw(std::mem::size_of::<Envelope>() as u64)
+            .unwrap();
+        let env = Envelope::from_parts(
+            0,
+            true,
+            &[seq as i64],
+            32,
+            None,
+            Reply::NONE,
+            charge_bytes,
+            true,
+            false,
+        )
+        .unwrap();
+        let node_charge = proc_account
+            .reserve(Resources {
+                bytes: 64,
+                ..Resources::default()
+            })
+            .unwrap();
+        TimerEntry(Box::new(ScheduledTimer {
+            target,
+            deadline: base + Duration::from_millis(offset_ms),
+            seq,
+            envelope: Some(env),
+            account: proc_account.clone(),
+            replies: replies.clone(),
+            _node_charge: node_charge,
+        }))
+    };
+
+    wheel.push(make_entry(pid_a, 10, 1));
+    wheel.push(make_entry(pid_b, 5, 2));
+    wheel.push(make_entry(pid_b, 120, 3));
+    wheel.push(make_entry(pid_c, 10, 4));
+    wheel.push(make_entry(pid_b, 240, 5));
+    wheel.push(make_entry(pid_a, 180, 6));
+    wheel.push(make_entry(pid_c, 300, 7));
+    wheel.push(make_entry(pid_b, 20, 8));
+
+    let mut drained_b = Vec::new();
+    wheel.drain_for_target(pid_b, &mut drained_b);
+    assert_eq!(drained_b.len(), 4);
+    clear_timers(&mut drained_b);
+    assert_eq!(wheel.len(), 4);
+
+    wheel.drain_for_target(pid_b, &mut drained_b);
+    assert!(drained_b.is_empty());
+
+    let mut fired_seqs = Vec::new();
+    let far_future = base + Duration::from_millis(500);
+    while let Some(entry) = wheel.pop_due(far_future) {
+        fired_seqs.push(entry.0.seq);
+    }
+    assert_eq!(fired_seqs, vec![1, 4, 6, 7]);
+    assert_eq!(wheel.len(), 0);
+    assert!(wheel.next_deadline().is_none());
+
+    drop((wheel, replies, proc_account, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn monitor_arena_retires_watchers_and_owned_monitors_without_leaking_pending_or_self_links() {
+    let limits = Resources {
+        bytes: 32 << 20,
+        processes: 16,
+        messages: 64,
+        requests: 16,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 8,
+            requests: 8,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let module = crate::tests::module();
+    let a = handle.spawn(&module, limits, 4).unwrap();
+    let b = handle.spawn(&module, limits, 4).unwrap();
+    let c = handle.spawn(&module, limits, 4).unwrap();
+
+    {
+        let mut state = handle.shared.lock();
+        let make_mon = |st: &State, owner: SchedulerPid, cap: i64, reason: Option<i64>| {
+            let acc = st.actor(handle.shared.identity, owner).unwrap().account();
+            let env_charge = acc
+                .reserve_envelope(std::mem::size_of::<Envelope>() as u64)
+                .unwrap();
+            let node_charge = acc
+                .reserve(Resources {
+                    bytes: std::mem::size_of::<MonitorEntry>() as u64,
+                    ..Resources::default()
+                })
+                .unwrap();
+            Box::new(MonitorEntry {
+                owner,
+                target_capability: cap,
+                handler_index: 0,
+                fast_eligible: false,
+                max_steps: 32,
+                reason,
+                envelope_charge: env_charge,
+                _node_charge: node_charge,
+                next: None,
+            })
+        };
+        let cap_a = state.actor(handle.shared.identity, a).unwrap().capability();
+        let cap_b = state.actor(handle.shared.identity, b).unwrap().capability();
+        let cap_c = state.actor(handle.shared.identity, c).unwrap().capability();
+        let m_self = make_mon(&state, b, cap_b, None);
+        let m_b_watches_c = make_mon(&state, b, cap_c, None);
+        let m_b_pending = make_mon(&state, b, 9999, Some(-1));
+        let m_a_watches_b = make_mon(&state, a, cap_b, None);
+        let m_c_watches_a = make_mon(&state, c, cap_a, None);
+        {
+            let st = &mut *state;
+            st.monitors.insert(&mut st.slots, m_self, Some(b));
+            st.monitors.insert(&mut st.slots, m_b_watches_c, Some(c));
+            st.monitors.insert(&mut st.slots, m_b_pending, None);
+            st.monitors.insert(&mut st.slots, m_a_watches_b, Some(b));
+            st.monitors.insert(&mut st.slots, m_c_watches_a, Some(a));
+        }
+        assert_eq!(state.monitors.count(), 5);
+
+        let mut retired_b = state
+            .retire_with_reason(handle.shared.identity, b, 77)
+            .unwrap();
+        clear_monitors(&mut retired_b.monitors);
+        drop(retired_b);
+        assert_eq!(state.monitors.count(), 2);
+        assert!(state.monitors.has_pending());
+    }
+
+    drop((handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}

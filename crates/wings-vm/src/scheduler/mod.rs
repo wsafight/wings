@@ -22,6 +22,7 @@ mod cpu;
 mod envelope;
 pub(crate) mod locks;
 mod mailbox;
+mod monitors;
 mod ready;
 mod run;
 mod shared;
@@ -38,6 +39,7 @@ pub use locks::{
     SchedulerLockStatistics,
 };
 use mailbox::*;
+use monitors::{MonitorArena, MonitorEntry, NO_MONITOR, clear_monitors};
 pub use slices::{SchedulerSliceOutcome, SchedulerSliceSample, SchedulerSliceStatistics};
 pub use supervisor::{
     SchedulerChildId, SchedulerRestartStatus, SchedulerSupervisor, SchedulerSupervisorEvent,
@@ -173,8 +175,7 @@ pub(crate) struct State {
     modules: Option<(Arc<[ScalarModule]>, Reservation)>,
     slots: Box<[Slot]>,
     requests: Arc<requests::RequestHub>,
-    pending_monitors: Option<Box<MonitorEntry>>,
-    monitor_count: usize,
+    monitors: MonitorArena,
     recent_exits: [(i64, i64); 32],
     recent_exit_cursor: usize,
     run_queues: Arc<ready::RunQueues>,
@@ -227,18 +228,6 @@ impl Ord for TimerEntry {
     }
 }
 
-struct MonitorEntry {
-    owner: SchedulerPid,
-    target_capability: i64,
-    handler_index: usize,
-    fast_eligible: bool,
-    max_steps: u64,
-    reason: Option<i64>,
-    envelope_charge: crate::resources::EnvelopeCharge,
-    _node_charge: Reservation,
-    next: Option<Box<MonitorEntry>>,
-}
-
 struct RetiredActor {
     actor: Actor,
     timers: Vec<TimerEntry>,
@@ -258,20 +247,15 @@ fn clear_timers(timers: &mut Vec<TimerEntry>) {
     timers.clear();
 }
 
-fn clear_monitors(head: &mut Option<Box<MonitorEntry>>) {
-    while let Some(mut node) = head.take() {
-        *head = node.next.take();
-    }
-}
-
 const NO_FREE_SLOT: u32 = u32::MAX;
 
 struct Slot {
     generation: u32,
     free_next: u32,
+    watchers_head: u32,
+    owned_monitors_head: u32,
     creating: bool,
     actor: Option<Actor>,
-    monitors: Option<Box<MonitorEntry>>,
 }
 
 /// Non-`Clone` wrapper around `ManuallyDrop<SharedMailbox>` so `actor.mailbox.clone()`
@@ -300,7 +284,6 @@ struct Actor {
     capability_grant: Option<Box<crate::CapabilityGrant>>,
     termination: Option<supervisor::ExitPublisher>,
     charge_bytes: u32,
-    owned_monitors: u32,
     heap_records: Option<std::num::NonZeroU16>,
     stopping: bool,
 }
@@ -449,7 +432,8 @@ impl Scheduler {
                         generation: 1,
                         creating: false,
                         actor: None,
-                        monitors: None,
+                        watchers_head: NO_MONITOR,
+                        owned_monitors_head: NO_MONITOR,
                         free_next: if next_slot < config.capacity {
                             next_slot as u32
                         } else {
@@ -458,8 +442,7 @@ impl Scheduler {
                     }
                 })?,
                 requests: requests.clone(),
-                pending_monitors: None,
-                monitor_count: 0,
+                monitors: MonitorArena::new(),
                 recent_exits: [(0, 0); 32],
                 recent_exit_cursor: 0,
                 run_queues: run_queues.clone(),
@@ -567,21 +550,14 @@ impl Drop for Scheduler {
                 .unwrap_or_else(|error| error.into_inner());
         }
         let mut timers = self.handle.shared.timers.clear_all();
-        let mut monitors: Option<Box<MonitorEntry>> = None;
-        for slot in state.slots.iter_mut() {
-            while let Some(mut node) = slot.monitors.take() {
-                slot.monitors = node.next.take();
-                node.next = monitors;
-                monitors = Some(node);
-            }
-        }
-        let mut pending_monitors = state.pending_monitors.take();
-        state.monitor_count = 0;
+        let mut monitors = {
+            let st = &mut *state;
+            st.monitors.drain_all(&mut st.slots)
+        };
         state.requests.clear_all();
         drop(state);
         clear_timers(&mut timers);
         clear_monitors(&mut monitors);
-        clear_monitors(&mut pending_monitors);
         *self
             .handle
             .shared
