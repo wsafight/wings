@@ -2587,3 +2587,35 @@ fn interpolated_bytes_literal_parses_cleanly() {
         analysis.diagnostics
     );
 }
+
+#[test]
+fn else_less_if_chain_checks_request_id_symmetrically() {
+    for source in [
+        r#"actor P {
+            on read -> int => 1
+            on reply done(id: req, status: int, value: int) {}
+            on go(a: bool, b: bool) {
+                if a { self.ask(read, timeout: 10, then: done) } else if b { () }
+            }
+        }"#,
+        r#"actor P {
+            on read -> int => 1
+            on reply done(id: req, status: int, value: int) {}
+            on go(a: bool, b: bool) {
+                if a { self.ask(read, timeout: 10, then: done) } else if b { self.ask(read, timeout: 10, then: done) }
+            }
+        }"#,
+    ] {
+        let analysis = wings_sema::analyze(source);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{source}: {:?}",
+            analysis.diagnostics
+        );
+    }
+    assert_error(
+        "actor P { on go(a: bool, b: bool) { if a { 1 } else if b { () } } }",
+        "T005",
+        "expected (), found int",
+    );
+}

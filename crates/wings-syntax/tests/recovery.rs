@@ -354,3 +354,13 @@ fn diagnostics_carry_in_bounds_spans_for_random_punctuation_soup() {
         }
     }
 }
+
+#[test]
+fn fstring_interpolation_with_line_comment_is_diagnosed() {
+    let parsed = parse(r#"actor P { on f(x: int) -> str => f"{x // }" }"#);
+    assert!(
+        parsed.diagnostics.iter().any(|d| d.code == "S005"),
+        "{:?}",
+        parsed.diagnostics
+    );
+}

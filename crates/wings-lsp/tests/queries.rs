@@ -688,3 +688,34 @@ fn rename_expands_struct_field_shorthand_and_prepare_rename_handles_end_offset()
         "expected shorthand rename expansion, got: {edits:?}"
     );
 }
+
+#[test]
+fn rename_rejects_wildcard_and_lowercase_type_names() {
+    let mut srv = server();
+    let text = "actor P { struct Point { x: int } on f(x: int) -> Point => Point { x } }";
+    open_clean(&mut srv, text);
+
+    let x_pos = text.rfind('x').unwrap();
+    // Renaming any symbol to `_` is rejected.
+    let bad_wildcard = srv.handle(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "textDocument/rename",
+        "params": {
+            "textDocument": { "uri": URI },
+            "position": position_json(text, x_pos),
+            "newName": "_"
+        }
+    }));
+    assert_eq!(bad_wildcard[0]["error"]["code"], -32602);
+
+    // Renaming a struct to a lowercase name (which breaks `Point { x }`) is rejected.
+    let struct_pos = text.find("Point").unwrap();
+    let bad_struct = srv.handle(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "textDocument/rename",
+        "params": {
+            "textDocument": { "uri": URI },
+            "position": position_json(text, struct_pos),
+            "newName": "point"
+        }
+    }));
+    assert_eq!(bad_struct[0]["error"]["code"], -32602);
+}

@@ -121,7 +121,7 @@ struct EpochGuard {
 
 impl EpochGuard {
     #[inline]
-    fn pin() -> Self {
+    fn pin() -> Option<Self> {
         let result = THREAD_READER.try_with(|reader| {
             let depth = reader.depth.get();
             reader.depth.set(depth + 1);
@@ -131,7 +131,10 @@ impl EpochGuard {
                     // elides the hardware full fence on every cross-actor send;
                     // `synchronize_readers` runs outside `Mutex<State>` and
                     // issues one expedited process-wide barrier on retirement.
-                    let epoch = GLOBAL_EPOCH.load(Ordering::Relaxed);
+                    // `Acquire` on `GLOBAL_EPOCH` is required on ARM64 so the
+                    // subsequent `entry.load(Acquire)` cannot reorder before
+                    // observing the epoch (free on x86-64 TSO).
+                    let epoch = GLOBAL_EPOCH.load(Ordering::Acquire);
                     unsafe { &*reader.slot }
                         .epoch
                         .store(epoch, Ordering::Relaxed);
@@ -159,13 +162,7 @@ impl EpochGuard {
                 (Some(reader.slot), true)
             }
         });
-        match result {
-            Ok((slot, nested)) => Self { slot, nested },
-            Err(_) => Self {
-                slot: None,
-                nested: true,
-            },
-        }
+        result.ok().map(|(slot, nested)| Self { slot, nested })
     }
 }
 
@@ -335,7 +332,7 @@ impl FastSlot {
         if self.generation.load(Ordering::Relaxed) != generation {
             return None;
         }
-        let _guard = EpochGuard::pin();
+        let _guard = EpochGuard::pin()?;
         let ptr = self.entry.load(Ordering::Acquire);
         if ptr.is_null() || self.generation.load(Ordering::Acquire) != generation {
             return None;

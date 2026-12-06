@@ -433,15 +433,12 @@ impl Checker {
                     let then_type = self.block(cur_then, &mut scope.clone());
                     branch_types.push((then_type, cur_then.span));
                     let Some(else_block) = cur_else else {
-                        let (last_ty, last_span) = branch_types.pop().unwrap();
-                        if last_ty != Type::RequestId {
-                            self.require(&last_ty, &Type::Unit, last_span);
+                        for (ty, span) in branch_types {
+                            if ty != Type::RequestId {
+                                self.require(&ty, &Type::Unit, span);
+                            }
                         }
-                        let mut acc = Type::Unit;
-                        for (ty, span) in branch_types.into_iter().rev() {
-                            acc = self.join_branch_types(&ty, &acc, span);
-                        }
-                        break acc;
+                        break Type::Unit;
                     };
                     if else_block.statements.is_empty() {
                         if let Some(tail) = &else_block.tail {
