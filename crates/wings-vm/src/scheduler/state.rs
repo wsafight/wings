@@ -105,8 +105,10 @@ impl State {
         if was_queued {
             self.run_queues.remove_ready_slot(pid.slot as usize);
         }
-        slot.generation = slot.generation.checked_add(1).unwrap_or(0);
-        self.release_slot(pid.slot as usize);
+        let next_gen = slot.generation.checked_add(1).unwrap_or(0);
+        slot.generation = next_gen;
+        slot.creating = false;
+        self.slot_pool.retire_slot(pid.slot as usize, next_gen);
         self.requests.retire_actor(pid, Instant::now());
         let retired_timers = Vec::new();
         let retired_monitors = self

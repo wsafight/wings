@@ -2641,3 +2641,49 @@ fn monitor_arena_retires_watchers_and_owned_monitors_without_leaking_pending_or_
     drop((handle, scheduler, module, tenant));
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn slot_pool_concurrent_spawn_retire_and_lockfree_metrics_stay_exact() {
+    let limits = Resources {
+        bytes: 64 << 20,
+        processes: 256,
+        messages: 512,
+        requests: 64,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 4,
+            capacity: 128,
+            requests: 32,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let module = crate::tests::module();
+    assert_eq!(handle.metrics().live_actors, 0);
+    assert_eq!(handle.metrics().queued_messages, 0);
+
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let h = handle.clone();
+            let m = module.clone();
+            scope.spawn(move || {
+                for _ in 0..25 {
+                    let pid = h.spawn(&m, limits, 8).unwrap();
+                    let _ = h.metrics();
+                    h.stop(pid).unwrap();
+                }
+            });
+        }
+    });
+
+    assert!(handle.drain(Duration::from_secs(5)).drained);
+    assert_eq!(handle.metrics().live_actors, 0);
+    assert_eq!(handle.metrics().queued_messages, 0);
+    drop((handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}

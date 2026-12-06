@@ -152,18 +152,39 @@ impl SchedulerHandle {
         pool: Option<&StackPool>,
         termination: Option<supervisor::ExitPublisher>,
     ) -> Result<SchedulerPid, String> {
+        self.shared
+            .spawn_actor(module, limits, mailbox, heap_records, pool, termination, 0)
+            .map(|(pid, _)| pid)
+    }
+}
+
+impl Shared {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn spawn_actor(
+        &self,
+        module: &ScalarModule,
+        limits: Resources,
+        mailbox: usize,
+        heap_records: Option<usize>,
+        pool: Option<&StackPool>,
+        termination: Option<supervisor::ExitPublisher>,
+        slot_hint: usize,
+    ) -> Result<(SchedulerPid, i64), String> {
         if !(1..=MAX_MAILBOX).contains(&mailbox) {
             return Err("scheduler mailbox requires 1..=256 slots".into());
         }
-        module.validate_vm(&self.shared.tenant)?;
-        let pid = {
-            let mut state = self.shared.lock();
-            state.open()?;
-            let index = state.reserve_slot()?;
-            state.pid(self.shared.identity, index)
+        if self.run_queues.closed.load(Ordering::Acquire) {
+            return Err(crate::VmError::SchedulerClosed.into());
+        }
+        module.validate_vm(&self.tenant)?;
+        let (index, generation) = self.slot_pool.claim_slot(slot_hint)?;
+        let pid = SchedulerPid {
+            scheduler: self.identity,
+            slot: index as u32,
+            generation,
         };
         let result = (|| {
-            let account = self.shared.tenant.process_accounted(limits)?;
+            let account = self.tenant.process_accounted(limits)?;
             let stash_cap = if mailbox > 1 {
                 mailbox.min(CLAIM_PREFETCH)
             } else {
@@ -181,8 +202,6 @@ impl SchedulerHandle {
                     + stash_cap * std::mem::size_of::<Envelope>()) as u64,
                 ..Resources::default()
             })?;
-            // Segment 0 lives inline in `SharedMailboxInner`; allocate the
-            // extra segment table only when `ring_len > MAILBOX_SEGMENT_SIZE`.
             let extra_segs = if extra_segments == 0 {
                 Box::new([])
             } else {
@@ -190,9 +209,6 @@ impl SchedulerHandle {
                     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())
                 })?
             };
-            // Allocate stash lazily on first prefetch/restore so idle and
-            // sparse actors keep 0 bytes of stash heap backing while their
-            // worst-case `stash_cap` headroom remains accounted upfront.
             let stash = VecDeque::new();
             let (image, committed_state) = if let Some(pool) = pool {
                 let bound = pool.for_process(&account)?;
@@ -211,64 +227,66 @@ impl SchedulerHandle {
                 (image, committed_state)
             };
             let cancellation = CancellationToken::new_accounted(&account)?;
-            let capability =
-                wings_abi::encode_capability(self.shared.identity, pid.slot, pid.generation)
-                    .ok_or("scheduler actor capabilities exhausted")?;
+            let capability = wings_abi::encode_capability(self.identity, pid.slot, pid.generation)
+                .ok_or("scheduler actor capabilities exhausted")?;
+            let heap_records_nz = heap_records
+                .and_then(|n| u16::try_from(n).ok())
+                .and_then(std::num::NonZeroU16::new);
             let shared_mailbox = SharedMailbox::new(
                 pid,
                 capability,
                 module.clone(),
                 account.clone(),
-                self.shared.replies.clone(),
+                self.replies.clone(),
                 cancellation,
                 image,
                 committed_state,
                 extra_segs,
                 ring_len,
+                heap_records_nz,
                 stash,
-                self.shared.contention_observation.clone(),
+                self.contention_observation.clone(),
             );
             let charge_bytes =
                 u32::try_from(charge.into_raw_actor_bytes()).expect("actor charge bytes fits");
-            let heap_records = heap_records
-                .and_then(|n| u16::try_from(n).ok())
-                .and_then(std::num::NonZeroU16::new);
-            Ok::<_, String>(Actor {
-                mailbox: ActorMailbox::new(shared_mailbox),
-                capability_grant: None,
-                termination,
-                charge_bytes,
-                heap_records,
-                stopping: false,
-            })
+            Ok::<_, String>((
+                Actor {
+                    mailbox: ActorMailbox::new(shared_mailbox),
+                    capability_grant: None,
+                    termination,
+                    charge_bytes,
+                    stopping: false,
+                },
+                capability,
+            ))
         })();
-        let mut state = self.shared.lock();
-        state.slots[pid.slot as usize].creating = false;
-        match result {
-            Ok(actor) if !state.closed => {
-                self.shared.fast_slots[pid.slot as usize].set(
-                    pid.generation,
-                    &actor.mailbox,
-                    self.shared.fast_slot_contention(),
-                );
-                state.slots[pid.slot as usize].actor = Some(actor);
-                drop(state);
-                Ok(pid)
-            }
-            Ok(actor) => {
-                actor.mailbox.retire_clear();
-                state.release_slot(pid.slot as usize);
-                drop(state);
-                drop(actor);
-                Err(crate::VmError::SchedulerClosed.into())
-            }
+        let (actor, capability) = match result {
+            Ok(built) => built,
             Err(error) => {
-                state.release_slot(pid.slot as usize);
-                Err(error)
+                self.slot_pool.release_uninstalled(index, generation);
+                return Err(error);
             }
+        };
+        let mut state = self.lock();
+        if !state.closed {
+            state.slots[index].generation = generation;
+            state.slots[index].creating = false;
+            self.fast_slots[index].set(generation, &actor.mailbox, self.fast_slot_contention());
+            state.slots[index].actor = Some(actor);
+            self.slot_pool.mark_installed(index);
+            drop(state);
+            Ok((pid, capability))
+        } else {
+            drop(state);
+            actor.mailbox.retire_clear();
+            self.slot_pool.release_uninstalled(index, generation);
+            drop(actor);
+            Err(crate::VmError::SchedulerClosed.into())
         }
     }
+}
 
+impl SchedulerHandle {
     pub fn send(
         &self,
         pid: SchedulerPid,

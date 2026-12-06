@@ -27,6 +27,7 @@ mod ready;
 mod run;
 mod shared;
 mod slices;
+mod slot_pool;
 mod state;
 mod supervisor;
 mod timing_wheel;
@@ -150,6 +151,7 @@ pub struct SchedulerHandle {
 
 pub(crate) struct Shared {
     state: Mutex<State>,
+    slot_pool: Arc<slot_pool::SlotPool>,
     run_queues: Arc<ready::RunQueues>,
     timers: timing_wheel::TimerHub,
     requests: Arc<requests::RequestHub>,
@@ -174,12 +176,12 @@ pub(crate) struct State {
     last_exit: Option<SchedulerExitSnapshot>,
     modules: Option<(Arc<[ScalarModule]>, Reservation)>,
     slots: Box<[Slot]>,
+    slot_pool: Arc<slot_pool::SlotPool>,
     requests: Arc<requests::RequestHub>,
     monitors: MonitorArena,
     recent_exits: [(i64, i64); 32],
     recent_exit_cursor: usize,
     run_queues: Arc<ready::RunQueues>,
-    free: Option<usize>,
 }
 
 struct ScheduledTimer {
@@ -247,11 +249,8 @@ fn clear_timers(timers: &mut Vec<TimerEntry>) {
     timers.clear();
 }
 
-const NO_FREE_SLOT: u32 = u32::MAX;
-
 struct Slot {
     generation: u32,
-    free_next: u32,
     watchers_head: u32,
     owned_monitors_head: u32,
     creating: bool,
@@ -284,7 +283,6 @@ struct Actor {
     capability_grant: Option<Box<crate::CapabilityGrant>>,
     termination: Option<supervisor::ExitPublisher>,
     charge_bytes: u32,
-    heap_records: Option<std::num::NonZeroU16>,
     stopping: bool,
 }
 
@@ -304,11 +302,6 @@ impl Actor {
     #[inline]
     fn capability(&self) -> i64 {
         self.mailbox.inner.capability
-    }
-
-    #[inline]
-    fn heap_records(&self) -> Option<usize> {
-        self.heap_records.map(|n| usize::from(n.get()))
     }
 }
 
@@ -348,6 +341,8 @@ impl Scheduler {
             return Err("scheduler requires a tenant, 1..=16 workers, 1..=16384 actor slots, 1..=256 request slots, nonzero bounded slices and 0..=65536 yield/slice samples per worker".into());
         }
         let bytes = std::mem::size_of::<Shared>()
+            + std::mem::size_of::<slot_pool::SlotPool>()
+            + slot_pool::SlotPool::accounting_bytes(config.capacity)
             + std::mem::size_of::<ready::RunQueues>()
             + config.capacity * (std::mem::size_of::<Slot>() + std::mem::size_of::<FastSlot>())
             + requests::RequestHub::accounting_bytes(config.requests, config.workers)
@@ -401,7 +396,6 @@ impl Scheduler {
                 )?);
             }
         }
-        let mut next_slot = 0;
         let mut slice_observations = Vec::new();
         if config.slice_samples != 0 {
             slice_observations
@@ -420,34 +414,28 @@ impl Scheduler {
         let run_queues = ready::RunQueues::new(config.workers)?;
         let timers = timing_wheel::TimerHub::new(config.workers)?;
         let requests = requests::RequestHub::new(config.requests, config.workers)?;
+        let slot_pool = Arc::new(slot_pool::SlotPool::new(config.capacity)?);
         let shared = Arc::new(Shared {
             state: crate::native_sync::mutex(State {
                 closed: false,
                 published_signals: 0,
                 last_exit: None,
                 modules: None,
-                slots: storage(config.capacity, || {
-                    next_slot += 1;
-                    Slot {
-                        generation: 1,
-                        creating: false,
-                        actor: None,
-                        watchers_head: NO_MONITOR,
-                        owned_monitors_head: NO_MONITOR,
-                        free_next: if next_slot < config.capacity {
-                            next_slot as u32
-                        } else {
-                            NO_FREE_SLOT
-                        },
-                    }
+                slots: storage(config.capacity, || Slot {
+                    generation: 1,
+                    creating: false,
+                    actor: None,
+                    watchers_head: NO_MONITOR,
+                    owned_monitors_head: NO_MONITOR,
                 })?,
+                slot_pool: slot_pool.clone(),
                 requests: requests.clone(),
                 monitors: MonitorArena::new(),
                 recent_exits: [(0, 0); 32],
                 recent_exit_cursor: 0,
                 run_queues: run_queues.clone(),
-                free: Some(0),
             }),
+            slot_pool,
             run_queues,
             timers,
             requests,
@@ -549,6 +537,7 @@ impl Drop for Scheduler {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
         }
+        self.handle.shared.slot_pool.clear_all_live();
         let mut timers = self.handle.shared.timers.clear_all();
         let mut monitors = {
             let st = &mut *state;

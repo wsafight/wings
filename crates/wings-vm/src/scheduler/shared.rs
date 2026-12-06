@@ -14,44 +14,38 @@ impl Shared {
             wings_abi::EFFECT_SPAWN_SELF | wings_abi::EFFECT_SPAWN_ACTOR
         ) && effect.arguments.is_empty()
         {
-            let options = {
-                let state = self.lock();
-                let spawn_module = if effect.operation == wings_abi::EFFECT_SPAWN_SELF {
-                    state
-                        .actor(self.identity, pid)
-                        .ok()
-                        .map(|actor| actor.module().clone())
-                } else {
-                    state
-                        .modules
-                        .as_ref()
-                        .and_then(|(mods, _)| mods.get(effect.handler).cloned())
-                };
-                state
-                    .actor(self.identity, pid)
-                    .ok()
-                    .filter(|actor| !actor.stopping && !state.closed)
-                    .zip(spawn_module)
-                    .map(|(actor, target_mod)| {
-                        (
-                            target_mod,
-                            actor.account().limit(),
-                            actor.mailbox.capacity(),
-                            actor.heap_records(),
-                        )
+            if self.run_queues.closed.load(Ordering::Acquire) {
+                return (wings_abi::STATUS_SPAWN_REJECTED, 0);
+            }
+            let parent_opts = self
+                .fast_slots
+                .get(pid.slot as usize)
+                .and_then(|slot| {
+                    slot.with_mailbox(pid.generation, self.fast_slot_contention(), |mailbox| {
+                        (!mailbox.is_stopping() && !mailbox.is_retired()).then(|| {
+                            (
+                                mailbox.inner.module.clone(),
+                                mailbox.inner.account.limit(),
+                                mailbox.capacity(),
+                                mailbox.inner.heap_records.map(|n| usize::from(n.get())),
+                            )
+                        })
                     })
-            };
-            let Some((module, limits, capacity, heap)) = options else {
+                })
+                .flatten();
+            let Some((parent_mod, limits, capacity, heap)) = parent_opts else {
                 return (wings_abi::STATUS_SPAWN_REJECTED, 0);
             };
-            let handle = SchedulerHandle {
-                shared: self.clone(),
+            let target_mod = if effect.operation == wings_abi::EFFECT_SPAWN_SELF {
+                parent_mod
+            } else {
+                let Some(m) = self.registered_module(effect.handler) else {
+                    return (wings_abi::STATUS_SPAWN_REJECTED, 0);
+                };
+                m
             };
-            return match handle.spawn_with_options(&module, limits, capacity, heap, None, None) {
-                Ok(child) => match self.lock().actor(self.identity, child) {
-                    Ok(actor) => (wings_abi::STATUS_OK, actor.capability()),
-                    Err(_) => (wings_abi::STATUS_SPAWN_REJECTED, 0),
-                },
+            return match self.spawn_actor(&target_mod, limits, capacity, heap, None, None, 0) {
+                Ok((_, capability)) => (wings_abi::STATUS_OK, capability),
                 Err(_) => (wings_abi::STATUS_SPAWN_REJECTED, 0),
             };
         }
