@@ -707,11 +707,7 @@ fn long_else_if_chains_parse_iteratively_and_stay_node_budgeted() {
         "actor P {{ state n = 0; on f -> int {{ if n == 1 {{ 0 }} {chain}else {{ 2 }} }} }}"
     );
     let parsed = parse(&source);
-    assert!(
-        parsed.diagnostics.is_empty(),
-        "{:?}",
-        parsed.diagnostics
-    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
 
     // The outer budget is no longer refunded per block, so ~300 arms exceed
     // the 256-node expression limit — the same accounting linear operator
