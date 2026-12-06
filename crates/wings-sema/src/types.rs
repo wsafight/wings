@@ -1,5 +1,21 @@
 use super::*;
 
+pub const BUILTIN_TYPES: &[(&str, Type)] = &[
+    ("int", Type::Int),
+    ("bool", Type::Bool),
+    ("str", Type::String),
+    ("bytes", Type::Bytes),
+    ("pid", Type::Pid),
+    ("req", Type::RequestId),
+];
+
+fn builtin_type(name: &str) -> Option<Type> {
+    BUILTIN_TYPES
+        .iter()
+        .find(|(spelling, _)| *spelling == name)
+        .map(|(_, ty)| ty.clone())
+}
+
 impl Checker {
     pub(super) fn error(&mut self, code: &'static str, message: impl Into<String>, span: Span) {
         if self.diagnostics.len() < MAX_DIAGNOSTICS {
@@ -18,7 +34,7 @@ impl Checker {
         }
         if self.structs.contains_key(&decl.name.text)
             || self.actor_symbols.contains_key(&decl.name.text)
-            || is_reserved_name(&decl.name.text)
+            || builtin_type(&decl.name.text).is_some()
         {
             self.error(
                 "T004",
@@ -179,23 +195,18 @@ impl Checker {
                     Type::Unknown
                 }
             }
-            TypeKind::Named(name) => match name.text.as_str() {
-                "int" => Type::Int,
-                "bool" => Type::Bool,
-                "str" => Type::String,
-                "bytes" => Type::Bytes,
-                "pid" => Type::Pid,
-                "req" => Type::RequestId,
-                "" => Type::Unknown,
-                _ if self.structs.contains_key(&name.text) => {
-                    let sym = self.structs[&name.text].0;
+            TypeKind::Named(name) => {
+                if name.text.is_empty() {
+                    Type::Unknown
+                } else if let Some(ty) = builtin_type(&name.text) {
+                    ty
+                } else if let Some(&(sym, _)) = self.structs.get(&name.text) {
                     self.references.push(Reference {
                         span: name.span,
                         symbol: sym,
                     });
                     Type::Struct(name.text.clone())
-                }
-                _ => {
+                } else {
                     self.error(
                         "T002",
                         format!(
@@ -206,7 +217,7 @@ impl Checker {
                     );
                     Type::Unknown
                 }
-            },
+            }
             TypeKind::Error => Type::Unknown,
         }
     }

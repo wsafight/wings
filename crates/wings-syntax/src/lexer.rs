@@ -94,15 +94,11 @@ pub const KEYWORDS: &[(&str, TokenKind)] = &[
     ("false", TokenKind::False),
 ];
 
-/// Words that lex as plain identifiers but carry keyword meaning in specific
-/// grammar positions (`on reply <name>` declares completion handlers). They
-/// are still legal binding names elsewhere, but renaming a symbol to one of
-/// them is rejected because the completion-handler position cannot
-/// distinguish the spelling anymore.
-pub const CONTEXTUAL_KEYWORDS: &[&str] = &["reply"];
+/// Contextual modifier in `on reply <name>`; otherwise an identifier.
+pub const REPLY_MODIFIER: &str = "reply";
 
 /// Whether `name` scans as one identifier token under the lexer's Unicode
-/// rules and neither is a keyword nor collides with a contextual keyword.
+/// rules and is not a hard keyword.
 pub fn is_valid_identifier(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
@@ -114,7 +110,7 @@ pub fn is_valid_identifier(name: &str) -> bool {
     if !chars.all(|ch| ch == '_' || ch.is_alphanumeric()) {
         return false;
     }
-    !KEYWORDS.iter().any(|&(word, _)| word == name) && !CONTEXTUAL_KEYWORDS.contains(&name)
+    keyword_kind(name) == TokenKind::Identifier
 }
 
 fn keyword_kind(text: &str) -> TokenKind {

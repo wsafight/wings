@@ -132,6 +132,13 @@ actor SessionManager {
 | `pid` / `pid<Actor>` | Untyped / statically typed process handle (nullable) | Accepts `null`, supports `.is_null()` and `==` / `!=` comparison; a bare `pid` can be stored, compared and monitored but never messaged |
 | `req` | Request capability | Returned by `.ask`, passed to completion handlers, and supports `.cancel()`. Cannot be sent, compared, or stored in actor state or record fields |
 
+## Reserved Words and Names
+
+- **Hard keywords**: `actor`, `struct`, `state`, `on`, `fn`, `let`, `if`, `else`, `while`, `for`, `in`, `match`, `self`, `spawn`, `null`, `true`, `false`. They cannot be identifiers.
+- **Contextual syntax**: `reply` is a modifier in `on reply <handler>`, but is otherwise a valid identifier. `timeout:` and `then:` are labels in `.ask`, not global keywords. `_` is a discard or wildcard, not a binding.
+- **Built-in names**: `int`, `bool`, `str`, `bytes`, `pid`, and `req` are reserved as type names; `fail`, `gc`, `hostcall`, and `send_after` are reserved as function names. Such names can still be value bindings: `let gc = 0` does not change what `gc()` calls. Methods like `.ask`, `.tell`, `.monitor`, and `.cancel` are not global keywords.
+- **Planned declarations**: Reserve `enum`, `import`, and `pub` when their syntax lands. Keep `supervisor` and its policy fields contextual. Words such as `async` and `await` are not reserved.
+
 ## State, Functions & Control Flow
 
 - **Multiple `state` Bindings**: Each `actor` may declare up to 8 state fields (with type inference from initializers). Assignments during a handler mutate candidate state only; **state updates and replies commit atomically only on normal handler return**, preserving prior committed state on arithmetic faults, quota exhaustion, or budget cancellation.

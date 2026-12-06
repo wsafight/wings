@@ -294,7 +294,7 @@ impl Checker {
             | ExprKind::Monitor { .. }
             | ExprKind::Ask { .. } => self.check_effect_expr(expression, scope),
             ExprKind::Call { callee, arguments } => {
-                if scope.contains_key(&callee.text) {
+                if !is_builtin_callable(&callee.text) && scope.contains_key(&callee.text) {
                     for argument in arguments {
                         self.expression(argument, scope);
                     }

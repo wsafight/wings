@@ -266,7 +266,8 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
     fn handler(&mut self) -> Handler {
         let start = self.bump().start;
         let is_reply = self.at(TokenKind::Identifier)
-            && &self.text[self.current().span.start..self.current().span.end] == "reply"
+            && &self.text[self.current().span.start..self.current().span.end]
+                == crate::REPLY_MODIFIER
             && self.next_is(TokenKind::Identifier);
         if is_reply {
             self.bump();

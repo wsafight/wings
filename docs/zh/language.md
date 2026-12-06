@@ -132,6 +132,13 @@ actor SessionManager {
 | `pid` / `pid<Actor>` | 无类型 / 静态类型化进程引用（可空） | 接受 `null`，支持 `.is_null()` 与 `==` / `!=` 比较；裸 `pid` 可存储、比较与监控，但不可作为消息目标 |
 | `req` | 请求能力句柄 | 由 `.ask` 返回，也作为完成回调参数，支持 `.cancel()`。不可发送、比较或存入 Actor 状态和记录字段 |
 
+## 保留字与内置名称
+
+- **全局保留字**：`actor`、`struct`、`state`、`on`、`fn`、`let`、`if`、`else`、`while`、`for`、`in`、`match`、`self`、`spawn`、`null`、`true`、`false`。这些词不能用作标识符。
+- **上下文语法**：`reply` 只在 `on reply <handler>` 中是修饰词，其他位置仍可作为标识符。`timeout:` 和 `then:` 是 `.ask` 的参数标签，不是全局保留字。`_` 用于丢弃值或匹配任意值，不创建绑定。
+- **内置名称**：`int`、`bool`、`str`、`bytes`、`pid`、`req` 只在类型命名空间保留；`fail`、`gc`、`hostcall`、`send_after` 是保留的函数名。这些词仍可作为值名称，例如 `let gc = 0` 不改变 `gc()` 调用的含义。`.ask`、`.tell`、`.monitor`、`.cancel` 等方法名不全局保留。
+- **规划中的声明**：`enum`、`import`、`pub` 随对应语法落地时才保留；`supervisor` 及策略字段只在对应语法位置生效。`async`、`await` 等不提前保留。
+
 ## 状态、函数与控制流
 
 - **多 `state` 声明**：每个 `actor` 最多声明 8 个状态字段（支持从初始表达式推导类型）。handler 执行期间对状态变量的赋值只更新候选状态；**只有 handler 正常返回时才原子提交状态与回复**，算术错误、配额耗尽或预算超时均保留旧状态。

@@ -14,7 +14,7 @@ actor Functions {
     first.value * 10 + second.value
   }
   fn unchanged(value: Boxed) -> Boxed { value }
-  fn fail(value: Boxed) -> int {
+  fn divide_by_zero(value: Boxed) -> int {
     gc()
     value.value / 0
   }
@@ -40,6 +40,6 @@ actor Functions {
   }
   on fail -> int {
     value = next(value)
-    fail(value)
+    divide_by_zero(value)
   }
 }

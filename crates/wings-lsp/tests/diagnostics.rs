@@ -79,7 +79,7 @@ fn unknown_structs_and_fields_are_reported() {
 fn duplicate_and_reserved_names_are_reported() {
     expect_code("actor P { state n = 0 state n = 0 }", "T004");
     expect_code(
-        "actor P { fn int(x: int) -> int => x; on get -> int => 0 }",
+        "actor P { fn fail(x: int) -> int => x; on get -> int => 0 }",
         "T004",
     );
 }
