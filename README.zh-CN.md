@@ -15,11 +15,11 @@ Wings 用 Rust 实现运行时，通过 Cranelift 将 `wings-lang` 业务代码 
 
 ## 当前能力概览
 
-- **语言与前端**：支持 `actor` 与顶层/局部不可变 `struct`、多 `state` 绑定、`int` / `bool` / `()` / `[int]` / `bytes` / `str`、类型化可空 `pid<Actor>`、`if / else`、`match`、`while` 与 `for` 循环、受管栈帧内的有界函数递归（含互递归），以及配套 `wings-lsp` 语言服务器（诊断、悬停、跳转、引用查找、文档符号、重命名、补全）。
+- **语言与前端**：支持 `actor`、不可变 `struct` 与代数枚举 `enum`、跨文件 `pub` / `import` 模块、多 `state` 绑定、`int` / `bool` / `()` / `[int]` / `bytes` / `str`、非空 `pid<Actor>` 与通用可空 `T?`（`if let`、`??`）、类型化 `Reply<T>` / `ExitReason`、发散 `fail`、`if / else`、穷尽 `match`、`while` 与 `for` 循环、受管栈帧内的有界函数递归（含互递归），以及配套 `wings-lsp` 语言服务器（诊断、悬停、跳转、引用查找、文档符号、重命名、补全）。
 - **Actor 交互与容错**：支持 `spawn(Actor)`、单向消息（`!` / `.tell`）、带超时回调的异步请求（`.ask(..., timeout: ..., then: ...)`）、延时自定时消息（`send_after`）以及进程监控通知（`monitor`）。
 - **编译与运行时**：支持精确 CFG GC 根计算、进程内分块位图非移动 mark-sweep GC 与单缓冲内联（`BufferStorage::One`）、O(1) `slot + generation` 能力寻址（`Slot <= 64 B`）、可复用协程栈池与零栈直建、分段缓存行隔离无锁快速邮箱（`SharedMailboxInner <= 448 B`、64 B `Envelope`）、带零分配侵入式就绪链表的抢占式 `Scheduler`、`VM -> Tenant -> Process`（128 B `AccountNode`）三级资源准入，以及热路径无全局 RMW 分配器与 OS 物理内存对账（`WingsAllocator` / `native_memory_ledger`）。
 - **应用打包与网络接入**：支持 `wings-compile build-app` 打包多 Actor 应用，并通过 `wings-vm serve` 提供事件驱动非阻塞 `Reactor`（原生 `kqueue`/`epoll` + 固定槽位 Slab 连接索引 + 回复唤醒管道 + `Condvar` 优雅排水）的 `stdio`、`--tcp`（JSON Lines）与 `--http`（JSON-RPC + `/healthz`、`/metrics`、`/faults`）服务入口。
-- **配对基准与当前边界**：手动工作流在 Linux x86-64（2 vCPU 硬配额）与 macOS Arm64 上运行 `hot-queue`、`sparse-256`（1 万 Actor）、`mixed-4k` 和 `fairness`。最新 CI 数据、测量口径和裸金属验收要求见[评测与验收](docs/zh/evaluation.md)。Rust 分配器之外的系统装载器元数据按进程计量；跨文件导入与声明式监督仍在[路线图](docs/zh/roadmap.md)中。
+- **配对基准与当前边界**：手动工作流在 Linux x86-64（2 vCPU 硬配额）与 macOS Arm64 上运行 `hot-queue`、`sparse-256`（1 万 Actor）、`mixed-4k` 和 `fairness`。最新 CI 数据、测量口径和裸金属验收要求见[评测与验收](docs/zh/evaluation.md)。Rust 分配器之外的系统装载器元数据按进程计量；声明式监督树与参数化 `spawn` 仍在[路线图](docs/zh/roadmap.md)中。
 
 ## 快速开始
 
