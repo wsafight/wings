@@ -35,7 +35,7 @@ actor SessionWorker {
 
   on step(cmd: SessionCommand) -> str {
     if cmd.prompt == "boom" {
-      let _ = 1 / 0
+      fail("boom")
     }
     turns += 1
     f"s{cmd.session_id}#{turns}:{cmd.prompt}"
@@ -43,7 +43,7 @@ actor SessionWorker {
 
   on ping_parent {
     if !parent.is_null() {
-      send_after(5, noop)
+      send_after(5ms, noop)
     }
   }
 
@@ -63,8 +63,8 @@ actor SessionManager {
       let w = spawn(SessionWorker)
       worker = w
       w.monitor(on_worker_down)
-      let _ = w.ask(attach(self), timeout: 500, then: on_attached)
-      send_after(10, heartbeat)
+      w.ask(attach(self), timeout: 500ms, then: on_attached)
+      send_after(10ms, heartbeat)
     }
     true
   }
@@ -86,7 +86,7 @@ actor SessionManager {
       let next = spawn(SessionWorker)
       worker = next
       next.monitor(on_worker_down)
-      let _ = next.ask(attach(self), timeout: 500, then: on_attached)
+      next.ask(attach(self), timeout: 500ms, then: on_attached)
     }
   }
 
@@ -94,7 +94,7 @@ actor SessionManager {
     if worker.is_null() {
       false
     } else {
-      let _ = worker.ask(step(cmd), timeout: 500, then: on_step_done)
+      worker.ask(step(cmd), timeout: 500ms, then: on_step_done)
       true
     }
   }
@@ -110,10 +110,10 @@ actor SessionManager {
 
   on status -> SessionStatus => SessionStatus {
     alive: !worker.is_null() && bound_ok,
-    turns: turns,
-    restarts: restarts,
-    ticks: ticks,
-    last_reply: last_reply,
+    turns,
+    restarts,
+    ticks,
+    last_reply,
   }
 }
 ```
@@ -124,22 +124,23 @@ actor SessionManager {
 |---|---|---|
 | `int` | 64-bit signed integer (`i64`) | Checked add/sub/mul/neg/div/rem; overflow or division by zero triggers a managed fault rather than wrapping |
 | `bool` | Boolean `true` / `false` | Supports `!`, short-circuit `&&` / `\|\|`, and `==` / `!=` |
-| `unit` / `()` | Unit value `()` | Result type of one-way handlers and unit expressions |
-| `str` | Immutable UTF-8 string | `0..=64 KiB` per value; supports escapes, `f"..."` interpolation, `++`, equality, and Unicode scalar `.len()` / `.at(i)` / `.slice(start, len)` |
-| `bytes` | Immutable byte buffer | `0..=64 KiB` per value; supports `bytes.fill(len, byte)`, `.len()`, `.get(i)`, `.set(i, b)`, 64-bit endian reads/writes, slicing, and concatenation |
-| `[int]` | Immutable persistent `i64` list | Supports `[a, b, ..tail]`, `.is_empty()`, `.head()`, `.tail()`, `.prepend(v)`; up to 64 elements across message/reply boundaries |
+| `()` | Unit value `()` | Result type of one-way handlers and unit expressions |
+| `str` | Immutable UTF-8 string | `0..=64 KiB` per value; supports escapes, `f"..."` interpolation, `+`, equality, and Unicode scalar `.len()` / `.at(i)` / `.slice(start, len)` |
+| `bytes` | Immutable byte buffer | `0..=64 KiB` per value; supports `b"..."`, `bytes::fill(len, byte)`, `.len()`, `.at(i)`, `.set(i, byte)`, and big-endian `.i64_at(offset)` / `.set_i64(offset, value)` |
+| `[int]` | Immutable persistent `i64` list | Supports `[a, b, ..tail]`, `.is_empty()`, `.head()`, `.tail()`, and `.push(v)`, which prepends and returns a new list; up to 64 elements across message/reply boundaries |
 | `struct` | Top-level shared or actor-local record | Nominal typing; up to 32 schemas per actor and 8 fields per schema; supports named literals and `Struct { field: v, ..base }` functional updates |
 | `pid` / `pid<Actor>` | Untyped / statically typed process handle (nullable) | Accepts `null`, supports `.is_null()` and `==` / `!=` comparison; a bare `pid` can be stored, compared and monitored but never messaged |
-| `req` | Async request correlation token | Returned by `.ask` and matched inside `on reply` completion handlers |
+| `req` | Request capability | Returned by `.ask`, passed to completion handlers, and supports `.cancel()`. Cannot be sent, compared, or stored in actor state or record fields |
 
 ## State, Functions & Control Flow
 
 - **Multiple `state` Bindings**: Each `actor` may declare up to 8 state fields (with type inference from initializers). Assignments during a handler mutate candidate state only; **state updates and replies commit atomically only on normal handler return**, preserving prior committed state on arithmetic faults, quota exhaustion, or budget cancellation.
-- **Statements & Expressions**: Statements separate via newlines or `;`; supports `let` bindings, nested struct field updates, `if / else if / else`, `while` loops, pipe expressions `x |> fn_call(arg)`, and compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`, `++=`).
+- **Statements & Expressions**: Newlines or `;` separate statements. A final expression without `;` supplies the block's value. Supports `let`, nested struct field updates, `if / else if / else`, `while`, pipe expressions `x |> fn_call(arg)` (pass `x` as the first argument), and compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`).
 - **Managed Functions & Bounded Recursion**: Actor-local `fn` items operate on parameters, local bindings, and sibling `fn` calls (without implicitly mutating actor `state`), supporting both direct and mutual recursion. Every call validates remaining native stack space and execution step budgets while maintaining exact cross-frame GC roots.
 - **Field Shorthand**: `Point { x, y, ..base }` reads the in-scope `x` and `y` bindings and takes other fields from `base`.
 - **Duration Literals**: `10ms`, `2s`, `1m`, and `1h` are checked `int` constants in milliseconds. They can be used wherever an `int` is expected, including timer and request timeouts.
-- **List Iteration**: `for item in items { ... }` traverses an immutable `[int]` with loop safepoints and without allocating an iterator.
+- **Iteration**: `for item in items { ... }` traverses an immutable `[int]` without allocating an iterator. Integer ranges `start..end` and `start..=end` exclude and include `end`, respectively. Both forms keep loop safepoints.
+- **Pattern Matching**: `match value { pattern => expr, ... }` supports integer, boolean and string literals, nullable PID `null`, list patterns `[]` and `[head, ..tail]`, and `_` as a fallback. A match must cover every input; boolean and list matches can do so without `_`.
 - **Managed Failure**: `fail()` and `fail("message")` have type `()`. They currently raise a managed divide-by-zero fault, leaving committed state and already-dispatched effects intact. The optional message is evaluated but not included in diagnostics.
 - **Editor Rename**: `wings-lsp` requires a diagnostic-free file and rejects edits that introduce errors or change which declaration a reference resolves to. Renaming a value used in field shorthand expands it to `field: new_name`.
 
@@ -151,12 +152,12 @@ actor SessionManager {
 - **Cross-Actor Operations**:
   - `spawn(TargetActor)` creates a child actor and returns `pid<TargetActor>`; bare `spawn()` spawns the current actor type and `self` refers to the current actor, both typed `pid<SelfActor>` so they can always be messaged directly.
   - `target ! msg(args...)` or `target.tell(msg(args...))` enqueues a non-blocking one-way message. The target must be a statically typed `pid<Actor>`: a bare `pid` carries no actor evidence, so `!`, `.ask` and `send_after` on it are rejected at compile time rather than silently resolved against the current actor's handler table. Typed pids widen implicitly into bare `pid` bindings, but bare pids never narrow back into `pid<Actor>`.
-  - `target.ask(msg(args...), timeout: ms, then: on_done)` issues a non-blocking request and delivers `on reply on_done(id: req, status: int, value: ReplyType)` upon completion, failure, or timeout.
+  - `target.ask(msg(args...), timeout: ms, then: on_done)` submits a non-blocking request. Once accepted, completion is delivered to `on reply on_done(id: req, status: int, value: ReplyType)`. Submission rejection (for example, a full mailbox) fails at the call site and does not deliver a callback.
   - `==` / `!=` on pid values is symmetric: operands must overlap in either direction (identical types, `null` against any pid, or a typed pid against bare `pid`); pids of two different actors never compare.
 - **Timers, Monitors & Hostcalls**:
-  - `send_after(delay_ms, msg(args...))` schedules a delayed one-way message to `self`.
+  - `target.send_after(delay_ms, msg(args...))` schedules a delayed one-way message. The bare form `send_after(delay_ms, msg(args...))` targets `self`.
   - `target.monitor(on_down_handler)` returns `()`, watches a target actor, and delivers `on_down_handler(dead: pid<TargetActor>, reason: int)` once if the target has already exited or terminates later.
-  - `hostcall(capability, payload, timeout_ms) -> bytes` invokes an explicitly granted, nonblocking host capability. Its deadline is cooperative, not a way to interrupt native code.
+  - `hostcall(capability, payload, timeout_ms) -> bytes` invokes an explicitly granted host callback inline on the actor worker. The callback must be bounded and nonblocking; its deadline is cooperative and cannot interrupt native code.
 - **Effect Commit Boundary**: `spawn`, `!` / `.tell`, `.ask`, `send_after`, `monitor`, and `hostcall` take effect and charge quotas immediately at the call site; if the handler subsequently faults, already-dispatched messages and spawned children are not rolled back (no cross-process distributed transactions).
 
 ---

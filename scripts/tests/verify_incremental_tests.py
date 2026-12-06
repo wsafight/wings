@@ -58,6 +58,8 @@ class IncrementalPlanning(unittest.TestCase):
         self.assertFalse(plan["release_gate_run"])
         self.assertFalse(plan["performance_acceptance_run"])
         python_task = next(task for task in plan["tasks"] if task["name"] == "python")
+        self.assertIn("docs/language.md", python_task["inputs"])
+        self.assertIn("docs/zh/language.md", python_task["inputs"])
         self.assertEqual(
             python_task["commands"][0][-6:],
             ["-s", "scripts/tests", "-t", "scripts", "-p", "*_tests.py"],
