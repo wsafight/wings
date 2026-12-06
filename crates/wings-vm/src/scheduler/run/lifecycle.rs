@@ -141,7 +141,6 @@ pub(super) fn rollback_failed_start(shared: &Shared, index: usize, claim: Claim)
             .discard(&claim.mailbox.inner.account, &shared.replies);
         drop(claim.mailbox);
         let wake = state.maintain(shared.identity);
-        shared.publish_signal(&mut state);
         drop(state);
         wake.fire(&shared.run_queues.changed);
         return;
@@ -179,7 +178,6 @@ pub(super) fn rollback_failed_start(shared: &Shared, index: usize, claim: Claim)
     let wake = state
         .finish_enqueue(pid, failed)
         .combine(state.maintain(shared.identity));
-    shared.publish_signal(&mut state);
     drop(state);
     if let Some(detached) = detached {
         detached.reclaim(shared.fast_slot_contention());
@@ -291,6 +289,7 @@ pub(super) fn finish_process(
                 if let Some(claim_image) = image.take() {
                     let next_msg = mailbox.pop_for_claim();
                     drop(exec);
+                    shared.run_queues.add_completed(index, 1);
                     mailbox.inner.account.release_envelope_raw(
                         u64::from(raw_charge.0),
                         raw_charge.1,
@@ -449,7 +448,7 @@ pub(super) fn finish_process(
                 queued: actor.mailbox.count(),
                 resources_before_cleanup: actor.account().used(),
                 handler: handler_name,
-                handler_len: name.len(),
+                handler_len: copy_len,
             })
         } else {
             None
@@ -489,6 +488,8 @@ pub(super) fn finish_process(
                 .account
                 .release_envelope_raw(u64::from(bytes), msgs, gated);
         }
+    } else {
+        shared.run_queues.add_completed(index, 1);
     }
     if let Some(diagnostic) = diagnostic {
         state.last_exit = Some(diagnostic);
@@ -515,7 +516,6 @@ pub(super) fn finish_process(
             .finish_enqueue(pid, failed)
             .combine(state.maintain(shared.identity))
     };
-    shared.publish_signal(&mut state);
     drop(state);
     if let Some((bytes, msgs, gated)) = deferred_charge.take() {
         mailbox

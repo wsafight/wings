@@ -222,7 +222,7 @@ impl ScalarWorker {
                         queued: actor.mailbox.count,
                         resources_before_cleanup: actor.account.used(),
                         handler,
-                        handler_len: name.len(),
+                        handler_len: copy_len,
                     });
                     self.remove_with_reason(index, exit_reason);
                     Ok(WorkerEvent::Exited { pid, reason })

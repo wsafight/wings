@@ -3036,3 +3036,66 @@ fn stale_ready_delivery_generation_does_not_clobber_reused_slot_and_stopping_own
     drop((handle, scheduler, module, tenant));
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn push_admitted_returns_envelope_when_mailbox_is_full() {
+    let limits = Resources {
+        bytes: 64 << 20,
+        processes: 32,
+        messages: 64,
+        requests: 16,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 8,
+            requests: 8,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let module = module();
+    let pid = handle.spawn(&module, limits, 8).unwrap();
+    let handler = module.handler("Drop").unwrap();
+
+    {
+        let mut state = handle.shared.lock();
+        let actor = state.actor(handle.shared.identity, pid).unwrap();
+        let ring_len = actor.mailbox.inner.ring_len as usize;
+        let mut envelopes = Vec::with_capacity(ring_len + 1);
+        for _ in 0..=ring_len {
+            envelopes.push(
+                envelope_checked(
+                    actor,
+                    &handler,
+                    &[],
+                    100,
+                    ListPayload::default(),
+                    BytePayload::default(),
+                    false,
+                    Reply::NONE,
+                )
+                .unwrap(),
+            );
+        }
+        let overflow = envelopes.pop().unwrap();
+        for msg in envelopes {
+            assert!(actor.mailbox.push_checked(msg).is_ok());
+        }
+        assert_eq!(
+            actor.mailbox.push_checked(overflow),
+            Err(crate::VmError::MailboxFull)
+        );
+
+        let retired = state.retire(handle.shared.identity, pid).unwrap();
+        retired.mailbox.retire_clear();
+        drop(retired);
+    }
+
+    drop((handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}

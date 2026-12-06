@@ -144,7 +144,6 @@ pub(super) fn worker(
                     let mut state = shared.worker_lock(index, LockPhase::Claim);
                     let wake = state.maintain(shared.identity);
                     let should_exit = state.closed && local.is_empty();
-                    shared.publish_signal(&mut state);
                     (wake, should_exit)
                 };
                 wake.fire(&shared.run_queues.changed);
@@ -223,7 +222,6 @@ pub(super) fn worker(
                         let wake = state.maintain(shared.identity);
                         let closed_now = state.closed;
                         let should_exit = closed_now && local.is_empty();
-                        shared.publish_signal(&mut state);
                         (wake, closed_now, should_exit)
                     };
                     let acquired = if closed_now {

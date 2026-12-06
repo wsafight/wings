@@ -417,6 +417,21 @@ impl RunQueues {
     /// Lock-free (wrt global `Mutex<State>`) enqueue for a fast-pushed mailbox
     /// whose producer transitioned `active_or_queued` from `false` to `true`.
     pub(in crate::scheduler) fn enqueue_fast_pushed(&self, mailbox: SharedMailbox) {
+        self.enqueue_pushed_inner(None, mailbox);
+    }
+
+    /// Lock-free enqueue for an in-VM actor-to-actor send originating from
+    /// `origin_worker`: when routed back to `origin_worker`, places the newly
+    /// woken actor into the bounded LIFO slot for L1 cache locality.
+    pub(in crate::scheduler) fn enqueue_lifo_pushed(
+        &self,
+        origin_worker: usize,
+        mailbox: SharedMailbox,
+    ) {
+        self.enqueue_pushed_inner(Some(origin_worker), mailbox);
+    }
+
+    fn enqueue_pushed_inner(&self, origin_worker: Option<usize>, mailbox: SharedMailbox) {
         if self.closed.load(Ordering::Acquire) || mailbox.is_retired() || mailbox.is_stopping() {
             let exec = mailbox.exec_lock();
             if exec.owner.is_none() && !exec.queued {
@@ -452,44 +467,7 @@ impl RunQueues {
         debug_assert!(proceed);
         let slot_index = mailbox.inner.pid.slot as usize;
         let worker = self.select_worker(slot_index, last_worker);
-        self.push_and_wake(worker, mailbox);
-    }
-
-    /// Lock-free enqueue for an in-VM actor-to-actor send originating from
-    /// `origin_worker`: when routed back to `origin_worker`, places the newly
-    /// woken actor into the bounded LIFO slot for L1 cache locality.
-    pub(in crate::scheduler) fn enqueue_lifo_pushed(
-        &self,
-        origin_worker: usize,
-        mailbox: SharedMailbox,
-    ) {
-        if self.closed.load(Ordering::Acquire) || mailbox.is_retired() || mailbox.is_stopping() {
-            let exec = mailbox.exec_lock();
-            if exec.owner.is_none() && !exec.queued {
-                mailbox.set_active_or_queued(false);
-            }
-            return;
-        }
-        let (last_worker, proceed) = {
-            let mut exec = mailbox.exec_lock();
-            if self.closed.load(Ordering::Acquire)
-                || exec.retired
-                || mailbox.is_stopping()
-                || exec.queued
-                || exec.owner.is_some()
-            {
-                if exec.owner.is_none() && !exec.queued && !exec.retired && !mailbox.is_stopping() {
-                    mailbox.set_active_or_queued(false);
-                }
-                return;
-            }
-            exec.queued = true;
-            (exec.last_worker, true)
-        };
-        debug_assert!(proceed);
-        let slot_index = mailbox.inner.pid.slot as usize;
-        let worker = self.select_worker(slot_index, last_worker);
-        if worker == origin_worker {
+        if origin_worker == Some(worker) {
             self.push_lifo_and_wake(worker, mailbox);
         } else {
             self.push_and_wake(worker, mailbox);

@@ -97,7 +97,7 @@ impl PreemptionToken {
     pub(crate) fn clear(&self) {
         if self.observer.is_some() {
             self.take(false);
-        } else if self.flag.load(Ordering::Relaxed) != 0 {
+        } else if self.flag.load(Ordering::Acquire) != 0 {
             self.flag.swap_clear(wings_abi::CONTROL_YIELD_REQUESTED);
         }
     }
