@@ -5,6 +5,7 @@ pub(in crate::scheduler) struct RunQueues {
     pub(in crate::scheduler) ready_mask: CachePadded<AtomicU32>,
     epoch: Instant,
     pub(in crate::scheduler) next_timer_ns: AtomicU64,
+    timer_epoch: AtomicU64,
     pub(in crate::scheduler) draining: AtomicBool,
     pub(in crate::scheduler) closed: AtomicBool,
     rejected_messages: CachePadded<AtomicU64>,
@@ -26,6 +27,7 @@ impl RunQueues {
             ready_mask: CachePadded(AtomicU32::new(0)),
             epoch: Instant::now(),
             next_timer_ns: AtomicU64::new(u64::MAX),
+            timer_epoch: AtomicU64::new(0),
             draining: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             rejected_messages: CachePadded(AtomicU64::new(0)),
@@ -96,15 +98,61 @@ impl RunQueues {
     }
 
     #[inline]
-    pub(in crate::scheduler) fn publish_next_timer(&self, deadline: Option<Instant>) {
-        let next = match deadline {
+    fn encode_deadline(&self, deadline: Option<Instant>) -> u64 {
+        match deadline {
             Some(deadline) => deadline
                 .saturating_duration_since(self.epoch)
                 .as_nanos()
                 .min((u64::MAX - 1) as u128) as u64,
             None => u64::MAX,
-        };
-        self.next_timer_ns.store(next, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(in crate::scheduler) fn timer_epoch(&self) -> u64 {
+        self.timer_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Publishes a newly inserted deadline without rescanning all shards.
+    /// Returns `true` if `deadline` became strictly earlier than the previous
+    /// global deadline.
+    #[inline]
+    pub(in crate::scheduler) fn publish_earlier_timer(&self, deadline: Instant) -> bool {
+        let next = self.encode_deadline(Some(deadline));
+        self.timer_epoch.fetch_add(1, Ordering::SeqCst);
+        let prev = self.next_timer_ns.fetch_min(next, Ordering::SeqCst);
+        next < prev
+    }
+
+    /// Publishes a rescanned global deadline only if no concurrent insertion
+    /// bumped `timer_epoch` in the meantime. Returns `false` if the caller
+    /// should rescan and retry.
+    #[inline]
+    pub(in crate::scheduler) fn publish_next_timer_checked(
+        &self,
+        expected_epoch: u64,
+        deadline: Option<Instant>,
+    ) -> bool {
+        let next = self.encode_deadline(deadline);
+        let cur = self.next_timer_ns.load(Ordering::Acquire);
+        if next < cur {
+            self.next_timer_ns.fetch_min(next, Ordering::SeqCst);
+            return true;
+        }
+        if next == cur {
+            return self.timer_epoch.load(Ordering::SeqCst) == expected_epoch;
+        }
+        if self.timer_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return false;
+        }
+        if self
+            .next_timer_ns
+            .compare_exchange(cur, next, Ordering::SeqCst, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        self.timer_epoch.load(Ordering::SeqCst) == expected_epoch
     }
 
     #[inline]

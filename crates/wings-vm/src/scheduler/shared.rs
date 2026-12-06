@@ -237,7 +237,7 @@ impl Shared {
                             .inner
                             .has_scheduled_timer
                             .store(true, Ordering::Release);
-                        let (inserted_at_head, _next_deadline) = self.timers.push_admitted(
+                        self.timers.push_admitted(
                             target,
                             deadline,
                             message,
@@ -245,7 +245,7 @@ impl Shared {
                             self.replies.clone(),
                             node_charge,
                         );
-                        self.publish_next_deadline();
+                        let inserted_at_head = self.run_queues.publish_earlier_timer(deadline);
                         if effect.timeout_ms == 0 {
                             drain_timers_after = true;
                         } else if inserted_at_head && effect.timeout_ms <= 1 {
@@ -446,10 +446,10 @@ impl Shared {
                     node_charge,
                 ))
             });
-        let Some(Ok((inserted_at_head, _next_deadline))) = pushed else {
+        let Some(Ok(())) = pushed else {
             return (wings_abi::STATUS_SEND_REJECTED, 0);
         };
-        self.publish_next_deadline();
+        let inserted_at_head = self.run_queues.publish_earlier_timer(deadline);
         if effect.timeout_ms == 0 {
             self.drain_due_timers(Instant::now());
         } else if inserted_at_head && effect.timeout_ms < 50 {
