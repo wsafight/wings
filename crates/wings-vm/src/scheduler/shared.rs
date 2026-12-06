@@ -452,7 +452,7 @@ impl Shared {
         self.publish_next_deadline();
         if effect.timeout_ms == 0 {
             self.drain_due_timers(Instant::now());
-        } else if inserted_at_head && effect.timeout_ms <= 1 {
+        } else if inserted_at_head && effect.timeout_ms < 50 {
             WakeSignal::ALL.fire(&self.run_queues.changed);
         }
         (wings_abi::STATUS_OK, 0)

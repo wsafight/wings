@@ -2292,3 +2292,23 @@ fn mixed_type_state_and_handler_matrix_validates() {
     );
     program.validate().unwrap();
 }
+
+#[test]
+fn block_local_binding_does_not_leak_and_preserves_outer_mutation() {
+    let program = lower_ok(
+        r#"
+        actor P {
+            on f(cond: bool) -> int {
+                let x = 1
+                if cond {
+                    x = 2
+                    let tmp = x + 10
+                    let _ = tmp
+                }
+                x
+            }
+        }
+        "#,
+    );
+    program.validate().unwrap();
+}

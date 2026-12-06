@@ -116,9 +116,11 @@ pub fn analyze(text: &str) -> Analysis {
         for decl in &actor.structs {
             checker.register_struct_decl(decl, actor.span);
         }
-        checker
-            .actor_structs
-            .insert(actor.name.text.clone(), checker.structs.clone());
+        if !actor.name.text.is_empty() && !checker.actor_structs.contains_key(&actor.name.text) {
+            checker
+                .actor_structs
+                .insert(actor.name.text.clone(), checker.structs.clone());
+        }
 
         let mut handler_names = HashMap::new();
         let mut handler_types = Vec::new();
@@ -418,7 +420,10 @@ pub fn analyze(text: &str) -> Analysis {
                     .as_ref()
                     .map_or(function.body.span, |tail| tail.span),
             );
-            call_edges[fn_idx] = std::mem::take(&mut checker.current_call_targets);
+            let mut targets = std::mem::take(&mut checker.current_call_targets);
+            targets.sort_unstable();
+            targets.dedup();
+            call_edges[fn_idx] = targets;
         }
 
         for (fn_idx, depth) in check_static_function_depths(&call_edges)

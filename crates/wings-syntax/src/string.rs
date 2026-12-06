@@ -144,40 +144,86 @@ pub(crate) fn split_interpolated(
             }
             let expr_start = cursor + open_len;
             let mut expr_end = expr_start;
-            let mut depth = 1usize;
-            let mut in_str = false;
-            let mut str_esc = false;
-            while depth > 0 {
+            enum SplitFrame {
+                Brace,
+                String { is_fstring: bool, escaped: bool },
+            }
+            let mut stack = vec![SplitFrame::Brace];
+            while let Some(top) = stack.last_mut() {
                 let Some(c) = body[expr_end..].chars().next() else {
                     break;
                 };
                 let c_len = c.len_utf8();
-                if in_str {
-                    if str_esc {
-                        str_esc = false;
-                    } else if c == '\\' {
-                        str_esc = true;
-                    } else if c == '"' {
-                        in_str = false;
+                match top {
+                    SplitFrame::String {
+                        is_fstring: nested_f,
+                        escaped: str_esc,
+                    } => {
+                        if *str_esc {
+                            *str_esc = false;
+                            expr_end += c_len;
+                        } else if c == '\\' {
+                            *str_esc = true;
+                            expr_end += c_len;
+                        } else if c == '"' {
+                            stack.pop();
+                            expr_end += c_len;
+                        } else if *nested_f && c == '{' {
+                            if bytes.get(expr_end + 1) == Some(&b'{') {
+                                expr_end += 2;
+                            } else if stack.len() < 64 {
+                                stack.push(SplitFrame::Brace);
+                                expr_end += 1;
+                            } else {
+                                break;
+                            }
+                        } else if !*nested_f && c == '$' && bytes.get(expr_end + 1) == Some(&b'{') {
+                            if stack.len() < 64 {
+                                stack.push(SplitFrame::Brace);
+                                expr_end += 2;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            expr_end += c_len;
+                        }
                     }
-                    expr_end += c_len;
-                } else if c == '"' {
-                    in_str = true;
-                    expr_end += c_len;
-                } else if c == '{' {
-                    depth += 1;
-                    expr_end += c_len;
-                } else if c == '}' {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
+                    SplitFrame::Brace => {
+                        if c == '"' {
+                            if stack.len() < 64 {
+                                let nested_f = expr_end > expr_start
+                                    && bytes[expr_end - 1] == b'f'
+                                    && (expr_end - 1 == expr_start
+                                        || !(bytes[expr_end - 2].is_ascii_alphanumeric()
+                                            || bytes[expr_end - 2] == b'_'));
+                                stack.push(SplitFrame::String {
+                                    is_fstring: nested_f,
+                                    escaped: false,
+                                });
+                                expr_end += c_len;
+                            } else {
+                                break;
+                            }
+                        } else if c == '{' {
+                            if stack.len() < 64 {
+                                stack.push(SplitFrame::Brace);
+                                expr_end += c_len;
+                            } else {
+                                break;
+                            }
+                        } else if c == '}' {
+                            stack.pop();
+                            if stack.is_empty() {
+                                break;
+                            }
+                            expr_end += c_len;
+                        } else {
+                            expr_end += c_len;
+                        }
                     }
-                    expr_end += c_len;
-                } else {
-                    expr_end += c_len;
                 }
             }
-            if depth != 0 {
+            if !stack.is_empty() {
                 return Err(("unclosed interpolation '{' in string literal", token_span));
             }
             let expr_slice = &body[expr_start..expr_end];

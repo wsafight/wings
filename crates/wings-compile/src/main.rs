@@ -57,9 +57,33 @@ fn main() -> ExitCode {
 }
 
 fn read_source(path: &str) -> std::io::Result<String> {
-    let mut text = String::new();
+    const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+    let mut bytes = Vec::new();
     fs::File::open(path)?
-        .take(1024 * 1024 + 1)
-        .read_to_string(&mut text)?;
-    Ok(text)
+        .take((MAX_SOURCE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(error) => {
+            let utf8 = error.utf8_error();
+            let mut bytes = error.into_bytes();
+            // When a valid UTF-8 file exceeds 1 MiB and our bounded read splits
+            // a multibyte code point at byte 1 MiB + 1, preserve a valid >1 MiB
+            // string so the frontend reports the standard size-limit diagnostic
+            // instead of a spurious invalid-UTF-8 I/O error.
+            if bytes.len() > MAX_SOURCE_BYTES && utf8.error_len().is_none() {
+                bytes.truncate(utf8.valid_up_to());
+                while bytes.len() <= MAX_SOURCE_BYTES {
+                    bytes.push(b' ');
+                }
+                return String::from_utf8(bytes).map_err(|err| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string())
+                });
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                utf8.to_string(),
+            ))
+        }
+    }
 }

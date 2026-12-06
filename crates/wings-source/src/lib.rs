@@ -87,10 +87,14 @@ impl SourceFile {
             return None;
         }
         let line = self.line_starts.partition_point(|start| *start <= offset) - 1;
+        let line_start = self.line_starts[line];
         let end = offset.min(self.line_end(line));
-        let character = self.text[self.line_starts[line]..end]
-            .encode_utf16()
-            .count();
+        let prefix = &self.text[line_start..end];
+        let character = if prefix.is_ascii() {
+            prefix.len()
+        } else {
+            prefix.encode_utf16().count()
+        };
         Some(Position {
             line: u32::try_from(line).ok()?,
             character: u32::try_from(character).ok()?,
@@ -101,8 +105,13 @@ impl SourceFile {
         let line = usize::try_from(position.line).ok()?;
         let start = *self.line_starts.get(line)?;
         let end = self.line_end(line);
+        let slice = &self.text[start..end];
+        if slice.is_ascii() {
+            let col = usize::try_from(position.character).ok()?;
+            return (col <= slice.len()).then_some(start + col);
+        }
         let mut units = 0;
-        for (relative, character) in self.text[start..end].char_indices() {
+        for (relative, character) in slice.char_indices() {
             if units == position.character {
                 return Some(start + relative);
             }

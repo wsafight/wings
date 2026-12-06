@@ -165,7 +165,17 @@ pub(super) fn emit_format_string_op(
     }
     let inplace = matches!(pieces.first(), Some(wings_ir::FormatPiece::String(0)))
         && arguments.first().is_some_and(|&arg0| {
-            !arguments[1..].contains(&arg0)
+            let arg0_class = analysis.alias_class(arg0);
+            let aliased_in_rest = pieces[1..].iter().any(|piece| match *piece {
+                wings_ir::FormatPiece::String(idx) => {
+                    idx == 0
+                        || arguments
+                            .get(idx)
+                            .is_some_and(|&other| analysis.alias_class(other) == arg0_class)
+                }
+                _ => false,
+            });
+            !aliased_in_rest
                 && analysis.inplace_safe(arg0, index, live_after, function.state, function.reply)
         });
     let op_code = if inplace {

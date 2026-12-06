@@ -1,32 +1,55 @@
 use std::ops::Deref;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use wings_abi::CONTROL_YIELD_REQUESTED;
 
 use crate::{Reservation, ResourceAccount, Resources};
 
-const MULTI_MIRROR: usize = 1;
+const MULTI_MIRROR_TAG: usize = 1;
 const TAG_MASK: usize = 3;
-
-static OVERFLOW_MIRRORS: Mutex<Vec<(usize, usize, u32)>> = Mutex::new(Vec::new());
 
 #[derive(Default)]
 pub(crate) struct FlagWord {
     value: AtomicU32,
     lock: AtomicBool,
+    /// Tagged pointer:
+    /// - `0`: no attached mirror.
+    /// - `(addr | bit_tag)` with low bit `0`: single `&AtomicU32` mirror.
+    /// - `(box_ptr | MULTI_MIRROR_TAG)`: owned `Box<Vec<(usize, u32)>>` of
+    ///   attached mirrors for this `FlagWord`, avoiding any global mutex.
     mirror_ptr: AtomicUsize,
+}
+
+impl Drop for FlagWord {
+    fn drop(&mut self) {
+        let packed = *self.mirror_ptr.get_mut();
+        if (packed & MULTI_MIRROR_TAG) != 0 {
+            let ptr = (packed & !TAG_MASK) as *mut Vec<(usize, u32)>;
+            // Safety: `ptr` was created via `Box::into_raw` when transitioning
+            // this `FlagWord` into multi-mirror mode.
+            unsafe {
+                drop(Box::from_raw(ptr));
+            }
+        }
+    }
 }
 
 impl FlagWord {
     #[inline]
     fn lock_guard(&self) -> FlagLockGuard<'_> {
+        let mut spins = 0u32;
         while self
             .lock
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            std::hint::spin_loop();
+            if spins < 32 {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
         }
         FlagLockGuard(&self.lock)
     }
@@ -38,13 +61,10 @@ impl FlagWord {
         if packed == 0 {
             return;
         }
-        if packed == MULTI_MIRROR {
-            let self_id = std::ptr::from_ref(self) as usize;
-            let list = OVERFLOW_MIRRORS.lock().unwrap_or_else(|e| e.into_inner());
-            for &(owner, target, mask) in list.iter() {
-                if owner == self_id {
-                    unsafe { &*(target as *const AtomicU32) }.fetch_or(mask, Ordering::Release);
-                }
+        if (packed & MULTI_MIRROR_TAG) != 0 {
+            let list = unsafe { &*((packed & !TAG_MASK) as *const Vec<(usize, u32)>) };
+            for &(target, mask) in list.iter() {
+                unsafe { &*(target as *const AtomicU32) }.fetch_or(mask, Ordering::Release);
             }
         } else {
             let ptr = (packed & !TAG_MASK) as *const AtomicU32;
@@ -56,13 +76,10 @@ impl FlagWord {
         let _guard = self.lock_guard();
         let prev = self.value.swap(0, Ordering::AcqRel);
         let packed = self.mirror_ptr.load(Ordering::Relaxed);
-        if packed == MULTI_MIRROR {
-            let self_id = std::ptr::from_ref(self) as usize;
-            let list = OVERFLOW_MIRRORS.lock().unwrap_or_else(|e| e.into_inner());
-            for &(owner, target, mask) in list.iter() {
-                if owner == self_id {
-                    unsafe { &*(target as *const AtomicU32) }.fetch_and(!mask, Ordering::Release);
-                }
+        if (packed & MULTI_MIRROR_TAG) != 0 {
+            let list = unsafe { &*((packed & !TAG_MASK) as *const Vec<(usize, u32)>) };
+            for &(target, mask) in list.iter() {
+                unsafe { &*(target as *const AtomicU32) }.fetch_and(!mask, Ordering::Release);
             }
         } else if packed != 0 {
             let ptr = (packed & !TAG_MASK) as *const AtomicU32;
@@ -79,20 +96,21 @@ impl FlagWord {
         let cur = self.mirror_ptr.load(Ordering::Relaxed);
         if cur == 0 {
             self.mirror_ptr.store(target_addr | tag, Ordering::Relaxed);
+        } else if (cur & MULTI_MIRROR_TAG) != 0 {
+            let list = unsafe { &mut *((cur & !TAG_MASK) as *mut Vec<(usize, u32)>) };
+            list.push((target_addr, bit));
         } else {
-            let self_id = std::ptr::from_ref(self) as usize;
-            let mut list = OVERFLOW_MIRRORS.lock().unwrap_or_else(|e| e.into_inner());
-            if cur != MULTI_MIRROR {
-                let prev_addr = cur & !TAG_MASK;
-                let prev_bit = if (cur & 2) != 0 {
-                    CONTROL_YIELD_REQUESTED
-                } else {
-                    wings_abi::CONTROL_CANCELLED
-                };
-                list.push((self_id, prev_addr, prev_bit));
-                self.mirror_ptr.store(MULTI_MIRROR, Ordering::Relaxed);
-            }
-            list.push((self_id, target_addr, bit));
+            let prev_addr = cur & !TAG_MASK;
+            let prev_bit = if (cur & 2) != 0 {
+                CONTROL_YIELD_REQUESTED
+            } else {
+                wings_abi::CONTROL_CANCELLED
+            };
+            let boxed = Box::new(vec![(prev_addr, prev_bit), (target_addr, bit)]);
+            let raw = Box::into_raw(boxed) as usize;
+            debug_assert_eq!(raw & TAG_MASK, 0);
+            self.mirror_ptr
+                .store(raw | MULTI_MIRROR_TAG, Ordering::Relaxed);
         }
         if self.value.load(Ordering::Acquire) != 0 {
             target.fetch_or(bit, Ordering::Release);
@@ -106,21 +124,32 @@ impl FlagWord {
         if cur == 0 {
             return;
         }
-        if cur != MULTI_MIRROR {
+        if (cur & MULTI_MIRROR_TAG) == 0 {
             if (cur & !TAG_MASK) == target_addr {
                 self.mirror_ptr.store(0, Ordering::Relaxed);
             }
         } else {
-            let self_id = std::ptr::from_ref(self) as usize;
-            let mut list = OVERFLOW_MIRRORS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = list
-                .iter()
-                .position(|&(o, t, _)| o == self_id && t == target_addr)
-            {
+            let list_ptr = (cur & !TAG_MASK) as *mut Vec<(usize, u32)>;
+            let list = unsafe { &mut *list_ptr };
+            if let Some(pos) = list.iter().position(|&(t, _)| t == target_addr) {
                 list.swap_remove(pos);
             }
-            if !list.iter().any(|&(o, _, _)| o == self_id) {
+            if list.is_empty() {
                 self.mirror_ptr.store(0, Ordering::Relaxed);
+                unsafe {
+                    drop(Box::from_raw(list_ptr));
+                }
+            } else if list.len() == 1 {
+                let (only_addr, only_bit) = list[0];
+                let tag = if only_bit == CONTROL_YIELD_REQUESTED {
+                    2
+                } else {
+                    0
+                };
+                self.mirror_ptr.store(only_addr | tag, Ordering::Relaxed);
+                unsafe {
+                    drop(Box::from_raw(list_ptr));
+                }
             }
         }
     }

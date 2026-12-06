@@ -780,3 +780,10 @@ fn long_else_if_chains_parse_iteratively_and_stay_node_budgeted() {
         parsed.diagnostics
     );
 }
+
+#[test]
+fn nested_interpolated_strings_parse_cleanly() {
+    let source = r#"actor P { on f -> str => f"{ f"{"x"}" }" }"#;
+    let parsed = parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+}

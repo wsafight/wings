@@ -325,6 +325,7 @@ struct Lowerer<'program> {
     target_actors: Option<&'program HashMap<(usize, usize), String>>,
     records: &'program [wings_abi::RecordSchema],
     bindings: BTreeMap<String, Register>,
+    shadow_scopes: Vec<BTreeMap<String, Option<Register>>>,
     instructions: Vec<Instruction>,
     functions: HashMap<&'program str, (usize, ValueType)>,
     expression_depth: usize,
@@ -412,25 +413,45 @@ impl Lowerer<'_> {
         Ok(register)
     }
 
+    fn pop_shadow_scope(&mut self) {
+        if let Some(scope) = self.shadow_scopes.pop() {
+            for (name, previous) in scope {
+                match previous {
+                    Some(reg) => {
+                        self.bindings.insert(name, reg);
+                    }
+                    None => {
+                        self.bindings.remove(&name);
+                    }
+                }
+            }
+        }
+    }
+
     fn block(&mut self, block: &Block) -> Result<Register, String> {
-        let outer_keys: BTreeSet<String> = self.bindings.keys().cloned().collect();
-        self.statements(&block.statements)?;
-        let result = match &block.tail {
-            Some(tail) => self.expression(tail)?,
-            None => self.push(ValueType::Unit, Operation::Constant(0))?,
-        };
-        self.bindings.retain(|key, _| outer_keys.contains(key));
-        Ok(result)
+        self.shadow_scopes.push(BTreeMap::new());
+        let outcome = (|| {
+            self.statements(&block.statements)?;
+            match &block.tail {
+                Some(tail) => self.expression(tail),
+                None => self.push(ValueType::Unit, Operation::Constant(0)),
+            }
+        })();
+        self.pop_shadow_scope();
+        outcome
     }
 
     fn unit_block(&mut self, block: &Block) -> Result<(), String> {
-        let outer_keys: BTreeSet<String> = self.bindings.keys().cloned().collect();
-        self.statements(&block.statements)?;
-        if let Some(tail) = &block.tail {
-            self.expression(tail)?;
-        }
-        self.bindings.retain(|key, _| outer_keys.contains(key));
-        Ok(())
+        self.shadow_scopes.push(BTreeMap::new());
+        let outcome = (|| {
+            self.statements(&block.statements)?;
+            if let Some(tail) = &block.tail {
+                self.expression(tail)?;
+            }
+            Ok(())
+        })();
+        self.pop_shadow_scope();
+        outcome
     }
 
     fn lower_loop_with<FCond, FBody>(

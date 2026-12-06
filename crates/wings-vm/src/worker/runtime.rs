@@ -197,7 +197,11 @@ impl ScalarWorker {
                         .schema()
                         .name;
                     let mut handler = [0; 256];
-                    handler[..name.len()].copy_from_slice(name.as_bytes());
+                    let mut copy_len = name.len().min(handler.len());
+                    while copy_len > 0 && !name.is_char_boundary(copy_len) {
+                        copy_len -= 1;
+                    }
+                    handler[..copy_len].copy_from_slice(&name.as_bytes()[..copy_len]);
                     let state_type = actor.task.module().manifest().state;
                     let execution_snapshot = actor
                         .task

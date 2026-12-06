@@ -349,7 +349,9 @@ impl ReplyTable {
     fn notify_reactor_wake(&self, index: usize) {
         #[cfg(unix)]
         {
-            let shard = self.slots[index].reactor_shard.load(Ordering::Acquire);
+            // Paired with `bind_reactor_shard`'s `reactor_shard.store(SeqCst)`
+            // + `gen_phase.load(SeqCst)` Dekker handshake.
+            let shard = self.slots[index].reactor_shard.load(Ordering::SeqCst);
             let target = if shard == NO_REACTOR_SHARD {
                 0
             } else {
@@ -551,10 +553,12 @@ impl ReplyTable {
         }
         pending.publisher = false;
         // The slot lock validates the generation above, so packing the same
-        // generation here cannot regress a newer generation's word.
+        // generation here cannot regress a newer generation's word. Use
+        // `SeqCst` so `notify_reactor_wake`'s `SeqCst` load of `reactor_shard`
+        // completes the Dekker pair with `bind_reactor_shard`.
         self.slots[index].gen_phase.store(
             pack_generation_phase(generation, PHASE_SLOW_READY),
-            Ordering::Release,
+            Ordering::SeqCst,
         );
         let thread = slot.waiter.take();
         self.slots[index].has_waiter.store(false, Ordering::Release);

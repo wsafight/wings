@@ -130,13 +130,16 @@ impl Drop for IntrusiveReadyQueue {
 /// intrusive overflow list). 0 <-> 1 transitions bypass `lock` completely.
 #[repr(C, align(64))]
 pub(super) struct WorkerRunQueue {
+    // Shared cross-worker handoff & overflow queue on their own cache line.
     fast_slot: AtomicPtr<SharedMailboxInner>,
-    lifo_slot: AtomicPtr<SharedMailboxInner>,
     queue_len: AtomicUsize,
-    pub(super) active: AtomicU32,
     lock: AtomicBool,
-    lifo_streak: UnsafeCell<u8>,
     queue: UnsafeCell<IntrusiveReadyQueue>,
+    // Owner-hot fields isolated onto a separate cache line to avoid false
+    // sharing with cross-worker `fast_slot` pushes and steal checks.
+    lifo_slot: CachePadded<AtomicPtr<SharedMailboxInner>>,
+    pub(super) active: AtomicU32,
+    lifo_streak: UnsafeCell<u8>,
     // Separate cache line for per-worker telemetry counters so hot completions
     // never bounce across cores or false-share with `fast_slot`/`lock`.
     completed_messages: CachePadded<AtomicU64>,
@@ -171,13 +174,13 @@ impl Drop for WorkerRunQueue {
 impl WorkerRunQueue {
     fn new() -> Self {
         Self {
-            lifo_slot: AtomicPtr::new(std::ptr::null_mut()),
             fast_slot: AtomicPtr::new(std::ptr::null_mut()),
             queue_len: AtomicUsize::new(0),
-            active: AtomicU32::new(0),
             lock: AtomicBool::new(false),
-            lifo_streak: UnsafeCell::new(0),
             queue: UnsafeCell::new(IntrusiveReadyQueue::new()),
+            lifo_slot: CachePadded(AtomicPtr::new(std::ptr::null_mut())),
+            active: AtomicU32::new(0),
+            lifo_streak: UnsafeCell::new(0),
             completed_messages: CachePadded(AtomicU64::new(0)),
             failed_messages: AtomicU64::new(0),
         }
@@ -491,7 +494,13 @@ impl WorkerRunQueue {
         self.len(Ordering::Relaxed) + self.active.load(Ordering::Relaxed) as usize
     }
 
-    fn remove_slot(&self, slot: usize, ready_mask: &AtomicU32, bit: u32) -> Option<SharedMailbox> {
+    fn remove_slot(
+        &self,
+        slot: usize,
+        ready_mask: &AtomicU32,
+        bit: u32,
+    ) -> (Option<SharedMailbox>, bool) {
+        let mut requeued = false;
         if !self.lifo_slot.load(Ordering::Acquire).is_null() {
             let raw = self.lifo_slot.swap(std::ptr::null_mut(), Ordering::AcqRel);
             if !raw.is_null() {
@@ -502,7 +511,7 @@ impl WorkerRunQueue {
                     if self.is_empty() {
                         self.clear_ready_if_empty(ready_mask, bit);
                     }
-                    return Some(mailbox);
+                    return (Some(mailbox), false);
                 }
                 let raw = Arc::into_raw(mailbox.inner) as *mut SharedMailboxInner;
                 if self
@@ -519,7 +528,10 @@ impl WorkerRunQueue {
                         inner: unsafe { Arc::from_raw(raw) },
                     };
                     let _ = self.push(mailbox, ready_mask, bit);
+                } else {
+                    Self::publish_ready(ready_mask, bit);
                 }
+                requeued = true;
             }
         }
         if !self.fast_slot.load(Ordering::Acquire).is_null() {
@@ -532,7 +544,7 @@ impl WorkerRunQueue {
                     if self.is_empty() {
                         self.clear_ready_if_empty(ready_mask, bit);
                     }
-                    return Some(mailbox);
+                    return (Some(mailbox), requeued);
                 }
                 let raw = Arc::into_raw(mailbox.inner) as *mut SharedMailboxInner;
                 if self
@@ -554,6 +566,8 @@ impl WorkerRunQueue {
                     self.queue_len.store(queue.len(), Ordering::Release);
                     self.lock.store(false, Ordering::Release);
                 }
+                Self::publish_ready(ready_mask, bit);
+                requeued = true;
             }
         }
         locks::spin_lock(&self.lock, None);
@@ -565,6 +579,6 @@ impl WorkerRunQueue {
         if qlen == 0 && self.is_empty() {
             self.clear_ready_if_empty(ready_mask, bit);
         }
-        removed
+        (removed, requeued)
     }
 }

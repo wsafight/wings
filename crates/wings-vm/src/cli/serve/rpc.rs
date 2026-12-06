@@ -229,7 +229,7 @@ pub(super) fn submit_rpc(
     byte_storage.clear();
     if bytes_only_count > byte_storage.capacity() {
         byte_storage
-            .try_reserve(bytes_only_count - byte_storage.capacity())
+            .try_reserve(bytes_only_count)
             .map_err(|e| RpcError::Backpressure(e.to_string()))?;
     }
     let mut segments = [(0usize, 0usize); 64];

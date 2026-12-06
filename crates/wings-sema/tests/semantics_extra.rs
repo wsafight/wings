@@ -2550,3 +2550,22 @@ fn deeply_nested_postfix_chain_hits_sema_depth_guard_on_small_stack() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn branch_join_is_symmetric_for_typed_and_bare_pid() {
+    let source = r#"
+        actor A {
+            on pick(cond: bool, a: pid<A>, p: pid) -> pid {
+                let first: pid = if cond { a } else { p }
+                let second: pid = if cond { p } else { a }
+                if cond { first } else { second }
+            }
+        }
+    "#;
+    let analysis = wings_sema::analyze(source);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "{:?}",
+        analysis.diagnostics
+    );
+}

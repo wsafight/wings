@@ -23,7 +23,7 @@ pub(crate) struct RecordAnalysis {
     alias: Vec<usize>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum HeapReadKey {
     RecordField(usize, usize),
     HeadInt(usize),
@@ -40,22 +40,32 @@ impl RecordAnalysis {
         let len = function.instructions.len();
         let mut forwarded = vec![None; len];
         let mut forwarded_use = vec![false; len];
-        let mut seen_reads: Vec<(HeapReadKey, usize)> = Vec::new();
+        let mut seen_reads: std::collections::HashMap<HeapReadKey, usize> =
+            std::collections::HashMap::new();
+        let mut seen_undo: Vec<HeapReadKey> = Vec::new();
         let mut scope_marks: Vec<usize> = Vec::new();
 
         for (index, instruction) in function.instructions.iter().enumerate() {
             match instruction.operation {
                 Operation::If(_) | Operation::Loop(_) => {
-                    scope_marks.push(seen_reads.len());
+                    scope_marks.push(seen_undo.len());
                 }
                 Operation::Else(_) => {
                     if let Some(&mark) = scope_marks.last() {
-                        seen_reads.truncate(mark);
+                        while seen_undo.len() > mark {
+                            if let Some(key) = seen_undo.pop() {
+                                seen_reads.remove(&key);
+                            }
+                        }
                     }
                 }
                 Operation::EndIf(_) | Operation::EndLoop(_) => {
                     if let Some(mark) = scope_marks.pop() {
-                        seen_reads.truncate(mark);
+                        while seen_undo.len() > mark {
+                            if let Some(key) = seen_undo.pop() {
+                                seen_reads.remove(&key);
+                            }
+                        }
                     }
                 }
                 Operation::RecordField { value, field } => {
@@ -70,10 +80,11 @@ impl RecordAnalysis {
                         }
                     }
                     let key = HeapReadKey::RecordField(src, field);
-                    if let Some(&(_, prev)) = seen_reads.iter().find(|&&(k, _)| k == key) {
+                    if let Some(&prev) = seen_reads.get(&key) {
                         forwarded[index] = Some(prev);
                     } else {
-                        seen_reads.push((key, index));
+                        seen_reads.insert(key, index);
+                        seen_undo.push(key);
                     }
                 }
                 Operation::HeadInt(value) => {
@@ -84,10 +95,11 @@ impl RecordAnalysis {
                         continue;
                     }
                     let key = HeapReadKey::HeadInt(src);
-                    if let Some(&(_, prev)) = seen_reads.iter().find(|&&(k, _)| k == key) {
+                    if let Some(&prev) = seen_reads.get(&key) {
                         forwarded[index] = Some(prev);
                     } else {
-                        seen_reads.push((key, index));
+                        seen_reads.insert(key, index);
+                        seen_undo.push(key);
                     }
                 }
                 Operation::TailInts(value) => {
@@ -98,34 +110,38 @@ impl RecordAnalysis {
                         continue;
                     }
                     let key = HeapReadKey::TailInts(src);
-                    if let Some(&(_, prev)) = seen_reads.iter().find(|&&(k, _)| k == key) {
+                    if let Some(&prev) = seen_reads.get(&key) {
                         forwarded[index] = Some(prev);
                     } else {
-                        seen_reads.push((key, index));
+                        seen_reads.insert(key, index);
+                        seen_undo.push(key);
                     }
                 }
                 Operation::BytesLen(value) => {
                     let key = HeapReadKey::BytesLen(resolve(&forwarded, value));
-                    if let Some(&(_, prev)) = seen_reads.iter().find(|&&(k, _)| k == key) {
+                    if let Some(&prev) = seen_reads.get(&key) {
                         forwarded[index] = Some(prev);
                     } else {
-                        seen_reads.push((key, index));
+                        seen_reads.insert(key, index);
+                        seen_undo.push(key);
                     }
                 }
                 Operation::StringLen(value) => {
                     let key = HeapReadKey::StringLen(resolve(&forwarded, value));
-                    if let Some(&(_, prev)) = seen_reads.iter().find(|&&(k, _)| k == key) {
+                    if let Some(&prev) = seen_reads.get(&key) {
                         forwarded[index] = Some(prev);
                     } else {
-                        seen_reads.push((key, index));
+                        seen_reads.insert(key, index);
+                        seen_undo.push(key);
                     }
                 }
                 Operation::IsEmptyInts(value) => {
                     let key = HeapReadKey::IsEmptyInts(resolve(&forwarded, value));
-                    if let Some(&(_, prev)) = seen_reads.iter().find(|&&(k, _)| k == key) {
+                    if let Some(&prev) = seen_reads.get(&key) {
                         forwarded[index] = Some(prev);
                     } else {
-                        seen_reads.push((key, index));
+                        seen_reads.insert(key, index);
+                        seen_undo.push(key);
                     }
                 }
                 Operation::ByteAt(value, offset) => {
@@ -133,10 +149,11 @@ impl RecordAnalysis {
                         resolve(&forwarded, value),
                         resolve(&forwarded, offset),
                     );
-                    if let Some(&(_, prev)) = seen_reads.iter().find(|&&(k, _)| k == key) {
+                    if let Some(&prev) = seen_reads.get(&key) {
                         forwarded[index] = Some(prev);
                     } else {
-                        seen_reads.push((key, index));
+                        seen_reads.insert(key, index);
+                        seen_undo.push(key);
                     }
                 }
                 Operation::ReadI64Be(value, offset) => {
@@ -144,10 +161,11 @@ impl RecordAnalysis {
                         resolve(&forwarded, value),
                         resolve(&forwarded, offset),
                     );
-                    if let Some(&(_, prev)) = seen_reads.iter().find(|&&(k, _)| k == key) {
+                    if let Some(&prev) = seen_reads.get(&key) {
                         forwarded[index] = Some(prev);
                     } else {
-                        seen_reads.push((key, index));
+                        seen_reads.insert(key, index);
+                        seen_undo.push(key);
                     }
                 }
                 _ => {}
@@ -225,32 +243,90 @@ impl RecordAnalysis {
             .all(|member| member == output || self.alias_class(member) != class)
     }
 
+    /// Rewrites a `RootPlan` with the default `MAX_SHADOW_ROOTS` cap.
+    #[cfg(test)]
+    pub(crate) fn rewrite_root_plan(&mut self, function: &Function, plan: &mut RootPlan) {
+        self.rewrite_root_plan_bounded(function, plan, wings_abi::MAX_SHADOW_ROOTS);
+    }
+
+    /// Computes and rewrites a `RootPlan` for a compiled body: procedures and
+    /// functions that call other procedures preserve their pre-SRA root
+    /// capacity so aggregate call-chain budgets stay within `MAX_SHADOW_ROOTS`.
+    pub(crate) fn plan_for_body(&mut self, function: &Function, is_procedure: bool) -> RootPlan {
+        let mut plan = function.root_plan();
+        let preserves_chain = is_procedure
+            || function
+                .instructions
+                .iter()
+                .any(|inst| matches!(inst.operation, Operation::Call { .. }));
+        let limit = if preserves_chain {
+            plan.capacity
+        } else {
+            wings_abi::MAX_SHADOW_ROOTS
+        };
+        self.rewrite_root_plan_bounded(function, &mut plan, limit);
+        plan
+    }
+
     /// Rewrites a `RootPlan` so elided `RecordNew` registers are never
     /// published into `ShadowFrame`, while any reference-typed fields they
-    /// captured remain rooted across safepoints.
-    pub(crate) fn rewrite_root_plan(&self, function: &Function, plan: &mut RootPlan) {
+    /// captured remain rooted across safepoints. If expanding an elided record
+    /// would push any safepoint past `max_roots`, elision for that record is
+    /// retracted so the shadow-root budget is never exceeded.
+    pub(crate) fn rewrite_root_plan_bounded(
+        &mut self,
+        function: &Function,
+        plan: &mut RootPlan,
+        max_roots: usize,
+    ) {
         if !self.elided.iter().any(|&flag| flag) && !self.forwarded.iter().any(Option::is_some) {
             return;
         }
-        let mut capacity = 0usize;
-        for live in &mut plan.at {
-            if live
-                .iter()
-                .all(|&reg| !self.elided[reg] && self.forwarded[reg].is_none())
-            {
-                capacity = capacity.max(live.len());
-                continue;
+        let max_roots = max_roots
+            .max(plan.capacity)
+            .min(wings_abi::MAX_SHADOW_ROOTS);
+        let original = plan.at.clone();
+        loop {
+            let mut next_at = Vec::with_capacity(original.len());
+            let mut capacity = 0usize;
+            let mut retracted = false;
+            for live in &original {
+                if live
+                    .iter()
+                    .all(|&reg| !self.elided[reg] && self.forwarded[reg].is_none())
+                {
+                    capacity = capacity.max(live.len());
+                    next_at.push(live.clone());
+                    continue;
+                }
+                let mut expanded = Vec::with_capacity(live.len());
+                for &reg in live {
+                    self.expand_root(function, reg, &mut expanded);
+                }
+                expanded.sort_unstable();
+                expanded.dedup();
+                if expanded.len() > max_roots {
+                    for &reg in live {
+                        let resolved = resolve(&self.forwarded, reg);
+                        if self.elided[resolved] {
+                            self.elided[resolved] = false;
+                            retracted = true;
+                            break;
+                        }
+                    }
+                    if retracted {
+                        break;
+                    }
+                }
+                capacity = capacity.max(expanded.len());
+                next_at.push(expanded);
             }
-            let mut expanded = Vec::with_capacity(live.len());
-            for &reg in live.iter() {
-                self.expand_root(function, reg, &mut expanded);
+            if !retracted {
+                plan.at = next_at;
+                plan.capacity = capacity;
+                return;
             }
-            expanded.sort_unstable();
-            expanded.dedup();
-            capacity = capacity.max(expanded.len());
-            *live = expanded;
         }
-        plan.capacity = capacity;
     }
 
     fn expand_root(&self, function: &Function, reg: usize, out: &mut Vec<usize>) {
@@ -328,7 +404,7 @@ impl RecordAnalysis {
                     function.instructions[cand].ty,
                     wings_abi::ValueType::RecordRef(_) | wings_abi::ValueType::ListRef
                 ) && !self.elided[cand]
-                    && !plan.at[index + 1].contains(&cand)
+                    && plan.at[index + 1].binary_search(&cand).is_err()
                     && function.state != cand
                     && function.reply != cand
                 {
@@ -353,8 +429,8 @@ impl RecordAnalysis {
             if is_inline_target {
                 if let Some(donor) = recent_dead {
                     let donor_class = self.alias_class(donor);
-                    let dead_now = !plan.at[index].contains(&donor)
-                        && !plan.at[index + 1].contains(&donor)
+                    let dead_now = plan.at[index].binary_search(&donor).is_err()
+                        && plan.at[index + 1].binary_search(&donor).is_err()
                         && function.state != donor
                         && function.reply != donor
                         && !operands(op).any(|arg| {
@@ -374,6 +450,32 @@ impl RecordAnalysis {
                         recent_dead = None;
                     }
                 }
+            } else if matches!(
+                op,
+                Operation::Collect
+                    | Operation::RecordNew { .. }
+                    | Operation::BytesLiteral(_)
+                    | Operation::StringLiteral(_)
+                    | Operation::FillBytes(_, _)
+                    | Operation::ReplaceByte(_)
+                    | Operation::ReplaceI64Be(_)
+                    | Operation::StringFromBytes(_)
+                    | Operation::StringBytes(_)
+                    | Operation::StringSlice(_)
+                    | Operation::ConcatStrings(_, _)
+                    | Operation::FormatString { .. }
+                    | Operation::IntToString(_)
+                    | Operation::BoolToString(_)
+                    | Operation::SendActor { .. }
+                    | Operation::SendAfterActor { .. }
+                    | Operation::RequestActor { .. }
+                    | Operation::SpawnActor { .. }
+                    | Operation::Monitor { .. }
+                    | Operation::Hostcall { .. }
+            ) {
+                // Any intervening runtime allocation, GC, or effect may reclaim
+                // the dead donor slot before the next inline allocation.
+                recent_dead = None;
             }
         }
         donors
@@ -516,7 +618,7 @@ mod tests {
             state: 5,
             reply: 5,
         };
-        let analysis = RecordAnalysis::analyze(&function);
+        let mut analysis = RecordAnalysis::analyze(&function);
         assert!(analysis.elided[2]);
         assert_eq!(analysis.forwarded[3], Some(0));
         assert_eq!(analysis.forwarded[4], Some(1));
@@ -582,7 +684,7 @@ mod tests {
             state: 3,
             reply: 2,
         };
-        let analysis = RecordAnalysis::analyze(&function);
+        let mut analysis = RecordAnalysis::analyze(&function);
         assert!(analysis.elided[1]);
         assert_eq!(analysis.forwarded[3], Some(0));
 
@@ -980,7 +1082,7 @@ mod tests {
             state: 2,
             reply: 2,
         };
-        let analysis = RecordAnalysis::analyze(&function);
+        let mut analysis = RecordAnalysis::analyze(&function);
         assert!(analysis.forwarded.iter().all(Option::is_none));
         assert!(analysis.elided.iter().all(|&flag| !flag));
         let original = function.root_plan();
@@ -1143,7 +1245,7 @@ mod tests {
             state: 0,
             reply: 15,
         };
-        let analysis = RecordAnalysis::analyze(&loop_fn);
+        let mut analysis = RecordAnalysis::analyze(&loop_fn);
         let mut plan = loop_fn.root_plan();
         analysis.rewrite_root_plan(&loop_fn, &mut plan);
         let donors = analysis.compute_reuse_donors(&loop_fn, &plan);
@@ -1190,7 +1292,7 @@ mod tests {
             state: 8,
             reply: 7,
         };
-        let alias_analysis = RecordAnalysis::analyze(&aliased_fn);
+        let mut alias_analysis = RecordAnalysis::analyze(&aliased_fn);
         let mut alias_plan = aliased_fn.root_plan();
         alias_analysis.rewrite_root_plan(&aliased_fn, &mut alias_plan);
         let alias_donors = alias_analysis.compute_reuse_donors(&aliased_fn, &alias_plan);
@@ -1227,7 +1329,7 @@ mod tests {
             state: 5,
             reply: 5,
         };
-        let analysis = RecordAnalysis::analyze(&function);
+        let mut analysis = RecordAnalysis::analyze(&function);
         assert_eq!(analysis.forwarded[4], Some(3));
         let mut plan = function.root_plan();
         analysis.rewrite_root_plan(&function, &mut plan);
@@ -1264,7 +1366,7 @@ mod tests {
             state: 7,
             reply: 7,
         };
-        let analysis = RecordAnalysis::analyze(&function);
+        let mut analysis = RecordAnalysis::analyze(&function);
         let mut plan = function.root_plan();
         analysis.rewrite_root_plan(&function, &mut plan);
         let donors = analysis.compute_reuse_donors(&function, &plan);

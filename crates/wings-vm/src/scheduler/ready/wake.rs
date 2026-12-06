@@ -105,7 +105,12 @@ impl RunQueues {
 
     pub(in crate::scheduler) fn remove_ready_slot(&self, slot: usize) {
         for (worker, queue) in self.queues.iter().enumerate() {
-            if let Some(mailbox) = queue.remove_slot(slot, &self.ready_mask, 1u32 << worker) {
+            let bit = 1u32 << worker;
+            let (removed, requeued) = queue.remove_slot(slot, &self.ready_mask, bit);
+            if requeued {
+                self.changed.wake_bits(bit);
+            }
+            if let Some(mailbox) = removed {
                 let mut exec = mailbox.exec_lock();
                 exec.queued = false;
                 if exec.owner.is_none() {

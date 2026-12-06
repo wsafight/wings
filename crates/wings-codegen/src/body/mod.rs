@@ -88,9 +88,8 @@ pub(super) fn compile_body(
         .collect();
     let literals = literals::declare_literals(module, &mut context.func, function)?;
     let mut builder_context = FunctionBuilderContext::new();
-    let analysis = crate::sra::RecordAnalysis::analyze(function);
-    let mut plan = function.root_plan();
-    analysis.rewrite_root_plan(function, &mut plan);
+    let mut analysis = crate::sra::RecordAnalysis::analyze(function);
+    let plan = analysis.plan_for_body(function, matches!(kind, BodyKind::Procedure { .. }));
     let reuse_donors = analysis.compute_reuse_donors(function, &plan);
     let uses_heap = function
         .instructions

@@ -476,7 +476,7 @@ impl SharedMailbox {
                 backoff.snooze();
             }
             let message = unsafe { (*slot.data.get()).assume_init_read() };
-            slot.seq.store(pos + n, Ordering::Relaxed);
+            slot.seq.store(pos + n, Ordering::Release);
             drained.push(message);
         }
         unsafe {
@@ -551,11 +551,24 @@ impl SharedMailbox {
     }
 
     pub(super) fn keep_active_if_nonempty(&self) -> bool {
-        // `count()` includes producer reservations, so a mailbox that only
-        // looks non-empty while a push is mid-publish stays active and the
-        // producer's own enqueue keeps it scheduled.
-        let keep = !self.inner.stopping.load(Ordering::Acquire) && self.count() > 0;
-        self.inner.active_or_queued.store(keep, Ordering::Release);
+        if self.inner.stopping.load(Ordering::Acquire) {
+            self.inner.active_or_queued.store(false, Ordering::Release);
+            return false;
+        }
+        // Dekker pair with `try_push_fast` (which publishes `tail` then
+        // `fence(SeqCst)` then loads `active_or_queued`): clear
+        // `active_or_queued` with `SeqCst` before reading `tail` with `SeqCst`
+        // so a concurrent producer cannot miss both the active flag and our
+        // emptiness check.
+        self.inner.active_or_queued.store(false, Ordering::SeqCst);
+        let tail = self.inner.tail.load(Ordering::SeqCst);
+        let head = self.inner.head_atomic.load(Ordering::Acquire);
+        let stash = self.inner.stash_count.load(Ordering::Acquire);
+        let keep = tail.saturating_sub(head).saturating_add(stash) > 0
+            && !self.inner.stopping.load(Ordering::Acquire);
+        if keep {
+            self.inner.active_or_queued.store(true, Ordering::Release);
+        }
         keep
     }
 }

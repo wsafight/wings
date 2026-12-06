@@ -216,11 +216,13 @@ impl Server {
                         let Some(new_name) = params.get("newName").and_then(Value::as_str) else {
                             return vec![error(id, -32602, "expected newName string")];
                         };
-                        if !wings_syntax::is_valid_identifier(new_name) {
+                        if !wings_syntax::is_valid_identifier(new_name)
+                            || is_reserved_sema_name(new_name)
+                        {
                             return vec![error(
                                 id,
                                 -32602,
-                                "newName must be a valid non-keyword identifier",
+                                "newName must be a valid non-reserved identifier",
                             )];
                         }
                         match find_symbol_index(&document.analysis, offset) {
@@ -246,28 +248,7 @@ impl Server {
                         }
                     }
                     _ => {
-                        let mut labels = HashMap::new();
-                        for keyword in wings_syntax::KEYWORDS
-                            .iter()
-                            .map(|&(word, _)| word)
-                            .chain(wings_syntax::CONTEXTUAL_KEYWORDS.iter().copied())
-                        {
-                            labels.insert(keyword.to_owned(), json!({ "label": keyword, "kind": 14 }));
-                        }
-                        for ty in ["int", "bool", "str", "bytes", "pid", "req", "[int]"] {
-                            labels.insert(ty.to_owned(), json!({ "label": ty, "kind": 7 }));
-                        }
-                        for (name, detail) in [
-                            ("gc", "() -> ()"),
-                            ("fail", "([str]) -> ()"),
-                            ("spawn", "([Actor]) -> pid<Actor>"),
-                            ("send_after", "(int, msg) -> ()"),
-                            ("monitor", "(pid, handler) -> ()"),
-                            ("hostcall", "(str, bytes, int) -> bytes"),
-                            ("bytes::fill", "(int, int) -> bytes"),
-                        ] {
-                            labels.insert(name.to_owned(), json!({ "label": name, "kind": 3, "detail": detail }));
-                        }
+                        let mut labels: HashMap<String, Value> = HashMap::new();
                         for (name, detail) in [
                             ("len", "str/bytes -> int"),
                             ("is_empty", "[int]/str/bytes -> bool"),
@@ -287,7 +268,37 @@ impl Server {
                             ("ask", "pid.ask(msg, timeout: int, then: handler) -> req"),
                             ("cancel", "req.cancel() -> ()"),
                         ] {
-                            labels.insert(name.to_owned(), json!({ "label": name, "kind": 2, "detail": detail }));
+                            labels.insert(
+                                name.to_owned(),
+                                json!({ "label": name, "kind": 2, "detail": detail }),
+                            );
+                        }
+                        for keyword in wings_syntax::KEYWORDS
+                            .iter()
+                            .map(|&(word, _)| word)
+                            .chain(wings_syntax::CONTEXTUAL_KEYWORDS.iter().copied())
+                        {
+                            labels.insert(
+                                keyword.to_owned(),
+                                json!({ "label": keyword, "kind": 14 }),
+                            );
+                        }
+                        for ty in ["int", "bool", "str", "bytes", "pid", "req", "[int]"] {
+                            labels.insert(ty.to_owned(), json!({ "label": ty, "kind": 7 }));
+                        }
+                        for (name, detail) in [
+                            ("gc", "() -> ()"),
+                            ("fail", "([str]) -> ()"),
+                            ("spawn", "([Actor]) -> pid<Actor>"),
+                            ("send_after", "(int, msg) -> ()"),
+                            ("monitor", "(pid, handler) -> ()"),
+                            ("hostcall", "(str, bytes, int) -> bytes"),
+                            ("bytes::fill", "(int, int) -> bytes"),
+                        ] {
+                            labels.insert(
+                                name.to_owned(),
+                                json!({ "label": name, "kind": 3, "detail": detail }),
+                            );
                         }
                         for symbol in document.analysis.visible_symbols(offset) {
                             let kind = match symbol.kind {
@@ -295,10 +306,15 @@ impl Server {
                                 SymbolKind::Handler | SymbolKind::Function => 3,
                                 _ => 6,
                             };
-                            labels.insert(symbol.name.clone(), json!({ "label": symbol.name, "kind": kind, "detail": symbol.ty.to_string() }));
+                            labels.insert(
+                                symbol.name.clone(),
+                                json!({ "label": symbol.name, "kind": kind, "detail": symbol.ty.to_string() }),
+                            );
                         }
                         let mut items: Vec<Value> = labels.into_values().collect();
-                        items.sort_by(|left, right| left["label"].as_str().cmp(&right["label"].as_str()));
+                        items.sort_by(|left, right| {
+                            left["label"].as_str().cmp(&right["label"].as_str())
+                        });
                         json!({ "isIncomplete": false, "items": items })
                     }
                 };
@@ -380,9 +396,27 @@ impl Server {
     }
 }
 
+fn is_reserved_sema_name(name: &str) -> bool {
+    matches!(
+        name,
+        "int"
+            | "bool"
+            | "str"
+            | "bytes"
+            | "pid"
+            | "req"
+            | "unit"
+            | "box"
+            | "gc"
+            | "send_after"
+            | "monitor"
+            | "hostcall"
+    )
+}
+
 fn range(source: &SourceFile, span: Span) -> Value {
     let start = source.position(span.start).unwrap_or_default();
-    let end = source.position(span.end).unwrap_or(start);
+    let end = source.position(span.end.max(span.start)).unwrap_or(start);
     json!({ "start": { "line": start.line, "character": start.character }, "end": { "line": end.line, "character": end.character } })
 }
 
@@ -405,6 +439,21 @@ fn find_symbol_index(analysis: &Analysis, offset: usize) -> Option<usize> {
                 .symbols
                 .iter()
                 .position(|symbol| symbol.span.contains(offset))
+        })
+        .or_else(|| {
+            analysis
+                .references
+                .iter()
+                .find(|reference| {
+                    reference.span.start < reference.span.end && reference.span.end == offset
+                })
+                .map(|reference| reference.symbol)
+        })
+        .or_else(|| {
+            analysis
+                .symbols
+                .iter()
+                .position(|symbol| symbol.span.start < symbol.span.end && symbol.span.end == offset)
         })
 }
 

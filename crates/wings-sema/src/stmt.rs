@@ -304,12 +304,7 @@ impl Checker {
             }
             let arm_ty = self.block(&arm.body, &mut arm_scope);
             if let Some(expected) = &mut expected_result {
-                if *expected == Type::NullPid && matches!(arm_ty, Type::Pid | Type::ActorPid(_)) {
-                    *expected = arm_ty;
-                } else {
-                    let target = expected.clone();
-                    self.require(&arm_ty, &target, arm.body.span);
-                }
+                *expected = self.join_branch_types(expected, &arm_ty, arm.body.span);
             } else {
                 expected_result = Some(arm_ty);
             }

@@ -402,7 +402,11 @@ pub(super) fn finish_process(
         diagnostic = if result.is_err() && !actor.stopping && !closed {
             let name = &actor.module().manifest().handlers[handler].name;
             let mut handler_name = [0; 256];
-            handler_name[..name.len()].copy_from_slice(name.as_bytes());
+            let mut copy_len = name.len().min(handler_name.len());
+            while copy_len > 0 && !name.is_char_boundary(copy_len) {
+                copy_len -= 1;
+            }
+            handler_name[..copy_len].copy_from_slice(&name.as_bytes()[..copy_len]);
             let reason_text = result.as_ref().err().cloned().unwrap_or_default();
             let (fault, steps_consumed, max_steps, heap_allocated, heap_collections) =
                 match snapshot {

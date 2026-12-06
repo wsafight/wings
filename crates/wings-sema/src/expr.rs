@@ -422,14 +422,7 @@ impl Checker {
                 let then_type = self.block(then_branch, &mut scope.clone());
                 if let Some(else_block) = else_branch {
                     let else_type = self.block(else_block, &mut scope.clone());
-                    if then_type == Type::NullPid
-                        && matches!(else_type, Type::Pid | Type::ActorPid(_))
-                    {
-                        else_type
-                    } else {
-                        self.require(&else_type, &then_type, else_block.span);
-                        then_type
-                    }
+                    self.join_branch_types(&then_type, &else_type, else_block.span)
                 } else {
                     if then_type != Type::RequestId {
                         self.require(&then_type, &Type::Unit, then_branch.span);
@@ -511,6 +504,10 @@ impl Checker {
                     if left_type == Type::String {
                         self.require(&right_type, &Type::String, right.span);
                         Type::String
+                    } else if left_type == Type::Unknown && right_type == Type::String {
+                        Type::String
+                    } else if left_type == Type::Unknown && right_type == Type::Unknown {
+                        Type::Unknown
                     } else {
                         self.require(&left_type, &Type::Int, left_span);
                         self.require(&right_type, &Type::Int, right.span);
