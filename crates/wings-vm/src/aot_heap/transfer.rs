@@ -212,6 +212,13 @@ pub(super) unsafe fn export_heap_buffers(
         };
         p.string_mask = string_mask;
         p.validated_utf8_mask = string_mask;
+        // Single-field inline strings keep their export-time character count
+        // so receivers over any channel — direct messages, `ask` replies, or
+        // record fields — never rescan UTF-8 after copying the bytes.
+        if mask.count_ones() == 1 {
+            let index = mask.trailing_zeros() as usize;
+            p.char_len = char_lens[index];
+        }
         p
     };
 
@@ -323,7 +330,11 @@ unsafe fn import_bytes(context: &mut ScalarContext, data: &[u8]) -> Result<u64, 
     Err(STATUS_HEAP_EXHAUSTED)
 }
 
-unsafe fn import_validated_string(context: &mut ScalarContext, data: &[u8]) -> Result<u64, u32> {
+unsafe fn import_validated_string(
+    context: &mut ScalarContext,
+    data: &[u8],
+    cached_chars: Option<usize>,
+) -> Result<u64, u32> {
     let pointer = context.heap_data.cast::<AotHeap>();
     let mut buffer = unsafe { ops::acquire_managed_buffer(context, data.len()) }?;
     let mut offset = 0;
@@ -338,15 +349,24 @@ unsafe fn import_validated_string(context: &mut ScalarContext, data: &[u8]) -> R
         buffer.as_mut_vec().extend_from_slice(&data[offset..end]);
         offset = end;
     }
-    let char_len = if data.is_ascii() {
-        data.len()
-    } else {
-        // SAFETY: `validated_utf8_mask` is set exclusively from already-validated
-        // managed `STRING_LAYOUT` slots or Rust `&str` host inputs.
-        debug_assert!(std::str::from_utf8(data).is_ok());
-        unsafe { std::str::from_utf8_unchecked(data) }
-            .chars()
-            .count()
+    let char_len = match cached_chars {
+        Some(cached) => {
+            debug_assert_eq!(
+                Some(cached),
+                std::str::from_utf8(data).ok().map(|s| s.chars().count()),
+                "cached char_len must match the payload bytes"
+            );
+            cached
+        }
+        None if data.is_ascii() => data.len(),
+        None => {
+            // SAFETY: `validated_utf8_mask` is set exclusively from already-validated
+            // managed `STRING_LAYOUT` slots or Rust `&str` host inputs.
+            debug_assert!(std::str::from_utf8(data).is_ok());
+            unsafe { std::str::from_utf8_unchecked(data) }
+                .chars()
+                .count()
+        }
     };
     let mut buffer = Some(buffer);
     for attempt in 0..2 {
@@ -468,7 +488,8 @@ pub(crate) unsafe fn import_arguments(
                 let data = bytes.segment_slice(index, *argument);
                 if is_string {
                     if (bytes.validated_utf8_mask & bit) != 0 {
-                        unsafe { import_validated_string(context, data) }?
+                        let cached_chars = bytes.inline_char_len(index);
+                        unsafe { import_validated_string(context, data, cached_chars) }?
                     } else {
                         unsafe {
                             string_literal(

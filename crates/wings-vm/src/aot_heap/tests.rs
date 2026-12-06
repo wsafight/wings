@@ -2454,6 +2454,87 @@ fn string_metadata_preserves_char_len_across_shared_transfers_and_o1_fast_paths(
 }
 
 #[test]
+fn single_field_inline_strings_carry_char_len_while_multi_field_payloads_do_not() {
+    let limits = Resources {
+        bytes: 1 << 20,
+        ..Resources::default()
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant(limits).unwrap();
+    let s_acc = tenant.process(limits).unwrap();
+    let r_acc = tenant.process(limits).unwrap();
+    let mut sender = AotHeap::new(&s_acc, 8).unwrap();
+    let mut receiver = AotHeap::new(&r_acc, 8).unwrap();
+    let flag = std::sync::atomic::AtomicU32::new(0);
+    let mut s_ctx = context(&mut sender, &flag);
+    s_ctx.slow_path = Some(resume_one_step);
+    let mut r_ctx = context(&mut receiver, &flag);
+    r_ctx.slow_path = Some(resume_one_step);
+
+    // 40 bytes / 14 scalar values — well under SHARED_BYTES_THRESHOLD, so the
+    // payload stays inline (`Owned` on the reply path).
+    let text = "中😀".repeat(7);
+    let (status, small) = unsafe {
+        bytes(
+            &mut s_ctx,
+            wings_abi::HEAP_STRING_LITERAL,
+            [text.as_ptr() as usize as i64, text.len() as i64, 0],
+        )
+    };
+    assert_eq!(status, STATUS_OK);
+    let roots = [small];
+    let frame = ShadowFrame {
+        previous: std::ptr::null(),
+        slots: roots.as_ptr(),
+        count: 1,
+    };
+    s_ctx.roots = &frame;
+    s_ctx.slow_path = Some(collect_on_resume);
+
+    let mut single = [small as i64];
+    let payload = unsafe { export_buffers(&mut s_ctx, &mut single, 0, 1) }.unwrap();
+    assert!(payload.shared.is_none() && payload.shared_segments.is_none());
+    assert_eq!(payload.char_len, Some(14));
+    assert_eq!(payload.inline_char_len(0), Some(14));
+    unsafe { import_arguments(&mut r_ctx, &mut single, &ListPayload::default(), &payload) }
+        .unwrap();
+    let imported = single[0] as u64;
+    r_ctx.remaining_steps = 0;
+    assert_eq!(
+        unsafe {
+            bytes(
+                &mut r_ctx,
+                wings_abi::HEAP_STRING_LEN,
+                [imported as i64, 0, 0],
+            )
+        },
+        (STATUS_OK, 14)
+    );
+    r_ctx.remaining_steps = 4096;
+    drop(payload);
+
+    // Two fields spread across one payload: the single count cannot describe
+    // both, so no field inherits a cached inline length — but the bytes and
+    // lengths still roundtrip exactly.
+    let mut pair = [small as i64, small as i64];
+    let multi = unsafe { export_buffers(&mut s_ctx, &mut pair, 0, 3) }.unwrap();
+    assert_eq!(multi.char_len, None);
+    assert_eq!(multi.inline_char_len(0), None);
+    assert_eq!(multi.inline_char_len(1), None);
+    unsafe { import_arguments(&mut r_ctx, &mut pair, &ListPayload::default(), &multi) }.unwrap();
+    for slot in pair {
+        let reference = receiver.heap.import_reference(slot as u64).unwrap();
+        assert_eq!(
+            receiver.heap.string_bytes(reference).unwrap(),
+            text.as_bytes()
+        );
+    }
+    receiver.clear_incoming();
+    drop((multi, sender, receiver, s_acc, r_acc, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
 fn slot_unique_flag_tracks_inline_records_cons_cells_commits_children_and_gc() {
     let schemas = [wings_abi::RecordSchema {
         name: "Pair".into(),

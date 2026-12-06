@@ -17,7 +17,14 @@ pub(crate) struct BytePayload {
     pub(crate) validated_utf8_mask: u64,
     pub data: Vec<u8>,
     pub shared: Option<Arc<[u8]>>,
-    pub(crate) shared_char_len: Option<u32>,
+    /// Cached UTF-8 character count for the payload's string bytes. For a
+    /// single-shared layout this describes the shared segment itself and is
+    /// valid regardless of how many fields the mask carries (the segment is
+    /// per-field metadata). For inline storage it is only meaningful when the
+    /// payload carries exactly one byte field — `inline_char_len` enforces
+    /// that distinction so a multi-field payload can never confuse one
+    /// field's count for another's.
+    pub(crate) char_len: Option<u32>,
     pub(crate) shared_segments: Option<Box<[SharedSegment]>>,
     charge: Option<Reservation>,
     reply: Option<crate::BytesReply>,
@@ -35,7 +42,7 @@ impl BytePayload {
             validated_utf8_mask: 0,
             data: Vec::new(),
             shared: None,
-            shared_char_len: None,
+            char_len: None,
             shared_segments: None,
             charge: None,
             reply: None,
@@ -66,7 +73,7 @@ impl BytePayload {
             validated_utf8_mask: 0,
             data,
             shared: None,
-            shared_char_len: None,
+            char_len: None,
             shared_segments: None,
             charge: Some(charge),
             reply: None,
@@ -101,7 +108,7 @@ impl BytePayload {
             validated_utf8_mask: string_mask,
             data: Vec::new(),
             shared: Some(shared),
-            shared_char_len: char_len,
+            char_len,
             shared_segments: None,
             charge: Some(charge),
             reply: None,
@@ -160,7 +167,7 @@ impl BytePayload {
             validated_utf8_mask: string_mask,
             data,
             shared: None,
-            shared_char_len: None,
+            char_len: None,
             shared_segments: Some(segments),
             charge: Some(charge),
             reply: None,
@@ -236,11 +243,36 @@ impl BytePayload {
             return None;
         }
         if let Some(single) = &self.shared {
-            return Some((single, self.shared_char_len.map(|n| n as usize)));
+            return Some((single, self.char_len.map(|n| n as usize)));
         }
         let seg_idx = (self.shared_mask & (bit - 1)).count_ones() as usize;
         let seg = self.shared_segments.as_deref()?.get(seg_idx)?;
         Some((&seg.data, seg.char_len.map(|n| n as usize)))
+    }
+
+    /// Cached character count for an *inline* string field, covering both
+    /// direct messages and reply completions. Unlike shared segments — whose
+    /// counts are per-segment metadata — one payload-level count can only
+    /// describe a payload carrying exactly one byte field, so single-shared
+    /// layouts with extra zero-length fields deliberately report `None` here
+    /// even though `shared_entry_at` still serves the segment's own count.
+    #[inline]
+    pub(crate) fn inline_char_len(&self, index: usize) -> Option<usize> {
+        if let Some(reply) = &self.reply {
+            return (index == 2)
+                .then(|| reply.char_len())
+                .flatten()
+                .map(|n| n as usize);
+        }
+        if let Some(rec) = &self.record_reply {
+            return index
+                .checked_sub(2)
+                .and_then(|inner| rec.payload_bytes().inline_char_len(inner));
+        }
+        if self.mask.count_ones() != 1 || (self.shared_mask & (1u64 << index)) != 0 {
+            return None;
+        }
+        self.char_len.map(|n| n as usize)
     }
 
     #[inline]

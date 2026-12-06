@@ -62,7 +62,7 @@ impl BytesReply {
             ..Resources::default()
         })?;
         let storage = payload.take_charge().ok_or("unaccounted byte reply")?;
-        let char_len = payload.shared_char_len;
+        let char_len = payload.char_len;
         let bytes = match payload.shared {
             Some(shared) => crate::heap::ByteStorage::Shared(shared),
             None => crate::heap::ByteStorage::Owned(payload.data),
@@ -85,6 +85,14 @@ impl BytesReply {
             }
             crate::heap::ByteStorage::Owned(_) => None,
         }
+    }
+
+    /// Character count cached at export time. Populated for string replies
+    /// over both `Shared` and `Owned` storage so receivers never rescan UTF-8;
+    /// `None` for plain byte replies.
+    #[inline]
+    pub(crate) fn char_len(&self) -> Option<u32> {
+        self.inner.char_len
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -464,6 +472,35 @@ mod tests {
             drop(guard);
             assert_eq!(vm.used(), Resources::default());
         }
+    }
+
+    #[test]
+    fn validated_string_replies_keep_exported_char_len_through_owned_completion() {
+        let cap = limits(1 << 20);
+        let vm = ResourceAccount::vm(cap);
+        let tenant = vm.tenant(cap).unwrap();
+        let process = tenant.process(cap).unwrap();
+        // 42 bytes / 14 scalar values: small enough to stay inline in the
+        // payload, so the reply stores `Owned` bytes rather than a shared Arc.
+        let text = "中😀".repeat(7);
+        let mut exported = payload(&process, text.as_bytes());
+        exported.validated_utf8_mask = 1;
+        exported.char_len = Some(14);
+        let reply = StringReply::from_validated_payload(&process, exported).unwrap();
+        assert!(matches!(
+            reply.storage().inner.bytes,
+            crate::heap::ByteStorage::Owned(_)
+        ));
+        assert_eq!(reply.storage().char_len(), Some(14));
+        let completion = BytePayload::string_completion(Some(reply));
+        assert_eq!(completion.inline_char_len(2), Some(14));
+        // Plain byte replies never carry a character count.
+        let mut bytes_only = payload(&process, b"raw");
+        bytes_only.string_mask = 0;
+        let byte_reply = BytesReply::from_payload(&process, bytes_only).unwrap();
+        assert_eq!(byte_reply.char_len(), None);
+        drop((completion, byte_reply, process, tenant));
+        assert_eq!(vm.used(), Resources::default());
     }
 
     #[test]
