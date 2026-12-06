@@ -16,8 +16,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::Serialize;
 use wings_abi::{MAX_RECORD_REPLY_NODES, ValueType};
 use wings_vm::{
     MessageValue, RequestOutcome, ResourceAccount, Resources, ScalarModule, SchedulerHandle,
@@ -28,6 +27,7 @@ use super::io as cli_io;
 use crate::cli;
 
 mod http;
+mod json_arena;
 #[cfg(unix)]
 mod poller;
 mod pool;
@@ -35,6 +35,8 @@ mod pool;
 mod reactor;
 #[cfg(unix)]
 mod reactor_frames;
+#[cfg(unix)]
+mod reactor_pool;
 mod rpc;
 #[cfg(not(unix))]
 use http::handle_http_connection;
@@ -44,7 +46,7 @@ use pool::finish_graceful_drain;
 #[cfg(any(not(unix), test))]
 use pool::{ConnectionTracker, ServeWorkerPool, wait_for_listener_ready};
 use pool::{SHUTDOWN_REQUESTED, ShutdownSignalGuard};
-use rpc::{ErrorResponse, RouteError, RpcEnvelope, RpcError, execute_rpc};
+use rpc::{ErrorResponse, RouteError, RpcError, execute_rpc};
 
 const MAX_LINE_BYTES: usize = 64 << 10;
 const MAX_HTTP_HEADERS_BYTES: usize = 8 << 10;
@@ -73,12 +75,14 @@ pub fn serve_stdio(
     let (reader, writer) = stdio.streams();
     let (mut line, _line_charge) = reserve_vec(cli_account, MAX_LINE_BYTES)?;
     let (mut out, _out_charge) = reserve_vec(cli_account, MAX_RESPONSE_BYTES)?;
+    let mut json_scratch = json_arena::JsonScratch::default();
+    let mut byte_args = Vec::new();
     while read_bounded_line(reader, &mut line, MAX_LINE_BYTES)? {
         let trimmed = trim_ascii(&line);
         if trimmed.is_empty() {
             continue;
         }
-        let rpc: RpcEnvelope = serde_json::from_slice(trimmed).map_err(|e| e.to_string())?;
+        let (view, msg_name, args) = json_scratch.parse_envelope(trimmed)?;
         out.clear();
         execute_rpc(
             cli_account,
@@ -87,8 +91,10 @@ pub fn serve_stdio(
             entry_pid,
             handle,
             max_steps,
-            &rpc.message,
-            &rpc.args,
+            view,
+            msg_name,
+            args,
+            &mut byte_args,
             &mut out,
         )?;
         writer.write_all(&out).map_err(|e| e.to_string())?;
@@ -187,7 +193,7 @@ fn serve_listener(
 ) -> Result<(), String> {
     #[cfg(unix)]
     {
-        reactor::serve_reactor(
+        reactor_pool::serve_reactor(
             protocol,
             addr,
             app_tenant,
@@ -343,27 +349,33 @@ fn handle_tcp_connection(
     let mut reader = BufReader::with_capacity(8192, stream);
     let (mut line, _line_charge) = reserve_vec(account, MAX_LINE_BYTES)?;
     let (mut out, _out_charge) = reserve_vec(account, MAX_RESPONSE_BYTES)?;
+    let mut json_scratch = json_arena::JsonScratch::default();
+    let mut byte_args = Vec::new();
     while read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES)? {
         let trimmed = trim_ascii(&line);
         if trimmed.is_empty() {
             continue;
         }
         out.clear();
-        let rpc_res: Result<RpcEnvelope, RpcError> =
-            serde_json::from_slice(trimmed).map_err(|e| RpcError::BadRequest(e.to_string()));
-        match rpc_res.and_then(|rpc| {
-            execute_rpc(
-                account,
-                &adapter,
-                entry_module,
-                entry_pid,
-                handle,
-                max_steps,
-                &rpc.message,
-                &rpc.args,
-                &mut out,
-            )
-        }) {
+        let rpc_res = json_scratch
+            .parse_envelope(trimmed)
+            .map_err(RpcError::BadRequest)
+            .and_then(|(view, msg_name, args)| {
+                execute_rpc(
+                    account,
+                    &adapter,
+                    entry_module,
+                    entry_pid,
+                    handle,
+                    max_steps,
+                    view,
+                    msg_name,
+                    args,
+                    &mut byte_args,
+                    &mut out,
+                )
+            });
+        match rpc_res {
             Ok(()) => {
                 writer.write_all(&out).map_err(|e| e.to_string())?;
                 writer.flush().map_err(|e| e.to_string())?;

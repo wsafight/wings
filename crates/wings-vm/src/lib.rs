@@ -62,7 +62,7 @@ pub use hostcall::{
     HostcallError, HostcallResponse, MAX_HOSTCALL_PAYLOAD_BYTES,
 };
 pub use ingress::{IngressSender, IngressWake};
-pub use ingress_requests::IngressRequest;
+pub use ingress_requests::{IngressRequest, MAX_REACTOR_SHARDS};
 pub use module::{HandlerId, ScalarModule};
 pub use native_memory::{
     NativeMemoryLedger, NativeProcessMemory, native_memory_ledger, sample_process_memory,

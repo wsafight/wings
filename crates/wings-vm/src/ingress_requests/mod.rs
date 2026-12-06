@@ -49,13 +49,14 @@ impl Deref for AlignedWord {
     }
 }
 
+pub const MAX_REACTOR_SHARDS: usize = 16;
+const NO_REACTOR_SHARD: u8 = u8::MAX;
+
 pub(crate) struct ReplyTable {
     slots: Box<[ReplySlot]>,
     free: Box<[AlignedWord]>,
     #[cfg(unix)]
-    reactor_wake_fd: AtomicI32,
-    #[cfg(unix)]
-    reactor_wake_pending: AtomicBool,
+    reactor_wakes: [(AtomicI32, AtomicBool); MAX_REACTOR_SHARDS],
     account: ResourceAccount,
     _charge: Reservation,
 }
@@ -65,6 +66,8 @@ struct ReplySlot {
     locked: AtomicBool,
     phase: AtomicU8,
     has_waiter: AtomicBool,
+    #[cfg(unix)]
+    reactor_shard: AtomicU8,
     scalar_value: AtomicI64,
     deadline: UnsafeCell<Instant>,
     state: UnsafeCell<SlotState>,
@@ -179,6 +182,8 @@ impl ReplyTable {
             locked: AtomicBool::new(false),
             phase: AtomicU8::new(PHASE_PENDING),
             has_waiter: AtomicBool::new(false),
+            #[cfg(unix)]
+            reactor_shard: AtomicU8::new(NO_REACTOR_SHARD),
             scalar_value: AtomicI64::new(0),
             deadline: UnsafeCell::new(now),
             state: UnsafeCell::new(SlotState {
@@ -206,9 +211,7 @@ impl ReplyTable {
             slots: slots.into_boxed_slice(),
             free: free.into_boxed_slice(),
             #[cfg(unix)]
-            reactor_wake_fd: AtomicI32::new(-1),
-            #[cfg(unix)]
-            reactor_wake_pending: AtomicBool::new(false),
+            reactor_wakes: std::array::from_fn(|_| (AtomicI32::new(-1), AtomicBool::new(false))),
             account: account.clone(),
             _charge: charge,
         }))
@@ -261,26 +264,56 @@ impl ReplyTable {
 
     #[cfg(unix)]
     pub(crate) fn set_reactor_wake_fd(&self, fd: i32) {
-        self.reactor_wake_fd.store(fd, Ordering::Release);
-        self.reactor_wake_pending.store(false, Ordering::Release);
+        self.set_reactor_wake_fd_shard(0, fd);
     }
 
     #[cfg(unix)]
     pub(crate) fn ack_reactor_wake(&self) {
-        self.reactor_wake_pending.store(false, Ordering::SeqCst);
+        self.ack_reactor_wake_shard(0);
     }
 
+    #[cfg(unix)]
+    pub(crate) fn set_reactor_wake_fd_shard(&self, shard: usize, fd: i32) {
+        if let Some((wake_fd, pending)) = self.reactor_wakes.get(shard) {
+            wake_fd.store(fd, Ordering::Release);
+            pending.store(false, Ordering::Release);
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn ack_reactor_wake_shard(&self, shard: usize) {
+        if let Some((_, pending)) = self.reactor_wakes.get(shard) {
+            pending.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(unix)]
     #[inline]
-    fn notify_reactor_wake(&self) {
-        #[cfg(unix)]
-        {
-            let fd = self.reactor_wake_fd.load(Ordering::Acquire);
-            if fd >= 0 && !self.reactor_wake_pending.swap(true, Ordering::AcqRel) {
+    pub(crate) fn notify_reactor_shard(&self, shard: usize) {
+        if let Some((wake_fd, pending)) = self.reactor_wakes.get(shard) {
+            let fd = wake_fd.load(Ordering::Acquire);
+            if fd >= 0 && !pending.swap(true, Ordering::AcqRel) {
                 let byte: u8 = 1;
                 // SAFETY: `fd` is a registered non-blocking pipe write end; ignoring EAGAIN/EBADF.
                 let _ = unsafe { libc::write(fd, std::ptr::from_ref(&byte).cast(), 1) };
             }
         }
+    }
+
+    #[inline]
+    fn notify_reactor_wake(&self, index: usize) {
+        #[cfg(unix)]
+        {
+            let shard = self.slots[index].reactor_shard.load(Ordering::Acquire);
+            let target = if shard == NO_REACTOR_SHARD {
+                0
+            } else {
+                shard as usize
+            };
+            self.notify_reactor_shard(target);
+        }
+        #[cfg(not(unix))]
+        let _ = index;
     }
 
     #[inline]
@@ -291,7 +324,7 @@ impl ReplyTable {
         if self.slots[index].has_waiter.load(Ordering::SeqCst) {
             self.wake_slot_waiter(index);
         }
-        self.notify_reactor_wake();
+        self.notify_reactor_wake(index);
     }
 
     #[inline]
@@ -300,7 +333,7 @@ impl ReplyTable {
         if self.slots[index].has_waiter.load(Ordering::Relaxed) {
             self.wake_slot_waiter(index);
         }
-        self.notify_reactor_wake();
+        self.notify_reactor_wake(index);
     }
 
     pub(crate) fn start(
@@ -362,6 +395,10 @@ impl ReplyTable {
                 *slot_ref.deadline.get() = deadline;
                 generation
             };
+            #[cfg(unix)]
+            slot_ref
+                .reactor_shard
+                .store(NO_REACTOR_SHARD, Ordering::Relaxed);
             slot_ref.phase.store(PHASE_PENDING, Ordering::Release);
             return Ok((
                 IngressRequest {
@@ -452,7 +489,7 @@ impl ReplyTable {
         if let Some(thread) = thread {
             thread.unpark();
         }
-        self.notify_reactor_wake();
+        self.notify_reactor_wake(index);
     }
 }
 

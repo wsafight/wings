@@ -165,7 +165,7 @@ fn reactor_handles_64_concurrent_keepalive_http_connections_without_blocking() {
     let tenant_reactor = tenant.clone();
     let handle_reactor = handle.clone();
     let server = thread::spawn(move || {
-        reactor::serve_reactor_on_listener(
+        reactor_pool::serve_reactor_on_listener(
             ServeProtocol::Http,
             listener,
             &stop_reactor,
@@ -252,7 +252,7 @@ fn native_reactor_reuses_slab_slots_and_handles_half_closed_and_pipelined_http()
     let tenant_reactor = tenant.clone();
     let handle_reactor = handle.clone();
     let server = thread::spawn(move || {
-        reactor::serve_reactor_on_listener(
+        reactor_pool::serve_reactor_on_listener(
             ServeProtocol::Http,
             listener,
             &stop_reactor,
@@ -303,6 +303,148 @@ fn native_reactor_reuses_slab_slots_and_handles_half_closed_and_pipelined_http()
 
     stop.store(true, Ordering::Release);
     server.join().unwrap();
+    drop((handle, scheduler, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn zero_alloc_json_scratch_borrows_unescaped_strings_and_reuses_arena_across_requests() {
+    let mut scratch = json_arena::JsonScratch::default();
+    let raw = br#"{"message":"ProcessBatch","args":[42,true,null,"fast-borrowed","esc\nstr",[1,-2,3],{"a":7,"b":"ok"}]}"#;
+
+    let (view, msg, args) = scratch.parse_envelope(raw).unwrap();
+    assert_eq!(msg, "ProcessBatch");
+    // Unescaped `message` and `"fast-borrowed"` point directly inside `raw`!
+    let raw_range = raw.as_ptr() as usize..raw.as_ptr() as usize + raw.len();
+    assert!(raw_range.contains(&(msg.as_ptr() as usize)));
+    assert_eq!(args.len(), 7);
+    assert_eq!(view.as_i64(args[0]), Some(42));
+    assert_eq!(view.as_bool(args[1]), Some(true));
+    assert!(view.is_null(args[2]));
+    let s_borrowed = view.as_str(args[3]).unwrap();
+    assert_eq!(s_borrowed, "fast-borrowed");
+    assert!(raw_range.contains(&(s_borrowed.as_ptr() as usize)));
+    assert_eq!(view.as_str(args[4]), Some("esc\nstr"));
+    let arr = view.as_array(args[5]).unwrap();
+    assert_eq!(arr.len(), 3);
+    assert_eq!(view.as_i64(arr[1]), Some(-2));
+    let obj = view.as_object(args[6]).unwrap();
+    assert_eq!(obj.len(), 2);
+
+    // Unknown field, duplicate field, and missing message are rejected cleanly.
+    assert!(scratch.parse_envelope(br#"{"args":[1]}"#).is_err());
+    assert!(
+        scratch
+            .parse_envelope(br#"{"message":"A","extra":1}"#)
+            .is_err()
+    );
+    assert!(
+        scratch
+            .parse_envelope(br#"{"message":"A","message":"B"}"#)
+            .is_err()
+    );
+
+    // HTTP route modes: empty body -> [], array body -> [...], {"args":[...]} -> [...], struct object -> [obj].
+    let (_, h1, a1) = scratch.parse_http_route("/Ping", b"   ").unwrap();
+    assert_eq!(h1, "Ping");
+    assert!(a1.is_empty());
+
+    let (v2, h2, a2) = scratch
+        .parse_http_route("/Send", br#"{"args":[9,"hi"]}"#)
+        .unwrap();
+    assert_eq!(h2, "Send");
+    assert_eq!(a2.len(), 2);
+    assert_eq!(v2.as_i64(a2[0]), Some(9));
+    assert_eq!(v2.as_str(a2[1]), Some("hi"));
+
+    let (v3, h3, a3) = scratch
+        .parse_http_route("/Update", br#"{"x":1,"y":2}"#)
+        .unwrap();
+    assert_eq!(h3, "Update");
+    assert_eq!(a3.len(), 1);
+    assert_eq!(v3.as_object(a3[0]).unwrap().len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn multi_reactor_pool_distributes_pipelined_tcp_and_http_connections_across_4_shards() {
+    use wings_vm::{Scheduler, SchedulerConfig};
+
+    let limits = Resources {
+        bytes: 128 << 20,
+        processes: 128,
+        messages: 512,
+        requests: 256,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 4,
+            capacity: 16,
+            requests: 128,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    assert_eq!(handle.worker_count(), 4);
+
+    // Test multi-reactor TCP pipelining across 16 concurrent clients (4 per reactor shard).
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_addr = tcp_listener.local_addr().unwrap();
+    tcp_listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_tcp = Arc::clone(&stop);
+    let tenant_tcp = tenant.clone();
+    let handle_tcp = handle.clone();
+    let tcp_server = thread::spawn(move || {
+        reactor_pool::serve_reactor_on_listener(
+            ServeProtocol::Tcp,
+            tcp_listener,
+            &stop_tcp,
+            None,
+            &tenant_tcp,
+            None,
+            &handle_tcp,
+            1024,
+        )
+        .unwrap();
+    });
+
+    let mut client_threads = Vec::new();
+    for _ in 0..16 {
+        client_threads.push(thread::spawn(move || {
+            let mut s = TcpStream::connect(tcp_addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            // Send 3 pipelined JSON-RPC frames in a single write (exercises read_pos cursor without memmove!).
+            s.write_all(
+                b"{\"message\":\"NoSuch1\",\"args\":[1,\"hello\"]}\n\
+                  {\"message\":\"NoSuch2\",\"args\":[]}\n\
+                  {\"message\":\"NoSuch3\",\"args\":[[1,2,3]]}\n",
+            )
+            .unwrap();
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            let lines: Vec<_> = resp.lines().collect();
+            assert_eq!(
+                lines.len(),
+                3,
+                "expected 3 pipelined responses, got: {resp}"
+            );
+            assert!(lines[0].contains("NoSuch1"));
+            assert!(lines[1].contains("NoSuch2"));
+            assert!(lines[2].contains("NoSuch3"));
+        }));
+    }
+    for t in client_threads {
+        t.join().unwrap();
+    }
+
+    stop.store(true, Ordering::Release);
+    tcp_server.join().unwrap();
     drop((handle, scheduler, tenant));
     assert_eq!(vm.used(), Resources::default());
 }

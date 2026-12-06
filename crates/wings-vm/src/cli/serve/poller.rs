@@ -40,11 +40,6 @@ impl ConnSlab {
     }
 
     #[inline]
-    pub(super) fn len(&self) -> usize {
-        self.active_count
-    }
-
-    #[inline]
     pub(super) fn is_empty(&self) -> bool {
         self.active_count == 0
     }

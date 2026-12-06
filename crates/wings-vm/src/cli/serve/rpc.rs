@@ -1,18 +1,12 @@
+use super::json_arena::{JNode, JsonView};
 use super::*;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RpcEnvelope {
-    pub(super) message: String,
-    #[serde(default)]
-    pub(super) args: Vec<Value>,
-}
 
 #[derive(Serialize)]
 pub(super) struct ErrorResponse<'msg> {
     pub(super) error: &'msg str,
 }
 
+#[derive(Debug)]
 pub(super) enum RouteError {
     NotFound,
     BadRequest(String),
@@ -100,8 +94,10 @@ pub(super) fn execute_rpc(
     entry_pid: SchedulerPid,
     handle: &SchedulerHandle,
     max_steps: u64,
+    view: JsonView<'_>,
     message_name: &str,
-    raw_args: &[Value],
+    raw_args: &[JNode],
+    byte_storage: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) -> Result<(), RpcError> {
     match submit_rpc(
@@ -111,8 +107,10 @@ pub(super) fn execute_rpc(
         entry_pid,
         handle,
         max_steps,
+        view,
         message_name,
         raw_args,
+        byte_storage,
         out,
     )? {
         RpcSubmission::Immediate => Ok(()),
@@ -137,8 +135,10 @@ pub(super) fn submit_rpc(
     entry_pid: SchedulerPid,
     handle: &SchedulerHandle,
     max_steps: u64,
+    view: JsonView<'_>,
     message_name: &str,
-    raw_args: &[Value],
+    raw_args: &[JNode],
+    byte_storage: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) -> Result<RpcSubmission, RpcError> {
     if !wings_artifact::valid_name(message_name) {
@@ -150,18 +150,19 @@ pub(super) fn submit_rpc(
     let schema = handler.schema();
     let reply_type = schema.reply;
     let records = &entry_module.manifest().records;
-    let mut leaves: [(ValueType, &Value); 64] = [(ValueType::Unit, &Value::Null); 64];
+    let mut leaves: [(ValueType, JNode); 64] = [(ValueType::Unit, JNode::Null); 64];
     let mut leaf_count = 0usize;
     if raw_args.len() == schema.parameters.len()
         && schema
             .parameters
             .iter()
             .zip(raw_args)
-            .all(|((_, ty), val)| !is_struct_object_for_flat_leaf(*ty, val))
+            .all(|((_, ty), &val)| !is_struct_object_for_flat_leaf(view, *ty, val))
     {
         let mut node_budget = MAX_RECORD_REPLY_NODES;
-        for ((_, ty), val) in schema.parameters.iter().zip(raw_args) {
+        for ((_, ty), &val) in schema.parameters.iter().zip(raw_args) {
             expand_json_param(
+                view,
                 records,
                 *ty,
                 val,
@@ -173,6 +174,7 @@ pub(super) fn submit_rpc(
         }
     } else {
         match_flattened_args(
+            view,
             records,
             &schema.parameters,
             raw_args,
@@ -185,11 +187,12 @@ pub(super) fn submit_rpc(
     let mut list_storage = [0i64; 64];
     let mut list_used = 0usize;
     let mut byte_count = 0usize;
-    for (ty, val) in &leaves[..leaf_count] {
+    let mut bytes_only_count = 0usize;
+    for &(ty, val) in &leaves[..leaf_count] {
         match ty {
             ValueType::StringRef => {
-                let s = val
-                    .as_str()
+                let s = view
+                    .as_str(val)
                     .ok_or_else(|| RpcError::BadRequest("expected a String argument".into()))?;
                 if s.len() > 65536 - byte_count {
                     return Err(RpcError::BadRequest(
@@ -199,22 +202,23 @@ pub(super) fn submit_rpc(
                 byte_count += s.len();
             }
             ValueType::BytesRef => {
-                let arr = extract_bytes_array(val).map_err(RpcError::BadRequest)?;
+                let arr = extract_bytes_array(view, val).map_err(RpcError::BadRequest)?;
                 if arr.len() > 65536 - byte_count {
                     return Err(RpcError::BadRequest(
                         "message strings and bytes exceed 65536 total bytes".into(),
                     ));
                 }
                 byte_count += arr.len();
+                bytes_only_count += arr.len();
             }
             _ => {}
         }
     }
-    let _byte_charge = if byte_count > 0 {
+    let _byte_charge = if bytes_only_count > 0 {
         Some(
             account
                 .reserve(Resources {
-                    bytes: byte_count as u64,
+                    bytes: bytes_only_count as u64,
                     ..Resources::default()
                 })
                 .map_err(RpcError::from_dispatch_error)?,
@@ -222,17 +226,17 @@ pub(super) fn submit_rpc(
     } else {
         None
     };
-    let mut byte_storage = Vec::new();
-    if byte_count > 0 {
+    byte_storage.clear();
+    if bytes_only_count > byte_storage.capacity() {
         byte_storage
-            .try_reserve_exact(byte_count)
+            .try_reserve(bytes_only_count - byte_storage.capacity())
             .map_err(|e| RpcError::Backpressure(e.to_string()))?;
     }
     let mut segments = [(0usize, 0usize); 64];
-    for (idx, (ty, val)) in leaves[..leaf_count].iter().enumerate() {
+    for (idx, &(ty, val)) in leaves[..leaf_count].iter().enumerate() {
         match ty {
             ValueType::ListRef => {
-                let arr = val.as_array().ok_or_else(|| {
+                let arr = view.as_array(val).ok_or_else(|| {
                     RpcError::BadRequest("expected an IntList array argument".into())
                 })?;
                 if arr.len() > 64 - list_used {
@@ -241,8 +245,8 @@ pub(super) fn submit_rpc(
                     ));
                 }
                 let start = list_used;
-                for item in arr {
-                    let n = item.as_i64().ok_or_else(|| {
+                for &item in arr {
+                    let n = view.as_i64(item).ok_or_else(|| {
                         RpcError::BadRequest("expected i64 elements in IntList".into())
                     })?;
                     list_storage[list_used] = n;
@@ -251,11 +255,11 @@ pub(super) fn submit_rpc(
                 segments[idx] = (start, arr.len());
             }
             ValueType::BytesRef => {
-                let arr = extract_bytes_array(val).map_err(RpcError::BadRequest)?;
+                let arr = extract_bytes_array(view, val).map_err(RpcError::BadRequest)?;
                 let start = byte_storage.len();
-                for item in arr {
-                    let b = item
-                        .as_u64()
+                for &item in arr {
+                    let b = view
+                        .as_u64(item)
                         .and_then(|n| u8::try_from(n).ok())
                         .ok_or_else(|| {
                             RpcError::BadRequest("expected 0..=255 byte elements".into())
@@ -269,24 +273,24 @@ pub(super) fn submit_rpc(
     }
 
     let mut message_values = [MessageValue::Unit; 64];
-    for (idx, (ty, val)) in leaves[..leaf_count].iter().enumerate() {
+    for (idx, &(ty, val)) in leaves[..leaf_count].iter().enumerate() {
         message_values[idx] = match ty {
             ValueType::Int => MessageValue::Int(
-                val.as_i64()
+                view.as_i64(val)
                     .ok_or_else(|| RpcError::BadRequest("expected an i64 argument".into()))?,
             ),
             ValueType::Bool => MessageValue::Bool(
-                val.as_bool()
+                view.as_bool(val)
                     .ok_or_else(|| RpcError::BadRequest("expected a Bool argument".into()))?,
             ),
             ValueType::Unit => {
-                if !val.is_null() {
+                if !view.is_null(val) {
                     return Err(RpcError::BadRequest("expected null for Unit".into()));
                 }
                 MessageValue::Unit
             }
             ValueType::StringRef => MessageValue::String(
-                val.as_str()
+                view.as_str(val)
                     .ok_or_else(|| RpcError::BadRequest("expected a String argument".into()))?,
             ),
             ValueType::ListRef => {
