@@ -267,7 +267,7 @@ fn run_shared(control: Arc<SharedControl>) {
             control.sleeping_until_ns.store(earliest, Ordering::SeqCst);
             let mut earlier_appeared = false;
             for slot in control.slots.iter() {
-                let recheck = slot.packed.load(Ordering::Acquire);
+                let recheck = slot.packed.load(Ordering::SeqCst);
                 if recheck & ARMED_BIT != 0 && packed_ns(recheck) < earliest {
                     earlier_appeared = true;
                     break;

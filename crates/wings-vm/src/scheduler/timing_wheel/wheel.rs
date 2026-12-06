@@ -408,7 +408,10 @@ impl TimerWheel {
 
     fn harvest_due(&mut self, now: Instant) {
         let now_tick = self.tick_of(now);
-        let advance = now_tick.saturating_sub(self.current_tick);
+        if now_tick < self.current_tick {
+            return;
+        }
+        let advance = now_tick - self.current_tick;
         if self.occupied != 0 {
             if advance >= WHEEL_SLOTS as u64 {
                 let mut mask = self.occupied;

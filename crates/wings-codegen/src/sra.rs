@@ -236,10 +236,14 @@ impl RecordAnalysis {
         reply: usize,
     ) -> bool {
         let class = self.alias_class(operand);
+        // Only registers defined before `output` (`r < output`) can already
+        // hold a handle aliasing `operand` at `output`; `state`/`reply` defined
+        // later (e.g. a post-loop exit phi while mutating inside the loop) do
+        // not exist yet and cannot observe the pre-mutation value.
         live_after
             .iter()
             .copied()
-            .chain([state, reply])
+            .chain([state, reply].into_iter().filter(|&r| r < output))
             .all(|member| member == output || self.alias_class(member) != class)
     }
 
@@ -309,7 +313,7 @@ impl RecordAnalysis {
                     for &reg in live {
                         let resolved = resolve(&self.forwarded, reg);
                         if self.elided[resolved] {
-                            self.elided[resolved] = false;
+                            self.retract_elided(function, resolved);
                             retracted = true;
                             break;
                         }
@@ -326,6 +330,25 @@ impl RecordAnalysis {
                 plan.capacity = capacity;
                 return;
             }
+        }
+    }
+
+    fn retract_elided(&mut self, function: &Function, reg: usize) {
+        let resolved = resolve(&self.forwarded, reg);
+        if !self.elided[resolved] {
+            return;
+        }
+        self.elided[resolved] = false;
+        match function.instructions[resolved].operation {
+            Operation::RecordNew { ref arguments, .. } => {
+                for &arg in arguments {
+                    self.retract_elided(function, arg);
+                }
+            }
+            Operation::PrependInt(_, tail) => {
+                self.retract_elided(function, tail);
+            }
+            _ => {}
         }
     }
 
@@ -499,12 +522,12 @@ fn uf_union(parent: &mut [usize], a: usize, b: usize) {
 }
 
 /// Builds phi-copy alias classes: registers linked by merge copies may hold
-/// the same heap object at runtime. `Loop`/`EndLoop` inputs merge into the
-/// loop-header phi registers `header..header + arity`; `Else`/`EndIf` inputs
-/// merge into `endif..endif + arity`. Loop-exit registers are excluded
-/// deliberately: their value is the final loop-carried handle, which is either
-/// the pre-loop initial value (zero iterations, no mutation possible) or a
-/// post-mutation back-edge handle, never a stale observer.
+/// the same heap object at runtime. `Loop`/`EndLoop` inputs and loop-exit phis
+/// `endloop..endloop + arity` merge into the loop-header phi registers
+/// `header..header + arity`; `Else`/`EndIf` inputs merge into
+/// `endif..endif + arity`. Loop-exit registers must be merged because on zero
+/// iterations (or unmodified iterations) the exit handle aliases the pre-loop
+/// initial value, which may still be live after the loop.
 fn compute_alias_classes(function: &Function, forwarded: &[Option<usize>]) -> Vec<usize> {
     let len = function.instructions.len();
     let mut parent: Vec<usize> = (0..len).collect();
@@ -532,6 +555,9 @@ fn compute_alias_classes(function: &Function, forwarded: &[Option<usize>]) -> Ve
                     for (slot, &input) in values.iter().enumerate().take(arity) {
                         if header + slot < len && input < len {
                             uf_union(&mut parent, header + slot, resolve(forwarded, input));
+                        }
+                        if index + slot < len && header + slot < len {
+                            uf_union(&mut parent, index + slot, header + slot);
                         }
                     }
                 }
@@ -1371,5 +1397,85 @@ mod tests {
         analysis.rewrite_root_plan(&function, &mut plan);
         let donors = analysis.compute_reuse_donors(&function, &plan);
         assert_eq!(donors[7], None);
+    }
+
+    #[test]
+    fn loop_exit_phi_merges_with_pre_loop_alias_class() {
+        // `x` (reg 1) enters a loop that may execute zero iterations. After
+        // `EndLoop` produces `x_exit` (reg 4), `x` is still returned as state,
+        // so `x_exit` and `x` must share an alias class and `inplace_safe`
+        // must refuse in-place mutation on `x_exit`.
+        let function = Function {
+            instructions: vec![
+                inst(ValueType::Bool, Operation::Argument(0)), // 0: cond
+                inst(ValueType::BytesRef, Operation::Argument(1)), // 1: x
+                inst(ValueType::BytesRef, Operation::Loop(vec![1])), // 2: header phi
+                inst(ValueType::Unit, Operation::While(0)),    // 3: exit check
+                inst(ValueType::BytesRef, Operation::EndLoop(vec![2])), // 4: x_exit
+                inst(ValueType::Int, Operation::Constant(0)),  // 5: offset
+                inst(ValueType::Int, Operation::Constant(42)), // 6: byte
+                inst(ValueType::BytesRef, Operation::ReplaceByte([4, 5, 6])), // 7: mutating x_exit while x (reg 1) is still live as state
+            ],
+            state: 1,
+            reply: 7,
+        };
+        let mut analysis = RecordAnalysis::analyze(&function);
+        let mut plan = function.root_plan();
+        analysis.rewrite_root_plan(&function, &mut plan);
+        assert_eq!(analysis.alias_class(1), analysis.alias_class(4));
+        assert!(!analysis.inplace_safe(4, 7, &[], function.state, function.reply));
+    }
+
+    #[test]
+    fn retract_elided_recursively_unelides_nested_operands() {
+        // Nested elided records `r1 = RecordNew(a, b)` and `r2 = RecordNew(r1, c)`.
+        // Pre-SRA `plan.capacity` is 3 (at reg 3: a, b, c), whereas at reg 6
+        // `live` is `[r2, d]` (2 roots) and expanding `r2` yields `[a, b, c, d]`
+        // (4 roots > 3). Retracting `r2` must also retract `r1` so codegen does
+        // not pass a null handle `0` to `RecordNew(r1, c)`.
+        let function = Function {
+            instructions: vec![
+                inst(ValueType::BytesRef, Operation::Argument(0)), // 0: a
+                inst(ValueType::BytesRef, Operation::Argument(1)), // 1: b
+                inst(ValueType::BytesRef, Operation::Argument(2)), // 2: c
+                inst(
+                    ValueType::RecordRef(0),
+                    Operation::RecordNew {
+                        schema: 0,
+                        arguments: vec![0, 1],
+                    },
+                ), // 3: r1
+                inst(
+                    ValueType::RecordRef(1),
+                    Operation::RecordNew {
+                        schema: 1,
+                        arguments: vec![3, 2],
+                    },
+                ), // 4: r2
+                inst(ValueType::Int, Operation::Constant(0)),      // 5: zero
+                inst(ValueType::ListRef, Operation::EmptyInts),    // 6: d (live: r2)
+                inst(ValueType::Bool, Operation::IsEmptyInts(6)), // 7: live: r2, d -> expands to a,b,c,d (4 > 3)
+                inst(
+                    ValueType::RecordRef(0),
+                    Operation::RecordField { value: 4, field: 0 },
+                ), // 8: forwards to r1
+                inst(
+                    ValueType::BytesRef,
+                    Operation::RecordField { value: 8, field: 0 },
+                ), // 9: forwards to a
+                inst(ValueType::Int, Operation::BytesLen(9)),     // 10
+            ],
+            state: 6,
+            reply: 10,
+        };
+        let mut analysis = RecordAnalysis::analyze(&function);
+        assert!(analysis.elided[3]);
+        assert!(analysis.elided[4]);
+        let mut plan = function.root_plan();
+        let cap = plan.capacity;
+        assert_eq!(cap, 3);
+        analysis.rewrite_root_plan_bounded(&function, &mut plan, cap);
+        assert!(!analysis.elided[4]);
+        assert!(!analysis.elided[3]);
     }
 }

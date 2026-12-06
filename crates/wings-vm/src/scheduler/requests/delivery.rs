@@ -546,7 +546,13 @@ impl Shared {
 
     #[inline]
     pub(in crate::scheduler) fn publish_next_deadline(&self) {
-        self.run_queues.publish_next_timer(self.earliest_deadline());
+        loop {
+            let epoch = self.run_queues.timer_epoch();
+            let deadline = self.earliest_deadline();
+            if self.run_queues.publish_next_timer_checked(epoch, deadline) {
+                break;
+            }
+        }
     }
 
     pub(in crate::scheduler) fn drain_due_requests(&self, now: Instant) {

@@ -67,6 +67,7 @@ pub(super) struct ReactorConn {
     /// slot forever. Any progress resets this deadline, so slow readers
     /// survive and only permanently stuck connections are reclaimed.
     pub(super) write_progress_at: Option<Instant>,
+    pub(super) frame_started_at: Option<Instant>,
     in_pending_list: bool,
     mute_read_while_pending: bool,
     reg_read: bool,
@@ -92,6 +93,7 @@ impl ReactorConn {
             close_after_write: false,
             eof_seen: false,
             write_progress_at: None,
+            frame_started_at: None,
             in_pending_list: false,
             mute_read_while_pending: false,
             reg_read: true,
@@ -121,6 +123,9 @@ impl ReactorConn {
         if self.read_pos == self.read_buf.len() {
             self.read_buf.clear();
             self.read_pos = 0;
+            self.frame_started_at = None;
+        } else {
+            self.frame_started_at = Some(Instant::now());
         }
     }
 
@@ -325,6 +330,7 @@ pub(super) fn run_reactor_shard(
             entry,
             handle,
             max_steps,
+            false,
             &mut slab,
             &mut pending_slots,
             &mut poller,
@@ -420,6 +426,10 @@ pub(super) fn run_reactor_shard(
                     Some(SlabEntry::Occupied { conn, .. }) => {
                         conn.write_stall_expired(now)
                             || (conn.pending.is_none()
+                                && conn.frame_started_at.is_some_and(|started| {
+                                    now.saturating_duration_since(started) >= SOCKET_IO_TIMEOUT
+                                }))
+                            || (conn.pending.is_none()
                                 && !conn.has_write_pending()
                                 && now.saturating_duration_since(conn.last_activity)
                                     >= SOCKET_IO_TIMEOUT)
@@ -458,6 +468,7 @@ pub(super) fn run_reactor_shard(
             entry,
             handle,
             max_steps,
+            true,
             &mut slab,
             &mut pending_slots,
             &mut poller,
@@ -493,6 +504,7 @@ fn poll_pending_requests(
     entry: Option<(&ScalarModule, SchedulerPid)>,
     handle: &SchedulerHandle,
     max_steps: u64,
+    draining: bool,
     slab: &mut ConnSlab,
     pending_slots: &mut Vec<usize>,
     poller: &mut ReactorPoller,
@@ -538,6 +550,7 @@ fn poll_pending_requests(
         conn.mute_read_while_pending = false;
         let mut alive = conn.flush_write();
         if alive
+            && !draining
             && !conn.has_write_pending()
             && !conn.close_after_write
             && conn.has_unconsumed_read()

@@ -58,6 +58,7 @@ struct Counters {
     saturated: AtomicBool,
 }
 
+#[repr(align(64))]
 #[derive(Default)]
 pub(super) struct WorkerLockObservation {
     pub(super) cpu: super::cpu::WorkerCpuObservation,
@@ -66,6 +67,7 @@ pub(super) struct WorkerLockObservation {
     sample_seq: AtomicU64,
 }
 
+#[repr(align(64))]
 #[derive(Default)]
 pub(crate) struct ContentionCounters {
     acquisitions: AtomicU64,

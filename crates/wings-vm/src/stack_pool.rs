@@ -406,6 +406,11 @@ impl Drop for PooledStack {
         }
         state.active = state.active.saturating_sub(1);
         if !slot_reusable {
+            if self.pool.reset(self.index).is_ok() {
+                state.free.push(self.index);
+            } else {
+                state.reset_failures = state.reset_failures.saturating_add(1);
+            }
             return;
         }
         if state.cached.len() < self.pool.max_cached {

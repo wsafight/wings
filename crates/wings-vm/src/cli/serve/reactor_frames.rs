@@ -294,7 +294,11 @@ pub(super) fn handle_readable(
                 break;
             }
             Ok(n) => {
-                conn.last_activity = Instant::now();
+                let now = Instant::now();
+                conn.last_activity = now;
+                if conn.frame_started_at.is_none() {
+                    conn.frame_started_at = Some(now);
+                }
                 if conn.unconsumed_len() + n > max_read {
                     // Both protocols answer the oversized frame with an error
                     // queued behind any already-pipelined replies and close

@@ -30,10 +30,17 @@ impl Server {
         {
             return vec![error(&Value::Null, -32600, "invalid JSON-RPC request")];
         }
-        let Some(method) = message.get("method").and_then(Value::as_str) else {
-            return Vec::new();
-        };
         let id = message.get("id");
+        let Some(method) = message.get("method").and_then(Value::as_str) else {
+            if message.get("method").is_none()
+                && (message.get("result").is_some() || message.get("error").is_some())
+            {
+                return Vec::new();
+            }
+            return id
+                .map(|id| vec![error(id, -32600, "invalid JSON-RPC request")])
+                .unwrap_or_default();
+        };
         let params = &message["params"];
         if method == "initialize" && !self.initialized && !self.shutdown {
             let Some(id) = id else {
@@ -197,21 +204,21 @@ impl Server {
                             None => Value::Array(Vec::new()),
                         }
                     }
-                    "textDocument/prepareRename" => {
-                        find_symbol_index(&document.analysis, offset).map_or(Value::Null, |sym_idx| {
-                            let symbol = &document.analysis.symbols[sym_idx];
+                    "textDocument/prepareRename" => find_symbol_index(&document.analysis, offset)
+                        .and_then(|sym_idx| {
+                            let symbol = document.analysis.symbols.get(sym_idx)?;
                             let hit_span = document
                                 .analysis
                                 .references
                                 .iter()
                                 .find(|r| r.symbol == sym_idx && r.span.contains(offset))
                                 .map_or(symbol.span, |r| r.span);
-                            json!({
+                            Some(json!({
                                 "range": range(&document.source, hit_span),
                                 "placeholder": symbol.name,
-                            })
+                            }))
                         })
-                    }
+                        .unwrap_or(Value::Null),
                     "textDocument/rename" => {
                         let Some(new_name) = params.get("newName").and_then(Value::as_str) else {
                             return vec![error(id, -32602, "expected newName string")];

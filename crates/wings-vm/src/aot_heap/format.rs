@@ -1,5 +1,5 @@
 use super::ops::{acquire_managed_buffer, heap_mut, heap_ref};
-use super::strings::{format_i64_decimal, utf8_chunk_chars};
+use super::strings::format_i64_decimal;
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -286,6 +286,8 @@ pub(super) unsafe fn format_string(
         match *item {
             ResolvedPiece::Empty => {}
             ResolvedPiece::Literal { offset, byte_len } => {
+                // Literal slices were already UTF-8 validated during piece
+                // resolution above, so copy validated chunks directly.
                 let mut pos = 0;
                 while pos < byte_len {
                     let granted = crate::execution::runtime_checkpoint_batch(
@@ -295,10 +297,10 @@ pub(super) unsafe fn format_string(
                     let end = pos
                         .saturating_add(granted.saturating_mul(256))
                         .min(byte_len);
-                    let (valid, _) =
-                        utf8_chunk_chars(&blob[offset + pos..offset + end], end < byte_len)?;
-                    buffer.as_mut_vec().extend_from_slice(valid.as_bytes());
-                    pos += valid.len();
+                    buffer
+                        .as_mut_vec()
+                        .extend_from_slice(&blob[offset + pos..offset + end]);
+                    pos = end;
                 }
             }
             ResolvedPiece::String {

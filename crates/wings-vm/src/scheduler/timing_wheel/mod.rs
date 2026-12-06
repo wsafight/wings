@@ -107,8 +107,7 @@ impl TimerHub {
         account: ResourceAccount,
         replies: Arc<ReplyTable>,
         node_charge: Reservation,
-    ) -> (bool, Option<Instant>) {
-        let prev_global = self.earliest_ns();
+    ) {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let shard = &self.shards[self.shard_index(target)];
         let mut wheel = shard
@@ -128,10 +127,6 @@ impl TimerHub {
         shard.len.store(wheel.len(), Ordering::Release);
         let shard_earliest = self.encode_earliest(wheel.next_deadline());
         shard.earliest_ns.store(shard_earliest, Ordering::Release);
-        drop(wheel);
-        let next_global = self.earliest_ns();
-        let inserted_at_head = self.deadline_ns(deadline) < prev_global;
-        (inserted_at_head, self.decode_ns(next_global))
     }
 
     #[inline]

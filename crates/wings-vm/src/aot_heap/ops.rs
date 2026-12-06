@@ -273,6 +273,9 @@ pub(crate) unsafe extern "C" fn heap_call(
     argument: u64,
     output: *mut u64,
 ) -> u32 {
+    if context.is_null() || output.is_null() {
+        return STATUS_INVALID_CONTROL;
+    }
     let context = unsafe { &mut *context };
     if context.heap_data.is_null() {
         return STATUS_INVALID_CONTROL;

@@ -16,8 +16,9 @@ impl ReplySlot {
         if phase != PHASE_SCALAR_WRITING {
             return false;
         }
+        let mut backoff = crate::scheduler::locks::Backoff::new();
         loop {
-            std::hint::spin_loop();
+            backoff.snooze();
             let (cur_gen, cur_phase) =
                 unpack_generation_phase(self.gen_phase.load(Ordering::Acquire));
             debug_assert_eq!(cur_gen, generation);
@@ -248,6 +249,7 @@ impl IngressRequest {
         if let Some(thread) = thread {
             thread.unpark();
         }
+        self.table.notify_reactor_wake(self.slot);
         Ok(())
     }
 }

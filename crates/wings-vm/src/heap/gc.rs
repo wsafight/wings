@@ -62,6 +62,19 @@ impl RecordHeap {
                         spare_bytes += u64::from(spare.charged_bytes);
                     }
                     self.account.refund_bytes(spare_bytes);
+                    let cap = self.slots.len();
+                    if roots.count > 0 && self.worklist.as_ref().is_none_or(|w| w.len() < cap) {
+                        match allocate_array(cap, 0u16) {
+                            Ok(worklist) => self.worklist = Some(worklist),
+                            Err(_) => {
+                                return Some(CollectionStats {
+                                    before: collection.before,
+                                    retained: collection.before,
+                                    reclaimed: 0,
+                                });
+                            }
+                        }
+                    }
                 }
                 let end = (collection.cursor + WORK_CHUNK).min(roots.count);
                 for &encoded in &roots.slots[collection.cursor..end] {
@@ -218,12 +231,10 @@ impl RecordHeap {
         if (mark_bits[word] & bit) == 0 {
             mark_bits[word] |= bit;
             self.slots[index].unique = 0;
-            let cap = self.slots.len();
-            let worklist = self
-                .worklist
-                .get_or_insert_with(|| vec![0u16; cap].into_boxed_slice());
-            worklist[*pending] = index as u16;
-            *pending += 1;
+            if let Some(worklist) = self.worklist.as_deref_mut() {
+                worklist[*pending] = index as u16;
+                *pending += 1;
+            }
         }
     }
 

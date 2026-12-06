@@ -128,15 +128,21 @@ impl BytePayload {
         // Bill each backing allocation once: several message fields may
         // reference the same source buffer, and promotion hands out clones of
         // one shared `Arc`, so summing segment lengths naively would charge
-        // the same bytes multiple times.
-        let mut unique: Vec<&Arc<[u8]>> = Vec::new();
+        // the same bytes multiple times. Use a fixed stack array (at most 64
+        // fields per mask) so this path never allocates on the Rust heap.
+        let mut unique_ptrs = [0usize; 64];
+        let mut unique_len = 0usize;
         let mut shared_bytes = 0usize;
         for segment in segments.iter() {
-            if unique.iter().any(|seen| Arc::ptr_eq(seen, &segment.data)) {
+            let ptr = Arc::as_ptr(&segment.data) as *const () as usize;
+            if unique_ptrs[..unique_len].contains(&ptr) {
                 continue;
             }
             shared_bytes += segment.data.len();
-            unique.push(&segment.data);
+            if unique_len < unique_ptrs.len() {
+                unique_ptrs[unique_len] = ptr;
+                unique_len += 1;
+            }
         }
         let total = inline_length
             .checked_add(shared_bytes)
@@ -370,6 +376,8 @@ impl BytePayload {
             _ => return false,
         }
         let mut inline_cursor = 0usize;
+        let mut unique_ptrs = [0usize; 64];
+        let mut unique_len = 0usize;
         let mut shared_total = 0usize;
         for (index, &argument) in arguments.iter().enumerate() {
             let bit = 1u64 << index;
@@ -384,10 +392,17 @@ impl BytePayload {
                 if start != 0 || length != arc.len() {
                     return false;
                 }
-                let Some(next) = shared_total.checked_add(length) else {
-                    return false;
-                };
-                shared_total = next;
+                let ptr = Arc::as_ptr(arc) as *const () as usize;
+                if !unique_ptrs[..unique_len].contains(&ptr) {
+                    let Some(next) = shared_total.checked_add(length) else {
+                        return false;
+                    };
+                    shared_total = next;
+                    if unique_len < unique_ptrs.len() {
+                        unique_ptrs[unique_len] = ptr;
+                        unique_len += 1;
+                    }
+                }
             } else {
                 if start != inline_cursor || length > self.data.len().saturating_sub(inline_cursor)
                 {

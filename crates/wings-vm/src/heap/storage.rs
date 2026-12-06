@@ -426,7 +426,9 @@ impl BufferPool {
     #[inline]
     pub(super) fn remove(&mut self, index: u32) -> Option<StoredBuffer> {
         let removed = self.entries.get_mut(index as usize)?.take()?;
-        self.free.push(index);
+        if self.free.try_reserve(1).is_ok() {
+            self.free.push(index);
+        }
         Some(removed)
     }
 }
@@ -501,7 +503,11 @@ impl RecordHeap {
             // allocator slack above the requested capacity would leave the
             // buffer both over-capacity for its charge and invisible to
             // exact-size spare-buffer reuse, so treat it as a hard failure.
+            // Refresh the cached raw pointer first so the live slot never
+            // retains a dangling pointer to the pre-realloc allocation.
+            let current_ptr = vec.as_ptr() as usize as u64;
             if vec.capacity() != target_cap {
+                self.slots[idx].inline_fields[0] = current_ptr;
                 return Err("allocator changed string buffer capacity".into());
             }
             let delta = charge.into_raw_bytes();
