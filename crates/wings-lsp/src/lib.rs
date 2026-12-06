@@ -1,3 +1,4 @@
+mod rename;
 mod transport;
 
 use std::collections::HashMap;
@@ -238,52 +239,10 @@ impl Server {
                             )];
                         }
                         match find_symbol_index(&document.analysis, offset) {
-                            Some(sym_idx) => {
-                                if let Some(symbol) = document.analysis.symbols.get(sym_idx) {
-                                    if matches!(
-                                        symbol.kind,
-                                        SymbolKind::Actor | SymbolKind::Struct
-                                    ) && !wings_sema::is_pascal_case(new_name)
-                                    {
-                                        return vec![error(
-                                            id,
-                                            -32602,
-                                            "actor and struct names must use PascalCase",
-                                        )];
-                                    }
-                                }
-                                let mut edits = Vec::new();
-                                let symbol_name = document
-                                    .analysis
-                                    .symbols
-                                    .get(sym_idx)
-                                    .map(|symbol| symbol.name.as_str())
-                                    .unwrap_or("");
-                                if let Some(symbol) = document.analysis.symbols.get(sym_idx) {
-                                    edits.push(json!({
-                                        "range": range(&document.source, symbol.span),
-                                        "newText": new_name,
-                                    }));
-                                }
-                                for reference in &document.analysis.references {
-                                    if reference.symbol == sym_idx {
-                                        let replacement = if document
-                                            .analysis
-                                            .shorthand_spans
-                                            .contains(&(reference.span.start, reference.span.end))
-                                        {
-                                            format!("{symbol_name}: {new_name}")
-                                        } else {
-                                            new_name.to_string()
-                                        };
-                                        edits.push(json!({
-                                            "range": range(&document.source, reference.span),
-                                            "newText": replacement,
-                                        }));
-                                    }
-                                }
-                                json!({ "changes": { uri: edits } })
-                            }
+                            Some(index) => match rename::edits(document, index, new_name) {
+                                Ok(edits) => json!({ "changes": { uri: edits } }),
+                                Err(reason) => return vec![error(id, -32602, reason)],
+                            },
                             None => Value::Null,
                         }
                     }

@@ -37,6 +37,8 @@ Aggressive throughput or memory optimizations (superblock check coalescing, fibe
 2. **Attribute Before Changing**: Optional `--observe-locks` reports scheduler mutex wait/hold by phase, worker-thread CPU, and FastSlot/mailbox spin contention (contended acquisitions, failed attempts, yields, and wait time), with configurable power-of-two timing sampling (`SchedulerConfig::lock_statistics_sample_stride`) to keep timing overhead bounded. It preserves direct and batch fast paths. Treat observed runs as diagnostic evidence only, not performance acceptance.
 3. **Paired A/B Validation & Decisive Rollback**: Evaluate each candidate across 5 alternating paired runs measuring throughput, p99/p999, rejections, and platform memory (Linux RSS/PSS, macOS RSS/physical footprint); revert any change that adds complexity without durable gains.
 
+The current workloads do not isolate the cost of many outstanding actor `.ask` requests. Profile throughput and completion/timeout p99 as in-flight requests per shard grow. The shard currently recomputes counts and the next deadline under its lock; consider incremental counters and a deadline index only if that scan is a measured bottleneck.
+
 ## Incremental Development Checks
 
 `python3 scripts/verify_incremental.py` selects checks for staged, unstaged, deleted, renamed, and untracked files. `--base <ref>` also includes committed changes since the merge-base; an invalid base fails rather than silently skipping changes. `--plan` prints the task graph, `--all` selects all incremental checks, and `--no-cache` forces fresh execution. None of these options runs release or performance acceptance.

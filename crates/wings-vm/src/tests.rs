@@ -446,6 +446,7 @@ pub(crate) fn module() -> ScalarModule {
                 name: (*name).into(),
                 parameters: parameters.clone(),
                 reply: *reply,
+                source_parameters: None,
                 completion: None,
             })
             .collect(),

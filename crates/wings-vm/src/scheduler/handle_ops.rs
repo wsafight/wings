@@ -417,10 +417,9 @@ impl SchedulerHandle {
         self.shared.lock().last_exit
     }
 
-    pub fn metrics(&self) -> crate::SchedulerMetrics {
-        let closed = self.shared.run_queues.closed.load(Ordering::Acquire);
+    fn queued_count(&self) -> usize {
         let live_actors = self.shared.slot_pool.live_count();
-        let queued_messages = if live_actors == 0 || self.shared.tenant.used().messages == 0 {
+        if live_actors == 0 || self.shared.tenant.used().messages == 0 {
             0
         } else {
             let mut queued = 0usize;
@@ -437,7 +436,13 @@ impl SchedulerHandle {
                 }
             });
             queued
-        };
+        }
+    }
+
+    pub fn metrics(&self) -> crate::SchedulerMetrics {
+        let closed = self.shared.run_queues.closed.load(Ordering::Acquire);
+        let live_actors = self.shared.slot_pool.live_count();
+        let queued_messages = self.queued_count();
         let alloc = crate::global_allocator_stats();
         let rss = crate::sample_process_memory().map(|m| m.resident_bytes);
         crate::SchedulerMetrics {
@@ -469,42 +474,35 @@ impl SchedulerHandle {
         self.shared.run_queues.draining.load(Ordering::Acquire)
     }
 
-    fn has_queued_messages(&self) -> bool {
-        if self.shared.slot_pool.live_count() == 0 || self.shared.tenant.used().messages == 0 {
-            return false;
-        }
-        self.shared.slot_pool.any_live_slot(|slot| {
-            let generation = self.shared.slot_pool.generation(slot);
-            self.shared.fast_slots.get(slot).is_some_and(|entry| {
-                entry
-                    .with_mailbox(generation, self.shared.fast_slot_contention(), |mailbox| {
-                        mailbox.count() > 0
-                    })
-                    .unwrap_or(false)
-            })
-        })
-    }
-
+    /// Waits for admitted work. Calls racing with `begin_drain` must be
+    /// quiesced by the caller before waiting for drain to finish.
     pub fn drain(&self, timeout: Duration) -> crate::DrainReport {
         self.begin_drain();
         let started = Instant::now();
         let deadline = started.checked_add(timeout);
         loop {
-            if self.shared.run_queues.total_active() == 0 && !self.has_queued_messages() {
+            let queues = &self.shared.run_queues;
+            let before = (queues.total_completed(), queues.total_failed());
+            let remaining_monitor_notifications = self.shared.lock().monitors.pending_count();
+            let remaining_timers = self.shared.timers.pending_count();
+            let remaining_requests = self.shared.requests.pending_count();
+            let remaining_queued = self.queued_count();
+            let remaining_active = queues.total_active();
+            let drained = remaining_active == 0
+                && remaining_queued == 0
+                && remaining_timers == 0
+                && remaining_requests == 0
+                && remaining_monitor_notifications == 0
+                && before == (queues.total_completed(), queues.total_failed());
+            if drained || deadline.is_none_or(|limit| Instant::now() >= limit) {
                 return crate::DrainReport {
-                    drained: true,
+                    drained,
                     elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-                    remaining_active: 0,
-                    remaining_queued: 0,
-                };
-            }
-            if deadline.is_none_or(|limit| Instant::now() >= limit) {
-                let snapshot = self.metrics();
-                return crate::DrainReport {
-                    drained: snapshot.active_actors == 0 && snapshot.queued_messages == 0,
-                    elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-                    remaining_active: snapshot.active_actors,
-                    remaining_queued: snapshot.queued_messages,
+                    remaining_active,
+                    remaining_queued,
+                    remaining_timers,
+                    remaining_requests,
+                    remaining_monitor_notifications,
                 };
             }
             let remaining = deadline

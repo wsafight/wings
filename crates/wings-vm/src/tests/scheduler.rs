@@ -416,6 +416,7 @@ fn spinning_module() -> ScalarModule {
         name: "Spin".into(),
         parameters: vec![],
         reply: None,
+        source_parameters: None,
         completion: None,
     });
     let mut entries = fixture.inner.entries.to_vec();
@@ -1166,6 +1167,7 @@ fn request_events_fixture() -> ScalarModule {
             ("value".into(), ValueType::Int),
         ],
         reply: None,
+        source_parameters: None,
         completion: None,
     });
     let mut entries = data.entries.to_vec();
@@ -1185,6 +1187,7 @@ fn scheduler_language_request_deadlines_and_cancellation_keep_terminal_outcome()
         name: "Spin".into(),
         parameters: vec![],
         reply: None,
+        source_parameters: None,
         completion: None,
     });
     let mut entries = data.entries.to_vec();

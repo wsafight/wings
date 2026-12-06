@@ -137,6 +137,11 @@ actor SessionManager {
 - **多 `state` 声明**：每个 `actor` 最多声明 8 个状态字段（支持从初始表达式推导类型）。handler 执行期间对状态变量的赋值只更新候选状态；**只有 handler 正常返回时才原子提交状态与回复**，算术错误、配额耗尽或预算超时均保留旧状态。
 - **表达式与语句**：换行或 `;` 分隔语句；支持 `let` 绑定、结构体字段路径更新、`if / else if / else`、`while` 循环、管道 `x |> fn_call(arg)` 与复合赋值（`+=`、`-=`、`*=`、`/=`、`%=`、`++=`）。
 - **受管函数与有界递归**：Actor 内 `fn` 只访问参数、局部绑定与其他 `fn`（不直接读写 `state`），支持直接递归与互递归。每次调用前校验剩余原生栈空间与执行步数预算，并维护跨帧精确 GC 根链。
+- **同名字段简写**：`Point { x, y, ..base }` 读取当前作用域的 `x`、`y` 绑定，其余字段沿用 `base`。
+- **时间字面量**：`10ms`、`2s`、`1m` 和 `1h` 在编译期转换为带溢出检查的毫秒 `int` 常量，可用于定时器、请求超时及其他接受 `int` 的位置。
+- **列表遍历**：`for item in items { ... }` 遍历不可变的 `[int]`，保留循环 safepoint，不分配迭代器。
+- **受管失败**：`fail()` 和 `fail("消息")` 的类型为 `()`，当前触发受管除零错误，保留已提交状态和已发出的副作用。可选消息会被求值，但不会写入故障诊断。
+- **编辑器重命名**：`wings-lsp` 要求当前文件无诊断；如果修改会引入错误或使引用指向其他声明，则拒绝重命名。重命名字段简写引用的变量时，自动展开为 `field: new_name`。
 
 ## 消息、定时器与监控语义
 
@@ -151,14 +156,14 @@ actor SessionManager {
 - **延时消息、监控与 Hostcall**：
   - `send_after(delay_ms, msg(args...))` 在指定毫秒后向 `self` 投递单向消息。
   - `target.monitor(on_down_handler)` 返回 `()`，监控目标 Actor 生命周期；若目标已退出或后续异常/正常终止，向当前 Actor 投递一次 `on_down_handler(dead: pid<TargetActor>, reason: int)` 通知。
-  - `hostcall(capability, payload, timeout_ms) -> bytes` 在 handler 中受授权、配额、载荷上限与超时约束地调用宿主注册能力并返回受管 `bytes`。
+  - `hostcall(capability, payload, timeout_ms) -> bytes` 调用显式授权的非阻塞宿主能力。超时依赖协作式检查，无法强制打断原生代码。
 - **副作用边界**：`spawn`、`!` / `.tell`、`.ask`、`send_after`、`monitor` 与 `hostcall` 在调用点立即生效并扣费；后续若当前 handler 发生受管失败，已发出的消息或创建的子进程不会撤回（不承诺跨进程事务）。
 
 ---
 
-## 下一阶段语法演进设计（`0.1` 规划，尚未实现）
+## 下一阶段语法演进设计（`0.1` 规划）
 
-> **状态说明**：本节为 `wings-lang` 面向 `0.1` 的语法演进设计规范，**当前尚未在编译器或运行时中实现**；上方章节描述的是当前 `0.0.x` 已实现并纳入 CI 门禁的语言子集。
+> **状态说明**：上方章节描述 `0.0.x` 当前行为；下方列出尚未完成的工作和计划扩展。
 
 ### 设计原则与反设计边界
 
@@ -171,14 +176,7 @@ actor SessionManager {
 
 #### Phase 1：表达力底座（前端 / IR / LSP）
 
-目标是在不改动 ABI 与 VM 内存模型的前提下，消除日常业务代码中的高频样板与脆弱写法：
-
-| 特性 | 语法示例 | 语义与编译期约束 |
-|---|---|---|
-| `struct` 同名字段简写 | `SessionStatus { alive, turns, ..prev }` | 当字段名与当前作用域变量同名时省略 `: name`；与现有 `..base` 函数式更新完全正交 |
-| 时间字面量 | `10ms`、`500ms`、`2s`、`1m` | 编译期归约为 `int` 毫秒常量并做溢出检查，可用于 `send_after`、`.ask(..., timeout: ...)` 与 `supervisor` 窗口，零运行时开销 |
-| 受管失败原语 `fail` | `fail("invalid prompt")` | 替代 `let _ = 1 / 0`；返回底类型 `!`（可出现在任意表达式分支），触发受管失败、回滚未提交 `state`、保留已发副作用并附带截断诊断信息 |
-| 列表遍历 `for` | `for item in items { ... }` | 只读遍历不可变链表；在前端/IR 降级为带 safepoint 检查的 `while` 循环，不分配额外迭代器对象 |
+同名字段简写、时间字面量、列表 `for` 均已实现。剩余工作是为 `fail` 引入底类型 `!`，使它能出现在产生值的分支中，并为受管失败附加有界诊断信息。
 
 #### Phase 2：类型安全跃升（ADT、穷尽匹配与去魔数）
 
@@ -195,7 +193,7 @@ actor SessionManager {
      ```
    - 边界约束与 `struct` 对齐（schema 数量与单变体字段数有界）；受管堆上采用带 `tag` 的定长记录布局，GC 按 `tag` 精确追踪活跃引用字段。
 2. **穷尽 `match` 表达式**：
-   - 支持对 `enum`、`T?`、`bool`、`int` 进行模式解构与绑定，编译期强制穷尽性检查（缺失分支或不可达分支直接报错）：
+   - 扩展现有 `match`，支持解构 `enum` 和 `T?`，并在编译期检查穷尽性与可达性：
      ```wings
      match res {
        Reply.Ok(text) => { turns += 1; last_reply = text }
@@ -371,7 +369,7 @@ pub actor SessionManager {
 
 | 阶段 | 对应里程碑 | 主要涉及 Crate | 核心验收标准 |
 |---|---|---|---|
-| Phase 1 | `0.1-alpha` | `wings-syntax`、`wings-sema`、`wings-ir`、`wings-lsp` | 字段简写、时间字面量、`fail`、`for` 全链路单测与 LSP 补全/诊断通过，不引入额外运行时分配 |
+| Phase 1 | `0.1-alpha` | 前端、编译器与运行时 | `fail` 可用于产生值的分支，并返回有界诊断；保留状态回滚与已发副作用 |
 | Phase 2 | `0.1-beta` | 全编译链 + `wings-abi`、`wings-vm` | `enum` 精确 GC 根扫描验证、`match` 穷尽性静态检查、`Reply<T>` / `ExitReason` 替换裸状态码且现有示例迁移通过 |
 | Phase 3 | M1 | `wings-source`、`wings-syntax`、`wings-sema`、`wings-compile`、`wings-lsp` | 多文件 `import` / `pub` 拓扑编译、循环依赖报错、跨文件 LSP 诊断与 `build-app` 多文件打包通过 |
 | Phase 4 | M2 | 全编译链 + `wings-abi`、`wings-vm` | 参数化 `spawn` 边界记账、声明式 `supervisor` 树有界重启验证、`[T]` 精确 GC 与跨消息编解码通过 |

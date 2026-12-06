@@ -291,6 +291,8 @@ fn lower_actor(
         handlers.push(Handler {
             name: handler.name.text.clone(),
             parameters,
+            source_parameters: (expanded && !signature.is_reply)
+                .then(|| source_parameters.iter().map(|(_, ty)| *ty).collect()),
             reply: signature
                 .reply
                 .as_ref()

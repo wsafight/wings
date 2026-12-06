@@ -696,6 +696,7 @@ mod tests {
                 name: "Get".into(),
                 parameters: vec![],
                 reply: Some(wings_abi::ValueType::Int),
+                source_parameters: None,
                 completion: None,
             }],
         };
@@ -801,6 +802,7 @@ mod tests {
                 name: "Get".into(),
                 parameters: vec![],
                 reply: Some(wings_abi::ValueType::Int),
+                source_parameters: None,
                 completion: None,
             }],
         };

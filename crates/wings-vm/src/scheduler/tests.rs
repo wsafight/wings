@@ -333,6 +333,7 @@ pub(super) fn module() -> ScalarModule {
                     ("value".into(), ValueType::Int),
                 ],
                 reply: None,
+                source_parameters: None,
                 completion: None,
             },
             Handler {
@@ -342,18 +343,21 @@ pub(super) fn module() -> ScalarModule {
                     ("list".into(), ValueType::ListRef),
                 ],
                 reply: None,
+                source_parameters: None,
                 completion: None,
             },
             Handler {
                 name: "Drop".into(),
                 parameters: vec![],
                 reply: None,
+                source_parameters: None,
                 completion: None,
             },
             Handler {
                 name: "Read".into(),
                 parameters: vec![],
                 reply: Some(ValueType::Int),
+                source_parameters: None,
                 completion: None,
             },
         ],
@@ -1966,6 +1970,7 @@ fn scheduler_hostcall_metrics_and_graceful_drain_end_to_end() {
                 ("payload".into(), ValueType::BytesRef),
             ],
             reply: Some(ValueType::BytesRef),
+            source_parameters: None,
             completion: None,
         }],
     };
@@ -2354,6 +2359,156 @@ fn sharded_timer_hub_delivers_send_after_without_global_lock() {
     assert_eq!(outcome, Some(RequestOutcome::Reply(42)));
     drop((outcome, req, pool, handle, scheduler, module, tenant));
     assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn drain_reports_delayed_messages_until_they_have_run() {
+    let limits = Resources {
+        bytes: 32 << 20,
+        processes: 1,
+        messages: 8,
+        requests: 2,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 1,
+            requests: 2,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let module = crate::tests::module();
+    let add = module.handler("Add").unwrap();
+    let pid = handle.spawn(&module, limits, 2).unwrap();
+    let pool = StackPool::new(1, 1).unwrap();
+    let (status, _) = handle.shared.effect(
+        pid,
+        crate::execution::ProcessEffect {
+            operation: wings_abi::EFFECT_SEND_AFTER_SELF,
+            target: 0,
+            handler: add.index,
+            callback: 0,
+            timeout_ms: 250,
+            arguments: MessageArguments::from_inline(&[42]),
+            lists: ListPayload::default(),
+            bytes: BytePayload::default(),
+        },
+        64,
+        &pool,
+    );
+    assert_eq!(status, wings_abi::STATUS_OK);
+    let timed_out = handle.drain(Duration::ZERO);
+    assert!(!timed_out.drained);
+    assert_eq!(timed_out.remaining_timers, 1);
+    assert_eq!(timed_out.remaining_queued, 0);
+    let finished = handle.drain(Duration::from_secs(2));
+    assert!(finished.drained, "{finished:?}");
+    assert_eq!(finished.remaining_timers, 0);
+    assert_eq!(handle.snapshot(pid).unwrap().committed_state, Some(42));
+    drop((pool, handle, scheduler, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn due_timer_runs_before_hot_mailbox_finishes_fused_batches() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+    static COMPLETED: AtomicUsize = AtomicUsize::new(0);
+    static AT_TIMER: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    unsafe extern "C" fn work(
+        state: i64,
+        operation: i64,
+        _a1: i64,
+        _a2: i64,
+        _arguments: *const i64,
+        context: *mut wings_abi::ScalarContext,
+    ) -> u32 {
+        match operation {
+            0 => {
+                STARTED.store(true, Ordering::Release);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !RELEASE.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            }
+            1 => {
+                COMPLETED.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => AT_TIMER.store(COMPLETED.load(Ordering::Relaxed), Ordering::Release),
+        }
+        unsafe { (*context).output = ScalarOutput { state, reply: 0 } };
+        wings_abi::STATUS_OK
+    }
+
+    let backlog = 192;
+    let limits = Resources {
+        bytes: 32 << 20,
+        processes: 2,
+        messages: 256,
+        requests: 2,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 2,
+            requests: 2,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let mut module = module();
+    let work_handler = module.handler("Drop").unwrap().index;
+    let data = Arc::get_mut(&mut module.inner).unwrap();
+    data.manifest.handlers[work_handler]
+        .parameters
+        .push(("operation".into(), ValueType::Int));
+    data.entries[work_handler] = work;
+    let handler = module.handler("Drop").unwrap();
+    let hot = handle.spawn(&module, limits, 256).unwrap();
+    let target = handle.spawn(&module, limits, 1).unwrap();
+    let wait_until = |ready: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ready() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        assert!(ready());
+    };
+    handle.send(hot, &handler, &[0], 64).unwrap();
+    wait_until(&|| STARTED.load(Ordering::Acquire));
+    for _ in 0..backlog {
+        handle.send(hot, &handler, &[1], 64).unwrap();
+    }
+    let pool = StackPool::new(1, 1).unwrap();
+    let (status, _) = handle.shared.effect(
+        target,
+        crate::execution::ProcessEffect {
+            operation: wings_abi::EFFECT_SEND_AFTER_SELF,
+            target: 0,
+            handler: work_handler,
+            callback: 0,
+            timeout_ms: 1,
+            arguments: MessageArguments::from_inline(&[2]),
+            lists: ListPayload::default(),
+            bytes: BytePayload::default(),
+        },
+        64,
+        &pool,
+    );
+    assert_eq!(status, wings_abi::STATUS_OK);
+    wait_until(&|| handle.shared.run_queues.timer_due());
+    RELEASE.store(true, Ordering::Release);
+    wait_until(&|| AT_TIMER.load(Ordering::Acquire) != usize::MAX);
+    assert!(AT_TIMER.load(Ordering::Acquire) < backlog);
 }
 
 #[cfg(unix)]

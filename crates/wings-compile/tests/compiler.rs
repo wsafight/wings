@@ -72,6 +72,37 @@ fn check_accepts_the_repository_counter_without_diagnostics() {
 }
 
 #[test]
+fn build_lowers_request_tails_in_if_chains_without_a_final_else() {
+    let directory = Directory::new();
+    let analysis = check(
+        r#"
+        actor Requests {
+            on start(ready: bool, retry: bool) {
+                if ready {
+                    self.ask(work, timeout: 10ms, then: done)
+                } else if retry {
+                    self.ask(work, timeout: 10ms, then: done)
+                } else if !ready {
+                    self.ask(work, timeout: 10ms, then: done)
+                }
+            }
+            on work -> int { 2 }
+            on reply done(_: req, _: int, _: int) {}
+            on choose(ready: bool, retry: bool) -> int {
+                if ready { 1 } else if retry { 2 } else { 3 }
+            }
+        }
+        "#,
+    );
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "{:?}",
+        analysis.diagnostics
+    );
+    build(&analysis, &directory.artifact()).unwrap();
+}
+
+#[test]
 fn rendered_diagnostics_include_one_based_utf16_positions_codes_and_paths() {
     let source = "// 😀é\nactor P { state count: int = false }";
     let mut analysis = check(source);

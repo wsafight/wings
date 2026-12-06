@@ -70,6 +70,35 @@ fn named_record_manifest_checks_schema_identity_and_blocks_external_handles() {
 }
 
 #[test]
+fn source_parameter_types_must_match_the_flattened_abi_signature() {
+    let mut value = manifest();
+    value.records.push(wings_abi::RecordSchema {
+        name: "Pair".into(),
+        fields: vec![
+            ("left".into(), ValueType::Int),
+            ("right".into(), ValueType::Bool),
+        ],
+    });
+    let handler = &mut value.handlers[0];
+    handler.parameters = vec![
+        ("field_0".into(), ValueType::Int),
+        ("field_1".into(), ValueType::Bool),
+    ];
+    handler.source_parameters = Some(vec![ValueType::RecordRef(0)]);
+    let directory = Directory::new();
+    let encoded = serde_json::to_value(&value).unwrap();
+    assert_eq!(
+        directory.read_json(&encoded).unwrap().handlers[0].source_parameters,
+        Some(vec![ValueType::RecordRef(0)])
+    );
+
+    value.handlers[0].parameters.swap(0, 1);
+    assert!(value.validate().unwrap_err().contains("flattened ABI"));
+    value.handlers[0].source_parameters = Some(vec![ValueType::RecordRef(1)]);
+    assert!(value.validate().unwrap_err().contains("unknown schema"));
+}
+
+#[test]
 fn named_record_reply_and_flattened_completion_metadata_round_trip() {
     let mut value = manifest();
     value.records = vec![wings_abi::RecordSchema {
@@ -85,6 +114,7 @@ fn named_record_reply_and_flattened_completion_metadata_round_trip() {
             ("value".into(), ValueType::Int),
         ],
         reply: None,
+        source_parameters: None,
         completion: Some(ValueType::RecordRef(0)),
     });
     value.validate().unwrap();
@@ -145,6 +175,7 @@ fn manifest() -> Manifest {
             name: "Add".into(),
             parameters: vec![("amount".into(), ValueType::Int)],
             reply: Some(ValueType::Int),
+            source_parameters: None,
             completion: None,
         }],
     }
@@ -240,6 +271,7 @@ fn round_trip_preserves_all_value_types_and_one_way_vs_unit_reply() {
             name: "Notify".into(),
             parameters: vec![],
             reply: None,
+            source_parameters: None,
             completion: None,
         },
         Handler {
@@ -249,6 +281,7 @@ fn round_trip_preserves_all_value_types_and_one_way_vs_unit_reply() {
                 ("unit".into(), ValueType::Unit),
             ],
             reply: Some(ValueType::Unit),
+            source_parameters: None,
             completion: None,
         },
     ];
@@ -409,6 +442,7 @@ fn accepts_empty_handler_list_and_exact_handler_limit() {
             name: format!("H{index}"),
             parameters: vec![],
             reply: None,
+            source_parameters: None,
             completion: None,
         })
         .collect();
@@ -417,6 +451,7 @@ fn accepts_empty_handler_list_and_exact_handler_limit() {
         name: "extra".into(),
         parameters: vec![],
         reply: None,
+        source_parameters: None,
         completion: None,
     });
     rejects(&manifest, "handler count");
@@ -617,6 +652,7 @@ fn encoding_rejects_structurally_valid_but_oversized_metadata() {
                 .map(|parameter| (format!("p{parameter}"), ValueType::Int))
                 .collect(),
             reply: None,
+            source_parameters: None,
             completion: None,
         })
         .collect();
@@ -647,8 +683,10 @@ fn rejects_duplicate_json_fields_in_manifest_and_handler() {
     let directory = Directory::new();
     let manifest = manifest();
     let bytes = String::from_utf8(manifest.encode().unwrap()).unwrap();
+    let format = format!("\"format\": {FORMAT_VERSION}");
+    let duplicate_format = format!("{format}, {format}");
     for (old, new) in [
-        ("\"format\": 2", "\"format\": 2, \"format\": 2"),
+        (format.as_str(), duplicate_format.as_str()),
         (
             "\"name\": \"Add\"",
             "\"name\": \"Add\", \"name\": \"Other\"",

@@ -75,6 +75,10 @@ impl MonitorArena {
         self.pending_head != NO_MONITOR
     }
 
+    pub(super) fn pending_count(&self) -> usize {
+        self.pending_len
+    }
+
     fn alloc_node(&mut self, node: MonitorNode) -> u32 {
         self.count += 1;
         if self.free_head != NO_MONITOR {

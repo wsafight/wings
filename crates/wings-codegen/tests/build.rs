@@ -87,6 +87,7 @@ fn program() -> Program {
             name: "Add".into(),
             parameters: vec![("delta".into(), ValueType::Int)],
             reply: Some(ValueType::Int),
+            source_parameters: None,
             completion: None,
             function: Function {
                 instructions: vec![

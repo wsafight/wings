@@ -26,6 +26,22 @@ def main():
                     {"accepted": True}, {"reply": 12}, {"reply": None}]
         if [json.loads(line) for line in result.stdout.splitlines()] != expected:
             raise ValueError(f"counter smoke replies differ: {result.stdout}")
+        schema_source = parent / "message-schema.wings"
+        schema_source.write_text(
+            "struct Pair { left: int; right: int }\n"
+            "struct Reversed { right: int; left: int }\n"
+            "actor PairReader {\n"
+            "  on read(pair: Pair) -> int { pair.left * 10 + pair.right }\n"
+            "}\n"
+        )
+        schema_artifact = parent / "message-schema"
+        aot.command([compiler, "build", schema_source, "-o", schema_artifact])
+        schema_reply = aot.command(
+            [vm, "serve", "--trusted", schema_artifact],
+            '{"message":"read","args":[{"right":7,"left":2}]}\n',
+        )
+        if json.loads(schema_reply.stdout) != {"reply": 27}:
+            raise ValueError(f"struct argument did not follow its declared schema: {schema_reply.stdout}")
         shrink_src = parent / "shrink.wings"
         shrink_src.write_text(
             "struct Pair { head: str; count: int }\n"

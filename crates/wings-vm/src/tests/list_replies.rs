@@ -67,6 +67,7 @@ fn fixture(
         name: "Get".into(),
         parameters: vec![("count".into(), ValueType::Int)],
         reply: Some(ValueType::ListRef),
+        source_parameters: None,
         completion: None,
     }];
     data.entries = vec![return_list as ScalarEntry].into_boxed_slice();

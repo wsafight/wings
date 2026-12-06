@@ -477,9 +477,6 @@ pub(super) fn finish_process(
             });
         }
     }
-    if release {
-        shared.run_queues.dec_active(index);
-    }
     let mut deferred_charge = Some(raw_charge);
     if failed {
         if let Some((bytes, msgs, gated)) = deferred_charge.take() {
@@ -559,6 +556,9 @@ pub(super) fn finish_process(
     }
     if let Some((mut publisher, reason)) = termination {
         publisher.set(reason);
+    }
+    if release {
+        shared.run_queues.dec_active(index);
     }
     wake.fire(&shared.run_queues.changed);
     continued

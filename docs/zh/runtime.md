@@ -41,8 +41,10 @@
   - `wings-vm run --trusted <artifact-dir>`：单 Actor 原生标准输入/输出 JSON Lines 执行器。
   - `wings-vm serve --trusted <dir> [--workers N] [--tcp ADDR | --http ADDR]`：支持单模块或多 Actor 应用包（`bundle.json`），基于多 `Reactor` 分片池（按调度并发度扩展 `1..=16` 个原生 `kqueue` / `epoll` 事件循环、带代次标签的 Slab 连接表、读游标帧切分、借用切片的零分配 `JsonScratch` 竞技场解码、`O(pending)` 在途回复轮询与按分片定向的 `ReplyTable` 唤醒管道及 `sigaction` 自唤醒管道），内置有界连接与请求体限制，支持结构化 JSON 参数自动展开为具名 `struct` / `str` / `bytes` / `[int]` 消息并流式序列化具名记录回复。
 
+`serve` 的 JSON 参数列表遵循 handler 的源码签名。每个 `struct` 参数接收一个 JSON 对象，并按声明中的字段名解码；不接受把结构体字段直接平铺到参数列表。清单格式从 2 升级到 3 后需要重新构建原生产物。
+
 ## 可观测性、优雅排水与能力型 Hostcall
 
 - **统一指标与结构化故障日志**：`SchedulerHandle::metrics()` 返回只读 `SchedulerMetrics` 快照（worker 数、draining/closed 状态、存活/活跃 Actor、排队/完成/失败/拒绝消息数、故障数、`WingsAllocator` 分配与碎片统计及进程 RSS），支持 `to_prometheus_text()` 导出；可选锁竞争观测支持 2 的幂次采样步长（`SchedulerConfig::lock_statistics_sample_stride`）在非采样路径跳过 `Instant::now()` 开销；Actor 异常退出同时写入有界 64 条环形缓冲 `FaultReport`（`recent_faults()` / `drain_faults()`）。`wings-vm serve --http` 暴露 `GET /healthz`（排水时返回 `503`）、`GET /metrics`、`GET /metrics/prometheus` 与 `GET /faults`。
-- **优雅停机排水（`begin_drain` / `drain`）**：进入排水后立即拒绝新入流量，通过 `Condvar` 通知（零轮询）在有界超时内排空已入队消息与在途请求再安全退出；`wings-vm serve --tcp` 与 `--http` 已接入 `SIGTERM` / `SIGINT` 信号触发排水。
-- **能力型 Hostcall（`HostCapabilityRegistry`）**：Actor 可在 handler 中通过 `hostcall(capability, payload, timeout_ms) -> bytes`（`EFFECT_HOSTCALL`）调用宿主注册的外部能力。Actor 默认零授权（空 `CapabilityGrant`），须通过 `SchedulerHandle::grant_actor_capability` 显式授权；执行阶段不持有调度器全局锁，受三级配额、载荷上限、超时与取消检查约束，返回值作为受管 `bytes` 分配到调用方 `AotHeap`（内置 `clock.now_ms`）。
+- **优雅停机排水（`begin_drain` / `drain`）**：停止接收新的宿主消息，并在指定时限内等待活跃 handler、排队消息、定时器、在途 Actor 请求和待投递的监控通知。仍在监听存活 Actor 的监控不会阻碍停机。嵌入方应先让与 `begin_drain` 并发的提交返回，再调用 `drain`。超时只报告剩余工作，不会取消它们。收到 `SIGTERM` 或 `SIGINT` 后，TCP/HTTP `serve` 先排空连接，再给调度器最多 250 ms；未排空时会记日志，再关闭调度器。
+- **能力型 Hostcall（`HostCapabilityRegistry`）**：Actor 通过 `hostcall(capability, payload, timeout_ms) -> bytes`（`EFFECT_HOSTCALL`）调用显式授权的宿主能力。运行时检查载荷与响应上限，在调用方 `AotHeap` 中返回受管 `bytes`。原生回调（包括内置的 `clock.now_ms`）直接在 Actor worker 上执行，不持有调度器全局锁。只应注册短时、有界、非阻塞的回调；阻塞 I/O 会拖住同一 worker 上的其他 Actor。调用前后检查超时与取消，回调内部也可主动检查，但运行时无法强制打断原生代码或撤销宿主副作用。需要等待的操作应交给独立服务，通过异步消息交互。

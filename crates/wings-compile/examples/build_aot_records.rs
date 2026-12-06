@@ -106,6 +106,7 @@ fn main() {
             name: name.into(),
             parameters: Vec::new(),
             reply: Some(ValueType::Int),
+            source_parameters: None,
             completion: None,
             function: Function {
                 instructions,

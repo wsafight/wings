@@ -129,16 +129,16 @@ pub(super) fn worker(
     let watch = (1u32 << index) | WAKE_GLOBAL_BIT;
     let yield_observed = !shared.observations.is_empty();
     loop {
+        let timer_due = shared.run_queues.timer_due();
+        if timer_due {
+            shared.drain_due_timers(Instant::now());
+        }
         let had_local = !local.is_empty();
         if !had_local {
             prefer_local = false;
         } else if prefer_local && pending_claim.is_none() {
             let mask = shared.run_queues.ready_mask.load(Ordering::Acquire);
-            let timer_due = shared.run_queues.timer_due();
             let closed = shared.run_queues.closed.load(Ordering::Acquire);
-            if timer_due {
-                shared.drain_due_timers(Instant::now());
-            }
             if closed || (mask & WAKE_GLOBAL_BIT) != 0 {
                 let (wake, should_exit) = {
                     let mut state = shared.worker_lock(index, LockPhase::Claim);
@@ -171,8 +171,6 @@ pub(super) fn worker(
             }
         }
         let (mut claim, wake, should_exit) = if let Some(mut fused) = pending_claim.take() {
-            // A fused continuation skips the lock entirely; the only state
-            // maintenance needed is deferred until the next real acquisition.
             if fibers.can_run_direct_image_index(
                 &fused.mailbox.inner.module,
                 &fused.image,
@@ -188,7 +186,6 @@ pub(super) fn worker(
             (Some(fused), WakeSignal::NONE, false)
         } else {
             let mask = shared.run_queues.ready_mask.load(Ordering::Acquire);
-            let timer_due = shared.run_queues.timer_due();
             let can_steal = (mask & !watch) != 0 && shared.run_queues.has_stealable(index);
             if !had_local
                 && hot
@@ -203,9 +200,6 @@ pub(super) fn worker(
                 // and the park path checks timers and shutdown under the lock.
                 (None, WakeSignal::NONE, false)
             } else {
-                if timer_due {
-                    shared.drain_due_timers(Instant::now());
-                }
                 let closed = shared.run_queues.closed.load(Ordering::Acquire);
                 let (acquired, wake, should_exit) = if !closed && (mask & WAKE_GLOBAL_BIT) == 0 {
                     // BEAM-style per-worker run-queue claim with work stealing:

@@ -123,7 +123,7 @@ impl<'a> HostcallContext<'a> {
         if self.cancellation.is_cancelled() {
             return Err(HostcallError::Cancelled);
         }
-        if Instant::now() > self.deadline {
+        if Instant::now() >= self.deadline {
             return Err(HostcallError::Timeout);
         }
         Ok(())
@@ -135,6 +135,11 @@ impl<'a> HostcallContext<'a> {
     }
 }
 
+/// A trusted, bounded, nonblocking callback. The scheduler invokes it inline
+/// on an actor worker, outside the scheduler lock. Implementations must not
+/// wait for I/O, another actor, or a contended host service. Check
+/// [`HostcallContext::check_control`] during any multi-step work; deadlines and
+/// cancellation cannot interrupt a native callback or undo host side effects.
 pub trait HostCapability: Send + Sync {
     fn name(&self) -> &str;
     fn invoke(
@@ -175,9 +180,16 @@ impl HostCapabilityRegistry {
         capability: &str,
         payload: &[u8],
     ) -> Result<HostcallResponse, HostcallError> {
-        if cancellation.is_cancelled() {
-            return Err(HostcallError::Cancelled);
-        }
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(HostcallError::Timeout)?;
+        let context = HostcallContext {
+            account,
+            cancellation,
+            deadline,
+            max_response_bytes: grant.max_response_bytes(),
+        };
+        context.check_control()?;
         if payload.len() > MAX_HOSTCALL_PAYLOAD_BYTES {
             return Err(HostcallError::PayloadTooLarge);
         }
@@ -190,17 +202,13 @@ impl HostCapabilityRegistry {
             .ok()
             .and_then(|guard| guard.get(capability).cloned())
             .ok_or_else(|| HostcallError::UnknownCapability(capability.to_string()))?;
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or(HostcallError::Timeout)?;
-        let context = HostcallContext {
-            account,
-            cancellation,
-            deadline,
-            max_response_bytes: grant.max_response_bytes(),
-        };
-        let response = handler.invoke(&context, payload)?;
         context.check_control()?;
+        let response = handler.invoke(&context, payload);
+        context.check_control()?;
+        let response = response?;
+        if response.as_slice().len() > context.max_response_bytes {
+            return Err(HostcallError::PayloadTooLarge);
+        }
         Ok(response)
     }
 }
@@ -257,6 +265,42 @@ mod tests {
         let tenant = vm.tenant(limit).unwrap();
         let process = tenant.process(limit).unwrap();
         (vm, tenant, process)
+    }
+
+    #[test]
+    fn expired_hostcall_is_not_dispatched_and_cancellation_supersedes_callback_errors() {
+        struct CancelCapability(std::sync::atomic::AtomicBool);
+
+        impl HostCapability for CancelCapability {
+            fn name(&self) -> &str {
+                "test.cancel"
+            }
+
+            fn invoke(
+                &self,
+                context: &HostcallContext<'_>,
+                _payload: &[u8],
+            ) -> Result<HostcallResponse, HostcallError> {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+                context.cancellation.cancel();
+                Err(HostcallError::ExecutionFailed("callback error".into()))
+            }
+        }
+
+        let (_, _, process) = test_accounts(256);
+        let registry = HostCapabilityRegistry::new();
+        let callback = Arc::new(CancelCapability(false.into()));
+        registry.register(callback.clone());
+        let grant = CapabilityGrant::new(["test.cancel"]);
+        let cancel = CancellationToken::default();
+        let call = |timeout| registry.call(&grant, &process, &cancel, timeout, "test.cancel", &[]);
+        assert_eq!(call(Duration::ZERO).err(), Some(HostcallError::Timeout));
+        assert!(!callback.0.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(
+            call(Duration::from_secs(1)).err(),
+            Some(HostcallError::Cancelled)
+        );
+        assert!(callback.0.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]

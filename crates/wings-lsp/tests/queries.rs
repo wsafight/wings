@@ -486,6 +486,54 @@ fn rename_covers_references_across_handlers_and_accepts_underscore_names() {
 }
 
 #[test]
+fn rename_checks_collisions_and_reference_capture_without_rejecting_separate_scopes() {
+    let cases = [
+        (
+            "actor P { state first = 1; state second = 2; on get -> int => first + second }",
+            "first",
+            "second",
+            true,
+        ),
+        (
+            "actor P { state first = 1; on get -> int { let total = 0; for second in [2] { total += first + second }; total } }",
+            "first",
+            "second",
+            true,
+        ),
+        (
+            "actor P { state first = 1; on get -> int { let total = 0; for second in [2] { total += first + second }; total } }",
+            "second",
+            "first",
+            true,
+        ),
+        (
+            "actor P { on get(first: int) -> int => first; on other(second: int) -> int => second }",
+            "first",
+            "second",
+            false,
+        ),
+    ];
+    for (text, old_name, new_name, rejects) in cases {
+        let mut srv = server();
+        open_clean(&mut srv, text);
+        let responses = srv.handle(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "textDocument/rename",
+            "params": {
+                "textDocument": { "uri": URI },
+                "position": position_json(text, text.find(old_name).unwrap()),
+                "newName": new_name
+            }
+        }));
+        if rejects {
+            assert_eq!(responses[0]["error"]["code"], -32602, "{text}");
+        } else {
+            let edits = responses[0]["result"]["changes"][URI].as_array().unwrap();
+            assert_eq!(edits.len(), 2, "{text}");
+        }
+    }
+}
+
+#[test]
 fn rename_rejects_invalid_names_and_missing_new_name() {
     let mut srv = server();
     let text = "actor P { state n = 0; on get -> int => n }";
@@ -508,7 +556,6 @@ fn rename_rejects_invalid_names_and_missing_new_name() {
         assert_eq!(responses[0]["error"]["code"], -32602, "{params}");
     }
 
-    // Empty, numeric start, keywords, punctuation.
     for bad in [
         "",
         "9lives",
@@ -519,6 +566,8 @@ fn rename_rejects_invalid_names_and_missing_new_name() {
         "reply",
         "has-dash",
         "has space",
+        "camelCase",
+        "A",
     ] {
         let responses = srv.handle(&json!({
             "jsonrpc": "2.0", "id": 1, "method": "textDocument/rename",
@@ -531,17 +580,7 @@ fn rename_rejects_invalid_names_and_missing_new_name() {
         assert_eq!(responses[0]["error"]["code"], -32602, "newName {bad:?}");
     }
 
-    // Valid shapes: leading underscore, digits after first char, mixed case,
-    // and Unicode identifiers, which the lexer accepts.
-    for good in [
-        "_x",
-        "n2",
-        "camelCase",
-        "snake_case",
-        "A",
-        "héllo",
-        "日本語",
-    ] {
+    for good in ["_x", "n2", "snake_case", "héllo", "日本語"] {
         let responses = srv.handle(&json!({
             "jsonrpc": "2.0", "id": 1, "method": "textDocument/rename",
             "params": {
