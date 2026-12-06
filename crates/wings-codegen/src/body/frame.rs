@@ -1,5 +1,6 @@
 use super::*;
-use crate::emit::{BudgetVars, flush_budget};
+use crate::emit::{BudgetVars, ShadowRoots, flush_budget};
+use cranelift_frontend::Variable;
 
 pub(super) fn import_runtime_signatures(
     module: &ObjectModule,
@@ -68,7 +69,7 @@ pub(super) fn setup_shadow_roots(
     pointer_type: types::Type,
     context_ptr: Value,
     capacity: usize,
-) -> Option<(Value, Value, Value)> {
+) -> Option<ShadowRoots> {
     if capacity != 0 {
         let slot = builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
@@ -81,41 +82,47 @@ pub(super) fn setup_shadow_roots(
             slot,
             std::mem::size_of::<ShadowFrame>() as i32,
         );
-        let previous = builder.ins().load(
-            pointer_type,
-            MemFlags::new(),
+        let previous = Variable::from_u32(2);
+        let linked = Variable::from_u32(3);
+        builder.declare_var(previous, pointer_type);
+        builder.declare_var(linked, types::I8);
+        let zero_ptr = builder.ins().iconst(pointer_type, 0);
+        let zero_i8 = builder.ins().iconst(types::I8, 0);
+        builder.def_var(previous, zero_ptr);
+        builder.def_var(linked, zero_i8);
+        Some(ShadowRoots {
             context_ptr,
-            std::mem::offset_of!(ScalarContext, roots) as i32,
-        );
-        builder.ins().store(
-            MemFlags::new(),
-            previous,
             frame,
-            std::mem::offset_of!(ShadowFrame, previous) as i32,
-        );
-        builder.ins().store(
-            MemFlags::new(),
             slots,
-            frame,
-            std::mem::offset_of!(ShadowFrame, slots) as i32,
-        );
-        let zero = builder.ins().iconst(pointer_type, 0);
-        builder.ins().store(
-            MemFlags::new(),
-            zero,
-            frame,
-            std::mem::offset_of!(ShadowFrame, count) as i32,
-        );
-        builder.ins().store(
-            MemFlags::new(),
-            frame,
-            context_ptr,
-            std::mem::offset_of!(ScalarContext, roots) as i32,
-        );
-        Some((frame, slots, previous))
+            previous,
+            linked,
+        })
     } else {
         None
     }
+}
+
+pub(super) fn unlink_shadow_roots(builder: &mut FunctionBuilder<'_>, roots: Option<ShadowRoots>) {
+    let Some(roots) = roots else {
+        return;
+    };
+    let is_linked = builder.use_var(roots.linked);
+    let do_unlink = builder.create_block();
+    builder.set_cold_block(do_unlink);
+    let after_unlink = builder.create_block();
+    builder
+        .ins()
+        .brif(is_linked, do_unlink, &[], after_unlink, &[]);
+    builder.switch_to_block(do_unlink);
+    let prev = builder.use_var(roots.previous);
+    builder.ins().store(
+        MemFlags::new(),
+        prev,
+        roots.context_ptr,
+        std::mem::offset_of!(ScalarContext, roots) as i32,
+    );
+    builder.ins().jump(after_unlink, &[]);
+    builder.switch_to_block(after_unlink);
 }
 
 pub(super) fn setup_call_scratches(
@@ -173,7 +180,7 @@ pub(super) fn emit_epilogue(
     function: &Function,
     registers: &[Value],
     exit: Block,
-    roots: Option<(Value, Value, Value)>,
+    roots: Option<ShadowRoots>,
     context_ptr: Value,
     budget: BudgetVars,
     block_terminated: bool,
@@ -198,41 +205,20 @@ pub(super) fn emit_epilogue(
             builder.switch_to_block(exit);
             let status = builder.block_params(exit)[0];
             flush_budget(&mut builder, context_ptr, budget);
-            if let Some((_, _, previous)) = roots {
-                builder.ins().store(
-                    MemFlags::new(),
-                    previous,
-                    context_ptr,
-                    std::mem::offset_of!(ScalarContext, roots) as i32,
-                );
-            }
+            unlink_shadow_roots(&mut builder, roots);
             builder.ins().return_(&[status]);
         }
         BodyKind::Procedure { .. } => {
             if !block_terminated {
                 flush_budget(&mut builder, context_ptr, budget);
-                if let Some((_, _, previous)) = roots {
-                    builder.ins().store(
-                        MemFlags::new(),
-                        previous,
-                        context_ptr,
-                        std::mem::offset_of!(ScalarContext, roots) as i32,
-                    );
-                }
+                unlink_shadow_roots(&mut builder, roots);
                 let ok = builder.ins().iconst(types::I32, 0);
                 builder.ins().return_(&[ok, registers[function.reply]]);
             }
             builder.switch_to_block(exit);
             let status = builder.block_params(exit)[0];
             flush_budget(&mut builder, context_ptr, budget);
-            if let Some((_, _, previous)) = roots {
-                builder.ins().store(
-                    MemFlags::new(),
-                    previous,
-                    context_ptr,
-                    std::mem::offset_of!(ScalarContext, roots) as i32,
-                );
-            }
+            unlink_shadow_roots(&mut builder, roots);
             let zero = builder.ins().iconst(types::I64, 0);
             builder.ins().return_(&[status, zero]);
         }

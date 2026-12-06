@@ -212,28 +212,29 @@ fn control_context_layout_matches_the_native_codegen_contract() {
     if host_target().is_err() {
         return;
     }
-    assert_eq!(offset_of!(ScalarContext, cancellation), 0);
+    assert_eq!(offset_of!(ScalarContext, control), 0);
     assert_eq!(offset_of!(ScalarContext, remaining_steps), 8);
-    assert_eq!(offset_of!(ScalarContext, yield_request), 16);
-    assert_eq!(offset_of!(ScalarContext, slice_remaining), 24);
-    assert_eq!(offset_of!(ScalarContext, slow_path), 32);
-    assert_eq!(offset_of!(ScalarContext, data), 40);
-    assert_eq!(offset_of!(ScalarContext, stack_limit), 48);
-    assert_eq!(offset_of!(ScalarContext, roots), 56);
-    assert_eq!(offset_of!(ScalarContext, heap_call), 64);
-    assert_eq!(offset_of!(ScalarContext, heap_data), 72);
-    assert_eq!(offset_of!(ScalarContext, heap_slots), 80);
-    assert_eq!(offset_of!(ScalarContext, heap_free_bits), 88);
-    assert_eq!(offset_of!(ScalarContext, heap_capacity), 96);
-    assert_eq!(offset_of!(ScalarContext, heap_free_hint), 100);
-    assert_eq!(offset_of!(ScalarContext, heap_inline_allocs), 104);
-    assert_eq!(offset_of!(ScalarContext, _heap_pad), 108);
-    assert_eq!(offset_of!(ScalarContext, heap_empty_list), 112);
-    assert_eq!(offset_of!(ScalarContext, effect_call), 120);
-    assert_eq!(offset_of!(ScalarContext, output), 128);
-    assert_eq!(size_of::<ScalarContext>(), 144);
+    assert_eq!(offset_of!(ScalarContext, slice_remaining), 16);
+    assert_eq!(offset_of!(ScalarContext, slow_path), 24);
+    assert_eq!(offset_of!(ScalarContext, data), 32);
+    assert_eq!(offset_of!(ScalarContext, stack_limit), 40);
+    assert_eq!(offset_of!(ScalarContext, roots), 48);
+    assert_eq!(offset_of!(ScalarContext, heap_call), 56);
+    assert_eq!(offset_of!(ScalarContext, heap_data), 64);
+    assert_eq!(offset_of!(ScalarContext, heap_slots), 72);
+    assert_eq!(offset_of!(ScalarContext, heap_free_bits), 80);
+    assert_eq!(offset_of!(ScalarContext, heap_capacity), 88);
+    assert_eq!(offset_of!(ScalarContext, heap_free_hint), 92);
+    assert_eq!(offset_of!(ScalarContext, heap_inline_allocs), 96);
+    assert_eq!(offset_of!(ScalarContext, _heap_pad), 100);
+    assert_eq!(offset_of!(ScalarContext, heap_empty_list), 104);
+    assert_eq!(offset_of!(ScalarContext, effect_call), 112);
+    assert_eq!(offset_of!(ScalarContext, output), 120);
+    assert_eq!(size_of::<ScalarContext>(), 136);
     assert_eq!(align_of::<ScalarContext>(), 8);
     assert_eq!(size_of::<AtomicU32>(), 4);
+    assert_eq!(wings_abi::CONTROL_CANCELLED, 1);
+    assert_eq!(wings_abi::CONTROL_YIELD_REQUESTED, 2);
     assert_eq!(offset_of!(wings_abi::DirectScalarIo, output), 0);
     assert_eq!(offset_of!(wings_abi::DirectScalarIo, budget), 16);
     assert_eq!(offset_of!(wings_abi::DirectScalarIo, args_ptr), 24);
@@ -269,7 +270,7 @@ fn process_effect_request_is_a_fixed_native_c_layout() {
 
 #[test]
 fn scalar_status_codes_and_version_remain_wire_compatible() {
-    assert_eq!(SCALAR_ABI_VERSION, 31);
+    assert_eq!(SCALAR_ABI_VERSION, 32);
     assert_eq!(wings_abi::HEAP_SLOT_UNIQUE_OFFSET, 31);
     assert_eq!(wings_abi::HEAP_SLOT_BYTES, 32);
     assert_eq!(wings_abi::HEAP_SLOT_SHIFT, 5);

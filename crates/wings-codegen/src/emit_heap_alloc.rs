@@ -1,4 +1,4 @@
-use super::emit::publish_roots;
+use super::emit::{ShadowRoots, publish_roots};
 use super::emit_heap::emit_inline_slot_checked;
 use super::emit_heap_reuse::emit_reuse_or_alloc;
 use super::*;
@@ -31,7 +31,7 @@ pub(super) fn emit_inline_record_new(
     schema: u16,
     arguments: &[usize],
     donor: Option<Value>,
-    roots: Option<(Value, Value, Value)>,
+    roots: Option<ShadowRoots>,
     live: &[usize],
     registers: &[Value],
     slow: impl Fn(&mut FunctionBuilder<'_>) -> Value,
@@ -255,7 +255,7 @@ pub(super) fn emit_inline_empty_ints(
     builder: &mut FunctionBuilder<'_>,
     pointer_type: types::Type,
     context: Value,
-    roots: Option<(Value, Value, Value)>,
+    roots: Option<ShadowRoots>,
     live: &[usize],
     registers: &[Value],
     slow_fallback: impl FnOnce(&mut FunctionBuilder<'_>) -> Value,
@@ -394,7 +394,7 @@ pub(super) fn emit_inline_slot_alloc(
     layout_id: u16,
     field0: Value,
     field1: Value,
-    roots: Option<(Value, Value, Value)>,
+    roots: Option<ShadowRoots>,
     live: &[usize],
     registers: &[Value],
     slow_fallback: impl FnOnce(&mut FunctionBuilder<'_>) -> Value,

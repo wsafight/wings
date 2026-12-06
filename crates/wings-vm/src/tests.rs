@@ -64,15 +64,14 @@ unsafe extern "C" fn initialize(
 unsafe fn checkpoint(context: *mut ScalarContext) -> u32 {
     let context = unsafe { &mut *context };
     loop {
-        if unsafe { &*context.cancellation }.load(Ordering::SeqCst) != 0 {
+        let flags = unsafe { &*context.control }.load(Ordering::SeqCst);
+        if (flags & wings_abi::CONTROL_CANCELLED) != 0 {
             return STATUS_CANCELLED;
         }
         if context.remaining_steps == 0 {
             return STATUS_BUDGET_EXHAUSTED;
         }
-        if context.slice_remaining == 0
-            || unsafe { &*context.yield_request }.load(Ordering::SeqCst) != 0
-        {
+        if context.slice_remaining == 0 || (flags & wings_abi::CONTROL_YIELD_REQUESTED) != 0 {
             let Some(slow_path) = context.slow_path else {
                 return STATUS_INVALID_CONTROL;
             };
@@ -348,9 +347,8 @@ pub(crate) unsafe extern "C" fn string_completion(
 pub(crate) fn copied_string_reply(account: &ResourceAccount, text: &str) -> StringReply {
     let flag = std::sync::atomic::AtomicU32::new(0);
     let mut context = ScalarContext {
-        cancellation: &flag,
+        control: &flag,
         remaining_steps: 4096,
-        yield_request: &flag,
         slice_remaining: 4096,
         slow_path: None,
         data: std::ptr::null_mut(),

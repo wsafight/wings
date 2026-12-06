@@ -42,9 +42,8 @@ fn main() {
             move |_: &Yielder<(), ()>, ()| {
                 let flag = AtomicU32::new(0);
                 let mut context = ScalarContext {
-                    cancellation: &flag,
+                    control: &flag,
                     remaining_steps: 100_000,
-                    yield_request: &flag,
                     slice_remaining: u64::MAX,
                     slow_path: None,
                     data: std::ptr::null_mut(),

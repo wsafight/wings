@@ -1,4 +1,4 @@
-use super::emit::{BudgetVars, call_heap};
+use super::emit::{BudgetVars, ShadowRoots, call_heap};
 pub(super) use super::emit_heap_alloc::is_inline_alloc_op;
 use super::emit_heap_alloc::{
     emit_inline_bytes_read, emit_inline_empty_ints, emit_inline_record_new,
@@ -182,7 +182,7 @@ pub(super) fn emit_heap_op(
     function: &Function,
     operation: &Operation,
     donor: Option<Value>,
-    roots: Option<(Value, Value, Value)>,
+    roots: Option<ShadowRoots>,
     live: &[usize],
     live_after: &[usize],
     registers: &[Value],

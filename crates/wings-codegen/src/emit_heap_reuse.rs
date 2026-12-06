@@ -1,4 +1,4 @@
-use super::emit::{BudgetVars, call_heap, publish_roots};
+use super::emit::{BudgetVars, ShadowRoots, call_heap, publish_roots};
 use super::emit_heap::emit_inline_slot_checked;
 use super::emit_heap_alloc::emit_inline_slot_alloc;
 use super::*;
@@ -214,7 +214,7 @@ pub(super) fn emit_inline_prepend_int(
     value: usize,
     tail: usize,
     donor: Option<Value>,
-    roots: Option<(Value, Value, Value)>,
+    roots: Option<ShadowRoots>,
     live: &[usize],
     registers: &[Value],
     exit: Block,

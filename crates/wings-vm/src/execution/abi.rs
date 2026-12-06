@@ -39,14 +39,19 @@ pub(super) fn new_coroutine(
                 None,
             );
         };
+        let combined_control = std::sync::atomic::AtomicU32::new(0);
+        let mirror_guard = crate::control_flag::ControlMirrorGuard::bind(
+            &cancellation.flag,
+            &preemption.flag,
+            &combined_control,
+        );
         let mut control = InvocationControl {
             yielder,
             preemption: &preemption,
         };
         let mut context = ScalarContext {
-            cancellation: &*cancellation.flag,
+            control: &combined_control,
             remaining_steps: max_steps,
-            yield_request: &*preemption.flag,
             slice_remaining,
             slow_path: Some(suspend_scalar),
             data: std::ptr::from_mut(&mut control).cast(),
@@ -213,6 +218,7 @@ pub(super) fn new_coroutine(
         if let Some(heap) = &mut heap {
             heap.clear_incoming();
         }
+        drop(mirror_guard);
         (status, output, heap, checkpoint, list, bytes, record)
     });
     Ok(coroutine)

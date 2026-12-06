@@ -207,9 +207,8 @@ fn byte_state_diagnostics_reject_other_types_and_zero_pad_short_buffers() {
     assert_eq!(heap.byte_state_snapshot(), None);
     let flag = std::sync::atomic::AtomicU32::new(0);
     let mut context = ScalarContext {
-        cancellation: &flag,
+        control: &flag,
         remaining_steps: 128,
-        yield_request: &flag,
         slice_remaining: 128,
         slow_path: None,
         data: std::ptr::null_mut(),

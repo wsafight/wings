@@ -15,6 +15,17 @@ pub(super) struct BudgetVars {
     pub(super) synced: Variable,
 }
 
+/// Shrink-wrapped `ShadowFrame` descriptor whose linkage into `ScalarContext::roots`
+/// is deferred until the first non-empty `publish_roots` site on a path.
+#[derive(Clone, Copy)]
+pub(super) struct ShadowRoots {
+    pub(super) context_ptr: Value,
+    pub(super) frame: Value,
+    pub(super) slots: Value,
+    pub(super) previous: Variable,
+    pub(super) linked: Variable,
+}
+
 pub(super) fn init_budget(builder: &mut FunctionBuilder<'_>, context: Value) -> BudgetVars {
     let current = Variable::from_u32(0);
     let synced = Variable::from_u32(1);
@@ -232,18 +243,17 @@ pub(super) fn poll_control(
     builder: &mut FunctionBuilder<'_>,
     pointer_type: types::Type,
     context: Value,
-    flags: (Value, Value),
+    control_ptr: Value,
     budget: BudgetVars,
     slow_signature: SigRef,
     exit: Block,
-    roots: Option<(Value, Value, Value)>,
+    roots: Option<ShadowRoots>,
     live: &[usize],
     registers: &[Value],
     steps: i64,
 ) {
     debug_assert!(steps > 0);
     let readonly = MemFlags::new().with_readonly();
-    let (cancellation, yield_request) = flags;
     let poll = builder.create_block();
     builder.append_block_param(poll, types::I64);
     let continuation = builder.create_block();
@@ -256,19 +266,13 @@ pub(super) fn poll_control(
 
     builder.switch_to_block(poll);
     let owed = builder.block_params(poll)[0];
-    // Aligned 32-bit loads are single-copy atomic on x86-64 and AArch64;
-    // using plain loads instead of `atomic_load` (SeqCst) avoids two `ldar`
-    // barriers per safepoint on ARM64 while the slow path performs full
-    // Acquire synchronization in Rust whenever a flag is non-zero.
-    let cancel_flag = builder
+    // Single aligned 32-bit control-word load (`CONTROL_CANCELLED | CONTROL_YIELD_REQUESTED`):
+    // single-copy atomic on x86-64 and AArch64 without `ldar` barriers on the hot path.
+    let control_word = builder
         .ins()
-        .load(types::I32, MemFlags::new(), cancellation, 0);
-    let yield_flag = builder
-        .ins()
-        .load(types::I32, MemFlags::new(), yield_request, 0);
+        .load(types::I32, MemFlags::new(), control_ptr, 0);
     let effective = builder.use_var(budget.current);
-    let any_flag = builder.ins().bor(cancel_flag, yield_flag);
-    let clean_flags = builder.ins().icmp_imm(IntCC::Equal, any_flag, 0);
+    let clean_flags = builder.ins().icmp_imm(IntCC::Equal, control_word, 0);
     let has_budget = builder
         .ins()
         .icmp(IntCC::UnsignedGreaterThanOrEqual, effective, owed);
@@ -278,7 +282,10 @@ pub(super) fn poll_control(
         .brif(can_continue, continuation, &[], slow_check, &[]);
 
     builder.switch_to_block(slow_check);
-    let cancelled = builder.ins().icmp_imm(IntCC::NotEqual, cancel_flag, 0);
+    let cancel_bit = builder
+        .ins()
+        .band_imm(control_word, i64::from(wings_abi::CONTROL_CANCELLED));
+    let cancelled = builder.ins().icmp_imm(IntCC::NotEqual, cancel_bit, 0);
     fail_if_to(builder, cancelled, STATUS_CANCELLED, exit);
     // Sequential polls would grant every step the remaining budget can pay
     // for before reporting exhaustion or invoking the slow path, so grant
@@ -320,7 +327,7 @@ pub(super) fn poll_control(
 pub(super) fn publish_roots(
     builder: &mut FunctionBuilder<'_>,
     pointer_type: types::Type,
-    roots: Option<(Value, Value, Value)>,
+    roots: Option<ShadowRoots>,
     live: &[usize],
     registers: &[Value],
 ) {
@@ -328,20 +335,40 @@ pub(super) fn publish_roots(
 }
 
 /// Publishes live reference registers into the function's `ShadowFrame`,
-/// skipping redundant stores when `previously_published` already matches a
-/// prefix (or the entirety) of `live` along the current straight-line block.
+/// lazily linking the frame into `ScalarContext::roots` on first non-empty
+/// publication and skipping redundant prefix stores along straight-line blocks.
 pub(super) fn publish_roots_incremental(
     builder: &mut FunctionBuilder<'_>,
     pointer_type: types::Type,
-    roots: Option<(Value, Value, Value)>,
+    roots: Option<ShadowRoots>,
     live: &[usize],
     previously_published: Option<&[usize]>,
     registers: &[Value],
 ) {
-    let Some((frame, slots, _)) = roots else {
+    let Some(roots) = roots else {
         return;
     };
     if previously_published == Some(live) {
+        return;
+    }
+    if live.is_empty() {
+        let is_linked = builder.use_var(roots.linked);
+        let clear_block = builder.create_block();
+        builder.set_cold_block(clear_block);
+        let done_block = builder.create_block();
+        builder
+            .ins()
+            .brif(is_linked, clear_block, &[], done_block, &[]);
+        builder.switch_to_block(clear_block);
+        let zero = builder.ins().iconst(pointer_type, 0);
+        builder.ins().store(
+            MemFlags::new(),
+            zero,
+            roots.frame,
+            std::mem::offset_of!(ShadowFrame, count) as i32,
+        );
+        builder.ins().jump(done_block, &[]);
+        builder.switch_to_block(done_block);
         return;
     }
     let common_prefix = previously_published
@@ -356,7 +383,7 @@ pub(super) fn publish_roots_incremental(
         builder.ins().store(
             MemFlags::new(),
             registers[*register],
-            slots,
+            roots.slots,
             (index * 8) as i32,
         );
     }
@@ -365,10 +392,49 @@ pub(super) fn publish_roots_incremental(
         builder.ins().store(
             MemFlags::new(),
             count,
-            frame,
+            roots.frame,
             std::mem::offset_of!(ShadowFrame, count) as i32,
         );
     }
+    if previously_published.is_some_and(|prev| !prev.is_empty()) {
+        return;
+    }
+    let is_linked = builder.use_var(roots.linked);
+    let link_block = builder.create_block();
+    let after_link = builder.create_block();
+    builder
+        .ins()
+        .brif(is_linked, after_link, &[], link_block, &[]);
+    builder.switch_to_block(link_block);
+    let prev = builder.ins().load(
+        pointer_type,
+        MemFlags::new(),
+        roots.context_ptr,
+        std::mem::offset_of!(ScalarContext, roots) as i32,
+    );
+    builder.ins().store(
+        MemFlags::new(),
+        prev,
+        roots.frame,
+        std::mem::offset_of!(ShadowFrame, previous) as i32,
+    );
+    builder.ins().store(
+        MemFlags::new(),
+        roots.slots,
+        roots.frame,
+        std::mem::offset_of!(ShadowFrame, slots) as i32,
+    );
+    builder.ins().store(
+        MemFlags::new(),
+        roots.frame,
+        roots.context_ptr,
+        std::mem::offset_of!(ScalarContext, roots) as i32,
+    );
+    builder.def_var(roots.previous, prev);
+    let one = builder.ins().iconst(types::I8, 1);
+    builder.def_var(roots.linked, one);
+    builder.ins().jump(after_link, &[]);
+    builder.switch_to_block(after_link);
 }
 
 #[allow(clippy::too_many_arguments)]

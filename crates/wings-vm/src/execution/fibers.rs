@@ -8,7 +8,7 @@ pub(super) struct FiberStart {
     pub(super) argument_count: usize,
     pub(super) max_steps: u64,
     pub(super) slice_remaining: Option<u64>,
-    pub(super) cancellation: *const std::sync::atomic::AtomicU32,
+    pub(super) cancellation: *const crate::control_flag::FlagWord,
     pub(super) heap: Option<Box<AotHeap>>,
     pub(super) effects_enabled: bool,
     pub(super) inline: Option<crate::scheduler::EffectSendTarget>,
@@ -128,6 +128,51 @@ pub(crate) struct PreparedDirect {
     pub(super) stack_lease: Option<DirectFiberLease>,
     pub(super) _control_charge: Option<Reservation>,
     pub(super) native_stack_limit: usize,
+}
+
+impl Drop for PreparedDirect {
+    fn drop(&mut self) {
+        if let Some(lease) = self.stack_lease.take() {
+            match lease {
+                DirectFiberLease::Parked(mut parked) => {
+                    if let Some(mut coroutine) = parked.coroutine.take() {
+                        if coroutine.started()
+                            && !coroutine.done()
+                            && !matches!(
+                                coroutine.resume(FiberCommand::Shutdown),
+                                CoroutineResult::Return(())
+                            )
+                        {
+                            std::process::abort();
+                        }
+                    }
+                    parked.pool.drop_active_fiber();
+                }
+                DirectFiberLease::ParkedBorrowed {
+                    mut parked,
+                    process,
+                    bytes,
+                } => {
+                    process.sub_bytes_local(bytes);
+                    if let Some(mut coroutine) = parked.coroutine.take() {
+                        if coroutine.started()
+                            && !coroutine.done()
+                            && !matches!(
+                                coroutine.resume(FiberCommand::Shutdown),
+                                CoroutineResult::Return(())
+                            )
+                        {
+                            std::process::abort();
+                        }
+                    }
+                    parked.pool.drop_active_fiber();
+                }
+                DirectFiberLease::Demand { pool, lease } => {
+                    pool.release_direct_stack_charge(lease);
+                }
+            }
+        }
+    }
 }
 
 pub(crate) struct PreparedFiber {

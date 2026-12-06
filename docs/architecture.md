@@ -49,10 +49,10 @@ CI enforces workspace dependency isolation automatically so `wings-lsp` stays li
 
 1. **Why Not a Rust `#[actor]` Proc-Macro**: A Rust proc-macro cannot inspect or bound arbitrary loops, native stack growth, or hidden interior pointers inside opaque third-party Rust functions. A dedicated frontend lets the compiler place deterministic checks at every function entry, loop backedge, and allocation site.
 2. **Managed C ABI (`wings-abi`)**:
-   - Generated native handlers receive a fixed-layout `*mut ScalarContext` containing atomic cancellation flags, remaining total steps, remaining time-slice steps, native stack limit pointer, active `ShadowFrame` list head, slow-path callbacks, heap callbacks, and async effect hooks.
+   - Generated native handlers receive a fixed-layout `*mut ScalarContext` containing a unified atomic safepoint control word (`CONTROL_CANCELLED | CONTROL_YIELD_REQUESTED`), remaining total steps, remaining time-slice steps, native stack limit pointer, active shrink-wrapped `ShadowFrame` list head, slow-path callbacks, heap callbacks, and async effect hooks.
    - Arithmetic overflow, division by zero, out-of-bounds slicing, step/stack exhaustion, and cancellation propagate strictly via status codes—**panicking or unwinding across the C ABI is strictly forbidden**.
 3. **Precise CFG Root Liveness & Chunked GC**:
-   - `wings-ir` constructs a control-flow graph (CFG) isomorphic to machine-code emission and runs backward liveness analysis to compute exact live reference slots at every safepoint and call site, storing them in an explicit `ShadowFrame` chain without conservative stack/register scanning.
+   - `wings-ir` constructs a control-flow graph (CFG) isomorphic to machine-code emission and runs backward liveness analysis to compute exact live reference slots at every safepoint and call site, publishing them into a shrink-wrapped `ShadowFrame` chain (linked lazily only when a path actually publishes live roots) without conservative stack/register scanning.
    - `wings-vm` runs per-process non-moving mark-sweep GC starting from committed `state`, the `ShadowFrame` chain, entry arguments, and candidate reply roots, polling step budgets and yield flags every 16 visited nodes/roots while pooling backing byte buffers.
 4. **Artifact Verification & Loader Boundaries**:
    - Single-actor builds emit `manifest.json` plus a native shared library (`program.dylib` / `program.so`); multi-actor bundles emit `bundle.json` with per-actor subdirectories.

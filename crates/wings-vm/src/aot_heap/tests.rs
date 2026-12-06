@@ -635,9 +635,8 @@ fn fixture(capacity: usize) -> (ResourceAccount, Box<AotHeap>) {
 
 fn context(heap: &mut AotHeap, flag: &std::sync::atomic::AtomicU32) -> ScalarContext {
     ScalarContext {
-        cancellation: flag,
+        control: flag,
         remaining_steps: 4096,
-        yield_request: flag,
         slice_remaining: 1,
         slow_path: Some(collect_on_resume),
         data: std::ptr::null_mut(),
@@ -1825,12 +1824,10 @@ fn incoming_parameters_survive_gc_before_entry_and_later_parameter_allocation() 
     heap.heap
         .allocate(heap.named_layout(0).unwrap(), &[RecordValue::Int(9)])
         .unwrap();
-    let cancellation = std::sync::atomic::AtomicU32::new(0);
-    let yielding = std::sync::atomic::AtomicU32::new(0);
+    let control = std::sync::atomic::AtomicU32::new(0);
     let mut context = ScalarContext {
-        cancellation: &cancellation,
+        control: &control,
         remaining_steps: 128,
-        yield_request: &yielding,
         slice_remaining: 128,
         slow_path: None,
         data: std::ptr::null_mut(),

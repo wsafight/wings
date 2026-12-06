@@ -4,57 +4,12 @@ use super::fibers::{
 };
 use super::*;
 
-impl Drop for PreparedDirect {
-    fn drop(&mut self) {
-        if let Some(lease) = self.stack_lease.take() {
-            match lease {
-                DirectFiberLease::Parked(mut parked) => {
-                    if let Some(mut coroutine) = parked.coroutine.take() {
-                        if coroutine.started()
-                            && !coroutine.done()
-                            && !matches!(
-                                coroutine.resume(FiberCommand::Shutdown),
-                                CoroutineResult::Return(())
-                            )
-                        {
-                            std::process::abort();
-                        }
-                    }
-                    parked.pool.drop_active_fiber();
-                }
-                DirectFiberLease::ParkedBorrowed {
-                    mut parked,
-                    process,
-                    bytes,
-                } => {
-                    process.sub_bytes_local(bytes);
-                    if let Some(mut coroutine) = parked.coroutine.take() {
-                        if coroutine.started()
-                            && !coroutine.done()
-                            && !matches!(
-                                coroutine.resume(FiberCommand::Shutdown),
-                                CoroutineResult::Return(())
-                            )
-                        {
-                            std::process::abort();
-                        }
-                    }
-                    parked.pool.drop_active_fiber();
-                }
-                DirectFiberLease::Demand { pool, lease } => {
-                    pool.release_direct_stack_charge(lease);
-                }
-            }
-        }
-    }
-}
-
 pub(super) static DIRECT_NEVER_YIELD: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 
 pub(super) unsafe extern "C" fn direct_unexpected_slow(context: *mut ScalarContext) -> u32 {
     let context = unsafe { &mut *context };
-    if unsafe { &*context.cancellation }.load(Ordering::Acquire) != 0 {
+    if (unsafe { &*context.control }.load(Ordering::Acquire) & wings_abi::CONTROL_CANCELLED) != 0 {
         return STATUS_CANCELLED;
     }
     if context.remaining_steps == 0 {
@@ -89,9 +44,8 @@ impl DirectBatchContext {
     pub(crate) fn new() -> Self {
         Self {
             context: ScalarContext {
-                cancellation: &DIRECT_NEVER_YIELD,
+                control: &DIRECT_NEVER_YIELD,
                 remaining_steps: 0,
-                yield_request: &DIRECT_NEVER_YIELD,
                 slice_remaining: 0,
                 slow_path: Some(direct_unexpected_slow),
                 data: std::ptr::null_mut(),
@@ -239,8 +193,7 @@ impl PreparedDirect {
         let old_state = process.state;
         let ctx = &mut batch_ctx.context;
         if !batch_ctx.initialized {
-            ctx.cancellation = &*cancellation.flag;
-            ctx.yield_request = &DIRECT_NEVER_YIELD;
+            ctx.control = &*cancellation.flag;
             ctx.slow_path = Some(direct_unexpected_slow);
             ctx.stack_limit = self.native_stack_limit;
             ctx.heap_call = process
@@ -326,7 +279,7 @@ impl PreparedFiber {
             argument_count: arguments.len(),
             max_steps,
             slice_remaining: None,
-            cancellation: &*cancellation.flag,
+            cancellation: cancellation.flag.word_ptr(),
             heap: process.heap.take(),
             effects_enabled: true,
             inline,
@@ -385,7 +338,7 @@ impl PreparedFiber {
             argument_count: arguments.len(),
             max_steps,
             slice_remaining: Some(slice_steps),
-            cancellation: &*cancellation.flag,
+            cancellation: cancellation.flag.word_ptr(),
             heap: process.heap.take(),
             effects_enabled: true,
             inline,
@@ -529,6 +482,14 @@ pub(super) fn new_reusable_coroutine(
                     }
                 },
             };
+            let combined_control = std::sync::atomic::AtomicU32::new(0);
+            let mirror_guard = unsafe {
+                crate::control_flag::ControlMirrorGuard::bind_raw(
+                    start.cancellation,
+                    preemption.flag.word_ptr(),
+                    &combined_control,
+                )
+            };
             let mut control = ReusableControl {
                 yielder,
                 preemption: &preemption,
@@ -536,9 +497,8 @@ pub(super) fn new_reusable_coroutine(
                 budget: start.max_steps,
             };
             let mut context = ScalarContext {
-                cancellation: start.cancellation,
+                control: &combined_control,
                 remaining_steps: start.max_steps,
-                yield_request: &*preemption.flag,
                 slice_remaining,
                 slow_path: Some(suspend_reusable),
                 data: std::ptr::from_mut(&mut control).cast(),
@@ -588,6 +548,7 @@ pub(super) fn new_reusable_coroutine(
             if let Some(heap) = &mut start.heap {
                 heap.clear_incoming();
             }
+            drop(mirror_guard);
             command = yielder.suspend(FiberEvent::Complete {
                 status,
                 output,

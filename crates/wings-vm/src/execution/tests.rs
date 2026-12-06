@@ -25,9 +25,8 @@ fn fixed_core_invocation_reservation_covers_owned_payload_and_control() {
 fn effect_reference_masks_reject_overlap_missing_heap_and_invalid_bits_before_yield() {
     let cancelled = AtomicU32::new(0);
     let mut context = ScalarContext {
-        cancellation: &cancelled,
+        control: &cancelled,
         remaining_steps: 1,
-        yield_request: &cancelled,
         slice_remaining: 1,
         slow_path: None,
         data: std::ptr::null_mut(),
@@ -133,19 +132,17 @@ fn effect_reference_masks_reject_overlap_missing_heap_and_invalid_bits_before_yi
 
 unsafe extern "C" fn resume_runtime_chunk(context: *mut ScalarContext) -> u32 {
     let context = unsafe { &mut *context };
-    unsafe { &*context.yield_request }.store(0, Ordering::SeqCst);
+    unsafe { &*context.control }.fetch_and(!wings_abi::CONTROL_YIELD_REQUESTED, Ordering::SeqCst);
     context.slice_remaining = 1;
     STATUS_OK
 }
 
 #[test]
 fn runtime_chunks_recheck_cancellation_budget_and_atomic_yield_before_work() {
-    let cancellation = AtomicU32::new(0);
-    let request = AtomicU32::new(1);
+    let control = AtomicU32::new(wings_abi::CONTROL_YIELD_REQUESTED);
     let mut context = ScalarContext {
-        cancellation: &cancellation,
+        control: &control,
         remaining_steps: 2,
-        yield_request: &request,
         slice_remaining: 0,
         slow_path: Some(resume_runtime_chunk),
         data: std::ptr::null_mut(),
@@ -168,7 +165,7 @@ fn runtime_chunks_recheck_cancellation_budget_and_atomic_yield_before_work() {
         (
             context.remaining_steps,
             context.slice_remaining,
-            request.load(Ordering::SeqCst)
+            control.load(Ordering::SeqCst)
         ),
         (2, 1, 0)
     );
@@ -180,19 +177,19 @@ fn runtime_chunks_recheck_cancellation_budget_and_atomic_yield_before_work() {
         runtime_checkpoint(&mut context, true),
         Err(wings_abi::STATUS_BUDGET_EXHAUSTED)
     );
-    cancellation.store(1, Ordering::SeqCst);
+    control.store(wings_abi::CONTROL_CANCELLED, Ordering::SeqCst);
     assert_eq!(
         runtime_checkpoint(&mut context, true),
         Err(STATUS_CANCELLED)
     );
-    cancellation.store(0, Ordering::SeqCst);
+    control.store(0, Ordering::SeqCst);
     context.remaining_steps = 1;
     context.slow_path = None;
     assert_eq!(
         runtime_checkpoint(&mut context, true),
         Err(wings_abi::STATUS_INVALID_CONTROL)
     );
-    context.cancellation = std::ptr::null();
+    context.control = std::ptr::null();
     assert_eq!(
         runtime_checkpoint(&mut context, true),
         Err(wings_abi::STATUS_INVALID_CONTROL)

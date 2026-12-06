@@ -41,19 +41,18 @@ pub(super) unsafe extern "C" fn suspend_scalar(context: *mut ScalarContext) -> u
 }
 
 pub(crate) fn runtime_checkpoint(context: &mut ScalarContext, consume: bool) -> Result<(), u32> {
-    if context.cancellation.is_null() || context.yield_request.is_null() {
+    if context.control.is_null() {
         return Err(wings_abi::STATUS_INVALID_CONTROL);
     }
     loop {
-        if unsafe { &*context.cancellation }.load(Ordering::Acquire) != 0 {
+        let flags = unsafe { &*context.control }.load(Ordering::Acquire);
+        if (flags & wings_abi::CONTROL_CANCELLED) != 0 {
             return Err(STATUS_CANCELLED);
         }
         if context.remaining_steps == 0 {
             return Err(wings_abi::STATUS_BUDGET_EXHAUSTED);
         }
-        if context.slice_remaining == 0
-            || unsafe { &*context.yield_request }.load(Ordering::Acquire) != 0
-        {
+        if context.slice_remaining == 0 || (flags & wings_abi::CONTROL_YIELD_REQUESTED) != 0 {
             let callback = context.slow_path.ok_or(wings_abi::STATUS_INVALID_CONTROL)?;
             let status = unsafe { callback(context) };
             if status != STATUS_OK {
@@ -73,11 +72,10 @@ pub(crate) fn runtime_checkpoint_batch(
     context: &mut ScalarContext,
     max_steps: usize,
 ) -> Result<usize, u32> {
-    if context.cancellation.is_null() || context.yield_request.is_null() {
+    if context.control.is_null() {
         return Err(wings_abi::STATUS_INVALID_CONTROL);
     }
-    if unsafe { &*context.cancellation }.load(Ordering::Acquire) == 0
-        && unsafe { &*context.yield_request }.load(Ordering::Acquire) == 0
+    if unsafe { &*context.control }.load(Ordering::Acquire) == 0
         && context.remaining_steps > 0
         && context.slice_remaining > 0
     {

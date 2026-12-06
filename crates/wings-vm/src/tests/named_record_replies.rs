@@ -100,9 +100,8 @@ fn named_reply_schema_copy_obeys_runtime_budget_and_cancellation() {
         for cancelled in [false, true] {
             let flag = std::sync::atomic::AtomicU32::new(u32::from(cancelled));
             let mut context = ScalarContext {
-                cancellation: &flag,
+                control: &flag,
                 remaining_steps: budget,
-                yield_request: &flag,
                 slice_remaining: u64::MAX,
                 slow_path: None,
                 data: std::ptr::null_mut(),
