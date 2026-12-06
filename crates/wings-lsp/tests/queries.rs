@@ -653,3 +653,38 @@ fn queries_reject_invalid_positions_and_unopened_documents() {
     );
     assert_eq!(at_end["result"], Value::Null, "no symbol at end of line");
 }
+
+#[test]
+fn rename_expands_struct_field_shorthand_and_prepare_rename_handles_end_offset() {
+    let mut srv = server();
+    let text = "actor P { struct Point { x: int } on f(x: int) -> Point => Point { x } }";
+    open_clean(&mut srv, text);
+
+    let shorthand_use = text.rfind('x').unwrap();
+    let prepare_at_end = query_at(
+        &mut srv,
+        "textDocument/prepareRename",
+        text,
+        shorthand_use + 1,
+    );
+    assert_eq!(
+        prepare_at_end["result"]["range"]["start"]["character"],
+        shorthand_use as u32
+    );
+
+    let responses = srv.handle(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "textDocument/rename",
+        "params": {
+            "textDocument": { "uri": URI },
+            "position": position_json(text, shorthand_use),
+            "newName": "val"
+        }
+    }));
+    let edits = responses[0]["result"]["changes"][URI].as_array().unwrap();
+    assert!(
+        edits.iter().any(|edit| edit["newText"] == "x: val"),
+        "expected shorthand rename expansion, got: {edits:?}"
+    );
+}

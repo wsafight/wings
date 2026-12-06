@@ -2569,3 +2569,29 @@ fn branch_join_is_symmetric_for_typed_and_bare_pid() {
         analysis.diagnostics
     );
 }
+
+#[test]
+fn long_else_if_chain_exceeding_64_branches_does_not_trip_depth_limit() {
+    let mut source = String::from("actor P { on pick(n: int) -> int { if n == 0 { 0 }");
+    for i in 1..70 {
+        source.push_str(&format!(" else if n == {i} {{ {i} }}"));
+    }
+    source.push_str(" else { -1 } } }");
+    let analysis = wings_sema::analyze(&source);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "{:?}",
+        analysis.diagnostics
+    );
+}
+
+#[test]
+fn fail_builtin_name_is_reserved_and_interpolated_bytes_literal_parses() {
+    assert_error("actor P { fn fail() -> int => 1 }", "T004", "reserved");
+    let analysis = wings_sema::analyze(r#"actor P { on f -> str => f"{b"${".len()}" }"#);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "{:?}",
+        analysis.diagnostics
+    );
+}
