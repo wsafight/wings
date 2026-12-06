@@ -72,6 +72,11 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
             };
         }
         self.block_depth += 1;
+        // Statements budget their own expression nodes from zero, but the
+        // enclosing expression's budget must survive the block: without a
+        // restore, each nested block silently refunded the outer counter and
+        // unbounded `else if` chains bypassed the 256-node limit entirely.
+        let outer_expression_nodes = self.expression_nodes;
         let start = self
             .expect(TokenKind::LeftBrace, "expected '{' before block")
             .start;
@@ -170,6 +175,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
             .expect(TokenKind::RightBrace, "expected '}' after block")
             .end;
         self.block_depth -= 1;
+        self.expression_nodes = outer_expression_nodes;
         Block {
             statements,
             tail,

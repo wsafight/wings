@@ -48,11 +48,52 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
     }
 
     pub(super) fn parse_type(&mut self) -> TypeExpr {
+        self.parse_type_at(0)
+    }
+
+    /// List types nest recursively (`[[T]]`), so the recursion depth — and
+    /// the matching `Box<TypeExpr>` drop depth — is capped at 16. Beyond the
+    /// cap the remaining balanced brackets are consumed in one scan so the
+    /// cascade does not re-report every unclosed level as a new statement.
+    fn parse_type_at(&mut self, depth: usize) -> TypeExpr {
         let start = self.current().span.start;
         match self.current().kind {
             TokenKind::LeftBracket => {
+                if depth >= 16 {
+                    self.error("list type nesting exceeds the 16-level frontend limit");
+                    let mut balance = 0usize;
+                    while !self.at(TokenKind::Eof) {
+                        match self.current().kind {
+                            TokenKind::LeftBracket => balance += 1,
+                            TokenKind::RightBracket => {
+                                balance = balance.saturating_sub(1);
+                                if balance == 0 {
+                                    self.bump();
+                                    break;
+                                }
+                            }
+                            // Braces, statement separators and arrows never
+                            // appear inside a type: an unclosed nested list
+                            // resynchronizes there instead of swallowing the
+                            // rest of the file.
+                            TokenKind::LeftBrace
+                            | TokenKind::RightBrace
+                            | TokenKind::Semicolon
+                            | TokenKind::Equal
+                            | TokenKind::FatArrow
+                            | TokenKind::Arrow => break,
+                            _ => {}
+                        }
+                        self.bump();
+                    }
+                    let end = self.tokens[self.cursor.saturating_sub(1)].span.end;
+                    return TypeExpr {
+                        kind: TypeKind::Error,
+                        span: Span::new(start, end),
+                    };
+                }
                 self.bump();
-                let inner = self.parse_type();
+                let inner = self.parse_type_at(depth + 1);
                 let end = self
                     .expect(
                         TokenKind::RightBracket,
