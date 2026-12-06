@@ -355,6 +355,11 @@ impl ByteBuffer {
         self.as_slice().len()
     }
 
+    #[inline]
+    pub(crate) fn charged_bytes(&self) -> u64 {
+        self._charge.amount().bytes
+    }
+
     pub(super) fn into_stored(self) -> StoredBuffer {
         let charged = self._charge.into_raw_bytes();
         StoredBuffer {

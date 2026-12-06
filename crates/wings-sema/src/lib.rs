@@ -81,6 +81,7 @@ pub fn analyze(text: &str) -> Analysis {
         current_call_targets: Vec::new(),
         handlers: HashMap::new(),
         effects_allowed: false,
+        in_state_initializer: false,
         structs: HashMap::new(),
         expr_depth: 0,
     };
@@ -421,7 +422,13 @@ pub fn analyze(text: &str) -> Analysis {
             if !state.name.text.is_empty() && !is_snake_case(&state.name.text) {
                 checker.error("T020", "state names must use snake_case", state.name.span);
             }
+            // State initializers may read earlier states, but assigning any
+            // state inside one would be silently dropped: the lowering pushes
+            // each initializer's value register into the `$State` record once,
+            // so intermediate mutations never reach it.
+            checker.in_state_initializer = true;
             let actual = checker.expression(&state.default, &state_scope);
+            checker.in_state_initializer = false;
             let declared = match &state.ty {
                 Some(ty_expr) => {
                     let decl = checker.resolve_type(ty_expr);
@@ -529,6 +536,7 @@ struct Checker {
     current_call_targets: Vec<usize>,
     handlers: HashMap<String, usize>,
     effects_allowed: bool,
+    in_state_initializer: bool,
     structs: StructMap,
     expr_depth: usize,
 }

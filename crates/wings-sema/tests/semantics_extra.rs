@@ -1744,6 +1744,47 @@ fn typed_pids_route_messages_to_their_actor() {
 }
 
 #[test]
+fn state_initializers_may_read_but_never_assign_state() {
+    // reading earlier states is legal
+    checked(
+        r#"
+        actor P {
+          state a = 1
+          state b = if a > 0 { a + 1 } else { 3 }
+          state c = b * 2
+          on ping -> int => c
+        }
+        "#,
+    );
+    // assigning a state inside an initializer is rejected: the lowering
+    // captures each initializer's value once, so the mutation would be
+    // silently dropped
+    assert_error(
+        r#"
+        actor P {
+          state a = 1
+          state b = if a > 0 { a = 2; a } else { 3 }
+          on ping {}
+        }
+        "#,
+        "T008",
+        "state initializers cannot assign state bindings",
+    );
+    assert_error(
+        r#"
+        actor P {
+          struct Pair { x: int }
+          state a = Pair { x: 0 }
+          state b = if true { a.x = 2; 1 } else { 3 }
+          on ping {}
+        }
+        "#,
+        "T008",
+        "state initializers cannot assign state bindings",
+    );
+}
+
+#[test]
 fn bare_pids_cannot_be_messaged_or_narrowed() {
     // self and spawn() carry the current actor's typed pid, so sending to
     // them or storing them in `pid<Self>` bindings is accepted

@@ -127,10 +127,18 @@ pub(super) fn compile_body(
             .icmp(IntCC::UnsignedLessThan, stack_pointer, limit);
         fail_if(&mut builder, below_limit, STATUS_STACK_EXHAUSTED);
         let available = builder.ins().isub(stack_pointer, limit);
+        // The trampoline checks `frame_bytes + ENTRY_STACK_MARGIN` before
+        // tail-calling a leaf body; the inline leaf performs the body in the
+        // entry frame itself, so it must reserve the same budget up front —
+        // the body frame (bounded by `max_frame_bytes`, which is exactly
+        // `ENTRY_STACK_MARGIN` on this path) plus the margin the heap/effect
+        // C ABI callbacks require below it. Checking the margin alone let a
+        // large body frame consume the entire reserve and execute callbacks
+        // on a zero-margin stack.
         let insufficient = builder.ins().icmp_imm(
             IntCC::UnsignedLessThan,
             available,
-            i64::from(ENTRY_STACK_MARGIN),
+            i64::from(max_frame_bytes + ENTRY_STACK_MARGIN),
         );
         fail_if(&mut builder, insufficient, STATUS_STACK_EXHAUSTED);
     }

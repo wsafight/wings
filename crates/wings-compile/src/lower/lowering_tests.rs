@@ -878,6 +878,38 @@ fn deep_field_assignment_rebuilds_one_record_per_nesting_level() {
 }
 
 #[test]
+fn assignment_evaluates_rhs_before_rereading_the_base_binding() {
+    let program = lower_ok(
+        r#"
+        actor P {
+            struct Pair { x: int, y: int }
+            state data = Pair { x: 0, y: 0 }
+            on t {
+                data.x = if true { data.y = 5; 1 } else { 2 }
+            }
+        }
+        "#,
+    );
+    let function = &handler(&program, "t").function;
+    let state_reg = positions(function, |op| matches!(op, Operation::State))[0];
+    // The outermost rebuild belongs to `data.x = ...`; its untouched `y`
+    // field must be read from the binding produced by the right-hand side
+    // (which assigned `data.y`), not the pre-evaluation state snapshot.
+    let news = positions(function, |op| matches!(op, Operation::RecordNew { .. }));
+    let outer_new = *news.last().expect("outer rebuild missing");
+    let Operation::RecordNew { arguments, .. } = op_at(function, outer_new) else {
+        panic!("expected record rebuild");
+    };
+    let Operation::RecordField { value, .. } = op_at(function, arguments[1]) else {
+        panic!("expected field read for the untouched field");
+    };
+    assert_ne!(
+        *value, state_reg,
+        "untouched field read must use the post-rhs binding"
+    );
+}
+
+#[test]
 fn compound_assignment_on_a_nested_field_reads_the_old_value() {
     let program = lower_ok(
         r#"

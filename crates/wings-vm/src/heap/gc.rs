@@ -471,13 +471,12 @@ impl RecordHeap {
                 }
             }
         };
-        let buf_bytes = data._charge.amount().bytes;
         let buf = buffer.take().ok_or("missing byte buffer")?;
         let (data_ptr, data_len) = {
             let slice = buf.as_slice();
             (slice.as_ptr() as usize as u64, slice.len() as u64)
         };
-        let buf_index = self.buffers.insert(buf.into_stored())?;
+        let (buf_index, buf_bytes) = self.buffers.insert(buf)?;
         let generation = {
             let slot = &mut self.slots[index];
             slot.inline_fields = [data_ptr, data_len];

@@ -20,6 +20,14 @@ impl Checker {
             );
             return Type::Unknown;
         }
+        if self.in_state_initializer && self.symbols[symbol].kind == SymbolKind::State {
+            self.error(
+                "T008",
+                "state initializers cannot assign state bindings",
+                target.base.span,
+            );
+            return Type::Unknown;
+        }
         let mut current_ty = self.symbols[symbol].ty.clone();
         for field in &target.fields {
             let next_ty = match &current_ty {
