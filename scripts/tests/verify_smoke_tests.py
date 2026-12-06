@@ -19,12 +19,20 @@ class IncrementalSmoke(unittest.TestCase):
             responses = [{"reply": 0}, {"reply": 3}, {"reply": 7}, {"accepted": True},
                          {"accepted": True}, {"reply": 12}, {"reply": None}]
             counter_output = "\n".join(json.dumps(value) for value in responses)
-            results = [SimpleNamespace(stdout=value) for value in ("", counter_output, "", "session passed")]
+            shrink_responses = [
+                {"reply": {"head": {"string": "seed"}, "count": 1}},
+                {"reply": {"head": {"string": "seed.6.5.4.3.2.1!0!1!2!3!4!5"}, "count": 7}},
+            ]
+            shrink_output = "\n".join(json.dumps(value) for value in shrink_responses)
+            results = [
+                SimpleNamespace(stdout=value)
+                for value in ("", counter_output, "", shrink_output, "", "session passed")
+            ]
             with patch("sys.argv", ["verify_smoke.py", "--target-dir", str(target)]), patch.object(
                 smoke.aot, "command", side_effect=results
             ) as command:
                 smoke.main()
-            self.assertEqual(command.call_count, 4)
+            self.assertEqual(command.call_count, 6)
             arguments = command.call_args_list[-1].args[0]
             self.assertEqual(arguments[1], "--trusted")
             self.assertEqual(arguments[-1], target / "debug/wings-vm")

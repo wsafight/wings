@@ -267,9 +267,8 @@ mod tests {
 
     fn context(flag: &AtomicU32) -> ScalarContext {
         ScalarContext {
-            cancellation: flag,
+            control: flag,
             remaining_steps: 4096,
-            yield_request: flag,
             slice_remaining: 4096,
             slow_path: None,
             data: std::ptr::null_mut(),

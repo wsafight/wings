@@ -26,6 +26,43 @@ def main():
                     {"accepted": True}, {"reply": 12}, {"reply": None}]
         if [json.loads(line) for line in result.stdout.splitlines()] != expected:
             raise ValueError(f"counter smoke replies differ: {result.stdout}")
+        shrink_src = parent / "shrink.wings"
+        shrink_src.write_text(
+            "struct Pair { head: str; count: int }\n"
+            "actor ShrinkWrap {\n"
+            '  state memo = "seed"\n'
+            "  state hits = 0\n"
+            "  fn walk(acc: str, n: int) -> str {\n"
+            '    if n <= 0 { acc } else { walk(f"{acc}.{n}", n - 1) }\n'
+            "  }\n"
+            "  on probe(fast: bool, rounds: int) -> Pair {\n"
+            "    if fast {\n"
+            "      hits += 1\n"
+            "      Pair { head: memo, count: hits }\n"
+            "    } else {\n"
+            "      let cur = walk(memo, rounds)\n"
+            "      let i = 0\n"
+            '      while i < rounds { cur = f"{cur}!{i}"; i += 1 }\n'
+            "      memo = cur\n"
+            "      hits += rounds\n"
+            "      Pair { head: cur, count: hits }\n"
+            "    }\n"
+            "  }\n"
+            "}\n"
+        )
+        shrink_out = parent / "shrink"
+        aot.command([compiler, "build", shrink_src, "-o", shrink_out])
+        shrink_msgs = (
+            '{"message":"probe","args":[true,0]}\n'
+            '{"message":"probe","args":[false,6]}\n'
+        )
+        shrink_res = aot.command([vm, "run", "--trusted", shrink_out, "--heap-records", "4"], shrink_msgs)
+        expected_shrink = [
+            {"reply": {"head": {"string": "seed"}, "count": 1}},
+            {"reply": {"head": {"string": "seed.6.5.4.3.2.1!0!1!2!3!4!5"}, "count": 7}},
+        ]
+        if [json.loads(line) for line in shrink_res.stdout.splitlines()] != expected_shrink:
+            raise ValueError(f"shrink-wrap smoke replies differ: {shrink_res.stdout}")
         bundle = parent / "session"
         aot.command([compiler, "build-app", aot.ROOT / "examples/session-service.wings", "-o", bundle])
         # macOS intermittently parks a freshly linked binary inside its

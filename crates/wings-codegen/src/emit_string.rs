@@ -1,4 +1,4 @@
-use super::emit::{BudgetVars, call_heap, publish_roots};
+use super::emit::{BudgetVars, ShadowRoots, call_heap, publish_roots};
 use super::emit_heap::emit_inline_slot_checked;
 use super::*;
 
@@ -48,7 +48,7 @@ pub(super) fn emit_inline_string_op(
     heap_signature: SigRef,
     output: Value,
     operation: &Operation,
-    roots: Option<(Value, Value, Value)>,
+    roots: Option<ShadowRoots>,
     live: &[usize],
     registers: &[Value],
     exit: Block,
@@ -175,7 +175,7 @@ pub(super) fn emit_inline_string_at(
     context: Value,
     reference: Value,
     index: Value,
-    roots: Option<(Value, Value, Value)>,
+    roots: Option<ShadowRoots>,
     live: &[usize],
     registers: &[Value],
     slow_fallback: impl FnOnce(&mut FunctionBuilder<'_>) -> Value,
@@ -252,7 +252,7 @@ pub(super) fn emit_inline_equal_strings(
     context: Value,
     left: Value,
     right: Value,
-    roots: Option<(Value, Value, Value)>,
+    roots: Option<ShadowRoots>,
     live: &[usize],
     registers: &[Value],
     slow_fallback: impl FnOnce(&mut FunctionBuilder<'_>) -> Value,

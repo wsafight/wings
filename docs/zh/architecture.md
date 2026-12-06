@@ -47,10 +47,10 @@ CI 自动校验依赖树隔离，确保 `wings-lsp` 保持轻量响应，且 `wi
 
 1. **为什么不提供 Rust `#[actor]` 宏前端**：过程宏无法控制任意第三方 Rust 函数内部的无界循环、原生栈帧增长和寄存器内隐藏指针。专用前端使编译器能在每次函数入口、循环回边与分配点精确插入受管检查。
 2. **受管 C ABI（`wings-abi`）**：
-   - 生成代码接收固定 C 布局的 `*mut ScalarContext`（含原子取消标志、总步数剩余、时间片步数剩余、原生栈下界指针、shadow stack 链头、慢路径回调、堆操作回调与异步 Effect 回调）。
+   - 生成代码接收固定 C 布局的 `*mut ScalarContext`（含统一的原子安全点控制字 `CONTROL_CANCELLED | CONTROL_YIELD_REQUESTED`、总步数剩余、时间片步数剩余、原生栈下界指针、按需收缩链接的 `ShadowFrame` 链头、慢路径回调、堆操作回调与异步 Effect 回调）。
    - 任何算术溢出、除零、越界、步数/栈耗尽或取消均通过显式状态码逐层返回，**绝对禁止 panic/unwind 跨越 ABI 边界**。
 3. **精确 CFG 引用根与分块 GC**：
-   - `wings-ir` 构建与后端同构的控制流图（CFG），通过反向活跃性分析精确计算每个检查点与调用点需要保活的引用槽位，写入显式 `ShadowFrame` 链表，不做保守寄存器/原生栈猜测。
+   - `wings-ir` 构建与后端同构的控制流图（CFG），通过反向活跃性分析精确计算每个检查点与调用点需要保活的引用槽位，仅在实际发布活跃引用的路径上按需懒链接至显式 `ShadowFrame` 链表，不做保守寄存器/原生栈猜测。
    - `wings-vm` 采用进程内非移动 mark-sweep GC，从已提交 `state`、当前 `ShadowFrame` 链、入口参数与候选回复根出发标记，并按 16 节点/根分块检查执行预算与让出请求；字节缓冲支持池化复用。
 4. **产物校验与装载安全边界**：
    - 单 Actor 构建输出 `manifest.json` 与平台动态库（`program.dylib` / `program.so`）；多 Actor 应用输出 `bundle.json` 与各子模块目录。

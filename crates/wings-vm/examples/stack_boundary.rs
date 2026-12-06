@@ -48,8 +48,7 @@ fn verify(directory: &Path, name: &str, argument: i64, expected: i64) {
             let mut coroutine = Coroutine::with_stack(
                 DefaultStack::new(256 * 1024).expect("guarded test stack"),
                 move |_: &Yielder<(), ()>, ()| {
-                    let cancellation = AtomicU32::new(0);
-                    let request = AtomicU32::new(0);
+                    let control = AtomicU32::new(0);
                     let mut called = false;
                     let mut context = ScalarContext {
                         heap_slots: std::ptr::null_mut(),
@@ -60,9 +59,8 @@ fn verify(directory: &Path, name: &str, argument: i64, expected: i64) {
                         _heap_pad: 0,
                         heap_empty_list: 0,
                         effect_call: None,
-                        cancellation: &cancellation,
+                        control: &control,
                         remaining_steps: 100_000,
-                        yield_request: &request,
                         slice_remaining: if mode == 3 { u64::MAX } else { 0 },
                         slow_path: Some(unexpected_slow_path),
                         data: std::ptr::addr_of_mut!(called).cast(),

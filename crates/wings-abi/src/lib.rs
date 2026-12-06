@@ -3,7 +3,9 @@ use std::sync::atomic::AtomicU32;
 
 use serde::{Deserialize, Serialize};
 
-pub const SCALAR_ABI_VERSION: u32 = 31;
+pub const SCALAR_ABI_VERSION: u32 = 32;
+pub const CONTROL_CANCELLED: u32 = 1;
+pub const CONTROL_YIELD_REQUESTED: u32 = 2;
 pub const HEAP_SLOT_BYTES: u32 = 32;
 pub const HEAP_SLOT_SHIFT: u32 = 5;
 pub const HEAP_SLOT_INLINE_OFFSET: i32 = 0;
@@ -286,9 +288,8 @@ pub struct DirectScalarIo {
 
 #[repr(C)]
 pub struct ScalarContext {
-    pub cancellation: *const AtomicU32,
+    pub control: *const AtomicU32,
     pub remaining_steps: u64,
-    pub yield_request: *const AtomicU32,
     pub slice_remaining: u64,
     pub slow_path: Option<ScalarSlowPath>,
     pub data: *mut c_void,

@@ -1,5 +1,5 @@
 use super::*;
-use crate::emit::{BudgetVars, flush_budget, reload_budget};
+use crate::emit::{BudgetVars, ShadowRoots, flush_budget, reload_budget};
 use cranelift_codegen::ir::FuncRef;
 
 /// Returns `true` when `Operation::Call` at `index` inside a managed procedure
@@ -66,20 +66,13 @@ pub(super) fn emit_tail_call(
     builder: &mut FunctionBuilder<'_>,
     context_ptr: Value,
     budget: BudgetVars,
-    roots: Option<(Value, Value, Value)>,
+    roots: Option<ShadowRoots>,
     callee: FuncRef,
     arguments: &[usize],
     registers: &[Value],
 ) {
     flush_budget(builder, context_ptr, budget);
-    if let Some((_, _, previous)) = roots {
-        builder.ins().store(
-            MemFlags::new(),
-            previous,
-            context_ptr,
-            std::mem::offset_of!(ScalarContext, roots) as i32,
-        );
-    }
+    super::frame::unlink_shadow_roots(builder, roots);
     let args: Vec<Value> = arguments
         .iter()
         .map(|&register| registers[register])
@@ -193,7 +186,7 @@ pub(super) fn emit_call_op(
     pointer_type: types::Type,
     context_ptr: Value,
     budget: BudgetVars,
-    roots: Option<(Value, Value, Value)>,
+    roots: Option<ShadowRoots>,
     function: &Function,
     callees: &[FuncRef],
     callee_idx: usize,

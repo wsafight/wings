@@ -221,9 +221,8 @@ pub(crate) fn initialize_direct(
 ) -> Result<(u32, ScalarOutput, Option<Box<AotHeap>>), String> {
     let stack_limit = crate::native_stack::current_managed_limit()?;
     let mut context = ScalarContext {
-        cancellation: &prepared::DIRECT_NEVER_YIELD,
+        control: &prepared::DIRECT_NEVER_YIELD,
         remaining_steps: wings_abi::DEFAULT_MAX_STEPS,
-        yield_request: &prepared::DIRECT_NEVER_YIELD,
         slice_remaining: u64::MAX,
         slow_path: Some(prepared::direct_unexpected_slow),
         data: std::ptr::null_mut(),

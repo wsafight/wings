@@ -1,5 +1,7 @@
 use super::*;
-use crate::emit::{BudgetVars, ScalarParams, emit_pure_scalar, is_pure_scalar, poll_control};
+use crate::emit::{
+    BudgetVars, ScalarParams, ShadowRoots, emit_pure_scalar, is_pure_scalar, poll_control,
+};
 use crate::sra::RecordAnalysis;
 
 pub(super) struct SuperblockResult {
@@ -12,11 +14,11 @@ pub(super) fn try_emit_superblock(
     builder: &mut FunctionBuilder<'_>,
     pointer_type: types::Type,
     context_ptr: Value,
-    control_flags: (Value, Value),
+    control_ptr: Value,
     budget: BudgetVars,
     slow_signature: SigRef,
     exit: Block,
-    roots: Option<(Value, Value, Value)>,
+    roots: Option<ShadowRoots>,
     function: &Function,
     kind: BodyKind,
     parameters: &[Value],
@@ -51,7 +53,7 @@ pub(super) fn try_emit_superblock(
         builder,
         pointer_type,
         context_ptr,
-        control_flags,
+        control_ptr,
         budget,
         slow_signature,
         exit,

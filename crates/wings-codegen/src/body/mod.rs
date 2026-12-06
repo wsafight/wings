@@ -135,19 +135,12 @@ pub(super) fn compile_body(
         fail_if(&mut builder, insufficient, STATUS_STACK_EXHAUSTED);
     }
     let readonly = MemFlags::new().with_readonly();
-    let cancellation_ptr = builder.ins().load(
+    let control_ptr = builder.ins().load(
         pointer_type,
         readonly,
         context_ptr,
-        std::mem::offset_of!(ScalarContext, cancellation) as i32,
+        std::mem::offset_of!(ScalarContext, control) as i32,
     );
-    let yield_request_ptr = builder.ins().load(
-        pointer_type,
-        readonly,
-        context_ptr,
-        std::mem::offset_of!(ScalarContext, yield_request) as i32,
-    );
-    let control_flags = (cancellation_ptr, yield_request_ptr);
     let budget = init_budget(&mut builder, context_ptr);
     let exit = builder.create_block();
     builder.append_block_param(exit, types::I32);
@@ -189,7 +182,7 @@ pub(super) fn compile_body(
                 &mut builder,
                 pointer_type,
                 context_ptr,
-                control_flags,
+                control_ptr,
                 budget,
                 slow_signature,
                 exit,
@@ -266,7 +259,7 @@ pub(super) fn compile_body(
                 &mut builder,
                 pointer_type,
                 context_ptr,
-                control_flags,
+                control_ptr,
                 budget,
                 slow_signature,
                 exit,
@@ -291,7 +284,15 @@ pub(super) fn compile_body(
             continue;
         }
         let inline_alloc = is_inline_alloc_op(function, &instruction.operation);
-        if needs_inline_roots(&instruction.operation) && !inline_alloc {
+        let non_self_tail_call = tail_call
+            && match instruction.operation {
+                Operation::Call {
+                    function: callee_idx,
+                    ..
+                } => self_loop_header.map(|(id, _)| id) != Some(callee_idx),
+                _ => false,
+            };
+        if needs_inline_roots(&instruction.operation) && !inline_alloc && !non_self_tail_call {
             let live = plan.at[index].as_slice();
             publish_roots_incremental(
                 &mut builder,
@@ -549,7 +550,7 @@ pub(super) fn compile_body(
             &mut builder,
             pointer_type,
             context_ptr,
-            control_flags,
+            control_ptr,
             budget,
             slow_signature,
             exit,

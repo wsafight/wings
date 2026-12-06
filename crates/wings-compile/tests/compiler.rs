@@ -644,3 +644,47 @@ fn build_compiles_wide_interpolated_string_and_loop_append() {
     build(source, &directory.artifact()).unwrap();
     assert!(directory.artifact().join("manifest.json").is_file());
 }
+
+#[test]
+fn build_compiles_shrink_wrapped_shadow_frames_across_fast_branches_loops_and_recursion() {
+    let directory = Directory::new();
+    let source = r#"
+    struct Pair {
+      head: str
+      count: int
+    }
+
+    actor ShrinkWrap {
+      state memo = "seed"
+      state hits = 0
+
+      fn walk(acc: str, n: int) -> str {
+        if n <= 0 {
+          acc
+        } else {
+          walk(f"{acc}.{n}", n - 1)
+        }
+      }
+
+      on probe(fast: bool, rounds: int) -> Pair {
+        if fast {
+          hits += 1
+          Pair { head: memo, count: hits }
+        } else {
+          let cur = walk(memo, rounds)
+          let i = 0
+          while i < rounds {
+            cur = f"{cur}!{i}"
+            i += 1
+          }
+          memo = cur
+          hits += rounds
+          Pair { head: cur, count: hits }
+        }
+      }
+    }
+    "#;
+    let artifact = directory.artifact();
+    build(source, &artifact).unwrap();
+    assert!(artifact.join("manifest.json").is_file());
+}
