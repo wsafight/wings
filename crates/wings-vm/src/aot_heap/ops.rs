@@ -90,6 +90,12 @@ unsafe fn byte_call(
         (length, None, 0, u64::from(value))
     } else {
         let heap = unsafe { heap_ref(pointer) };
+        // Codegen reads length and content bytes inline without publishing GC
+        // roots, which is sound only while the read paths below neither
+        // allocate nor checkpoint: GC is allocation-triggered, so any future
+        // allocation in these branches could collect the very buffer the
+        // caller dereferences. The debug assertions pin that invariant.
+        let allocated_before = heap.heap.stats().allocated;
         let reference = heap
             .heap
             .import_reference(arguments[0] as u64)
@@ -99,6 +105,7 @@ unsafe fn byte_call(
             .bytes(reference)
             .map_err(|_| STATUS_INVALID_ROOT)?;
         if operation == HEAP_BYTES_LEN {
+            debug_assert_eq!(heap.heap.stats().allocated, allocated_before);
             return Ok(bytes.len() as u64);
         }
         let index = usize::try_from(arguments[1])
@@ -110,12 +117,14 @@ unsafe fn byte_call(
             })
             .ok_or(STATUS_INVALID_BYTES)?;
         if operation == HEAP_BYTE_AT {
+            debug_assert_eq!(heap.heap.stats().allocated, allocated_before);
             return Ok(u64::from(bytes[index]));
         }
         if operation == HEAP_READ_I64_BE {
             let value: [u8; 8] = bytes[index..index + 8]
                 .try_into()
                 .map_err(|_| STATUS_INVALID_BYTES)?;
+            debug_assert_eq!(heap.heap.stats().allocated, allocated_before);
             return Ok(i64::from_be_bytes(value) as u64);
         }
         let value = if operation == HEAP_REPLACE_I64_BE {

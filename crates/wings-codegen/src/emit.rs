@@ -107,13 +107,17 @@ pub(super) fn is_pure_scalar(operation: &Operation) -> bool {
 
 /// Operations that fold their step charge forward into the next polling
 /// instruction instead of emitting a standalone safepoint each.
+///
+/// `Loop` and `While` defer into the mandatory `EndLoop` back-edge poll, so a
+/// loop iteration pays exactly one safepoint instead of three. Iteration
+/// accounting stays exact: each pass through the back edge charges the full
+/// deferred static count again, and only the final exit iteration skips a
+/// couple of steps, bounded like any other deferral window.
 pub(super) fn is_deferrable_op(operation: &Operation) -> bool {
     !is_pure_scalar(operation)
         && !matches!(
             operation,
-            Operation::Loop(_)
-                | Operation::While(_)
-                | Operation::EndLoop(_)
+            Operation::EndLoop(_)
                 | Operation::If(_)
                 | Operation::Else(_)
                 | Operation::EndIf(_)

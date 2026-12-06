@@ -203,10 +203,16 @@ pub(super) unsafe fn string_call(
         .import_reference(arguments[0] as u64)
         .map_err(|_| STATUS_INVALID_ROOT)?;
     if operation == HEAP_STRING_LEN {
-        let char_len = unsafe { heap_ref(pointer) }
+        let heap = unsafe { heap_ref(pointer) };
+        // Same contract as the byte reads: codegen serves `StringLen` inline
+        // without published roots, so this path must never allocate (the only
+        // GC trigger) or checkpoint.
+        let allocated_before = heap.heap.stats().allocated;
+        let char_len = heap
             .heap
             .string_char_len(source)
             .map_err(|_| STATUS_INVALID_ROOT)?;
+        debug_assert_eq!(heap.heap.stats().allocated, allocated_before);
         return Ok(char_len as u64);
     }
     if operation == HEAP_STRING_AT {

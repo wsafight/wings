@@ -253,7 +253,7 @@ fn cli_build_reports_lowering_errors_without_creating_output() {
     all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
 ))]
 #[test]
-fn cli_missing_linker_leaves_no_manifest() {
+fn cli_missing_linker_leaves_no_artifact() {
     let directory = Directory::new();
     let source = directory.source(SOURCE);
     let artifact = directory.artifact();
@@ -269,8 +269,7 @@ fn cli_missing_linker_leaves_no_manifest() {
         .unwrap();
     assert_exit(&output, 1);
     assert!(String::from_utf8_lossy(&output.stderr).contains("start system linker (cc or CC)"));
-    assert!(artifact.join("program.o").is_file());
-    assert!(!artifact.join("manifest.json").exists());
+    assert!(!artifact.exists());
 }
 
 #[cfg(any(
@@ -278,7 +277,7 @@ fn cli_missing_linker_leaves_no_manifest() {
     all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
 ))]
 #[test]
-fn cli_nonzero_linker_exit_leaves_no_manifest() {
+fn cli_nonzero_linker_exit_leaves_no_artifact() {
     let directory = Directory::new();
     let source = directory.source(SOURCE);
     let artifact = directory.artifact();
@@ -294,8 +293,7 @@ fn cli_nonzero_linker_exit_leaves_no_manifest() {
         .unwrap();
     assert_exit(&output, 1);
     assert!(String::from_utf8_lossy(&output.stderr).contains("system linker failed:"));
-    assert!(artifact.join("program.o").is_file());
-    assert!(!artifact.join("manifest.json").exists());
+    assert!(!artifact.exists());
 }
 
 #[cfg(any(
