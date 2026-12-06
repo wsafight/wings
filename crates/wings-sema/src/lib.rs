@@ -553,7 +553,6 @@ pub fn is_reserved_name(name: &str) -> bool {
             | "unit"
             | "box"
             | "gc"
-            | "fail"
             | "send_after"
             | "monitor"
             | "hostcall"

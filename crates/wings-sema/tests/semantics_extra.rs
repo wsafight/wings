@@ -2586,8 +2586,7 @@ fn long_else_if_chain_exceeding_64_branches_does_not_trip_depth_limit() {
 }
 
 #[test]
-fn fail_builtin_name_is_reserved_and_interpolated_bytes_literal_parses() {
-    assert_error("actor P { fn fail() -> int => 1 }", "T004", "reserved");
+fn interpolated_bytes_literal_parses_cleanly() {
     let analysis = wings_sema::analyze(r#"actor P { on f -> str => f"{b"${".len()}" }"#);
     assert!(
         analysis.diagnostics.is_empty(),
