@@ -249,3 +249,38 @@ pub(super) fn finalize_function(
     module.clear_context(context);
     Ok((identifier, frame_bytes))
 }
+
+pub(super) fn configure_body_signature(
+    signature: &mut cranelift_codegen::ir::Signature,
+    kind: BodyKind,
+    pointer_type: types::Type,
+) {
+    match kind {
+        BodyKind::Handler => {
+            signature.params = vec![
+                AbiParam::new(types::I64),
+                AbiParam::new(types::I64),
+                AbiParam::new(types::I64),
+                AbiParam::new(types::I64),
+                AbiParam::new(pointer_type),
+            ];
+            signature.returns = vec![AbiParam::new(types::I32)];
+        }
+        BodyKind::LeafHandler | BodyKind::InlineLeafHandler { .. } => {
+            signature.params = vec![
+                AbiParam::new(types::I64),
+                AbiParam::new(types::I64),
+                AbiParam::new(types::I64),
+                AbiParam::new(types::I64),
+                AbiParam::new(pointer_type),
+                AbiParam::new(pointer_type),
+            ];
+            signature.returns = vec![AbiParam::new(types::I32)];
+        }
+        BodyKind::Procedure { arity, .. } => {
+            signature.call_conv = cranelift_codegen::isa::CallConv::Tail;
+            signature.params = vec![AbiParam::new(types::I64); arity];
+            signature.returns = vec![AbiParam::new(types::I32), AbiParam::new(types::I64)];
+        }
+    }
+}

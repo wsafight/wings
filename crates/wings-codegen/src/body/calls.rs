@@ -198,6 +198,22 @@ pub(super) fn emit_call_op(
     block_terminated: &mut bool,
 ) -> Value {
     if tail_call {
+        let ref_arg_count = arguments
+            .iter()
+            .filter(|&&arg_reg| function.instructions[arg_reg].ty.is_reference())
+            .count();
+        if ref_arg_count >= 2 {
+            for &arg_reg in arguments {
+                if function.instructions[arg_reg].ty.is_reference() {
+                    crate::emit_heap_reuse::emit_pin_shared_ref(
+                        builder,
+                        pointer_type,
+                        context_ptr,
+                        registers[arg_reg],
+                    );
+                }
+            }
+        }
         if let Some((self_idx, header)) = self_loop_header {
             if callee_idx == self_idx {
                 let args: Vec<Value> = arguments.iter().map(|&reg| registers[reg]).collect();

@@ -34,35 +34,7 @@ pub(super) fn compile_body(
 ) -> Result<(FuncId, u32), String> {
     let mut context = module.make_context();
     let pointer_type = module.target_config().pointer_type();
-    match kind {
-        BodyKind::Handler => {
-            context.func.signature.params = vec![
-                AbiParam::new(types::I64),
-                AbiParam::new(types::I64),
-                AbiParam::new(types::I64),
-                AbiParam::new(types::I64),
-                AbiParam::new(pointer_type),
-            ];
-            context.func.signature.returns = vec![AbiParam::new(types::I32)];
-        }
-        BodyKind::LeafHandler | BodyKind::InlineLeafHandler { .. } => {
-            context.func.signature.params = vec![
-                AbiParam::new(types::I64),
-                AbiParam::new(types::I64),
-                AbiParam::new(types::I64),
-                AbiParam::new(types::I64),
-                AbiParam::new(pointer_type),
-                AbiParam::new(pointer_type),
-            ];
-            context.func.signature.returns = vec![AbiParam::new(types::I32)];
-        }
-        BodyKind::Procedure { arity, .. } => {
-            context.func.signature.call_conv = cranelift_codegen::isa::CallConv::Tail;
-            context.func.signature.params = vec![AbiParam::new(types::I64); arity];
-            context.func.signature.returns =
-                vec![AbiParam::new(types::I32), AbiParam::new(types::I64)];
-        }
-    }
+    frame::configure_body_signature(&mut context.func.signature, kind, pointer_type);
     let identifier = match kind {
         BodyKind::InlineLeafHandler {
             declared_id: Some(id),
@@ -258,6 +230,12 @@ pub(super) fn compile_body(
                 let (_, merge_block, mut merge_reachable) =
                     branches.pop().ok_or("missing validated branch")?;
                 if !block_terminated {
+                    if deferred_steps > 0 {
+                        let pre_merge_live =
+                            crate::emit::remap_pre_loop_roots(&plan.at[index], index, values);
+                        emit_poll!(&pre_merge_live, deferred_steps as i64);
+                        deferred_steps = 0;
+                    }
                     let args: Vec<Value> = values.iter().map(|&reg| registers[reg]).collect();
                     builder.ins().jump(merge_block, &args);
                     merge_reachable = true;
