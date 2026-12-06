@@ -1369,7 +1369,7 @@ fn null_match_on_nullable_pid_compares_against_null_pid() {
         actor P {
             state n = 0
             on t -> int {
-                let p: pid = null
+                let p: pid? = null
                 match p {
                     null => 1,
                     _ => 2,
@@ -1449,7 +1449,7 @@ fn null_self_and_spawn_lower_to_pid_operations() {
         actor P {
             state n = 0
             on t -> int {
-                let absent: pid = null
+                let absent: pid? = null
                 let mine = self
                 let child = spawn()
                 let named = spawn(P)
@@ -2281,7 +2281,7 @@ fn mixed_type_state_and_handler_matrix_validates() {
             state raw = b"\x01\x02"
             state items: [int] = []
             state meta = Meta { tag: "m" }
-            state target: pid = null
+            state target: pid? = null
             on touch(v: int) {
                 count += v
                 flag = !flag

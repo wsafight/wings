@@ -139,8 +139,8 @@ fn if_branches_unify_null_with_pid() {
     checked(
         r#"
         actor P {
-          state parent: pid = null
-          on pick(flag: bool) -> pid {
+          state parent: pid? = null
+          on pick(flag: bool) -> pid? {
             if flag { null } else { self }
           }
         }
@@ -149,8 +149,8 @@ fn if_branches_unify_null_with_pid() {
     checked(
         r#"
         actor P {
-          state parent: pid = null
-          on pick(flag: bool) -> pid {
+          state parent: pid? = null
+          on pick(flag: bool) -> pid? {
             if flag { self } else { null }
           }
         }
@@ -161,7 +161,7 @@ fn if_branches_unify_null_with_pid() {
         r#"
         actor W { on ping {} }
         actor P {
-          state w: pid<W> = null
+          state w: pid<W>? = null
           on pick(flag: bool) -> int {
             let both = if flag { spawn(W) } else { self }
             0
@@ -336,7 +336,7 @@ fn match_null_patterns_require_pid_scrutinees() {
     checked(
         r#"
         actor P {
-          state parent: pid = null
+          state parent: pid? = null
           on probe -> int {
             match parent {
               null => 0,
@@ -349,7 +349,7 @@ fn match_null_patterns_require_pid_scrutinees() {
     assert_error(
         "actor P { on f(n: int) -> int => match n { null => 0, _ => 1 } }",
         "T005",
-        "expected pid for 'null' pattern",
+        "expected optional type 'T?' for 'null' pattern",
     );
 }
 
@@ -440,9 +440,9 @@ fn match_exhaustiveness_and_reachability() {
         "T005",
         "non-exhaustive",
     );
-    // pid requires a wildcard even with a null arm
+    // pid? requires a wildcard or binding arm even with a null arm
     assert_error(
-        "actor P { state p: pid = null; on f -> int => match p { null => 0 } }",
+        "actor P { state p: pid? = null; on f -> int => match p { null => 0 } }",
         "T005",
         "non-exhaustive",
     );
@@ -459,7 +459,7 @@ fn match_rejects_repeated_cases_and_arms_after_full_coverage() {
     for (ty, arms) in [
         ("int", "1_000 => 1, 1s => 2, _ => 0"),
         ("str", r#""hi" => 1, "hi" => 2, _ => 0"#),
-        ("pid", "null => 1, null => 2, _ => 0"),
+        ("pid?", "null => 1, null => 2, _ => 0"),
         ("bool", "true => 1, true => 2, false => 0"),
         ("bool", "false => 0, true => 1, _ => 2"),
         ("[int]", "[] => 0, [] => 1, [_, .._] => 2"),
@@ -488,8 +488,12 @@ fn let_bindings_infer_types_and_enforce_annotations() {
     assert_error(&handler("let x: bool = 1; x"), "T005", "expected bool");
     assert_error(&handler("let x: str = 1; x"), "T005", "expected str");
     // null cannot be inferred without an annotation
-    assert_error(&handler("let x = null; x"), "T002", "cannot infer pid type");
-    checked(&handler("let x: pid = null; value"));
+    assert_error(
+        &handler("let x = null; x"),
+        "T002",
+        "cannot infer optional type",
+    );
+    checked(&handler("let x: pid? = null; value"));
 }
 
 #[test]
@@ -1676,7 +1680,7 @@ fn pid_type_assignability_follows_actor_relationships() {
         r#"
         actor W { on ping {} }
         actor P {
-          state generic: pid = null
+          state generic: pid? = null
           on start {
             let w = spawn(W)
             generic = w
@@ -1684,11 +1688,11 @@ fn pid_type_assignability_follows_actor_relationships() {
         }
         "#,
     );
-    // self assigns into a pid<ThisActor> binding
+    // self assigns into a pid<ThisActor>? binding
     checked(
         r#"
         actor P {
-          state me: pid<P> = null
+          state me: pid<P>? = null
           on start {
             me = self
           }
@@ -1701,22 +1705,22 @@ fn pid_type_assignability_follows_actor_relationships() {
         actor W { on ping {} }
         actor X { on ping {} }
         actor P {
-          state x: pid<X> = null
+          state x: pid<X>? = null
           on start {
             x = spawn(W)
           }
         }
         "#,
         "T005",
-        "expected pid<X>",
+        "expected pid<X>?",
     );
-    // null assigns into any pid type
+    // null assigns into any optional pid type
     checked(
         r#"
         actor W { on ping {} }
         actor P {
-          state w: pid<W> = null
-          state g: pid = null
+          state w: pid<W>? = null
+          state g: pid? = null
           on start {
             w = null
             g = null
@@ -1732,8 +1736,8 @@ fn pid_comparisons_allow_null_and_matching_types() {
         r#"
         actor W { on ping {} }
         actor P {
-          state w: pid<W> = null
-          state g: pid = null
+          state w: pid<W>? = null
+          state g: pid? = null
           on start -> bool {
             let a = w == null
             let b = null == w
@@ -1746,14 +1750,14 @@ fn pid_comparisons_allow_null_and_matching_types() {
     );
     // comparing pid values with scalars is rejected
     assert_error(
-        "actor P { state g: pid = null; on f -> bool => g == 1 }",
+        "actor P { state g: pid? = null; on f -> bool => g == 1 }",
         "T005",
-        "cannot compare pid with int",
+        "cannot compare pid? with int",
     );
     assert_error(
-        "actor P { state g: pid = null; on f -> bool => 1 == g }",
+        "actor P { state g: pid? = null; on f -> bool => 1 == g }",
         "T005",
-        "cannot compare int with pid",
+        "cannot compare int with pid?",
     );
 }
 
@@ -1763,8 +1767,8 @@ fn is_null_is_available_on_all_pid_types() {
         r#"
         actor W { on ping {} }
         actor P {
-          state w: pid<W> = null
-          state g: pid = null
+          state w: pid<W>? = null
+          state g: pid? = null
           on probe -> bool => w.is_null() || g.is_null()
         }
         "#,
@@ -1911,7 +1915,7 @@ fn bare_pids_cannot_be_messaged_or_narrowed() {
     checked(
         r#"
         actor P {
-          state me: pid<P> = null
+          state me: pid<P>? = null
           on start {
             me = self
             let child = spawn()
@@ -1928,14 +1932,14 @@ fn bare_pids_cannot_be_messaged_or_narrowed() {
         r#"
         actor W { on ping {} }
         actor P {
-          state mine: pid<P> = null
+          state mine: pid<P>? = null
           on attach(owner: pid) {
             mine = owner
           }
         }
         "#,
         "T005",
-        "expected pid<P>, found pid",
+        "expected pid<P>?, found pid",
     );
     // messaging a bare pid is rejected for send, send_after and ask alike
     assert_error(
@@ -1980,7 +1984,7 @@ fn bare_pids_cannot_be_messaged_or_narrowed() {
     checked(
         r#"
         actor P {
-          state saved: pid = null
+          state saved: pid? = null
           on track(target: pid) {
             saved = target
             target.monitor(down)
@@ -1999,22 +2003,22 @@ fn pid_equality_is_symmetric_across_directions() {
         r#"
         actor W { on ping {} }
         actor P {
-          state w: pid<W> = null
-          state g: pid = null
+          state w: pid<W>? = null
+          state g: pid? = null
           on probe -> bool => w == g || g == w || w != g || g != w
         }
         "#,
     );
     // mismatched scalar operands error identically in both directions
     assert_error(
-        "actor P { state g: pid = null; on f -> bool => g == 1 }",
+        "actor P { state g: pid? = null; on f -> bool => g == 1 }",
         "T005",
-        "cannot compare pid with int",
+        "cannot compare pid? with int",
     );
     assert_error(
-        "actor P { state g: pid = null; on f -> bool => 1 == g }",
+        "actor P { state g: pid? = null; on f -> bool => 1 == g }",
         "T005",
-        "cannot compare int with pid",
+        "cannot compare int with pid?",
     );
     // pids of different actors never overlap and are rejected either way
     assert_error(
@@ -2022,26 +2026,26 @@ fn pid_equality_is_symmetric_across_directions() {
         actor W { on ping {} }
         actor X { on ping {} }
         actor P {
-          state w: pid<W> = null
-          state x: pid<X> = null
+          state w: pid<W>? = null
+          state x: pid<X>? = null
           on probe -> bool => w == x
         }
         "#,
         "T005",
-        "cannot compare pid<W> with pid<X>",
+        "cannot compare pid<W>? with pid<X>?",
     );
     assert_error(
         r#"
         actor W { on ping {} }
         actor X { on ping {} }
         actor P {
-          state w: pid<W> = null
-          state x: pid<X> = null
+          state w: pid<W>? = null
+          state x: pid<X>? = null
           on probe -> bool => x == w
         }
         "#,
         "T005",
-        "cannot compare pid<X> with pid<W>",
+        "cannot compare pid<X>? with pid<W>?",
     );
 }
 
@@ -2214,13 +2218,13 @@ fn pid_type_annotations_resolve_known_actors() {
         r#"
         actor W { on ping {} }
         actor P {
-          state w: pid<W> = null
+          state w: pid<W>? = null
           on start { w = spawn(W) }
         }
         "#,
     );
     assert_error(
-        "actor P { state w: pid<Missing> = null }",
+        "actor P { state w: pid<Missing>? = null }",
         "T002",
         "unknown actor 'Missing'",
     );
@@ -2241,7 +2245,7 @@ fn actor_states_record_resolved_types_in_order() {
           state a = 1
           state b = "text"
           state c: [int] = [a]
-          state d: pid = null
+          state d: pid? = null
           state e = Info { x: a }
           on read -> int => a
         }
@@ -2255,7 +2259,7 @@ fn actor_states_record_resolved_types_in_order() {
             ("a".to_string(), Type::Int),
             ("b".to_string(), Type::String),
             ("c".to_string(), Type::IntList),
-            ("d".to_string(), Type::Pid),
+            ("d".to_string(), Type::Optional(Box::new(Type::Pid))),
             ("e".to_string(), Type::Struct("Info".to_string())),
         ]
     );
@@ -2401,7 +2405,7 @@ fn references_resolve_names_to_their_definitions() {
 fn type_display_covers_remaining_variants() {
     assert_eq!(Type::Struct("Pair".into()).to_string(), "Pair");
     assert_eq!(Type::ActorPid("Worker".into()).to_string(), "pid<Worker>");
-    assert_eq!(Type::NullPid.to_string(), "null");
+    assert_eq!(Type::Null.to_string(), "null");
     assert_eq!(
         Type::Function {
             parameters: vec![("x".into(), Type::Int)],
@@ -2802,5 +2806,66 @@ fn enum_declarations_construction_and_exhaustive_match() {
         "enum Bad { Hold(req) } actor P { on ping {} }",
         "T019",
         "request capabilities (req) cannot be stored in enum variants",
+    );
+}
+
+#[test]
+fn optional_types_if_let_coalesce_and_match_binding() {
+    checked(
+        r#"
+        struct User { name: str, age: int? }
+
+        actor Worker { on ping {} }
+
+        actor OptionalDemo {
+          state worker: pid<Worker>? = null
+          state cached: str? = null
+          state count: int? = null
+
+          on test_all(flag: bool) -> str {
+            let n: int? = if flag { 42 } else { null }
+            let resolved: int = n ?? 0
+            let chained: int = count ?? n ?? fail("missing")
+            if let w = worker {
+              w ! ping
+            }
+            let u = User { name: "ada", age: resolved }
+            let label = match cached {
+              null => u.name,
+              s => s,
+            }
+            if let a = u.age {
+              f"{label}:{a + chained}"
+            } else {
+              label
+            }
+          }
+        }
+        "#,
+    );
+
+    // Non-null pid rejects null
+    assert_error(
+        "actor P { state p: pid = null on ping {} }",
+        "T005",
+        "expected pid, found null",
+    );
+    // Nested optional T?? is rejected
+    assert_error(
+        "actor P { state x: int?? = null on ping {} }",
+        "T002",
+        "nested optional types 'T??' are not supported",
+    );
+    // Coalesce requires optional LHS
+    assert_error(
+        "actor P { on f(x: int) -> int => x ?? 0 }",
+        "T005",
+        "'??' requires an optional type 'T?'",
+    );
+    // if let requires optional value
+    assert_error(
+        "actor P { on f(x: int) -> int { if let y = x { y } else { 0 } } }",
+        "T005",
+        "'if let' requires an optional type 'T?'",
     );
 }

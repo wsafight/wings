@@ -4,6 +4,7 @@ use super::*;
 enum PatternCase<'pattern> {
     Fallback,
     Null,
+    NonNull,
     Integer(i64),
     Boolean(bool),
     String(&'pattern str),
@@ -12,18 +13,26 @@ enum PatternCase<'pattern> {
     EnumVariant(&'pattern str),
 }
 
-impl<'pattern> From<&'pattern MatchPattern> for PatternCase<'pattern> {
-    fn from(pattern: &'pattern MatchPattern) -> Self {
-        match pattern {
-            MatchPattern::Wildcard(_) => Self::Fallback,
-            MatchPattern::Null(_) => Self::Null,
-            MatchPattern::Integer(value, _) => Self::Integer(*value),
-            MatchPattern::Boolean(value, _) => Self::Boolean(*value),
-            MatchPattern::String(value, _) => Self::String(value),
-            MatchPattern::EmptyList(_) => Self::EmptyList,
-            MatchPattern::ConsList { .. } => Self::NonemptyList,
-            MatchPattern::EnumVariant { variant, .. } => Self::EnumVariant(&variant.text),
+fn pattern_case<'pattern>(
+    pattern: &'pattern MatchPattern,
+    scrutinee_ty: &Type,
+) -> PatternCase<'pattern> {
+    match pattern {
+        MatchPattern::Wildcard(_) => PatternCase::Fallback,
+        MatchPattern::Binding(_) => {
+            if matches!(scrutinee_ty, Type::Optional(_)) {
+                PatternCase::NonNull
+            } else {
+                PatternCase::Fallback
+            }
         }
+        MatchPattern::Null(_) => PatternCase::Null,
+        MatchPattern::Integer(value, _) => PatternCase::Integer(*value),
+        MatchPattern::Boolean(value, _) => PatternCase::Boolean(*value),
+        MatchPattern::String(value, _) => PatternCase::String(value),
+        MatchPattern::EmptyList(_) => PatternCase::EmptyList,
+        MatchPattern::ConsList { .. } => PatternCase::NonemptyList,
+        MatchPattern::EnumVariant { variant, .. } => PatternCase::EnumVariant(&variant.text),
     }
 }
 
@@ -34,6 +43,7 @@ fn covers_all_cases(cases: &HashSet<PatternCase<'_>>, ty: &Type, enums: &EnumMap
         || match ty {
             Type::Bool => cases.contains(&Boolean(true)) && cases.contains(&Boolean(false)),
             Type::IntList => cases.contains(&EmptyList) && cases.contains(&NonemptyList),
+            Type::Optional(_) => cases.contains(&Null) && cases.contains(&NonNull),
             Type::Enum(name) => enums.get(name).is_some_and(|entry| {
                 !entry.variants.is_empty()
                     && entry
@@ -208,16 +218,20 @@ impl Checker {
                     let bound_ty = if let Some(declared) = declared {
                         self.require(&actual, &declared, value.span);
                         declared
-                    } else if actual == Type::NullPid {
+                    } else if actual == Type::Null {
                         self.error(
                             "T002",
-                            "cannot infer pid type from 'null'; add ': pid' or ': pid<Actor>'",
+                            "cannot infer optional type from 'null'; add an explicit ': T?' annotation",
                             name.span,
                         );
                         Type::Unknown
                     } else {
                         actual
                     };
+                    if matches!(bound_ty, Type::Optional(_)) {
+                        self.optional_expr_types
+                            .insert((name.span.start, name.span.end), bound_ty.clone());
+                    }
                     self.bind(
                         name,
                         SymbolKind::Local,
@@ -273,14 +287,17 @@ impl Checker {
                 | Type::String
                 | Type::IntList
                 | Type::Enum(_)
+                | Type::Optional(_)
+                | Type::Null
                 | Type::Pid
                 | Type::ActorPid(_)
-                | Type::NullPid
                 | Type::Unknown
         ) {
             self.error(
                 "T005",
-                format!("match supports int, bool, str, [int], enum and pid, found {scrutinee_ty}"),
+                format!(
+                    "match supports int, bool, str, [int], enum, optional and pid, found {scrutinee_ty}"
+                ),
                 scrutinee.span,
             );
         }
@@ -293,7 +310,7 @@ impl Checker {
 
         for arm in arms {
             let already_exhaustive = covers_all_cases(&cases, &scrutinee_ty, &self.enums);
-            let duplicate = !cases.insert(PatternCase::from(&arm.pattern));
+            let duplicate = !cases.insert(pattern_case(&arm.pattern, &scrutinee_ty));
             if already_exhaustive || duplicate {
                 self.error(
                     "T005",
@@ -304,14 +321,25 @@ impl Checker {
             let mut arm_scope = scope.clone();
             match &arm.pattern {
                 MatchPattern::Wildcard(_) => {}
+                MatchPattern::Binding(name) => {
+                    let bound_ty = match &scrutinee_ty {
+                        Type::Optional(inner) => (**inner).clone(),
+                        other => other.clone(),
+                    };
+                    let mut seen = HashSet::new();
+                    self.bind_pattern_name(
+                        name,
+                        bound_ty,
+                        arm.body.span,
+                        &mut seen,
+                        &mut arm_scope,
+                    );
+                }
                 MatchPattern::Null(pat_span) => {
-                    if !matches!(
-                        scrutinee_ty,
-                        Type::Pid | Type::ActorPid(_) | Type::NullPid | Type::Unknown
-                    ) {
+                    if !matches!(scrutinee_ty, Type::Optional(_) | Type::Null | Type::Unknown) {
                         self.error(
                             "T005",
-                            format!("expected pid for 'null' pattern, found {scrutinee_ty}"),
+                            format!("expected optional type 'T?' for 'null' pattern, found {scrutinee_ty}"),
                             *pat_span,
                         );
                     }

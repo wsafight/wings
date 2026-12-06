@@ -246,6 +246,10 @@ impl Checker {
         if target_actor == self.current_actor {
             return;
         }
+        if let Type::Optional(inner) = ty {
+            self.check_cross_actor_struct(target_actor, inner, span);
+            return;
+        }
         if let Type::Struct(struct_name) = ty {
             let caller_fields = self.structs.get(struct_name).map(|(_, f)| f);
             let target_fields = self
@@ -384,6 +388,15 @@ impl Checker {
                         }
                     }
                 }
+                Type::Optional(inner) => {
+                    if !matches!(inner.as_ref(), Type::Pid | Type::ActorPid(_)) {
+                        // 2-field tagged record: (present: bool, value: T)
+                        *nodes += 1;
+                        if !visit(structs, enums, inner, nodes) {
+                            return false;
+                        }
+                    }
+                }
                 _ => {}
             }
             true
@@ -452,6 +465,29 @@ impl Checker {
                     Type::Unknown
                 }
             }
+            TypeKind::Optional(inner_expr) => {
+                let inner = self.resolve_type(inner_expr);
+                match inner {
+                    Type::Optional(_) => {
+                        self.error(
+                            "T002",
+                            "nested optional types 'T??' are not supported",
+                            ty_expr.span,
+                        );
+                        Type::Unknown
+                    }
+                    Type::Unit | Type::RequestId | Type::Never => {
+                        self.error(
+                            "T002",
+                            format!("type '{inner}' cannot be optional"),
+                            ty_expr.span,
+                        );
+                        Type::Unknown
+                    }
+                    Type::Unknown => Type::Unknown,
+                    other => Type::Optional(Box::new(other)),
+                }
+            }
             TypeKind::Error => Type::Unknown,
         }
     }
@@ -501,14 +537,13 @@ impl Checker {
         if actual == expected {
             return true;
         }
-        // Widening only: a typed pid erases into bare `pid`, never the other
-        // way. A bare `pid` carries no actor evidence, so assigning it into a
-        // `pid<Actor>` binding — even the current actor's — would let a
-        // foreign process be messaged with this actor's handler table.
-        matches!(
-            (actual, expected),
-            (Type::NullPid, Type::Pid | Type::ActorPid(_)) | (Type::ActorPid(_), Type::Pid)
-        )
+        match (actual, expected) {
+            (Type::ActorPid(_), Type::Pid) => true,
+            (Type::Null, Type::Optional(_)) => true,
+            (Type::Optional(a), Type::Optional(b)) => self.types_compatible(a, b),
+            (a, Type::Optional(inner)) => self.types_compatible(a, inner),
+            _ => false,
+        }
     }
 
     pub(super) fn require(&mut self, actual: &Type, expected: &Type, span: Span) {
@@ -528,8 +563,19 @@ impl Checker {
             return first.clone();
         }
         match (first, second) {
-            (Type::NullPid, Type::Pid | Type::ActorPid(_)) => second.clone(),
-            (Type::Pid | Type::ActorPid(_), Type::NullPid) => first.clone(),
+            (Type::Null, Type::Optional(_)) => second.clone(),
+            (Type::Optional(_), Type::Null) => first.clone(),
+            (Type::Null, other) if !matches!(other, Type::Unit | Type::RequestId | Type::Null) => {
+                Type::Optional(Box::new(other.clone()))
+            }
+            (other, Type::Null) if !matches!(other, Type::Unit | Type::RequestId | Type::Null) => {
+                Type::Optional(Box::new(other.clone()))
+            }
+            (Type::Optional(a), Type::Optional(b)) => {
+                Type::Optional(Box::new(self.join_branch_types(a, b, span)))
+            }
+            (Type::Optional(a), b) if self.types_compatible(b, a) => first.clone(),
+            (a, Type::Optional(b)) if self.types_compatible(a, b) => second.clone(),
             (Type::Pid, Type::ActorPid(_)) | (Type::ActorPid(_), Type::Pid) => Type::Pid,
             _ => {
                 self.require(second, first, span);

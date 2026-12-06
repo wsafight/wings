@@ -60,7 +60,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
     /// cascade does not re-report every unclosed level as a new statement.
     fn parse_type_at(&mut self, depth: usize) -> TypeExpr {
         let start = self.current().span.start;
-        match self.current().kind {
+        let mut base = match self.current().kind {
             TokenKind::LeftBracket => {
                 if depth >= 16 {
                     self.error("list type nesting exceeds the 16-level frontend limit");
@@ -149,7 +149,25 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                     span,
                 }
             }
+        };
+        while (self.at(TokenKind::Question) || self.at(TokenKind::QuestionQuestion))
+            && !self.line_break()
+        {
+            let is_double = self.at(TokenKind::QuestionQuestion);
+            let q = self.bump();
+            let span = Span::new(base.span.start, q.end);
+            base = TypeExpr {
+                kind: TypeKind::Optional(Box::new(base)),
+                span,
+            };
+            if is_double {
+                base = TypeExpr {
+                    kind: TypeKind::Optional(Box::new(base)),
+                    span,
+                };
+            }
         }
+        base
     }
 
     pub(super) fn enum_decl(&mut self) -> EnumDecl {

@@ -18,6 +18,7 @@ pub enum TypeKind {
     Unit,
     List(Box<TypeExpr>),
     ActorPid(Name),
+    Optional(Box<TypeExpr>),
     Error,
 }
 
@@ -113,7 +114,7 @@ impl Block {
         }
         self.tail
             .as_deref()
-            .filter(|tail| matches!(tail.kind, ExprKind::If { .. }))
+            .filter(|tail| matches!(tail.kind, ExprKind::If { .. } | ExprKind::IfLet { .. }))
     }
 }
 
@@ -173,6 +174,7 @@ pub enum EnumPatternArgs {
 #[derive(Clone, Debug)]
 pub enum MatchPattern {
     Wildcard(Span),
+    Binding(Name),
     Null(Span),
     Integer(i64, Span),
     Boolean(bool, Span),
@@ -279,6 +281,12 @@ pub enum ExprKind {
         then_branch: Block,
         else_branch: Option<Block>,
     },
+    IfLet {
+        binding: Name,
+        value: Box<Expr>,
+        then_branch: Block,
+        else_branch: Option<Block>,
+    },
     Match {
         scrutinee: Box<Expr>,
         arms: Vec<MatchArm>,
@@ -308,4 +316,5 @@ pub enum BinaryOperator {
     GreaterEqual,
     And,
     Or,
+    Coalesce,
 }

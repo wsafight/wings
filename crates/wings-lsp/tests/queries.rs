@@ -18,7 +18,7 @@ actor Helper {
   }
 }
 actor Main {
-  state helper: pid<Helper> = null
+  state helper: pid<Helper>? = null
   on boot -> int {
     let child = spawn(Helper)
     let pair = Pair { a: 1, b: 2 }

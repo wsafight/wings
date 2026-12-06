@@ -65,8 +65,8 @@ impl Lowerer<'_> {
         let mut args: Vec<Option<Register>> = vec![None; schema_fields.len()];
         args[0] = Some(self.push(ValueType::Int, Operation::Constant(tag))?);
         for (slot, vty, reg) in slot_values {
-            self.retype_diverging(reg, vty);
-            args[slot] = Some(reg);
+            let coerced = self.coerce_value(reg, vty)?;
+            args[slot] = Some(coerced);
         }
         let mut final_args = Vec::with_capacity(schema_fields.len());
         for (idx, (_, fty)) in schema_fields.into_iter().enumerate() {
@@ -97,6 +97,151 @@ impl Lowerer<'_> {
         if let Some(&(then_val, else_val)) = self.diverging_branch_inputs.get(&reg) {
             self.retype_diverging(then_val, target_ty);
             self.retype_diverging(else_val, target_ty);
+        }
+    }
+
+    pub(super) fn opt_inner_type(&self, ty: ValueType) -> Option<ValueType> {
+        let ValueType::RecordRef(schema) = ty else {
+            return None;
+        };
+        self.opt_schemas
+            .iter()
+            .find_map(|&(inner, s)| (s == schema).then_some(inner))
+    }
+
+    pub(super) fn resolve_optional_span(
+        &mut self,
+        span: wings_source::Span,
+    ) -> Result<Option<ValueType>, String> {
+        let Some(ty) = self
+            .optional_expr_types
+            .and_then(|map| map.get(&(span.start, span.end)))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        Ok(Some(schema::sema_type_to_value_type_mut(
+            &ty,
+            &mut self.records,
+            &mut self.opt_schemas,
+        )?))
+    }
+
+    pub(super) fn coerce_value(
+        &mut self,
+        reg: Register,
+        target_ty: ValueType,
+    ) -> Result<Register, String> {
+        if self.is_diverging(reg) {
+            self.retype_diverging(reg, target_ty);
+            return Ok(reg);
+        }
+        let actual_ty = self.instructions[reg].ty;
+        if actual_ty == target_ty {
+            return Ok(reg);
+        }
+        if self.null_regs.contains(&reg) {
+            if target_ty == ValueType::Pid {
+                return Ok(reg);
+            }
+            if let Some(inner_vty) = self.opt_inner_type(target_ty) {
+                let ValueType::RecordRef(schema) = target_ty else {
+                    unreachable!();
+                };
+                let false_reg = self.push(ValueType::Bool, Operation::Constant(0))?;
+                let default_val = self.default_value_for(inner_vty)?;
+                return self.push(
+                    target_ty,
+                    Operation::RecordNew {
+                        schema,
+                        arguments: vec![false_reg, default_val],
+                    },
+                );
+            }
+        }
+        if let Some(inner_vty) = self.opt_inner_type(target_ty) {
+            if actual_ty == inner_vty {
+                let ValueType::RecordRef(schema) = target_ty else {
+                    unreachable!();
+                };
+                let true_reg = self.push(ValueType::Bool, Operation::Constant(1))?;
+                return self.push(
+                    target_ty,
+                    Operation::RecordNew {
+                        schema,
+                        arguments: vec![true_reg, reg],
+                    },
+                );
+            }
+        }
+        Ok(reg)
+    }
+
+    pub(super) fn lower_opt_is_null(&mut self, reg: Register) -> Result<Register, String> {
+        let ty = self.instructions[reg].ty;
+        if ty == ValueType::Pid {
+            let null_reg = self.push(ValueType::Pid, Operation::NullPid)?;
+            self.push(
+                ValueType::Bool,
+                Operation::Compare(Comparison::Equal, reg, null_reg),
+            )
+        } else if self.null_regs.contains(&reg) {
+            self.push(ValueType::Bool, Operation::Constant(1))
+        } else if self.opt_inner_type(ty).is_some() {
+            let present = self.push(
+                ValueType::Bool,
+                Operation::RecordField {
+                    value: reg,
+                    field: 0,
+                },
+            )?;
+            let zero = self.push(ValueType::Bool, Operation::Constant(0))?;
+            self.push(
+                ValueType::Bool,
+                Operation::Compare(Comparison::Equal, present, zero),
+            )
+        } else {
+            Err("expected optional value for null check".into())
+        }
+    }
+
+    pub(super) fn lower_opt_is_present(&mut self, reg: Register) -> Result<Register, String> {
+        let ty = self.instructions[reg].ty;
+        if ty == ValueType::Pid {
+            let null_reg = self.push(ValueType::Pid, Operation::NullPid)?;
+            self.push(
+                ValueType::Bool,
+                Operation::Compare(Comparison::NotEqual, reg, null_reg),
+            )
+        } else if self.null_regs.contains(&reg) {
+            self.push(ValueType::Bool, Operation::Constant(0))
+        } else if self.opt_inner_type(ty).is_some() {
+            self.push(
+                ValueType::Bool,
+                Operation::RecordField {
+                    value: reg,
+                    field: 0,
+                },
+            )
+        } else {
+            Err("expected optional value for presence check".into())
+        }
+    }
+
+    pub(super) fn lower_opt_unwrap(&mut self, reg: Register) -> Result<Register, String> {
+        let ty = self.instructions[reg].ty;
+        if ty == ValueType::Pid {
+            Ok(reg)
+        } else if let Some(inner_vty) = self.opt_inner_type(ty) {
+            self.push(
+                inner_vty,
+                Operation::RecordField {
+                    value: reg,
+                    field: 1,
+                },
+            )
+        } else {
+            Ok(reg)
         }
     }
 
@@ -181,5 +326,100 @@ impl Lowerer<'_> {
             self.bindings.insert(key.clone(), merged_base + 1 + idx);
         }
         Ok(merged_base)
+    }
+
+    pub(super) fn lower_if_let_expr(
+        &mut self,
+        binding: &Name,
+        value: &Expr,
+        then_branch: &Block,
+        else_branch: &Option<Block>,
+        span: wings_source::Span,
+    ) -> Result<Register, String> {
+        let expected_opt = self.resolve_optional_span(span)?;
+        let val_reg = self.expression(value)?;
+        let cond = self.lower_opt_is_present(val_reg)?;
+        let mut mutated = BTreeSet::new();
+        let mut shadowed = BTreeSet::new();
+        if binding.text != "_" && !binding.text.is_empty() {
+            shadowed.insert(binding.text.clone());
+        }
+        collect_assigned_block(then_branch, &mut shadowed, &mut mutated);
+        if let Some(else_blk) = else_branch {
+            collect_assigned_block(else_blk, &mut BTreeSet::new(), &mut mutated);
+        }
+        let mutated_keys: Vec<String> = mutated
+            .into_iter()
+            .filter(|k| self.bindings.contains_key(k))
+            .collect();
+        self.lower_branch_with(
+            cond,
+            &mutated_keys,
+            |this| {
+                let unwrapped = this.lower_opt_unwrap(val_reg)?;
+                let saved = this.bindings.get(&binding.text).copied();
+                if binding.text != "_" && !binding.text.is_empty() {
+                    this.bindings.insert(binding.text.clone(), unwrapped);
+                }
+                let res = this.block(then_branch)?;
+                if let Some(prev) = saved {
+                    this.bindings.insert(binding.text.clone(), prev);
+                } else {
+                    this.bindings.remove(&binding.text);
+                }
+                if let Some(target_ty) = expected_opt {
+                    this.coerce_value(res, target_ty)
+                } else {
+                    Ok(res)
+                }
+            },
+            |this| {
+                let res = match else_branch {
+                    Some(else_blk) => this.block(else_blk)?,
+                    None => this.push(ValueType::Unit, Operation::Constant(0))?,
+                };
+                if let Some(target_ty) = expected_opt {
+                    this.coerce_value(res, target_ty)
+                } else {
+                    Ok(res)
+                }
+            },
+        )
+    }
+
+    pub(super) fn lower_coalesce_expr(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        span: wings_source::Span,
+    ) -> Result<Register, String> {
+        let expected_opt = self.resolve_optional_span(span)?;
+        let left_reg = self.expression(left)?;
+        let cond = self.lower_opt_is_present(left_reg)?;
+        let mut mutated = BTreeSet::new();
+        collect_assigned_expr(right, &BTreeSet::new(), &mut mutated);
+        let mutated_keys: Vec<String> = mutated
+            .into_iter()
+            .filter(|k| self.bindings.contains_key(k))
+            .collect();
+        self.lower_branch_with(
+            cond,
+            &mutated_keys,
+            |this| {
+                if let Some(target_ty) = expected_opt {
+                    this.coerce_value(left_reg, target_ty)
+                } else {
+                    this.lower_opt_unwrap(left_reg)
+                }
+            },
+            |this| {
+                let rhs = this.expression(right)?;
+                if let Some(target_ty) = expected_opt {
+                    this.coerce_value(rhs, target_ty)
+                } else {
+                    Ok(rhs)
+                }
+            },
+        )
     }
 }

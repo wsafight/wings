@@ -34,12 +34,6 @@ pub fn is_snake_case(text: &str) -> bool {
 type HandlerTriple = (Vec<(String, Type, Span)>, Option<Type>);
 
 fn check_static_function_depths(edges: &[Vec<usize>]) -> Vec<usize> {
-    // Depths come from the SCC-condensed call DAG: edges inside a strongly
-    // connected component are recursion (bounded dynamically at runtime) and
-    // contribute a single entry, while edges between components accumulate
-    // exactly. Plain depth-first accounting instead infects every caller of a
-    // recursive leaf with "reaches a cycle", skipping the depth check for
-    // arbitrarily long acyclic chains that merely end in recursion.
     let weights = vec![1usize; edges.len()];
     wings_analysis::calls::acyclic_chain_costs(edges, &weights)
 }
@@ -56,6 +50,7 @@ pub fn analyze(text: &str) -> Analysis {
         actor_structs: HashMap::new(),
         actor_enums: HashMap::new(),
         target_actors: HashMap::new(),
+        optional_expr_types: HashMap::new(),
         current_actor: String::new(),
         functions: HashMap::new(),
         current_call_targets: Vec::new(),
@@ -164,6 +159,7 @@ pub fn analyze(text: &str) -> Analysis {
                             | Type::String
                             | Type::Struct(_)
                             | Type::Enum(_)
+                            | Type::Optional(_)
                             | Type::Pid
                             | Type::ActorPid(_)
                     );
@@ -490,7 +486,7 @@ pub fn analyze(text: &str) -> Analysis {
                     decl
                 }
                 None => {
-                    if matches!(actual, Type::Unknown | Type::NullPid | Type::Never) {
+                    if matches!(actual, Type::Unknown | Type::Null | Type::Never) {
                         checker.error(
                             "T002",
                             "cannot infer state type; add an explicit ': type' annotation (e.g. ': pid<Actor>')",
@@ -555,6 +551,7 @@ pub fn analyze(text: &str) -> Analysis {
         actor_states,
         actor_tables,
         target_actors: checker.target_actors,
+        optional_expr_types: checker.optional_expr_types,
     }
 }
 
@@ -584,6 +581,7 @@ struct Checker {
     actor_structs: HashMap<String, StructMap>,
     actor_enums: HashMap<String, EnumMap>,
     target_actors: HashMap<(usize, usize), String>,
+    optional_expr_types: HashMap<(usize, usize), Type>,
     current_actor: String,
     functions: HashMap<String, (usize, usize)>,
     current_call_targets: Vec<usize>,

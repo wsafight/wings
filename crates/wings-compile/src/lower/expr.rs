@@ -26,7 +26,11 @@ impl Lowerer<'_> {
                 self.push(ValueType::Bool, Operation::Constant(i64::from(*value)))
             }
             ExprKind::Unit => self.push(ValueType::Unit, Operation::Constant(0)),
-            ExprKind::Null => self.push(ValueType::Pid, Operation::NullPid),
+            ExprKind::Null => {
+                let reg = self.push(ValueType::Pid, Operation::NullPid)?;
+                self.null_regs.insert(reg);
+                Ok(reg)
+            }
             ExprKind::SelfPid => self.push(ValueType::Pid, Operation::SelfPid),
             ExprKind::Spawn(target_actor) => match target_actor {
                 None => self.push(ValueType::Pid, Operation::SpawnSelf),
@@ -81,7 +85,7 @@ impl Lowerer<'_> {
                 let mut arguments = Vec::with_capacity(schema_fields.len());
                 for (idx, (field_name, field_ty)) in schema_fields.into_iter().enumerate() {
                     if let Some(&reg) = evaluated_fields.get(field_name.as_str()) {
-                        arguments.push(reg);
+                        arguments.push(self.coerce_value(reg, field_ty)?);
                     } else if let Some(base_val) = base_reg {
                         arguments.push(self.push(
                             field_ty,
@@ -262,13 +266,7 @@ impl Lowerer<'_> {
                     (ValueType::StringRef, "bytes") => {
                         self.push(ValueType::BytesRef, Operation::StringBytes(recv))
                     }
-                    (ValueType::Pid, "is_null") => {
-                        let null_reg = self.push(ValueType::Pid, Operation::NullPid)?;
-                        self.push(
-                            ValueType::Bool,
-                            Operation::Compare(Comparison::Equal, recv, null_reg),
-                        )
-                    }
+                    (_, "is_null") => self.lower_opt_is_null(recv),
                     (ValueType::RequestId, "cancel") => {
                         self.push(ValueType::Unit, Operation::CancelRequest(recv))
                     }
@@ -297,12 +295,14 @@ impl Lowerer<'_> {
                         },
                     );
                 }
-                if let Some((function, result)) = self.functions.get(callee.text.as_str()).copied()
+                if let Some((function, result, param_types)) =
+                    self.functions.get(callee.text.as_str()).cloned()
                 {
-                    let values = arguments
-                        .iter()
-                        .map(|argument| self.expression(argument))
-                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut values = Vec::with_capacity(arguments.len());
+                    for (argument, expected_ty) in arguments.iter().zip(param_types) {
+                        let reg = self.expression(argument)?;
+                        values.push(self.coerce_value(reg, expected_ty)?);
+                    }
                     return self.push(
                         result,
                         Operation::Call {
@@ -365,6 +365,7 @@ impl Lowerer<'_> {
                 then_branch,
                 else_branch,
             } => {
+                let expected_opt = self.resolve_optional_span(expression.span)?;
                 let cond = self.expression(condition)?;
                 let mut mutated = BTreeSet::new();
                 collect_assigned_block(then_branch, &mut BTreeSet::new(), &mut mutated);
@@ -378,22 +379,46 @@ impl Lowerer<'_> {
                 self.lower_branch_with(
                     cond,
                     &mutated_keys,
-                    |this| this.block(then_branch),
-                    |this| match else_branch {
-                        Some(else_blk) => this.block(else_blk),
-                        None => this.push(ValueType::Unit, Operation::Constant(0)),
+                    |this| {
+                        let res = this.block(then_branch)?;
+                        if let Some(target_ty) = expected_opt {
+                            this.coerce_value(res, target_ty)
+                        } else {
+                            Ok(res)
+                        }
+                    },
+                    |this| {
+                        let res = match else_branch {
+                            Some(else_blk) => this.block(else_blk)?,
+                            None => this.push(ValueType::Unit, Operation::Constant(0))?,
+                        };
+                        if let Some(target_ty) = expected_opt {
+                            this.coerce_value(res, target_ty)
+                        } else {
+                            Ok(res)
+                        }
                     },
                 )
             }
+            ExprKind::IfLet {
+                binding,
+                value,
+                then_branch,
+                else_branch,
+            } => self.lower_if_let_expr(binding, value, then_branch, else_branch, expression.span),
             ExprKind::Match { scrutinee, arms } => {
+                let expected_opt = self.resolve_optional_span(expression.span)?;
                 let scrut = self.expression(scrutinee)?;
-                self.lower_match_arms(scrut, arms)
+                self.lower_match_arms(scrut, arms, expected_opt)
             }
             ExprKind::Binary {
                 operator,
                 left,
                 right,
             } => {
+                if *operator == BinaryOperator::Coalesce {
+                    return self.lower_coalesce_expr(left, right, expression.span);
+                }
                 if matches!(operator, BinaryOperator::And | BinaryOperator::Or) {
                     let left_reg = self.expression(left)?;
                     let mut mutated = BTreeSet::new();
@@ -426,7 +451,10 @@ impl Lowerer<'_> {
                     right,
                 } = &current.kind
                 {
-                    if matches!(operator, BinaryOperator::And | BinaryOperator::Or) {
+                    if matches!(
+                        operator,
+                        BinaryOperator::And | BinaryOperator::Or | BinaryOperator::Coalesce
+                    ) {
                         break;
                     }
                     chain.push((*operator, right));

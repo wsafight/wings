@@ -72,6 +72,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                     span: Span::new(start, end),
                 }
             }
+            TokenKind::Identifier => MatchPattern::Binding(self.name()),
             TokenKind::True | TokenKind::False => {
                 let val = self.at(TokenKind::True);
                 MatchPattern::Boolean(val, self.bump())

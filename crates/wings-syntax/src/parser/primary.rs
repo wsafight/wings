@@ -158,18 +158,30 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
     }
 
     fn if_expr(&mut self) -> Expr {
+        enum IfArmCond {
+            Expr(Expr),
+            Let(Name, Expr),
+        }
         // `else if` chains are collected iteratively and folded bottom-up:
         // direct recursion here would bypass `expression_depth` (only the
         // 256-node budget bounds these chains) and deep chains overflowed
         // the parser stack.
-        let mut arms: Vec<(usize, Expr, Block)> = Vec::new();
+        let mut arms: Vec<(usize, IfArmCond, Block)> = Vec::new();
         let mut final_else: Option<Block> = None;
         loop {
             let arm_start = self.current().span.start;
             self.bump(); // 'if'
-            let condition = self.expression(0, true, false);
+            let cond = if self.at(TokenKind::Let) {
+                self.bump(); // 'let'
+                let binding = self.name();
+                self.expect(TokenKind::Equal, "expected '=' after 'if let' binding");
+                let value = self.expression(0, true, false);
+                IfArmCond::Let(binding, value)
+            } else {
+                IfArmCond::Expr(self.expression(0, true, false))
+            };
             let then_branch = self.block();
-            arms.push((arm_start, condition, then_branch));
+            arms.push((arm_start, cond, then_branch));
             if !self.at(TokenKind::Else) {
                 break;
             }
@@ -211,18 +223,24 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
             |block| block.span.end,
         );
         let mut else_branch = final_else;
-        while let Some((arm_start, condition, then_branch)) = arms.pop() {
+        while let Some((arm_start, cond, then_branch)) = arms.pop() {
             let span = Span::new(arm_start, end);
+            let kind = match cond {
+                IfArmCond::Expr(condition) => ExprKind::If {
+                    condition: Box::new(condition),
+                    then_branch,
+                    else_branch,
+                },
+                IfArmCond::Let(binding, value) => ExprKind::IfLet {
+                    binding,
+                    value: Box::new(value),
+                    then_branch,
+                    else_branch,
+                },
+            };
             else_branch = Some(Block {
                 statements: Vec::new(),
-                tail: Some(Box::new(Expr {
-                    kind: ExprKind::If {
-                        condition: Box::new(condition),
-                        then_branch,
-                        else_branch,
-                    },
-                    span,
-                })),
+                tail: Some(Box::new(Expr { kind, span })),
                 span,
             });
         }

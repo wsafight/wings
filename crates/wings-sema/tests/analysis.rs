@@ -203,9 +203,9 @@ fn send_ask_and_process_capabilities_enforce_handler_protocols_and_scopes() {
 
     checked(
         r#"
-        struct PeerInfo { id: int, peer: pid<Worker> }
+        struct PeerInfo { id: int, peer: pid<Worker>? }
         actor Worker {
-          state parent: pid = null
+          state parent: pid? = null
           on bind(p: pid) -> pid {
             parent = p
             self
@@ -217,17 +217,20 @@ fn send_ask_and_process_capabilities_enforce_handler_protocols_and_scopes() {
           }
         }
         actor Main {
-          state worker: pid<Worker> = null
+          state worker: pid<Worker>? = null
           state info: PeerInfo = PeerInfo { id: 0, peer: null }
           on start {
-            worker = spawn(Worker)
-            worker.monitor(on_down)
-            worker.send_after(10, ping(1))
-            let _ = worker.ask(bind(self), timeout: 100, then: on_bound)
+            let w = spawn(Worker)
+            worker = w
+            w.monitor(on_down)
+            w.send_after(10, ping(1))
+            let _ = w.ask(bind(self), timeout: 100, then: on_bound)
           }
           on on_down(dead: pid<Worker>, reason: int) {
-            if dead == worker {
-              worker = null
+            if let w = worker {
+              if dead == w {
+                worker = null
+              }
             }
           }
           on reply on_bound(id: req, status: int, w: pid) {}

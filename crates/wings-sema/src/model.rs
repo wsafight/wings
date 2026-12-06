@@ -15,7 +15,8 @@ pub enum Type {
     Enum(String),
     Pid,
     ActorPid(String),
-    NullPid,
+    Optional(Box<Type>),
+    Null,
     RequestId,
     Never,
     Function {
@@ -42,7 +43,8 @@ impl std::fmt::Display for Type {
             Self::Struct(name) | Self::Enum(name) => formatter.write_str(name),
             Self::Pid => formatter.write_str("pid"),
             Self::ActorPid(name) => write!(formatter, "pid<{name}>"),
-            Self::NullPid => formatter.write_str("null"),
+            Self::Optional(inner) => write!(formatter, "{inner}?"),
+            Self::Null => formatter.write_str("null"),
             Self::RequestId => formatter.write_str("req"),
             Self::Never => formatter.write_str("!"),
             Self::Function { parameters, result } => {
@@ -185,6 +187,7 @@ pub struct Analysis {
     pub actor_states: Vec<Vec<(String, Type)>>,
     pub actor_tables: Vec<ActorTables>,
     pub target_actors: HashMap<(usize, usize), String>,
+    pub optional_expr_types: HashMap<(usize, usize), Type>,
 }
 
 impl Analysis {

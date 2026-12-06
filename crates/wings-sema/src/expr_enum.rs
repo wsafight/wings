@@ -281,4 +281,86 @@ impl Checker {
             Type::Unknown
         }
     }
+
+    pub(super) fn check_if_chain(
+        &mut self,
+        expression: &Expr,
+        scope: &HashMap<String, usize>,
+    ) -> Type {
+        let mut current = expression;
+        let mut branch_types: Vec<(Type, Span)> = Vec::new();
+        loop {
+            let (then_branch, else_branch, then_type) = match &current.kind {
+                ExprKind::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                } => {
+                    let cond_ty = self.expression(condition, scope);
+                    self.require(&cond_ty, &Type::Bool, condition.span);
+                    let ty = self.block(then_branch, &mut scope.clone());
+                    (then_branch, else_branch, ty)
+                }
+                ExprKind::IfLet {
+                    binding,
+                    value,
+                    then_branch,
+                    else_branch,
+                } => {
+                    let val_ty = self.expression(value, scope);
+                    let unwrapped = match val_ty {
+                        Type::Optional(inner) => *inner,
+                        Type::Null | Type::Unknown | Type::Never => Type::Unknown,
+                        other => {
+                            self.error(
+                                "T005",
+                                format!("'if let' requires an optional type 'T?', found {other}"),
+                                value.span,
+                            );
+                            Type::Unknown
+                        }
+                    };
+                    let mut then_scope = scope.clone();
+                    if binding.text != "_" && !binding.text.is_empty() {
+                        if !is_snake_case(&binding.text) {
+                            self.error(
+                                "T020",
+                                "local variable names must use snake_case",
+                                binding.span,
+                            );
+                        }
+                        then_scope.remove(&binding.text);
+                        self.bind(
+                            binding,
+                            SymbolKind::Local,
+                            unwrapped,
+                            then_branch.span,
+                            &mut then_scope,
+                        );
+                    }
+                    let ty = self.block(then_branch, &mut then_scope);
+                    (then_branch, else_branch, ty)
+                }
+                _ => unreachable!(),
+            };
+            branch_types.push((then_type, then_branch.span));
+            let Some(else_block) = else_branch else {
+                for (ty, span) in branch_types {
+                    self.require(&ty, &Type::Unit, span);
+                }
+                return Type::Unit;
+            };
+            if let Some(next_if) = else_block.sole_if_expression() {
+                current = next_if;
+                continue;
+            }
+            let mut acc = self.block(else_block, &mut scope.clone());
+            let mut acc_span = else_block.span;
+            for (ty, span) in branch_types.into_iter().rev() {
+                acc = self.join_branch_types(&ty, &acc, acc_span);
+                acc_span = span;
+            }
+            return acc;
+        }
+    }
 }

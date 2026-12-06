@@ -607,7 +607,7 @@ fn check_accepts_nullable_pid_state_and_messaging_matrix() {
     let source = r#"
     actor Matrix {
       state count = 0
-      state peer: pid<Matrix> = null
+      state peer: pid<Matrix>? = null
 
       fn twice(v: int) -> int => v + v
       fn is_even(v: int) -> bool => if v == 0 { true } else { !is_even(v - 1) }
@@ -795,6 +795,40 @@ fn enum_state_messages_and_exhaustive_match_build_cleanly() {
 
       on reset {
         status = WorkerState::Idle
+      }
+    }
+    "#;
+    let artifact = directory.artifact();
+    build(&check(source), &artifact).unwrap();
+    assert!(artifact.join("manifest.json").is_file());
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
+#[test]
+fn optional_types_if_let_and_coalesce_build_cleanly() {
+    let directory = Directory::new();
+    let source = r#"
+    actor OptDemo {
+      state peer: pid<OptDemo>? = null
+      state memo: str? = null
+      state count: int? = null
+
+      on ping {}
+
+      on run(flag: bool) -> str {
+        let v: int? = if flag { 10 } else { null }
+        let n = v ?? count ?? 1
+        if let p = peer {
+          p ! ping
+        }
+        let s = memo ?? f"n={n}"
+        match memo {
+          null => s,
+          prev => f"{prev}/{s}",
+        }
       }
     }
     "#;

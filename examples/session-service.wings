@@ -13,7 +13,7 @@ struct SessionStatus {
 
 actor SessionWorker {
   state turns = 0
-  state parent: pid = null
+  state parent: pid? = null
 
   on attach(owner: pid) -> pid {
     parent = owner
@@ -38,7 +38,7 @@ actor SessionWorker {
 }
 
 actor SessionManager {
-  state worker: pid<SessionWorker> = null
+  state worker: pid<SessionWorker>? = null
   state bound_ok = false
   state turns = 0
   state restarts = 0
@@ -61,28 +61,32 @@ actor SessionManager {
   }
 
   on reply on_attached(id: req, status: int, who: pid) {
-    if status == 0 && who == worker {
-      bound_ok = true
-      worker ! ping_parent
+    if let w = worker {
+      if status == 0 && who == w {
+        bound_ok = true
+        w ! ping_parent
+      }
     }
   }
 
   on on_worker_down(dead: pid<SessionWorker>, reason: int) {
-    if dead == worker && reason != 0 {
-      restarts += 1
-      let next = spawn(SessionWorker)
-      worker = next
-      next.monitor(on_worker_down)
-      next.ask(attach(self), timeout: 500ms, then: on_attached);
+    if let w = worker {
+      if dead == w && reason != 0 {
+        restarts += 1
+        let next = spawn(SessionWorker)
+        worker = next
+        next.monitor(on_worker_down)
+        next.ask(attach(self), timeout: 500ms, then: on_attached);
+      }
     }
   }
 
   on dispatch(cmd: SessionCommand) -> bool {
-    if worker.is_null() {
-      false
-    } else {
-      worker.ask(step(cmd), timeout: 500ms, then: on_step_done);
+    if let w = worker {
+      w.ask(step(cmd), timeout: 500ms, then: on_step_done);
       true
+    } else {
+      false
     }
   }
 
