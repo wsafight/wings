@@ -2,6 +2,20 @@ use super::*;
 
 impl<'source, 'tokens> Parser<'source, 'tokens> {
     pub(super) fn match_pattern(&mut self) -> MatchPattern {
+        if self.expression_depth >= 64 {
+            if !self.expression_limit_reported {
+                self.error("pattern nesting exceeds maximum depth");
+                self.expression_limit_reported = true;
+            }
+            return MatchPattern::Wildcard(self.bump());
+        }
+        self.expression_depth += 1;
+        let pattern = self.match_pattern_inner();
+        self.expression_depth -= 1;
+        pattern
+    }
+
+    fn match_pattern_inner(&mut self) -> MatchPattern {
         let start = self.current().span.start;
         match self.current().kind {
             TokenKind::Identifier
@@ -25,9 +39,9 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                             let field = self.name();
                             let binding = if self.at(TokenKind::Colon) {
                                 self.bump();
-                                self.name()
+                                self.match_pattern()
                             } else {
-                                field.clone()
+                                MatchPattern::Binding(field.clone())
                             };
                             named.push((field, binding));
                             if self.at(TokenKind::Comma)
@@ -47,7 +61,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                         let mut bindings = Vec::new();
                         while !self.at(TokenKind::RightParen) && !self.boundary() {
                             let prev = self.cursor;
-                            bindings.push(self.name());
+                            bindings.push(self.match_pattern());
                             if self.at(TokenKind::Comma)
                                 || (!self.at(TokenKind::RightParen) && self.cursor == prev)
                             {

@@ -866,3 +866,48 @@ fn session_service_with_typed_reply_and_exit_reason_builds_bundle() {
     assert_exit(&output, 0);
     assert!(bundle.join("bundle.json").is_file());
 }
+
+#[test]
+fn nested_enum_and_literal_match_patterns_compile_cleanly() {
+    let directory = Directory::new();
+    let source = r#"
+    enum Inner {
+      Val(int),
+      None,
+    }
+    enum Outer {
+      Wrap(Inner),
+      Pair(code: int, inner: Inner),
+      Empty,
+    }
+    actor Matcher {
+      on eval(x: Outer) -> int {
+        match x {
+          Outer::Wrap(Inner::Val(0)) => 100,
+          Outer::Wrap(Inner::Val(n)) => n + 1,
+          Outer::Wrap(Inner::None) => -1,
+          Outer::Pair(code: 42, inner: Inner::Val(v)) => v * 2,
+          Outer::Pair(code: c, inner: _) => c,
+          Outer::Empty => 0,
+        }
+      }
+      on reply on_done(id: req, res: Reply<Inner>) {
+        let _ = match res {
+          Reply::Ok(Inner::Val(n)) => n,
+          Reply::Ok(Inner::None) => 0,
+          Reply::Failed(ExitReason::Fault(_)) => -2,
+          _ => -1,
+        }
+      }
+    }
+    "#;
+    let analysis = check(source);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        analysis.diagnostics
+    );
+    let artifact = directory.artifact();
+    build(&analysis, &artifact).unwrap();
+    assert!(artifact.join("manifest.json").is_file());
+}

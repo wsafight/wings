@@ -62,7 +62,12 @@ pub(super) fn collect_assigned_block(
 
 pub(super) fn collect_assigned_arm(arm: &MatchArm, out: &mut BTreeSet<String>) {
     let mut shadowed = BTreeSet::new();
-    match &arm.pattern {
+    collect_pattern_bindings(&arm.pattern, &mut shadowed);
+    collect_assigned_block(&arm.body, &mut shadowed, out);
+}
+
+fn collect_pattern_bindings(pattern: &MatchPattern, shadowed: &mut BTreeSet<String>) {
+    match pattern {
         MatchPattern::Binding(name) => {
             if name.text != "_" && !name.text.is_empty() {
                 shadowed.insert(name.text.clone());
@@ -78,24 +83,19 @@ pub(super) fn collect_assigned_arm(arm: &MatchArm, out: &mut BTreeSet<String>) {
         }
         MatchPattern::EnumVariant { args, .. } => match args {
             wings_syntax::ast::EnumPatternArgs::Unit => {}
-            wings_syntax::ast::EnumPatternArgs::Tuple(bindings) => {
-                for b in bindings {
-                    if b.text != "_" && !b.text.is_empty() {
-                        shadowed.insert(b.text.clone());
-                    }
+            wings_syntax::ast::EnumPatternArgs::Tuple(subpats) => {
+                for p in subpats {
+                    collect_pattern_bindings(p, shadowed);
                 }
             }
             wings_syntax::ast::EnumPatternArgs::Named(fields) => {
-                for (_, b) in fields {
-                    if b.text != "_" && !b.text.is_empty() {
-                        shadowed.insert(b.text.clone());
-                    }
+                for (_, p) in fields {
+                    collect_pattern_bindings(p, shadowed);
                 }
             }
         },
         _ => {}
     }
-    collect_assigned_block(&arm.body, &mut shadowed, out);
 }
 
 pub(super) fn collect_assigned_expr(

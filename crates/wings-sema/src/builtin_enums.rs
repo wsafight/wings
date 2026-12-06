@@ -13,26 +13,44 @@ pub(super) enum PatternCase<'pattern> {
     EnumVariant(&'pattern str),
 }
 
+fn enum_args_irrefutable(args: &EnumPatternArgs) -> bool {
+    match args {
+        EnumPatternArgs::Unit => true,
+        EnumPatternArgs::Tuple(pats) => pats
+            .iter()
+            .all(|p| matches!(p, MatchPattern::Wildcard(_) | MatchPattern::Binding(_))),
+        EnumPatternArgs::Named(fields) => fields
+            .iter()
+            .all(|(_, p)| matches!(p, MatchPattern::Wildcard(_) | MatchPattern::Binding(_))),
+    }
+}
+
 pub(super) fn pattern_case<'pattern>(
     pattern: &'pattern MatchPattern,
     scrutinee_ty: &Type,
-) -> PatternCase<'pattern> {
+) -> Option<PatternCase<'pattern>> {
     match pattern {
-        MatchPattern::Wildcard(_) => PatternCase::Fallback,
+        MatchPattern::Wildcard(_) => Some(PatternCase::Fallback),
         MatchPattern::Binding(_) => {
             if matches!(scrutinee_ty, Type::Optional(_)) {
-                PatternCase::NonNull
+                Some(PatternCase::NonNull)
             } else {
-                PatternCase::Fallback
+                Some(PatternCase::Fallback)
             }
         }
-        MatchPattern::Null(_) => PatternCase::Null,
-        MatchPattern::Integer(value, _) => PatternCase::Integer(*value),
-        MatchPattern::Boolean(value, _) => PatternCase::Boolean(*value),
-        MatchPattern::String(value, _) => PatternCase::String(value),
-        MatchPattern::EmptyList(_) => PatternCase::EmptyList,
-        MatchPattern::ConsList { .. } => PatternCase::NonemptyList,
-        MatchPattern::EnumVariant { variant, .. } => PatternCase::EnumVariant(&variant.text),
+        MatchPattern::Null(_) => Some(PatternCase::Null),
+        MatchPattern::Integer(value, _) => Some(PatternCase::Integer(*value)),
+        MatchPattern::Boolean(value, _) => Some(PatternCase::Boolean(*value)),
+        MatchPattern::String(value, _) => Some(PatternCase::String(value)),
+        MatchPattern::EmptyList(_) => Some(PatternCase::EmptyList),
+        MatchPattern::ConsList { .. } => Some(PatternCase::NonemptyList),
+        MatchPattern::EnumVariant { variant, args, .. } => {
+            if enum_args_irrefutable(args) {
+                Some(PatternCase::EnumVariant(&variant.text))
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -63,6 +81,55 @@ pub(super) fn covers_all_cases(
             }),
             _ => false,
         }
+}
+
+pub(super) fn promote_nested_variant_coverage<'p>(
+    pattern: &'p MatchPattern,
+    scrutinee_ty: &Type,
+    enums: &EnumMap,
+    nested: &mut HashMap<&'p str, HashSet<PatternCase<'p>>>,
+    cases: &mut HashSet<PatternCase<'p>>,
+) {
+    let MatchPattern::EnumVariant {
+        enum_name,
+        variant,
+        args,
+        ..
+    } = pattern
+    else {
+        return;
+    };
+    let subpat = match args {
+        EnumPatternArgs::Tuple(pats) if pats.len() == 1 => &pats[0],
+        EnumPatternArgs::Named(fields) if fields.len() == 1 => &fields[0].1,
+        _ => return,
+    };
+    let inner_ty = match (enum_name.text.as_str(), variant.text.as_str(), scrutinee_ty) {
+        ("Reply", "Ok", Type::Reply(inner)) => (**inner).clone(),
+        ("Reply", "Failed", Type::Reply(_)) => Type::ExitReason,
+        ("ExitReason", "Fault", Type::ExitReason) => Type::String,
+        (ename, vname, Type::Enum(target)) if ename == target => {
+            let Some(entry) = enums.get(ename) else {
+                return;
+            };
+            let Some(v) = entry.variants.iter().find(|v| v.name == vname) else {
+                return;
+            };
+            match &v.fields {
+                EnumVariantFieldsSchema::Tuple(ts) if ts.len() == 1 => ts[0].clone(),
+                EnumVariantFieldsSchema::Named(fs) if fs.len() == 1 => fs[0].1.clone(),
+                _ => return,
+            }
+        }
+        _ => return,
+    };
+    if let Some(sub_case) = pattern_case(subpat, &inner_ty) {
+        let entry = nested.entry(variant.text.as_str()).or_default();
+        entry.insert(sub_case);
+        if covers_all_cases(entry, &inner_ty, enums) {
+            cases.insert(PatternCase::EnumVariant(&variant.text));
+        }
+    }
 }
 
 pub(super) const EXIT_REASON_VARIANTS: &[&str] =
@@ -285,9 +352,9 @@ impl Checker {
         pat_span: Span,
         scrutinee_ty: &Type,
         body_span: Span,
+        seen: &mut HashSet<String>,
         arm_scope: &mut HashMap<String, usize>,
     ) -> bool {
-        let mut seen = HashSet::new();
         match enum_name.text.as_str() {
             "ExitReason" => {
                 self.require(&Type::ExitReason, scrutinee_ty, pat_span);
@@ -317,12 +384,13 @@ impl Checker {
                                 pat_span,
                             );
                         }
-                        if let Some(binding) = bindings.first() {
-                            self.bind_pattern_name(
-                                binding,
-                                Type::String,
+                        if let Some(subpat) = bindings.first() {
+                            self.check_pattern(
+                                subpat,
+                                &Type::String,
                                 body_span,
-                                &mut seen,
+                                false,
+                                seen,
                                 arm_scope,
                             );
                         }
@@ -380,9 +448,9 @@ impl Checker {
                                 pat_span,
                             );
                         }
-                        if let Some(binding) = bindings.first() {
-                            self.bind_pattern_name(
-                                binding, inner_ty, body_span, &mut seen, arm_scope,
+                        if let Some(subpat) = bindings.first() {
+                            self.check_pattern(
+                                subpat, &inner_ty, body_span, false, seen, arm_scope,
                             );
                         }
                     }
@@ -397,12 +465,13 @@ impl Checker {
                                 pat_span,
                             );
                         }
-                        if let Some(binding) = bindings.first() {
-                            self.bind_pattern_name(
-                                binding,
-                                Type::ExitReason,
+                        if let Some(subpat) = bindings.first() {
+                            self.check_pattern(
+                                subpat,
+                                &Type::ExitReason,
                                 body_span,
-                                &mut seen,
+                                false,
+                                seen,
                                 arm_scope,
                             );
                         }

@@ -182,8 +182,8 @@ pub enum InterpolatedPart {
 #[derive(Clone, Debug)]
 pub enum EnumPatternArgs {
     Unit,
-    Tuple(Vec<Name>),
-    Named(Vec<(Name, Name)>),
+    Tuple(Vec<MatchPattern>),
+    Named(Vec<(Name, MatchPattern)>),
 }
 
 #[derive(Clone, Debug)]
