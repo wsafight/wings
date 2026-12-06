@@ -195,23 +195,24 @@ Eliminates ad-hoc boolean flags and raw `status == 0` / `reason != 0` integer co
      ```wings
      enum WorkerState {
        Idle,
-       Busy(req_id: req, started_at: int),
+       Busy(started_at: int),
        Crashed(reason: ExitReason),
      }
      ```
-   - Bounded by schema and field limits aligned with `struct`; stored on the managed heap as tagged fixed-layout records so the exact GC scans active reference fields by tag.
+   - Bounded by schema and field limits aligned with `struct`; stored on the managed heap as tagged fixed-layout records so the exact GC scans active reference fields by tag. A `req` remains a non-storable capability; stateful correlation needs a separate data identifier that does not authorize cancellation.
 2. **Exhaustive `match` Expressions**:
-   - Extends existing `match` to destructure `enum` and `T?`, with compile-time exhaustiveness and reachability checks:
+   - Extends existing `match` to destructure `enum` and `T?`, with compile-time exhaustiveness and reachability checks. Enum variants use `::`, while `.` remains for instance members:
      ```wings
      match res {
-       Reply.Ok(text) => { turns += 1; last_reply = text }
-       Reply.Timeout => { last_reply = "timeout" }
-       Reply.Failed(reason) => { last_reply = f"failed:{reason}" }
-       _ => { last_reply = "unavailable" }
+       Reply::Ok(text) => { turns += 1; last_reply = text }
+       Reply::Timeout => { last_reply = "timeout" }
+       Reply::Cancelled => { last_reply = "cancelled" }
+       Reply::Dead => { last_reply = "dead" }
+       Reply::Failed(_) => { last_reply = "failed" }
      }
      ```
 3. **General Nullable Types `T?` & Null Coalescing `??`**:
-   - Replaces implicitly nullable `pid<Actor> = null` with explicit `T?` across arbitrary value types (e.g. `pid<SessionWorker>?`, `str?`, `int?`), supporting `null`, `if let x = opt`, `match`, and short-circuit `opt ?? fallback`.
+   - First make `pid<Actor>` non-null and use `pid<Actor>?` for nullable handles, with `if let x = opt` and `match` to narrow them. A non-null handle does not guarantee the actor is alive. Generalize to other value types (e.g. `str?`, `int?`) and short-circuit `opt ?? fallback` after PID narrowing works end to end.
 4. **Typed `Reply<T>` and `ExitReason`**:
    - Replaces raw integer status codes in `on reply` with `on reply on_done(id: req, res: Reply<T>)` using built-in enums:
      ```wings
@@ -220,7 +221,7 @@ Eliminates ad-hoc boolean flags and raw `status == 0` / `reason != 0` integer co
        Timeout,
        Dead,
        Failed(ExitReason),
-       MailboxFull,
+       Cancelled,
      }
 
      enum ExitReason {
@@ -231,6 +232,7 @@ Eliminates ad-hoc boolean flags and raw `status == 0` / `reason != 0` integer co
        Killed,
      }
      ```
+   - `Reply<T>` covers only accepted requests. Submission failures such as a full mailbox remain synchronous managed faults, not completion variants. Cancellation after submission races with completion and timeout; define and test which outcome wins before exposing the typed API.
    - Upgrades `monitor` down handlers to `on on_worker_down(dead: pid<SessionWorker>, reason: ExitReason)`.
 
 #### Phase 3: Multi-File Module System (Roadmap M1)
@@ -258,9 +260,9 @@ Eliminates post-`spawn` half-initialized windows (`boot` / `attach` handshakes),
        state turns = 0
      }
      ```
-   - Callers write `spawn(SessionWorker(self))`; constructor arguments undergo cross-message validation and quota accounting so the child starts fully initialized.
+   - Callers write `spawn(SessionWorker, self)`. Validate constructor arguments and reserve quotas before publishing the child PID; if initialization fails, publish no PID and refund the reservation.
 2. **Declarative `supervisor` Trees**:
-   - Replaces hand-rolled `monitor` + restart counters with declarative supervision specs lowered directly to `wings-vm`'s bounded restart engine:
+   - Replaces hand-rolled `monitor` + restart counters with declarative supervision specs. Build on `wings-vm`'s bounded restart engine and validate tree-wide restart and escalation semantics before exposing policies:
      ```wings
      supervisor SessionSupervisor {
        strategy: one_for_one
@@ -314,7 +316,7 @@ pub actor SessionManager {
 
   on boot -> bool {
     if worker == null {
-      let w = spawn(SessionWorker(self))
+      let w = spawn(SessionWorker, self)
       worker = w
       w.monitor(on_worker_down)
       send_after(10ms, heartbeat(1))
@@ -328,7 +330,7 @@ pub actor SessionManager {
 
   on dispatch(cmd: SessionCommand) -> bool {
     if let w = worker {
-      w.ask(step(cmd), timeout: 500ms, then: on_step_done)
+      w.ask(step(cmd), timeout: 500ms, then: on_step_done);
       true
     } else {
       false
@@ -337,25 +339,29 @@ pub actor SessionManager {
 
   on reply on_step_done(id: req, res: Reply<str>) {
     match res {
-      Reply.Ok(text) => {
+      Reply::Ok(text) => {
         turns += 1
         last_reply = text
       }
-      Reply.Timeout => { last_reply = "err:timeout" }
-      Reply.Failed(reason) => { last_reply = f"err:{reason}" }
-      _ => { last_reply = "err:unavailable" }
+      Reply::Timeout => { last_reply = "err:timeout" }
+      Reply::Cancelled => { last_reply = "err:cancelled" }
+      Reply::Dead => { last_reply = "err:dead" }
+      Reply::Failed(_) => { last_reply = "err:failed" }
     }
   }
 
   on on_worker_down(dead: pid<SessionWorker>, reason: ExitReason) {
-    match reason {
-      ExitReason.Normal => {}
-      _ => {
-        if worker == dead {
-          restarts += 1
-          let next = spawn(SessionWorker(self))
-          worker = next
-          next.monitor(on_worker_down)
+    if let current = worker {
+      if current == dead {
+        worker = null
+        match reason {
+          ExitReason::Normal => {}
+          _ => {
+            restarts += 1
+            let next = spawn(SessionWorker, self)
+            worker = next
+            next.monitor(on_worker_down)
+          }
         }
       }
     }

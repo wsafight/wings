@@ -195,23 +195,24 @@ actor SessionManager {
      ```wings
      enum WorkerState {
        Idle,
-       Busy(req_id: req, started_at: int),
+       Busy(started_at: int),
        Crashed(reason: ExitReason),
      }
      ```
-   - 边界约束与 `struct` 对齐（schema 数量与单变体字段数有界）；受管堆上采用带 `tag` 的定长记录布局，GC 按 `tag` 精确追踪活跃引用字段。
+   - 边界约束与 `struct` 对齐（schema 数量与单变体字段数有界）；受管堆上采用带 `tag` 的定长记录布局，GC 按 `tag` 精确追踪活跃引用字段。`req` 仍是不能存储的能力句柄；需要跨 handler 关联请求时，应另设计不授予取消权限的数据标识。
 2. **穷尽 `match` 表达式**：
-   - 扩展现有 `match`，支持解构 `enum` 和 `T?`，并在编译期检查穷尽性与可达性：
+   - 扩展现有 `match`，支持解构 `enum` 和 `T?`，并在编译期检查穷尽性与可达性。枚举变体用 `::`，`.` 留给实例成员：
      ```wings
      match res {
-       Reply.Ok(text) => { turns += 1; last_reply = text }
-       Reply.Timeout => { last_reply = "timeout" }
-       Reply.Failed(reason) => { last_reply = f"failed:{reason}" }
-       _ => { last_reply = "unavailable" }
+       Reply::Ok(text) => { turns += 1; last_reply = text }
+       Reply::Timeout => { last_reply = "timeout" }
+       Reply::Cancelled => { last_reply = "cancelled" }
+       Reply::Dead => { last_reply = "dead" }
+       Reply::Failed(_) => { last_reply = "failed" }
      }
      ```
 3. **通用可空类型 `T?` 与空值合并 `??`**：
-   - 将当前隐式可空的 `pid<Actor> = null` 替换为适用于任意值类型的显式 `T?`（例如 `pid<SessionWorker>?`、`str?`、`int?`），支持 `null`、`if let x = opt`、`match` 与短路空值合并 `opt ?? fallback`。
+   - 先让 `pid<Actor>` 表示非空句柄，用 `pid<Actor>?` 表示可空句柄，并由 `if let x = opt` 或 `match` 收窄。句柄非空不代表 Actor 仍存活。PID 收窄贯通后，再扩展到 `str?`、`int?` 等其他值类型和短路空值合并 `opt ?? fallback`。
 4. **类型化 `Reply<T>` 与 `ExitReason`**：
    - 异步回复回调签名统一收口为 `on reply on_done(id: req, res: Reply<T>)`，内置标准枚举：
      ```wings
@@ -220,7 +221,7 @@ actor SessionManager {
        Timeout,
        Dead,
        Failed(ExitReason),
-       MailboxFull,
+       Cancelled,
      }
 
      enum ExitReason {
@@ -231,6 +232,7 @@ actor SessionManager {
        Killed,
      }
      ```
+   - `Reply<T>` 只描述已受理请求的结果。邮箱满等提交失败仍在调用点触发受管失败，不是完成结果。受理后，取消与完成、超时可能竞争；在开放类型化 API 前确定胜出规则并验证。
    - `monitor` 回调同步升级为 `on on_worker_down(dead: pid<SessionWorker>, reason: ExitReason)`，直接承载类型化退出原因。
 
 #### Phase 3：工程化 — 跨文件模块系统（对应路线图 M1）
@@ -258,9 +260,9 @@ actor SessionManager {
        state turns = 0
      }
      ```
-   - 调用侧使用 `spawn(SessionWorker(self))`；构造参数按跨消息边界做值校验与配额记账，Actor 创建即进入完整有效状态。
+   - 调用侧使用 `spawn(SessionWorker, self)`；先校验构造参数、预留配额并完成初始化，再发布子 Actor 的 PID。初始化失败时不发布 PID，退还预留配额。
 2. **声明式 `supervisor` 树**：
-   - 以语言级 `supervisor` 声明替代手写 `monitor` + 重启计数逻辑，直接编译为 `wings-vm` 现有有界重启引擎可消费的监督元数据：
+   - 以语言级 `supervisor` 声明替代手写 `monitor` 和重启计数。在 `wings-vm` 有界重启引擎上扩展整棵树的重启与失败传播语义，验证后再开放各项策略：
      ```wings
      supervisor SessionSupervisor {
        strategy: one_for_one
@@ -314,7 +316,7 @@ pub actor SessionManager {
 
   on boot -> bool {
     if worker == null {
-      let w = spawn(SessionWorker(self))
+      let w = spawn(SessionWorker, self)
       worker = w
       w.monitor(on_worker_down)
       send_after(10ms, heartbeat(1))
@@ -328,7 +330,7 @@ pub actor SessionManager {
 
   on dispatch(cmd: SessionCommand) -> bool {
     if let w = worker {
-      w.ask(step(cmd), timeout: 500ms, then: on_step_done)
+      w.ask(step(cmd), timeout: 500ms, then: on_step_done);
       true
     } else {
       false
@@ -337,25 +339,29 @@ pub actor SessionManager {
 
   on reply on_step_done(id: req, res: Reply<str>) {
     match res {
-      Reply.Ok(text) => {
+      Reply::Ok(text) => {
         turns += 1
         last_reply = text
       }
-      Reply.Timeout => { last_reply = "err:timeout" }
-      Reply.Failed(reason) => { last_reply = f"err:{reason}" }
-      _ => { last_reply = "err:unavailable" }
+      Reply::Timeout => { last_reply = "err:timeout" }
+      Reply::Cancelled => { last_reply = "err:cancelled" }
+      Reply::Dead => { last_reply = "err:dead" }
+      Reply::Failed(_) => { last_reply = "err:failed" }
     }
   }
 
   on on_worker_down(dead: pid<SessionWorker>, reason: ExitReason) {
-    match reason {
-      ExitReason.Normal => {}
-      _ => {
-        if worker == dead {
-          restarts += 1
-          let next = spawn(SessionWorker(self))
-          worker = next
-          next.monitor(on_worker_down)
+    if let current = worker {
+      if current == dead {
+        worker = null
+        match reason {
+          ExitReason::Normal => {}
+          _ => {
+            restarts += 1
+            let next = spawn(SessionWorker, self)
+            worker = next
+            next.monitor(on_worker_down)
+          }
         }
       }
     }
