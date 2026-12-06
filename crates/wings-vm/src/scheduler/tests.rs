@@ -1318,6 +1318,8 @@ fn ready_queues_preserve_fifo_uniqueness_removal_and_generation_reuse() {
         .map(|_| handle.spawn(&module, limits, 1).unwrap())
         .collect();
     let mut state = handle.shared.lock();
+    let original_queues =
+        std::mem::replace(&mut state.run_queues, ready::RunQueues::new(2).unwrap());
     for pid in &pids {
         let message = envelope(
             state.actor(handle.shared.identity, *pid).unwrap(),
@@ -1381,10 +1383,10 @@ fn ready_queues_preserve_fifo_uniqueness_removal_and_generation_reuse() {
     }
     state.enqueue(replacement);
     assert_eq!(state.pop_ready(0), Some(2));
-    handle.shared.run_queues.set_active(0, 1);
+    state.run_queues.set_active(0, 1);
     state.enqueue(replacement);
     assert_eq!(state.pop_ready(1), Some(2));
-    handle.shared.run_queues.set_active(0, 0);
+    state.run_queues.set_active(0, 0);
     {
         let actor = state
             .actor_mut(handle.shared.identity, replacement)
@@ -1394,6 +1396,7 @@ fn ready_queues_preserve_fifo_uniqueness_removal_and_generation_reuse() {
     }
     state.enqueue(replacement);
     assert_eq!(state.pop_ready(1), None);
+    state.run_queues = original_queues;
     drop(state);
     drop((scheduler, handle, tenant));
     assert_eq!(vm.used(), Resources::default());
