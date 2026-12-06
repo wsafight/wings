@@ -448,3 +448,32 @@ fn multi_reactor_pool_distributes_pipelined_tcp_and_http_connections_across_4_sh
     drop((handle, scheduler, tenant));
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn kqueue_poller_preserves_changelist_across_failed_kevent_call() {
+    use std::os::fd::AsRawFd;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(addr).unwrap();
+    let (accepted, _) = listener.accept().unwrap();
+    accepted.set_nonblocking(true).unwrap();
+    client.write_all(b"x").unwrap();
+
+    let mut poller = super::poller::ReactorPoller::new().unwrap();
+    poller.register_conn(accepted.as_raw_fd(), 77);
+
+    let mut events = Vec::new();
+    // On macOS, `Duration::MAX` exceeds XNU's `itimerfix` limit (`tv_sec > 100_000_000`),
+    // causing `kevent(2)` to return `-1` (`EINVAL`) without consuming `changes`.
+    poller.wait(Duration::MAX, &mut events);
+    assert!(events.is_empty());
+
+    // Subsequent valid `wait` must still apply the queued `EV_ADD` changelist!
+    poller.wait(Duration::from_millis(200), &mut events);
+    assert!(
+        events.iter().any(|ev| ev.token == 77 && ev.readable),
+        "expected preserved EV_ADD to report token 77 readable, got: {events:?}"
+    );
+}

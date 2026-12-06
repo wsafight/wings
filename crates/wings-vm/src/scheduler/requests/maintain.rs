@@ -75,10 +75,21 @@ impl State {
                     inner.retire_local(local_idx);
                     continue;
                 };
-                if pending.outcome.is_none()
-                    || actor.stopping
-                    || actor.mailbox.count() >= actor.mailbox.capacity()
-                {
+                if actor.stopping {
+                    let pending_mut = inner.slots[local_idx]
+                        .pending
+                        .as_mut()
+                        .expect("pending completion");
+                    if pending_mut.completion.take().is_some() {
+                        self.requests
+                            .completions_pending
+                            .fetch_sub(1, Ordering::AcqRel);
+                    }
+                    pending_mut.owner_retired = true;
+                    inner.retire_local(local_idx);
+                    continue;
+                }
+                if pending.outcome.is_none() || actor.mailbox.count() >= actor.mailbox.capacity() {
                     inner.refresh_slot_bits(local_idx);
                     continue;
                 }

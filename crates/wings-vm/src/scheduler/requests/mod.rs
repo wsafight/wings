@@ -24,6 +24,7 @@ pub(super) fn thread_request_hint() -> usize {
 
 pub(super) struct ReadyDelivery {
     pub(super) global_index: usize,
+    pub(super) generation: u64,
     pub(super) owner: SchedulerPid,
     pub(super) capability: i64,
     pub(super) outcome: RequestOutcome,
@@ -314,20 +315,6 @@ impl RequestHub {
         self.sync_shard_counts(shard, &inner);
     }
 
-    pub(super) fn activate_claim(&self, global_index: usize, pending: Pending) -> Option<Instant> {
-        let (shard_idx, local_idx) = self.split_index(global_index);
-        let shard = &self.shards[shard_idx];
-        let mut inner = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if pending.completion.is_some() {
-            self.completions_pending.fetch_add(1, Ordering::AcqRel);
-        }
-        inner.slots[local_idx].pending = Some(pending);
-        inner.refresh_slot_bits(local_idx);
-        self.sync_shard_counts(shard, &inner);
-        drop(inner);
-        self.next_deadline()
-    }
-
     /// Stages a claimed request with `delivering = true` before pushing the
     /// request envelope to the target mailbox so concurrent maintenance/expiry
     /// cannot deliver a completion unless the push succeeds.
@@ -351,6 +338,7 @@ impl RequestHub {
         let (shard_idx, local_idx) = self.split_index(global_index);
         let shard = &self.shards[shard_idx];
         let mut inner = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let slot_generation = inner.slots[local_idx].generation;
         let mut ready = None;
         if let Some(pending) = &mut inner.slots[local_idx].pending {
             pending.delivering = false;
@@ -359,6 +347,7 @@ impl RequestHub {
                     pending.delivering = true;
                     ready = Some(ReadyDelivery {
                         global_index,
+                        generation: slot_generation,
                         owner: pending.owner,
                         capability: pending.capability,
                         outcome: pending.outcome.clone().expect("completed staged outcome"),
@@ -489,6 +478,16 @@ impl RequestHub {
     #[cfg(test)]
     pub(super) fn test_all_empty(&self) -> bool {
         self.is_empty_fast()
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_completions_pending(&self) -> usize {
+        self.completions_pending.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_ready_total(&self) -> usize {
+        self.ready_total.load(Ordering::Acquire)
     }
 }
 

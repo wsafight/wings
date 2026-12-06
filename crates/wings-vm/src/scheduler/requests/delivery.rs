@@ -121,6 +121,7 @@ impl RequestHub {
                     pending.delivering = true;
                     item = Some(ReadyDelivery {
                         global_index,
+                        generation: key.generation,
                         owner: pending.owner,
                         capability: pending.capability,
                         outcome: pending.outcome.clone().expect("request outcome"),
@@ -134,46 +135,70 @@ impl RequestHub {
         item
     }
 
-    pub(in crate::scheduler) fn finish_fast_delivery(&self, global_index: usize) {
+    pub(in crate::scheduler) fn finish_fast_delivery(&self, global_index: usize, generation: u64) {
         let (shard_idx, local_idx) = self.split_index(global_index);
         let shard = &self.shards[shard_idx];
         let mut inner = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pending) = &mut inner.slots[local_idx].pending {
-            pending.delivering = false;
-            if !pending.owner_retired {
-                self.completions_pending.fetch_sub(1, Ordering::AcqRel);
+        if inner.slots[local_idx].generation == generation {
+            if let Some(pending) = &mut inner.slots[local_idx].pending {
+                pending.delivering = false;
             }
+            inner.retire_local(local_idx);
+            self.sync_shard_counts(shard, &inner);
         }
-        inner.retire_local(local_idx);
-        self.sync_shard_counts(shard, &inner);
+        self.completions_pending.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    pub(in crate::scheduler) fn abandon_fast_delivery(&self, global_index: usize, generation: u64) {
+        let (shard_idx, local_idx) = self.split_index(global_index);
+        let shard = &self.shards[shard_idx];
+        let mut inner = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.slots[local_idx].generation == generation {
+            if let Some(pending) = &mut inner.slots[local_idx].pending {
+                pending.delivering = false;
+                pending.owner_retired = true;
+            }
+            inner.retire_local(local_idx);
+            self.sync_shard_counts(shard, &inner);
+        }
+        self.completions_pending.fetch_sub(1, Ordering::AcqRel);
     }
 
     /// Restores `completion` when `FastSlot` delivery could not push immediately
-    /// (e.g. full mailbox or stopping actor). If `owner_retired` became true
-    /// concurrently, returns `Err(completion)` so caller can drop it outside the lock.
+    /// because the owner's mailbox was full. If the owner already retired or the
+    /// slot generation moved on, balances `completions_pending` and returns
+    /// `Err(completion)` so the caller drops it outside the shard lock.
     pub(in crate::scheduler) fn defer_fast_delivery(
         &self,
         global_index: usize,
+        generation: u64,
         completion: Completion,
     ) -> Result<(), Completion> {
         let (shard_idx, local_idx) = self.split_index(global_index);
         let shard = &self.shards[shard_idx];
         let mut inner = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut retired_drop = None;
-        if let Some(pending) = &mut inner.slots[local_idx].pending {
-            pending.delivering = false;
-            if pending.owner_retired {
-                retired_drop = Some(completion);
+        if inner.slots[local_idx].generation == generation {
+            if let Some(pending) = &mut inner.slots[local_idx].pending {
+                pending.delivering = false;
+                if pending.owner_retired {
+                    retired_drop = Some(completion);
+                } else {
+                    pending.completion = Some(completion);
+                }
             } else {
-                pending.completion = Some(completion);
+                retired_drop = Some(completion);
             }
+            inner.retire_local(local_idx);
+            self.sync_shard_counts(shard, &inner);
         } else {
             retired_drop = Some(completion);
         }
-        inner.retire_local(local_idx);
-        self.sync_shard_counts(shard, &inner);
         match retired_drop {
-            Some(comp) => Err(comp),
+            Some(comp) => {
+                self.completions_pending.fetch_sub(1, Ordering::AcqRel);
+                Err(comp)
+            }
             None => Ok(()),
         }
     }
@@ -188,11 +213,15 @@ impl RequestHub {
         let (shard_idx, local_idx) = self.split_index(global_index);
         let shard = &self.shards[shard_idx];
         let mut inner = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let pending = inner
+        let slot = inner
             .slots
             .get_mut(local_idx)
             .filter(|s| s.generation != 0)
-            .and_then(|s| s.pending.as_mut())
+            .ok_or(crate::VmError::InvalidCapability)?;
+        let slot_generation = slot.generation;
+        let pending = slot
+            .pending
+            .as_mut()
             .filter(|p| {
                 p.owner == owner
                     && p.capability == capability
@@ -212,6 +241,7 @@ impl RequestHub {
                 pending.delivering = true;
                 ReadyDelivery {
                     global_index,
+                    generation: slot_generation,
                     owner: pending.owner,
                     capability: pending.capability,
                     outcome: pending.outcome.clone().expect("cancelled outcome"),
@@ -309,6 +339,7 @@ impl RequestHub {
                     if local_idx >= inner.slots.len() {
                         continue;
                     }
+                    let slot_generation = inner.slots[local_idx].generation;
                     let mut changed = false;
                     if let Some(pending) = &mut inner.slots[local_idx].pending {
                         if pending.outcome.is_none()
@@ -322,6 +353,7 @@ impl RequestHub {
                             pending.delivering = true;
                             out.push(ReadyDelivery {
                                 global_index: self.join_index(shard_idx, local_idx),
+                                generation: slot_generation,
                                 owner: pending.owner,
                                 capability: pending.capability,
                                 outcome: RequestOutcome::TimedOut,
@@ -367,7 +399,7 @@ impl Shared {
                 Err(comp) => {
                     if self
                         .requests
-                        .defer_fast_delivery(item.global_index, comp)
+                        .defer_fast_delivery(item.global_index, item.generation, comp)
                         .is_ok()
                     {
                         self.flag_deferred_request();
@@ -387,32 +419,56 @@ impl Shared {
                         item.owner.generation,
                         self.fast_slot_contention(),
                         |mailbox| {
+                            if mailbox.is_stopping()
+                                || mailbox.is_retired()
+                                || self.run_queues.closed.load(Ordering::Acquire)
+                            {
+                                let mut returned = pending_msg.take().expect("completion message");
+                                let restored = returned
+                                    .take_charge_handle(&owner_account)
+                                    .into_reservation();
+                                return Err((
+                                    true,
+                                    Completion {
+                                        owner_account: owner_account.clone(),
+                                        handler: handler.clone(),
+                                        max_steps,
+                                        charge: restored,
+                                    },
+                                ));
+                            }
                             if mailbox.occupancy_hint() >= mailbox.capacity() {
                                 let mut returned = pending_msg.take().expect("completion message");
                                 let restored = returned
                                     .take_charge_handle(&owner_account)
                                     .into_reservation();
-                                return Err(Completion {
-                                    owner_account: owner_account.clone(),
-                                    handler: handler.clone(),
-                                    max_steps,
-                                    charge: restored,
-                                });
+                                return Err((
+                                    false,
+                                    Completion {
+                                        owner_account: owner_account.clone(),
+                                        handler: handler.clone(),
+                                        max_steps,
+                                        charge: restored,
+                                    },
+                                ));
                             }
                             let msg = pending_msg.take().expect("completion message");
                             match mailbox.try_push_fast_returning(&self.run_queues.closed, msg) {
                                 Ok(true) => Ok(None),
                                 Ok(false) => Ok(Some(mailbox.clone())),
-                                Err((_, mut returned)) => {
+                                Err((err, mut returned)) => {
                                     let restored = returned
                                         .take_charge_handle(&owner_account)
                                         .into_reservation();
-                                    Err(Completion {
-                                        owner_account: owner_account.clone(),
-                                        handler: handler.clone(),
-                                        max_steps,
-                                        charge: restored,
-                                    })
+                                    Err((
+                                        matches!(err, FastPushError::ClosedOrStopped),
+                                        Completion {
+                                            owner_account: owner_account.clone(),
+                                            handler: handler.clone(),
+                                            max_steps,
+                                            charge: restored,
+                                        },
+                                    ))
                                 }
                             }
                         },
@@ -424,7 +480,8 @@ impl Shared {
 
         match pushed {
             Some(Ok(to_enqueue)) => {
-                self.requests.finish_fast_delivery(item.global_index);
+                self.requests
+                    .finish_fast_delivery(item.global_index, item.generation);
                 if let Some(mb) = to_enqueue {
                     if let Some(w) = worker_index {
                         self.run_queues.enqueue_lifo_pushed(w, mb);
@@ -433,10 +490,15 @@ impl Shared {
                     }
                 }
             }
-            Some(Err(restored_comp)) => {
+            Some(Err((true, dropped_comp))) => {
+                self.requests
+                    .abandon_fast_delivery(item.global_index, item.generation);
+                drop(dropped_comp);
+            }
+            Some(Err((false, restored_comp))) => {
                 if self
                     .requests
-                    .defer_fast_delivery(item.global_index, restored_comp)
+                    .defer_fast_delivery(item.global_index, item.generation, restored_comp)
                     .is_ok()
                 {
                     self.flag_deferred_request();
@@ -447,17 +509,19 @@ impl Shared {
                 let restored = returned
                     .take_charge_handle(&owner_account)
                     .into_reservation();
-                if self
+                let restored_comp = Completion {
+                    owner_account,
+                    handler,
+                    max_steps,
+                    charge: restored,
+                };
+                if self.run_queues.closed.load(Ordering::Acquire) {
+                    self.requests
+                        .abandon_fast_delivery(item.global_index, item.generation);
+                    drop(restored_comp);
+                } else if self
                     .requests
-                    .defer_fast_delivery(
-                        item.global_index,
-                        Completion {
-                            owner_account,
-                            handler,
-                            max_steps,
-                            charge: restored,
-                        },
-                    )
+                    .defer_fast_delivery(item.global_index, item.generation, restored_comp)
                     .is_ok()
                 {
                     self.flag_deferred_request();
