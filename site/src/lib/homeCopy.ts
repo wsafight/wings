@@ -1,7 +1,7 @@
 import type { Locale } from './docs';
 
 export function getHomeCopy(locale: Locale) {
-  const installCmd = 'cargo install wings-compile wings-vm wings-lsp --version 0.0.3 --locked';
+  const installCmd = 'cargo install wings-compile wings-vm wings-lsp --version 0.0.4 --locked';
 
   const sampleCodeEn = `struct Command { session_id: int, prompt: str }
   struct Reply   { session_id: int, turn: int, output: str }
@@ -82,7 +82,7 @@ export function getHomeCopy(locale: Locale) {
           pageTitle: 'Wings VM — 面向高并发有状态应用的受管 AOT 微进程虚拟机',
           pageDesc:
             '通过 Cranelift 将静态类型 wings-lang AOT 编译为受管原生机器码，兼具消息隔离、强制抢占调度、精确 GC 与三级资源配额。',
-          eyebrowTag: 'v0.0.3 PREVIEW',
+          eyebrowTag: 'v0.0.4 PREVIEW',
           eyebrow: 'Rust 微进程运行时 + Cranelift 0.118 原生 AOT',
           h1Prefix: '面向高并发有状态应用的',
           h1Highlight: '受管 AOT 微进程虚拟机',
@@ -236,7 +236,7 @@ export function getHomeCopy(locale: Locale) {
           pageTitle: 'Wings VM — Managed AOT Microprocess VM for Stateful Concurrency',
           pageDesc:
             'Ahead-of-time compile statically typed wings-lang actors to native code via Cranelift with message isolation, preemptive scheduling, precise GC, and 3-tier quotas.',
-          eyebrowTag: 'v0.0.3 PREVIEW',
+          eyebrowTag: 'v0.0.4 PREVIEW',
           eyebrow: 'Rust Microprocess Runtime + Cranelift 0.118 Native AOT',
           h1Prefix: 'Managed AOT Microprocess VM for ',
           h1Highlight: 'Stateful Concurrency',

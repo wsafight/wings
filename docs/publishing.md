@@ -32,6 +32,8 @@ Internal dependencies specify both `path` and exact `version` constraints, requi
 
 ## Release History
 
+- **`0.0.4` (2026-12-06)**: Full workspace upgrade across all 11 crates featuring multi-actor bundles compiled into a single shared library (bundle v2), ABI v26/v27 inline heap allocation fast paths and inline `bytes` reads, duration literals (`ms`/`s`/`m`/`h`) & the `fail()` builtin, LSP `prepareRename`/`rename`/`documentSymbol`/`references`, scheduler fast-lock contention attribution, extensive memory-safety, concurrency, quota, codegen, and frontend fixes from the full-audit series, and the first publication of the `wings-analysis` crate. Install via:
+  `cargo install wings-compile wings-vm wings-lsp --version 0.0.4 --locked`
 - **`0.0.3` (2026-11-22)**: Full workspace upgrade across all 10 crates featuring modern `wings-lang` v2 syntax, precise CFG reference roots & bounded recursion, O(1) `slot + generation` addressing, lock-free fast mailboxes, M:N preemptive `Scheduler`, `send_after` / `monitor`, multi-actor `build-app`, and `wings-vm serve` (`stdio` / `--tcp` / `--http`). Install via:
   `cargo install wings-compile wings-vm wings-lsp --version 0.0.3 --locked`
 - **`0.0.2` (2026-11-12)**: First full publication of all 10 workspace crates (commit `58dc907`, [GitHub Release v0.0.2](https://github.com/wsafight/wings/releases/tag/v0.0.2)), covering the initial frontend, `wings-lsp`, and single-actor scalar AOT prototype.

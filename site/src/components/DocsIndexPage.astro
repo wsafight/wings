@@ -10,7 +10,7 @@ interface Props {
 const { locale = 'en' } = Astro.props;
 const docItems = getDocItems(locale);
 
-const installSnippet = `cargo install wings-compile wings-vm wings-lsp --version 0.0.3 --locked`;
+const installSnippet = `cargo install wings-compile wings-vm wings-lsp --version 0.0.4 --locked`;
 const cloneSnippet = `git clone https://github.com/wsafight/wings.git
 cd wings
 cargo test --workspace --locked`;
