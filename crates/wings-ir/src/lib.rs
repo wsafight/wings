@@ -64,6 +64,7 @@ pub enum Operation {
     Binary(Operator, Register, Register),
     Compare(Comparison, Register, Register),
     Collect,
+    Fail(Option<Register>),
     EmptyInts,
     PrependInt(Register, Register),
     HeadInt(Register),

@@ -11,8 +11,10 @@ pub(super) fn edits(
 ) -> Result<Vec<Value>, &'static str> {
     let original = &document.analysis;
     let symbol = &original.symbols[index];
-    if matches!(symbol.kind, SymbolKind::Actor | SymbolKind::Struct)
-        && !wings_sema::is_pascal_case(new_name)
+    if matches!(
+        symbol.kind,
+        SymbolKind::Actor | SymbolKind::Struct | SymbolKind::Enum | SymbolKind::EnumVariant
+    ) && !wings_sema::is_pascal_case(new_name)
     {
         return Err("actor and struct names must use PascalCase");
     }

@@ -115,18 +115,74 @@ impl Lowerer<'_> {
                     .ok_or("unknown struct field")?;
                 self.push(*ty, Operation::RecordField { value, field })
             }
+            ExprKind::Path { namespace, member } => {
+                self.lower_enum_variant(&namespace.text, &member.text, Vec::new())
+            }
             ExprKind::StaticCall {
                 namespace,
                 method,
                 arguments,
-            } => match (namespace.text.as_str(), method.text.as_str()) {
-                ("bytes", "fill") => {
-                    let len = self.expression(&arguments[0])?;
-                    let byte = self.expression(&arguments[1])?;
-                    self.push(ValueType::BytesRef, Operation::FillBytes(len, byte))
+            } => {
+                if self
+                    .enums
+                    .is_some_and(|map| map.contains_key(&namespace.text))
+                {
+                    let variant_fields: Vec<(usize, ValueType)> = {
+                        let layout = self.enum_layout(&namespace.text)?;
+                        let variant = layout
+                            .variants
+                            .iter()
+                            .find(|v| v.name == method.text)
+                            .ok_or("unknown enum variant")?;
+                        variant
+                            .fields
+                            .iter()
+                            .map(|(_, slot, vty)| (*slot, *vty))
+                            .collect()
+                    };
+                    let mut slot_values = Vec::with_capacity(arguments.len());
+                    for (arg, (slot, vty)) in arguments.iter().zip(variant_fields) {
+                        let reg = self.expression(arg)?;
+                        slot_values.push((slot, vty, reg));
+                    }
+                    return self.lower_enum_variant(&namespace.text, &method.text, slot_values);
                 }
-                _ => Err("unsupported static call".into()),
-            },
+                match (namespace.text.as_str(), method.text.as_str()) {
+                    ("bytes", "fill") => {
+                        let len = self.expression(&arguments[0])?;
+                        let byte = self.expression(&arguments[1])?;
+                        self.push(ValueType::BytesRef, Operation::FillBytes(len, byte))
+                    }
+                    _ => Err("unsupported static call".into()),
+                }
+            }
+            ExprKind::NamedStaticCall {
+                namespace,
+                method,
+                fields,
+            } => {
+                let variant_fields = {
+                    let layout = self.enum_layout(&namespace.text)?;
+                    let variant = layout
+                        .variants
+                        .iter()
+                        .find(|v| v.name == method.text)
+                        .ok_or("unknown enum variant")?;
+                    variant.fields.clone()
+                };
+                let mut slot_values = Vec::with_capacity(fields.len());
+                for (field_name, value_expr) in fields {
+                    let reg = self.expression(value_expr)?;
+                    let (_, slot, vty) = variant_fields
+                        .iter()
+                        .find(|(opt_name, _, _)| {
+                            opt_name.as_deref() == Some(field_name.text.as_str())
+                        })
+                        .ok_or("unknown enum variant field")?;
+                    slot_values.push((*slot, *vty, reg));
+                }
+                self.lower_enum_variant(&namespace.text, &method.text, slot_values)
+            }
             ExprKind::MethodCall {
                 receiver,
                 method,
@@ -261,16 +317,16 @@ impl Lowerer<'_> {
                         if arguments.len() > 1 {
                             return Err("fail expects 0 or 1 arguments".into());
                         }
-                        if let Some(arg) = arguments.first() {
-                            let _ = self.expression(arg)?;
-                        }
-                        let one = self.push(ValueType::Int, Operation::Constant(1))?;
-                        let zero = self.push(ValueType::Int, Operation::Constant(0))?;
-                        let _ = self.push(
-                            ValueType::Int,
-                            Operation::Binary(wings_ir::Operator::Divide, one, zero),
-                        )?;
-                        self.push(ValueType::Unit, Operation::Constant(0))
+                        let message = if let Some(arg) = arguments.first() {
+                            let reg = self.expression(arg)?;
+                            self.retype_diverging(reg, ValueType::StringRef);
+                            Some(reg)
+                        } else {
+                            None
+                        };
+                        let reg = self.push(ValueType::Unit, Operation::Fail(message))?;
+                        self.diverging.insert(reg);
+                        Ok(reg)
                     }
                     "hostcall" => {
                         if arguments.len() != 3 {
@@ -292,10 +348,12 @@ impl Lowerer<'_> {
             }
             ExprKind::Negate(value) => {
                 let register = self.expression(value)?;
+                self.retype_diverging(register, ValueType::Int);
                 self.push(ValueType::Int, Operation::Negate(register))
             }
             ExprKind::Not(value) => {
                 let register = self.expression(value)?;
+                self.retype_diverging(register, ValueType::Bool);
                 let zero = self.push(ValueType::Bool, Operation::Constant(0))?;
                 self.push(
                     ValueType::Bool,

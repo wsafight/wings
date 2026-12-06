@@ -371,9 +371,18 @@ impl ScalarProcess {
         bytes: Option<reply::BufferReply>,
         record: Option<RecordReply>,
     ) -> Result<ExecutionStatus, String> {
-        if let Err(error) = check_status(status) {
+        if let Err(mut error) = check_status(status) {
             if let Some(heap) = &mut self.heap {
                 heap.rollback_byte_undos();
+                if status == wings_abi::STATUS_FAILED {
+                    if let Some(msg) = heap.take_fault_message() {
+                        if !msg.is_empty() {
+                            error = format!("managed failure: {msg}");
+                        }
+                    }
+                } else {
+                    heap.clear_fault_message();
+                }
             }
             self.failed = true;
             return Err(error);
@@ -492,6 +501,7 @@ fn check_status(status: u32) -> Result<(), String> {
         wings_abi::STATUS_HOSTCALL_REJECTED => {
             Err("managed hostcall rejected by capability, timeout, payload or quota".into())
         }
+        wings_abi::STATUS_FAILED => Err("managed failure".into()),
         _ => Err(format!("unknown scalar ABI status {status}")),
     }
 }

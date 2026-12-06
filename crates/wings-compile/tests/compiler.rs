@@ -722,3 +722,83 @@ fn build_compiles_shrink_wrapped_shadow_frames_across_fast_branches_loops_and_re
     build(&check(source), &artifact).unwrap();
     assert!(artifact.join("manifest.json").is_file());
 }
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
+#[test]
+fn fail_never_type_builds_in_value_branches_and_match() {
+    let directory = Directory::new();
+    let source = r#"
+    actor FailDemo {
+      state n = 0
+
+      fn guard(x: int) -> str {
+        if x < 0 {
+          fail("negative")
+        } else {
+          f"ok:{x}"
+        }
+      }
+
+      on step(x: int) -> str {
+        let v = match x {
+          0 => fail("zero"),
+          1 => "one",
+          _ => guard(x),
+        }
+        n += x
+        v
+      }
+
+      on bare_fail -> int {
+        fail()
+      }
+    }
+    "#;
+    let artifact = directory.artifact();
+    build(&check(source), &artifact).unwrap();
+    assert!(artifact.join("manifest.json").is_file());
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
+#[test]
+fn enum_state_messages_and_exhaustive_match_build_cleanly() {
+    let directory = Directory::new();
+    let source = r#"
+    enum WorkerState {
+      Idle,
+      Busy(started_at: int),
+      Failed(reason: str),
+    }
+
+    actor EnumWorker {
+      state status: WorkerState = WorkerState::Idle
+
+      on start(ts: int) -> str {
+        status = WorkerState::Busy(started_at: ts)
+        match status {
+          WorkerState::Idle => "idle",
+          WorkerState::Busy(started_at: t) => f"busy:{t}",
+          WorkerState::Failed(msg) => f"err:{msg}",
+        }
+      }
+
+      on mark_failed(msg: str) -> WorkerState {
+        status = WorkerState::Failed(msg)
+        status
+      }
+
+      on reset {
+        status = WorkerState::Idle
+      }
+    }
+    "#;
+    let artifact = directory.artifact();
+    build(&check(source), &artifact).unwrap();
+    assert!(artifact.join("manifest.json").is_file());
+}

@@ -24,6 +24,7 @@ pub enum TypeKind {
 #[derive(Clone, Debug, Default)]
 pub struct Program {
     pub structs: Vec<StructDecl>,
+    pub enums: Vec<EnumDecl>,
     pub actors: Vec<Actor>,
 }
 
@@ -31,6 +32,7 @@ pub struct Program {
 pub struct Actor {
     pub name: Name,
     pub structs: Vec<StructDecl>,
+    pub enums: Vec<EnumDecl>,
     pub states: Vec<State>,
     pub handlers: Vec<Handler>,
     pub functions: Vec<Function>,
@@ -42,6 +44,27 @@ pub struct StructDecl {
     pub name: Name,
     pub fields: Vec<Parameter>,
     pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumDecl {
+    pub name: Name,
+    pub variants: Vec<EnumVariant>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumVariant {
+    pub name: Name,
+    pub fields: EnumVariantFields,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum EnumVariantFields {
+    Unit,
+    Tuple(Vec<TypeExpr>),
+    Named(Vec<Parameter>),
 }
 
 #[derive(Clone, Debug)]
@@ -141,6 +164,13 @@ pub enum InterpolatedPart {
 }
 
 #[derive(Clone, Debug)]
+pub enum EnumPatternArgs {
+    Unit,
+    Tuple(Vec<Name>),
+    Named(Vec<(Name, Name)>),
+}
+
+#[derive(Clone, Debug)]
 pub enum MatchPattern {
     Wildcard(Span),
     Null(Span),
@@ -148,7 +178,17 @@ pub enum MatchPattern {
     Boolean(bool, Span),
     String(String, Span),
     EmptyList(Span),
-    ConsList { head: Name, tail: Name, span: Span },
+    ConsList {
+        head: Name,
+        tail: Name,
+        span: Span,
+    },
+    EnumVariant {
+        enum_name: Name,
+        variant: Name,
+        args: EnumPatternArgs,
+        span: Span,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -194,10 +234,19 @@ pub enum ExprKind {
         method: Name,
         arguments: Vec<Expr>,
     },
+    Path {
+        namespace: Name,
+        member: Name,
+    },
     StaticCall {
         namespace: Name,
         method: Name,
         arguments: Vec<Expr>,
+    },
+    NamedStaticCall {
+        namespace: Name,
+        method: Name,
+        fields: Vec<(Name, Expr)>,
     },
     Call {
         callee: Name,

@@ -7,7 +7,11 @@ impl Lowerer<'_> {
         left: Register,
         right: Register,
     ) -> Result<Register, String> {
-        if self.instructions[left].ty == ValueType::StringRef {
+        if self.instructions[left].ty == ValueType::StringRef
+            || self.instructions[right].ty == ValueType::StringRef
+        {
+            self.retype_diverging(left, ValueType::StringRef);
+            self.retype_diverging(right, ValueType::StringRef);
             match operator {
                 BinaryOperator::Add => {
                     return self.push(ValueType::StringRef, Operation::ConcatStrings(left, right));
@@ -25,6 +29,18 @@ impl Lowerer<'_> {
                 }
                 _ => return Err("unsupported string binary operator".into()),
             }
+        }
+        if matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual) {
+            let lt = self.instructions[left].ty;
+            let rt = self.instructions[right].ty;
+            if self.is_diverging(left) && !self.is_diverging(right) {
+                self.retype_diverging(left, rt);
+            } else if !self.is_diverging(left) && self.is_diverging(right) {
+                self.retype_diverging(right, lt);
+            }
+        } else {
+            self.retype_diverging(left, ValueType::Int);
+            self.retype_diverging(right, ValueType::Int);
         }
         let operation = match operator {
             BinaryOperator::Add => Operation::Binary(Operator::Add, left, right),
@@ -65,7 +81,11 @@ impl Lowerer<'_> {
     ) -> Result<Register, String> {
         if fields.is_empty() {
             return match operator {
-                None => Ok(rhs_reg),
+                None => {
+                    let target_ty = self.instructions[base_reg].ty;
+                    self.retype_diverging(rhs_reg, target_ty);
+                    Ok(rhs_reg)
+                }
                 Some(op) => self.apply_binary_op(op, base_reg, rhs_reg),
             };
         }
@@ -410,6 +430,31 @@ impl Lowerer<'_> {
                     Operation::Compare(Comparison::Equal, empty, zero),
                 )?
             }
+            MatchPattern::EnumVariant {
+                enum_name, variant, ..
+            } => {
+                let tag_val = {
+                    let layout = self.enum_layout(&enum_name.text)?;
+                    layout
+                        .variants
+                        .iter()
+                        .find(|v| v.name == variant.text)
+                        .ok_or("unknown enum variant in match")?
+                        .tag
+                };
+                let actual_tag = self.push(
+                    ValueType::Int,
+                    Operation::RecordField {
+                        value: scrutinee,
+                        field: 0,
+                    },
+                )?;
+                let expected = self.push(ValueType::Int, Operation::Constant(tag_val))?;
+                self.push(
+                    ValueType::Bool,
+                    Operation::Compare(Comparison::Equal, actual_tag, expected),
+                )?
+            }
         };
 
         self.lower_branch_with(
@@ -425,6 +470,79 @@ impl Lowerer<'_> {
         scrutinee: Register,
         arm: &MatchArm,
     ) -> Result<Register, String> {
+        if let MatchPattern::EnumVariant {
+            enum_name,
+            variant,
+            args,
+            ..
+        } = &arm.pattern
+        {
+            let variant_fields = {
+                let layout = self.enum_layout(&enum_name.text)?;
+                layout
+                    .variants
+                    .iter()
+                    .find(|v| v.name == variant.text)
+                    .ok_or("unknown enum variant in match")?
+                    .fields
+                    .clone()
+            };
+            let mut saved: Vec<(String, Option<Register>)> = Vec::new();
+            match args {
+                wings_syntax::ast::EnumPatternArgs::Unit => {}
+                wings_syntax::ast::EnumPatternArgs::Tuple(bindings) => {
+                    for (binding, (_, slot, vty)) in bindings.iter().zip(&variant_fields) {
+                        if binding.text != "_" && !binding.text.is_empty() {
+                            saved.push((
+                                binding.text.clone(),
+                                self.bindings.get(&binding.text).copied(),
+                            ));
+                            let extracted = self.push(
+                                *vty,
+                                Operation::RecordField {
+                                    value: scrutinee,
+                                    field: *slot,
+                                },
+                            )?;
+                            self.bindings.insert(binding.text.clone(), extracted);
+                        }
+                    }
+                }
+                wings_syntax::ast::EnumPatternArgs::Named(field_bindings) => {
+                    for (field, binding) in field_bindings {
+                        if binding.text != "_" && !binding.text.is_empty() {
+                            let (_, slot, vty) = variant_fields
+                                .iter()
+                                .find(|(opt_name, _, _)| {
+                                    opt_name.as_deref() == Some(field.text.as_str())
+                                })
+                                .ok_or("unknown enum field in match")?;
+                            saved.push((
+                                binding.text.clone(),
+                                self.bindings.get(&binding.text).copied(),
+                            ));
+                            let extracted = self.push(
+                                *vty,
+                                Operation::RecordField {
+                                    value: scrutinee,
+                                    field: *slot,
+                                },
+                            )?;
+                            self.bindings.insert(binding.text.clone(), extracted);
+                        }
+                    }
+                }
+            }
+            let res = self.block(&arm.body)?;
+            for (name, prev) in saved.into_iter().rev() {
+                if let Some(reg) = prev {
+                    self.bindings.insert(name, reg);
+                } else {
+                    self.bindings.remove(&name);
+                }
+            }
+            return Ok(res);
+        }
         if let MatchPattern::ConsList { head, tail, .. } = &arm.pattern {
             let saved_head = self.bindings.get(&head.text).copied();
             let saved_tail = self.bindings.get(&tail.text).copied();

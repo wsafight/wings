@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicU32;
 
 use serde::{Deserialize, Serialize};
 
-pub const SCALAR_ABI_VERSION: u32 = 32;
+pub const SCALAR_ABI_VERSION: u32 = 33;
 pub const CONTROL_CANCELLED: u32 = 1;
 pub const CONTROL_YIELD_REQUESTED: u32 = 2;
 pub const HEAP_SLOT_BYTES: u32 = 32;
@@ -41,6 +41,7 @@ pub const STATUS_REPLY_REJECTED: u32 = 14;
 pub const STATUS_INVALID_STRING: u32 = 15;
 pub const STATUS_INVALID_STRING_INDEX: u32 = 16;
 pub const STATUS_HOSTCALL_REJECTED: u32 = 17;
+pub const STATUS_FAILED: u32 = 18;
 pub const EFFECT_SEND_SELF: u32 = 0;
 pub const EFFECT_SELF_PID: u32 = 1;
 pub const EFFECT_SPAWN_SELF: u32 = 2;
@@ -81,6 +82,8 @@ pub const HEAP_INT_TO_STRING: u32 = 24;
 pub const HEAP_BOOL_TO_STRING: u32 = 25;
 pub const HEAP_BYTES_LITERAL: u32 = 26;
 pub const HEAP_FORMAT_STRING: u32 = 27;
+pub const HEAP_FAIL_MESSAGE: u32 = 28;
+pub const MAX_FAULT_MESSAGE_BYTES: usize = 256;
 pub const MAX_FORMAT_PIECES: usize = 16;
 pub const FORMAT_PIECE_LITERAL: u64 = 0;
 pub const FORMAT_PIECE_STRING: u64 = 1;

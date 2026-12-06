@@ -1,12 +1,13 @@
 mod expr;
 mod item;
+mod pattern;
 mod primary;
 mod stmt;
 
 use crate::ast::{
-    Actor, AssignTarget, BinaryOperator, Block, Expr, ExprKind, Function, Handler,
-    InterpolatedPart, MatchArm, MatchPattern, Name, Parameter, Program, State, Statement,
-    StructDecl, TypeExpr, TypeKind,
+    Actor, AssignTarget, BinaryOperator, Block, EnumDecl, EnumPatternArgs, EnumVariant,
+    EnumVariantFields, Expr, ExprKind, Function, Handler, InterpolatedPart, MatchArm, MatchPattern,
+    Name, Parameter, Program, State, Statement, StructDecl, TypeExpr, TypeKind,
 };
 use crate::string::RawSegment;
 use crate::{Token, TokenKind};
@@ -38,10 +39,12 @@ pub fn parse(
             program.actors.push(parser.actor());
         } else if parser.at(TokenKind::Struct) {
             program.structs.push(parser.struct_decl());
+        } else if parser.at(TokenKind::Enum) {
+            program.enums.push(parser.enum_decl());
         } else if parser.at(TokenKind::Semicolon) {
             parser.bump();
         } else {
-            parser.error("expected 'actor' or 'struct'");
+            parser.error("expected 'actor', 'struct' or 'enum'");
             parser.bump();
         }
     }
@@ -137,6 +140,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
         matches!(
             self.current().kind,
             TokenKind::Struct
+                | TokenKind::Enum
                 | TokenKind::On
                 | TokenKind::Fn
                 | TokenKind::State

@@ -81,156 +81,6 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
         }
     }
 
-    fn match_pattern(&mut self) -> MatchPattern {
-        let start = self.current().span.start;
-        match self.current().kind {
-            TokenKind::Identifier
-                if &self.text[self.current().span.start..self.current().span.end] == "_" =>
-            {
-                MatchPattern::Wildcard(self.bump())
-            }
-            TokenKind::True | TokenKind::False => {
-                let val = self.at(TokenKind::True);
-                MatchPattern::Boolean(val, self.bump())
-            }
-            TokenKind::Null => MatchPattern::Null(self.bump()),
-            TokenKind::Integer => {
-                let span = self.bump();
-                match self.integer(&self.text[span.start..span.end], span) {
-                    ExprKind::Integer(v) => MatchPattern::Integer(v, span),
-                    _ => MatchPattern::Wildcard(span),
-                }
-            }
-            TokenKind::Minus if self.next_is(TokenKind::Integer) => {
-                let minus = self.bump();
-                let num = self.bump();
-                let span = Span::new(minus.start, num.end);
-                match self.integer(&format!("-{}", &self.text[num.start..num.end]), span) {
-                    ExprKind::Integer(v) => MatchPattern::Integer(v, span),
-                    _ => MatchPattern::Wildcard(span),
-                }
-            }
-            TokenKind::String => {
-                let span = self.bump();
-                match crate::string::decode(&self.text[span.start..span.end]) {
-                    Ok(s) => MatchPattern::String(s, span),
-                    Err(msg) => {
-                        let already_reported = self
-                            .diagnostics
-                            .iter()
-                            .any(|d| d.code == "S005" && d.span == span);
-                        if !already_reported && self.diagnostics.len() < MAX_DIAGNOSTICS {
-                            self.diagnostics.push(Diagnostic::error("S005", msg, span));
-                        }
-                        MatchPattern::Wildcard(span)
-                    }
-                }
-            }
-            TokenKind::LeftBracket => {
-                self.bump();
-                if self.at(TokenKind::RightBracket) {
-                    let end = self.bump().end;
-                    MatchPattern::EmptyList(Span::new(start, end))
-                } else {
-                    let head = self.name();
-                    self.expect(TokenKind::Comma, "expected ',' after list head pattern");
-                    self.expect(TokenKind::DotDot, "expected '..' before list tail pattern");
-                    let tail = self.name();
-                    if self.at(TokenKind::Comma) {
-                        self.bump();
-                    }
-                    let end = self
-                        .expect(TokenKind::RightBracket, "expected ']' after list pattern")
-                        .end;
-                    MatchPattern::ConsList {
-                        head,
-                        tail,
-                        span: Span::new(start, end),
-                    }
-                }
-            }
-            _ => {
-                self.error("expected a match pattern ('_', literal, '[]', or '[head, ..tail]')");
-                let span = self.bump();
-                MatchPattern::Wildcard(span)
-            }
-        }
-    }
-
-    fn match_expr(&mut self, start: usize) -> Expr {
-        self.bump(); // 'match'
-        let scrutinee = self.expression(0, true, false);
-        self.expect(TokenKind::LeftBrace, "expected '{' after match scrutinee");
-        let mut arms = Vec::new();
-        while !self.at(TokenKind::RightBrace) && !self.boundary() {
-            if self.at(TokenKind::Comma) || self.at(TokenKind::Semicolon) {
-                self.bump();
-                continue;
-            }
-            let arm_start = self.current().span.start;
-            let previous = self.cursor;
-            let pattern = self.match_pattern();
-            let arrow = if self.at(TokenKind::Arrow) {
-                self.error("expected '=>' after match pattern");
-                self.bump()
-            } else {
-                self.expect(TokenKind::FatArrow, "expected '=>' after match pattern")
-            };
-            let body = if self.at(TokenKind::LeftBrace) {
-                self.block()
-            } else {
-                let value = self.expression(0, false, true);
-                if !self.line_break()
-                    && (self.at(TokenKind::Equal)
-                        || Self::compound_assign_op(self.current().kind).is_some())
-                {
-                    let stmt = self.finish_assign(value);
-                    let end = match &stmt {
-                        Statement::Assign { value, .. } => value.span.end.max(arrow.end),
-                        _ => arrow.end,
-                    };
-                    Block {
-                        statements: vec![stmt],
-                        tail: None,
-                        span: Span::new(arrow.start, end),
-                    }
-                } else {
-                    let end = value.span.end.max(arrow.end);
-                    Block {
-                        statements: Vec::new(),
-                        tail: Some(Box::new(value)),
-                        span: Span::new(arrow.start, end),
-                    }
-                }
-            };
-            let arm_span = Span::new(arm_start, body.span.end);
-            arms.push(MatchArm {
-                pattern,
-                body,
-                span: arm_span,
-            });
-            if self.cursor == previous || self.expression_nodes > 256 {
-                break;
-            }
-            if self.at(TokenKind::Comma) || self.at(TokenKind::Semicolon) {
-                self.bump();
-            } else if !self.line_break() && !self.at(TokenKind::RightBrace) {
-                self.error("expected ',' or newline between match arms");
-                break;
-            }
-        }
-        let end = self
-            .expect(TokenKind::RightBrace, "expected '}' after match arms")
-            .end;
-        Expr {
-            kind: ExprKind::Match {
-                scrutinee: Box::new(scrutinee),
-                arms,
-            },
-            span: Span::new(start, end),
-        }
-    }
-
     fn parse_fstring(&mut self, span: Span) -> ExprKind {
         let raw = &self.text[span.start..span.end];
         let segments = match crate::string::split_fstring(raw, span.start) {
@@ -482,17 +332,65 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                 if self.at(TokenKind::ColonColon) && !self.line_break() {
                     self.bump();
                     let method = self.name();
-                    let (arguments, close) = if self.at(TokenKind::LeftParen) {
-                        self.arguments()
+                    if self.at(TokenKind::LeftParen) && !self.line_break() {
+                        let is_named = self
+                            .tokens
+                            .get(self.cursor + 1)
+                            .is_some_and(|t| t.kind == TokenKind::Identifier)
+                            && self
+                                .tokens
+                                .get(self.cursor + 2)
+                                .is_some_and(|t| t.kind == TokenKind::Colon);
+                        if is_named {
+                            self.bump(); // '('
+                            let mut fields = Vec::new();
+                            while !self.at(TokenKind::RightParen) && !self.boundary() {
+                                let prev = self.cursor;
+                                let field_name = self.name();
+                                let value = if self.at(TokenKind::Colon) {
+                                    self.bump();
+                                    self.expression(0, true, false)
+                                } else {
+                                    Expr {
+                                        span: field_name.span,
+                                        kind: ExprKind::Name(field_name.clone()),
+                                    }
+                                };
+                                fields.push((field_name, value));
+                                if self.at(TokenKind::Comma) {
+                                    self.bump();
+                                } else if !self.at(TokenKind::RightParen) && self.cursor == prev {
+                                    self.bump();
+                                } else if !self.at(TokenKind::RightParen) {
+                                    self.error("expected ',' or ')' after named argument");
+                                    break;
+                                }
+                            }
+                            let close = self.expect(
+                                TokenKind::RightParen,
+                                "expected ')' after named arguments",
+                            );
+                            span = Span::new(start, close.end);
+                            ExprKind::NamedStaticCall {
+                                namespace: callee,
+                                method,
+                                fields,
+                            }
+                        } else {
+                            let (arguments, close) = self.arguments();
+                            span = Span::new(start, close.end);
+                            ExprKind::StaticCall {
+                                namespace: callee,
+                                method,
+                                arguments,
+                            }
+                        }
                     } else {
-                        self.error("expected '(' after static path");
-                        (Vec::new(), method.span)
-                    };
-                    span = Span::new(start, close.end);
-                    ExprKind::StaticCall {
-                        namespace: callee,
-                        method,
-                        arguments,
+                        span = Span::new(start, method.span.end);
+                        ExprKind::Path {
+                            namespace: callee,
+                            member: method,
+                        }
                     }
                 } else if self.at(TokenKind::LeftParen) && !self.line_break() {
                     if callee.text == "send_after" {
@@ -554,7 +452,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
         Expr { kind, span }
     }
 
-    fn integer(&mut self, text: &str, span: Span) -> ExprKind {
+    pub(super) fn integer(&mut self, text: &str, span: Span) -> ExprKind {
         let (digits, multiplier): (&str, i64) = if let Some(prefix) = text.strip_suffix("ms") {
             (prefix, 1)
         } else if let Some(prefix) = text.strip_suffix('s') {

@@ -101,6 +101,7 @@ pub enum ExecutionFault {
     SpawnRejected,
     RequestRejected,
     HostcallRejected,
+    Failed,
     UnknownStatus(u32),
 }
 
@@ -125,6 +126,7 @@ impl ExecutionFault {
             wings_abi::STATUS_SPAWN_REJECTED => Self::SpawnRejected,
             wings_abi::STATUS_REQUEST_REJECTED => Self::RequestRejected,
             wings_abi::STATUS_HOSTCALL_REJECTED => Self::HostcallRejected,
+            wings_abi::STATUS_FAILED => Self::Failed,
             other => Self::UnknownStatus(other),
         })
     }
@@ -150,6 +152,7 @@ impl ExecutionFault {
             Self::SpawnRejected => i64::from(wings_abi::STATUS_SPAWN_REJECTED),
             Self::RequestRejected => i64::from(wings_abi::STATUS_REQUEST_REJECTED),
             Self::HostcallRejected => i64::from(wings_abi::STATUS_HOSTCALL_REJECTED),
+            Self::Failed => i64::from(wings_abi::STATUS_FAILED),
             Self::UnknownStatus(other) => i64::from(other),
         }
     }

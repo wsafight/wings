@@ -269,7 +269,7 @@ fn process_effect_request_is_a_fixed_native_c_layout() {
 
 #[test]
 fn scalar_status_codes_and_version_remain_wire_compatible() {
-    assert_eq!(SCALAR_ABI_VERSION, 32);
+    assert_eq!(SCALAR_ABI_VERSION, 33);
     assert_eq!(wings_abi::HEAP_SLOT_UNIQUE_OFFSET, 31);
     assert_eq!(wings_abi::HEAP_SLOT_BYTES, 32);
     assert_eq!(wings_abi::HEAP_SLOT_SHIFT, 5);
@@ -284,6 +284,8 @@ fn scalar_status_codes_and_version_remain_wire_compatible() {
     assert_eq!(wings_abi::HEAP_BOOL_TO_STRING, 25);
     assert_eq!(wings_abi::HEAP_BYTES_LITERAL, 26);
     assert_eq!(wings_abi::HEAP_FORMAT_STRING, 27);
+    assert_eq!(wings_abi::HEAP_FAIL_MESSAGE, 28);
+    assert_eq!(wings_abi::MAX_FAULT_MESSAGE_BYTES, 256);
     assert_eq!(wings_abi::MAX_FORMAT_PIECES, 16);
     assert_eq!(STATUS_OK, 0);
     assert_eq!(STATUS_OVERFLOW, 1);
@@ -302,6 +304,8 @@ fn scalar_status_codes_and_version_remain_wire_compatible() {
     assert_eq!(wings_abi::STATUS_REPLY_REJECTED, 14);
     assert_eq!(wings_abi::STATUS_INVALID_STRING, 15);
     assert_eq!(wings_abi::STATUS_INVALID_STRING_INDEX, 16);
+    assert_eq!(wings_abi::STATUS_HOSTCALL_REJECTED, 17);
+    assert_eq!(wings_abi::STATUS_FAILED, 18);
     assert_eq!(
         [
             wings_abi::HEAP_STRING_FROM_BYTES,

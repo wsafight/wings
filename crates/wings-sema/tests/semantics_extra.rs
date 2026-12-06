@@ -2664,3 +2664,143 @@ fn unit_blocks_require_explicit_discard_of_request_results() {
         "expected (), found int",
     );
 }
+
+#[test]
+fn fail_has_bottom_type_never_in_value_positions() {
+    checked(
+        r#"
+        actor P {
+          state count = 0
+
+          fn checked_div(a: int, b: int) -> int {
+            if b == 0 {
+              fail("divide by zero")
+            } else {
+              a / b
+            }
+          }
+
+          on pick(flag: bool, n: int) -> str {
+            let x: int = if flag { n } else { fail("missing n") }
+            let msg = match x {
+              0 => fail("zero"),
+              1 => "one",
+              _ => fail(),
+            }
+            if n < 0 {
+              fail("negative")
+            }
+            count = if flag { count + x } else { fail("nope") }
+            msg
+          }
+
+          on always_fail -> int {
+            fail("always")
+          }
+        }
+        "#,
+    );
+    assert_error(
+        "actor P { state x = fail(\"bad\") on ping {} }",
+        "T002",
+        "cannot infer state type",
+    );
+    assert_error(
+        "actor P { on ping { fail(123) } }",
+        "T005",
+        "expected str, found int",
+    );
+}
+
+#[test]
+fn enum_declarations_construction_and_exhaustive_match() {
+    checked(
+        r#"
+        enum JobOutcome {
+          Done(str),
+          Retry(after_ms: int, label: str),
+          Idle,
+        }
+
+        struct Envelope {
+          id: int,
+          outcome: JobOutcome,
+        }
+
+        actor Worker {
+          state current: JobOutcome = JobOutcome::Idle
+
+          on set_done(text: str) -> JobOutcome {
+            current = JobOutcome::Done(text)
+            current
+          }
+
+          on set_retry(after_ms: int, label: str) -> str {
+            current = JobOutcome::Retry(after_ms: after_ms, label)
+            match current {
+              JobOutcome::Idle => "idle",
+              JobOutcome::Done(msg) => msg,
+              JobOutcome::Retry(after_ms: ms, label: tag) => f"{tag}:{ms}",
+            }
+          }
+
+          on describe(env: Envelope) -> str {
+            match env.outcome {
+              JobOutcome::Idle => "idle",
+              JobOutcome::Done(_) => "done",
+              JobOutcome::Retry(ms, _) => f"retry:{ms}",
+            }
+          }
+        }
+        "#,
+    );
+
+    // Non-exhaustive enum match is rejected
+    assert_error(
+        r#"
+        enum Color { Red, Green, Blue }
+        actor P {
+          on pick(c: Color) -> int {
+            match c {
+              Color::Red => 1,
+              Color::Green => 2,
+            }
+          }
+        }
+        "#,
+        "T005",
+        "non-exhaustive match",
+    );
+
+    // Unreachable arm after all enum variants covered
+    assert_error(
+        r#"
+        enum Toggle { On, Off }
+        actor P {
+          on pick(t: Toggle) -> int {
+            match t {
+              Toggle::On => 1,
+              Toggle::Off => 0,
+              _ => 2,
+            }
+          }
+        }
+        "#,
+        "T005",
+        "unreachable match arm",
+    );
+
+    // Empty enum rejected
+    assert_error(
+        "enum Empty {} actor P { on ping {} }",
+        "T019",
+        "at least one variant",
+    );
+
+    // Request capability inside enum rejected
+    assert_error(
+        "enum Bad { Hold(req) } actor P { on ping {} }",
+        "T019",
+        "request capabilities (req) cannot be stored in enum variants",
+    );
+}

@@ -126,6 +126,7 @@ impl Server {
                             symbol.kind,
                             SymbolKind::Actor
                                 | SymbolKind::Struct
+                                | SymbolKind::Enum
                                 | SymbolKind::Handler
                                 | SymbolKind::Function
                                 | SymbolKind::State
@@ -133,12 +134,14 @@ impl Server {
                     })
                     .map(|symbol| {
                         let lsp_kind = match symbol.kind {
-                            SymbolKind::Actor => 5,     // Class
-                            SymbolKind::Struct => 23,   // Struct
-                            SymbolKind::Handler => 6,   // Method
-                            SymbolKind::Function => 12, // Function
-                            SymbolKind::State => 8,     // Field
-                            _ => 13,                    // Variable
+                            SymbolKind::Actor => 5,        // Class
+                            SymbolKind::Struct => 23,      // Struct
+                            SymbolKind::Enum => 10,        // Enum
+                            SymbolKind::EnumVariant => 22, // EnumMember
+                            SymbolKind::Handler => 6,      // Method
+                            SymbolKind::Function => 12,    // Function
+                            SymbolKind::State => 8,        // Field
+                            _ => 13,                       // Variable
                         };
                         let sym_range = range(&document.source, symbol.span);
                         json!({
@@ -280,7 +283,7 @@ impl Server {
                         }
                         for (name, detail) in [
                             ("gc", "() -> ()"),
-                            ("fail", "([str]) -> ()"),
+                            ("fail", "([str]) -> !"),
                             ("spawn", "([Actor]) -> pid<Actor>"),
                             ("send_after", "(int, msg) -> ()"),
                             ("hostcall", "(str, bytes, int) -> bytes"),
@@ -293,7 +296,8 @@ impl Server {
                         }
                         for symbol in document.analysis.visible_symbols(offset) {
                             let kind = match symbol.kind {
-                                SymbolKind::Actor | SymbolKind::Struct => 7,
+                                SymbolKind::Actor | SymbolKind::Struct | SymbolKind::Enum => 7,
+                                SymbolKind::EnumVariant => 20,
                                 SymbolKind::Handler | SymbolKind::Function => 3,
                                 _ => 6,
                             };

@@ -122,6 +122,9 @@ impl Function {
                         }
                 }
                 Operation::Collect => instruction.ty == ValueType::Unit,
+                Operation::Fail(message) => {
+                    message.is_none_or(|reg| types.get(reg) == Some(&ValueType::StringRef))
+                }
                 Operation::EmptyInts => instruction.ty == ValueType::ListRef,
                 Operation::PrependInt(value, tail) => {
                     instruction.ty == ValueType::ListRef
@@ -572,6 +575,7 @@ pub fn operands(operation: &Operation) -> impl Iterator<Item = Register> + '_ {
             ..
         } => ([Some(target), Some(timeout)], arguments),
         Operation::CancelRequest(value) => ([Some(value), None], &[]),
+        Operation::Fail(message) => ([message, None], &[]),
         _ => ([None, None], &[]),
     };
     fixed.into_iter().flatten().chain(extra.iter().copied())

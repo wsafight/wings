@@ -62,13 +62,33 @@ pub(super) fn collect_assigned_block(
 
 pub(super) fn collect_assigned_arm(arm: &MatchArm, out: &mut BTreeSet<String>) {
     let mut shadowed = BTreeSet::new();
-    if let MatchPattern::ConsList { head, tail, .. } = &arm.pattern {
-        if head.text != "_" && !head.text.is_empty() {
-            shadowed.insert(head.text.clone());
+    match &arm.pattern {
+        MatchPattern::ConsList { head, tail, .. } => {
+            if head.text != "_" && !head.text.is_empty() {
+                shadowed.insert(head.text.clone());
+            }
+            if tail.text != "_" && !tail.text.is_empty() {
+                shadowed.insert(tail.text.clone());
+            }
         }
-        if tail.text != "_" && !tail.text.is_empty() {
-            shadowed.insert(tail.text.clone());
-        }
+        MatchPattern::EnumVariant { args, .. } => match args {
+            wings_syntax::ast::EnumPatternArgs::Unit => {}
+            wings_syntax::ast::EnumPatternArgs::Tuple(bindings) => {
+                for b in bindings {
+                    if b.text != "_" && !b.text.is_empty() {
+                        shadowed.insert(b.text.clone());
+                    }
+                }
+            }
+            wings_syntax::ast::EnumPatternArgs::Named(fields) => {
+                for (_, b) in fields {
+                    if b.text != "_" && !b.text.is_empty() {
+                        shadowed.insert(b.text.clone());
+                    }
+                }
+            }
+        },
+        _ => {}
     }
     collect_assigned_block(&arm.body, &mut shadowed, out);
 }
@@ -113,6 +133,11 @@ pub(super) fn collect_assigned_expr(
             collect_assigned_expr(receiver, shadowed, out);
             for arg in arguments {
                 collect_assigned_expr(arg, shadowed, out);
+            }
+        }
+        ExprKind::NamedStaticCall { fields, .. } => {
+            for (_, val) in fields {
+                collect_assigned_expr(val, shadowed, out);
             }
         }
         ExprKind::StaticCall { arguments, .. } | ExprKind::Call { arguments, .. } => {

@@ -9,6 +9,7 @@ pub enum TokenKind {
     Bytes,
     Actor,
     Struct,
+    Enum,
     State,
     On,
     Fn,
@@ -77,6 +78,7 @@ impl TokenKind {
 pub const KEYWORDS: &[(&str, TokenKind)] = &[
     ("actor", TokenKind::Actor),
     ("struct", TokenKind::Struct),
+    ("enum", TokenKind::Enum),
     ("state", TokenKind::State),
     ("on", TokenKind::On),
     ("fn", TokenKind::Fn),

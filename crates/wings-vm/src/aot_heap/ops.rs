@@ -474,6 +474,28 @@ unsafe fn heap_call_inner(
             Err(status) => status,
         };
     }
+    if operation == wings_abi::HEAP_FAIL_MESSAGE {
+        let heap = unsafe { heap_mut(pointer) };
+        let Ok(reference) = heap.heap.import_reference(argument) else {
+            return STATUS_INVALID_ROOT;
+        };
+        let Ok((bytes, _)) = heap.heap.string_view(reference) else {
+            return STATUS_INVALID_ROOT;
+        };
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return wings_abi::STATUS_INVALID_STRING;
+        };
+        let mut len = text.len().min(wings_abi::MAX_FAULT_MESSAGE_BYTES);
+        while len > 0 && !text.is_char_boundary(len) {
+            len -= 1;
+        }
+        let message: Box<str> = Box::from(&text[..len]);
+        heap.fault_message = Some(message);
+        unsafe {
+            *output = 0;
+        }
+        return wings_abi::STATUS_FAILED;
+    }
     if operation == HEAP_COLLECT {
         if let Err(status) = unsafe { collect_managed(context) } {
             return status;

@@ -118,6 +118,7 @@ pub(crate) struct AotHeap {
     byte_undos: Option<Box<[ByteUndo; MAX_BYTE_UNDOS]>>,
     byte_undo_len: usize,
     named: Arc<[NamedLayout]>,
+    fault_message: Option<Box<str>>,
     metadata_bytes: u32,
 }
 
@@ -224,10 +225,19 @@ impl AotHeap {
                 byte_undos: None,
                 byte_undo_len: 0,
                 named: Arc::clone(&shared.named),
+                fault_message: None,
                 metadata_bytes,
             })
         };
         Ok(unsafe { Box::from_raw(pointer) })
+    }
+
+    pub(crate) fn take_fault_message(&mut self) -> Option<Box<str>> {
+        self.fault_message.take()
+    }
+
+    pub(crate) fn clear_fault_message(&mut self) {
+        self.fault_message = None;
     }
 
     #[inline]

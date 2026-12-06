@@ -1,21 +1,89 @@
 use super::*;
 
-pub(super) fn collect_actor_records(
-    schemas: &[wings_sema::StructSchema],
-) -> Result<Vec<wings_abi::RecordSchema>, String> {
+#[derive(Clone, Debug)]
+pub(super) struct EnumVariantLayout {
+    pub(super) name: String,
+    pub(super) tag: i64,
+    pub(super) fields: Vec<(Option<String>, usize, ValueType)>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct EnumLayout {
+    pub(super) schema: u16,
+    pub(super) variants: Vec<EnumVariantLayout>,
+}
+
+pub(super) fn collect_actor_types(
+    tables: &wings_sema::ActorTables,
+) -> Result<(Vec<wings_abi::RecordSchema>, HashMap<String, EnumLayout>), String> {
     let mut records = Vec::new();
-    for decl in schemas {
-        let fields = decl
-            .fields
-            .iter()
-            .map(|(name, ty)| Ok((name.clone(), sema_type_to_value_type(ty, &records)?)))
-            .collect::<Result<Vec<_>, String>>()?;
-        records.push(wings_abi::RecordSchema {
-            name: decl.name.clone(),
-            fields,
-        });
+    let mut enums = HashMap::new();
+    for kind in &tables.type_order {
+        match *kind {
+            wings_sema::TypeDeclKind::Struct(idx) => {
+                let decl = &tables.structs[idx];
+                let fields = decl
+                    .fields
+                    .iter()
+                    .map(|(name, ty)| Ok((name.clone(), sema_type_to_value_type(ty, &records)?)))
+                    .collect::<Result<Vec<_>, String>>()?;
+                records.push(wings_abi::RecordSchema {
+                    name: decl.name.clone(),
+                    fields,
+                });
+            }
+            wings_sema::TypeDeclKind::Enum(idx) => {
+                let decl = &tables.enums[idx];
+                let schema =
+                    u16::try_from(records.len()).map_err(|_| "record schema index overflow")?;
+                let mut record_fields = vec![("$tag".to_owned(), ValueType::Int)];
+                let mut payload_slots: Vec<ValueType> = Vec::new();
+                let mut variants = Vec::with_capacity(decl.variants.len());
+                for (v_idx, variant) in decl.variants.iter().enumerate() {
+                    let mut used = vec![false; payload_slots.len()];
+                    let source_fields: Vec<(Option<String>, &Type)> = match &variant.fields {
+                        wings_sema::EnumVariantFieldsSchema::Unit => Vec::new(),
+                        wings_sema::EnumVariantFieldsSchema::Tuple(types) => {
+                            types.iter().map(|t| (None, t)).collect()
+                        }
+                        wings_sema::EnumVariantFieldsSchema::Named(fields) => {
+                            fields.iter().map(|(n, t)| (Some(n.clone()), t)).collect()
+                        }
+                    };
+                    let mut mapped_fields = Vec::with_capacity(source_fields.len());
+                    for (opt_name, ty) in source_fields {
+                        let vty = sema_type_to_value_type(ty, &records)?;
+                        let slot = if let Some(pos) = payload_slots
+                            .iter()
+                            .enumerate()
+                            .find_map(|(i, &st)| (st == vty && !used[i]).then_some(i))
+                        {
+                            used[pos] = true;
+                            1 + pos
+                        } else {
+                            let pos = payload_slots.len();
+                            payload_slots.push(vty);
+                            used.push(true);
+                            record_fields.push((format!("$p{pos}"), vty));
+                            1 + pos
+                        };
+                        mapped_fields.push((opt_name, slot, vty));
+                    }
+                    variants.push(EnumVariantLayout {
+                        name: variant.name.clone(),
+                        tag: v_idx as i64,
+                        fields: mapped_fields,
+                    });
+                }
+                records.push(wings_abi::RecordSchema {
+                    name: decl.name.clone(),
+                    fields: record_fields,
+                });
+                enums.insert(decl.name.clone(), EnumLayout { schema, variants });
+            }
+        }
     }
-    Ok(records)
+    Ok((records, enums))
 }
 
 fn expand_external_param(
@@ -58,7 +126,7 @@ pub(super) fn build_external_actors(analysis: &Analysis) -> Result<Vec<ExternalA
         .iter()
         .zip(&analysis.actor_tables)
     {
-        let records = collect_actor_records(&tables.structs)?;
+        let (records, _) = collect_actor_types(tables)?;
         let mut handlers = Vec::with_capacity(tables.handlers.len());
         for (handler, signature) in actor.handlers.iter().zip(&tables.handlers) {
             let source_params: Vec<(String, ValueType)> = signature
@@ -115,7 +183,7 @@ pub(super) fn sema_type_to_value_type(
         Type::String => Ok(ValueType::StringRef),
         Type::Pid | Type::ActorPid(_) | Type::NullPid => Ok(ValueType::Pid),
         Type::RequestId => Ok(ValueType::RequestId),
-        Type::Struct(name) => records
+        Type::Struct(name) | Type::Enum(name) => records
             .iter()
             .position(|r| &r.name == name)
             .map(|idx| ValueType::RecordRef(idx as u16))

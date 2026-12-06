@@ -7,6 +7,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
         self.expect(TokenKind::LeftBrace, "expected '{' after actor name");
         let mut states = Vec::new();
         let mut structs = Vec::new();
+        let mut enums = Vec::new();
         let mut handlers = Vec::new();
         let mut functions = Vec::new();
         while !matches!(
@@ -15,6 +16,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
         ) {
             match self.current().kind {
                 TokenKind::Struct => structs.push(self.struct_decl()),
+                TokenKind::Enum => enums.push(self.enum_decl()),
                 TokenKind::State => states.push(self.state()),
                 TokenKind::On => handlers.push(self.handler()),
                 TokenKind::Fn => {
@@ -29,7 +31,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                     self.bump();
                 }
                 _ => {
-                    self.error("expected 'struct', 'state', 'fn' or 'on' inside actor");
+                    self.error("expected 'struct', 'enum', 'state', 'fn' or 'on' inside actor");
                     self.bump();
                 }
             }
@@ -40,6 +42,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
         Actor {
             name,
             structs,
+            enums,
             states,
             handlers,
             functions,
@@ -146,6 +149,94 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                     span,
                 }
             }
+        }
+    }
+
+    pub(super) fn enum_decl(&mut self) -> EnumDecl {
+        let start = self.bump().start;
+        let name = self.name();
+        self.expect(TokenKind::LeftBrace, "expected '{' after enum name");
+        let mut variants = Vec::new();
+        while !self.at(TokenKind::RightBrace) && !self.boundary() {
+            if self.at(TokenKind::Comma) || self.at(TokenKind::Semicolon) {
+                self.bump();
+                continue;
+            }
+            let previous = self.cursor;
+            let var_name = self.name();
+            let var_start = var_name.span.start;
+            let (fields, var_end) = if self.at(TokenKind::LeftParen) && !self.line_break() {
+                self.bump();
+                if self.at(TokenKind::RightParen) {
+                    let end = self.bump().end;
+                    (EnumVariantFields::Tuple(Vec::new()), end)
+                } else if self.at(TokenKind::Identifier) && self.next_is(TokenKind::Colon) {
+                    let mut named = Vec::new();
+                    while !self.at(TokenKind::RightParen) && !self.boundary() {
+                        let prev_f = self.cursor;
+                        let field_name = self.name();
+                        self.expect(TokenKind::Colon, "expected ':' after variant field name");
+                        let ty = self.parse_type();
+                        named.push(Parameter {
+                            name: field_name,
+                            ty,
+                        });
+                        if self.at(TokenKind::Comma) {
+                            self.bump();
+                        } else if !self.at(TokenKind::RightParen) && self.cursor == prev_f {
+                            self.bump();
+                        } else if !self.at(TokenKind::RightParen) {
+                            self.error("expected ',' or ')' after variant field");
+                            break;
+                        }
+                    }
+                    let end = self
+                        .expect(TokenKind::RightParen, "expected ')' after variant fields")
+                        .end;
+                    (EnumVariantFields::Named(named), end)
+                } else {
+                    let mut tuple = Vec::new();
+                    while !self.at(TokenKind::RightParen) && !self.boundary() {
+                        let prev_f = self.cursor;
+                        tuple.push(self.parse_type());
+                        if self.at(TokenKind::Comma) {
+                            self.bump();
+                        } else if !self.at(TokenKind::RightParen) && self.cursor == prev_f {
+                            self.bump();
+                        } else if !self.at(TokenKind::RightParen) {
+                            self.error("expected ',' or ')' after variant type");
+                            break;
+                        }
+                    }
+                    let end = self
+                        .expect(TokenKind::RightParen, "expected ')' after variant fields")
+                        .end;
+                    (EnumVariantFields::Tuple(tuple), end)
+                }
+            } else {
+                (EnumVariantFields::Unit, var_name.span.end)
+            };
+            variants.push(EnumVariant {
+                name: var_name,
+                fields,
+                span: Span::new(var_start, var_end),
+            });
+            if self.at(TokenKind::Comma) {
+                self.bump();
+            } else if !self.at(TokenKind::RightBrace) && !self.line_break() {
+                self.error("expected ',' or newline after enum variant");
+                if self.cursor == previous {
+                    self.bump();
+                }
+            }
+        }
+        let end = self
+            .expect(TokenKind::RightBrace, "expected '}' after enum body")
+            .end;
+        EnumDecl {
+            name,
+            variants,
+            span: Span::new(start, end),
         }
     }
 

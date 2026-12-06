@@ -177,44 +177,20 @@ impl Checker {
                 }
                 Type::Unknown
             }
+            ExprKind::Path { namespace, member } => {
+                self.check_path_expr(namespace, member, expression.span)
+            }
             ExprKind::StaticCall {
                 namespace,
                 method,
                 arguments,
+            } => self.check_static_call_expr(namespace, method, arguments, expression.span, scope),
+            ExprKind::NamedStaticCall {
+                namespace,
+                method,
+                fields,
             } => {
-                let arg_types: Vec<Type> = arguments
-                    .iter()
-                    .map(|arg| self.expression(arg, scope))
-                    .collect();
-                match (namespace.text.as_str(), method.text.as_str()) {
-                    ("bytes", "fill") => {
-                        if arguments.len() != 2 {
-                            self.error(
-                                "T013",
-                                format!(
-                                    "bytes::fill expects 2 arguments (len, byte), found {}",
-                                    arguments.len()
-                                ),
-                                expression.span,
-                            );
-                        }
-                        for (ty, arg) in arg_types.iter().zip(arguments) {
-                            self.require(ty, &Type::Int, arg.span);
-                        }
-                        Type::Bytes
-                    }
-                    _ => {
-                        self.error(
-                            "T012",
-                            format!(
-                                "unknown static function '{}::{}'",
-                                namespace.text, method.text
-                            ),
-                            expression.span,
-                        );
-                        Type::Unknown
-                    }
-                }
+                self.check_named_static_call_expr(namespace, method, fields, expression.span, scope)
             }
             ExprKind::MethodCall {
                 receiver,
@@ -380,7 +356,7 @@ impl Checker {
                         } else if let Some(arg) = arguments.first() {
                             self.require(&arg_types[0], &Type::String, arg.span);
                         }
-                        Type::Unit
+                        Type::Never
                     }
                     "hostcall" => {
                         if !self.effects_allowed {
@@ -519,10 +495,18 @@ impl Checker {
                     }
                     if matches!(
                         left_type,
-                        Type::Struct(_) | Type::IntList | Type::Bytes | Type::RequestId
+                        Type::Struct(_)
+                            | Type::Enum(_)
+                            | Type::IntList
+                            | Type::Bytes
+                            | Type::RequestId
                     ) || matches!(
                         right_type,
-                        Type::Struct(_) | Type::IntList | Type::Bytes | Type::RequestId
+                        Type::Struct(_)
+                            | Type::Enum(_)
+                            | Type::IntList
+                            | Type::Bytes
+                            | Type::RequestId
                     ) {
                         self.error(
                             "T015",
@@ -536,10 +520,14 @@ impl Checker {
                     if left_type == Type::String {
                         self.require(&right_type, &Type::String, right.span);
                         Type::String
-                    } else if left_type == Type::Unknown && right_type == Type::String {
+                    } else if matches!(left_type, Type::Unknown | Type::Never)
+                        && right_type == Type::String
+                    {
                         Type::String
                     } else if left_type == Type::Unknown && right_type == Type::Unknown {
                         Type::Unknown
+                    } else if left_type == Type::Never && right_type == Type::Never {
+                        Type::Never
                     } else {
                         self.require(&left_type, &Type::Int, left_span);
                         self.require(&right_type, &Type::Int, right.span);

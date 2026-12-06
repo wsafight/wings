@@ -511,7 +511,9 @@ pub(super) fn try_compile_inline_body(
                 registers[operand],
                 exit,
             )?,
-            Operation::FillBytes(_, _)
+            Operation::Fail(None) => crate::emit_heap::emit_fail_none(&mut builder, exit),
+            Operation::Fail(Some(_))
+            | Operation::FillBytes(_, _)
             | Operation::BytesLen(_)
             | Operation::ByteAt(_, _)
             | Operation::ReplaceByte(_)

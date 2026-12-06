@@ -2,13 +2,15 @@ use std::collections::{HashMap, HashSet};
 
 use wings_source::{Diagnostic, MAX_DIAGNOSTICS, Span};
 use wings_syntax::ast::{
-    AssignTarget, BinaryOperator, Block, Expr, ExprKind, InterpolatedPart, MatchArm, MatchPattern,
-    Name, Statement, TypeExpr, TypeKind,
+    AssignTarget, BinaryOperator, Block, EnumPatternArgs, Expr, ExprKind, InterpolatedPart,
+    MatchArm, MatchPattern, Name, Statement, TypeExpr, TypeKind,
 };
 use wings_syntax::parse;
 
+mod decl;
 mod expr;
 mod expr_effects;
+mod expr_enum;
 mod stmt;
 mod types;
 
@@ -17,8 +19,9 @@ pub use types::BUILTIN_TYPES;
 mod model;
 
 pub use model::{
-    ActorTables, Analysis, FunctionSignature, HandlerSignature, Reference, StructSchema, Symbol,
-    SymbolKind, Type,
+    ActorTables, Analysis, EnumSchema, EnumVariantFieldsSchema, EnumVariantSchema,
+    FunctionSignature, HandlerSignature, Reference, StructSchema, Symbol, SymbolKind, Type,
+    TypeDeclKind,
 };
 pub fn is_pascal_case(text: &str) -> bool {
     text.as_bytes().first().is_some_and(u8::is_ascii_uppercase) && !text.contains('_')
@@ -51,6 +54,7 @@ pub fn analyze(text: &str) -> Analysis {
         actor_symbols: HashMap::new(),
         actor_handlers: HashMap::new(),
         actor_structs: HashMap::new(),
+        actor_enums: HashMap::new(),
         target_actors: HashMap::new(),
         current_actor: String::new(),
         functions: HashMap::new(),
@@ -59,6 +63,7 @@ pub fn analyze(text: &str) -> Analysis {
         effects_allowed: false,
         in_state_initializer: false,
         structs: HashMap::new(),
+        enums: HashMap::new(),
         shorthand_spans: HashSet::new(),
         expr_depth: 0,
     };
@@ -82,48 +87,23 @@ pub fn analyze(text: &str) -> Analysis {
         }
     }
 
-    // Validate top-level shared structs
-    checker.structs.clear();
-    if parsed.program.structs.len() > 32 {
-        checker.error("T019", "top-level struct count exceeds 32", file_span);
-    }
-    for decl in &parsed.program.structs {
-        checker.register_struct_decl(decl, file_span);
-    }
+    let top_order = checker.register_top_level_types(&parsed.program, file_span);
     let global_structs = checker.structs.clone();
+    let global_enums = checker.enums.clone();
 
-    // Pre-pass: resolve per-actor structs and handler signatures across all actors
-    let mut precomputed_handlers: Vec<(HashMap<String, usize>, Vec<HandlerTriple>, StructMap)> =
-        Vec::with_capacity(parsed.program.actors.len());
+    // Pre-pass: resolve per-actor structs/enums and handler signatures across all actors
+    let mut precomputed_handlers: Vec<(
+        HashMap<String, usize>,
+        Vec<HandlerTriple>,
+        StructMap,
+        EnumMap,
+    )> = Vec::with_capacity(parsed.program.actors.len());
     let mut actor_tables: Vec<ActorTables> = Vec::with_capacity(parsed.program.actors.len());
 
     for actor in &parsed.program.actors {
         checker.current_actor = actor.name.text.clone();
-        checker.structs = global_structs.clone();
-
-        let synthetic_state_schemas = usize::from(actor.states.len() >= 2);
-        if actor.states.len() > 8 {
-            checker.error(
-                "T001",
-                "an actor can declare at most 8 state bindings; group extra fields in a struct",
-                actor.name.span,
-            );
-        }
-        if global_structs.len() + actor.structs.len() + synthetic_state_schemas > 32 {
-            checker.error(
-                "T019",
-                "actor struct schema count exceeds 32",
-                actor.name.span,
-            );
-        }
-        for decl in &actor.structs {
-            checker.register_struct_decl(decl, actor.span);
-        }
-        if !actor.name.text.is_empty() && !checker.actor_structs.contains_key(&actor.name.text) {
-            checker
-                .actor_structs
-                .insert(actor.name.text.clone(), checker.structs.clone());
-        }
+        let local_order =
+            checker.register_actor_types(&parsed.program, actor, &global_structs, &global_enums);
 
         let mut handler_names = HashMap::new();
         let mut handler_types = Vec::new();
@@ -183,6 +163,7 @@ pub fn analyze(text: &str) -> Analysis {
                             | Type::Bytes
                             | Type::String
                             | Type::Struct(_)
+                            | Type::Enum(_)
                             | Type::Pid
                             | Type::ActorPid(_)
                     );
@@ -199,6 +180,15 @@ pub fn analyze(text: &str) -> Analysis {
                     checker.error(
                         "T011",
                         "struct completion expansion exceeds 64 total nodes",
+                        parameters[2].2,
+                    );
+                } else if matches!(
+                    &parameters[2].1,
+                    Type::Enum(name) if !checker.expandable_enum(name)
+                ) {
+                    checker.error(
+                        "T011",
+                        "enum completion expansion exceeds 64 total nodes",
                         parameters[2].2,
                     );
                 }
@@ -238,6 +228,10 @@ pub fn analyze(text: &str) -> Analysis {
                             "struct reply expansion exceeds 64 total nodes",
                             span,
                         );
+                    }
+                } else if let Type::Enum(name) = ty {
+                    if !checker.expandable_enum(name) {
+                        checker.error("T011", "enum reply expansion exceeds 64 total nodes", span);
                     }
                 } else if *ty == Type::RequestId {
                     checker.error(
@@ -288,6 +282,23 @@ pub fn analyze(text: &str) -> Analysis {
                     .unwrap_or_default(),
             })
             .collect();
+        let enums = parsed
+            .program
+            .enums
+            .iter()
+            .chain(actor.enums.iter())
+            .map(|decl| EnumSchema {
+                name: decl.name.text.clone(),
+                variants: checker
+                    .enums
+                    .get(&decl.name.text)
+                    .map(|entry| entry.variants.clone())
+                    .unwrap_or_default(),
+            })
+            .collect();
+        let mut type_order = Vec::with_capacity(top_order.len() + local_order.len());
+        type_order.extend_from_slice(&top_order);
+        type_order.extend_from_slice(&local_order);
         let handlers = actor
             .handlers
             .iter()
@@ -303,20 +314,28 @@ pub fn analyze(text: &str) -> Analysis {
             .collect();
         actor_tables.push(ActorTables {
             structs,
+            enums,
+            type_order,
             handlers,
             functions: Vec::new(),
         });
-        precomputed_handlers.push((handler_map, handler_types, checker.structs.clone()));
+        precomputed_handlers.push((
+            handler_map,
+            handler_types,
+            checker.structs.clone(),
+            checker.enums.clone(),
+        ));
     }
 
     let mut actor_states = Vec::with_capacity(parsed.program.actors.len());
 
-    for (actor_index, (actor, (handler_map, handler_types, actor_own_structs))) in parsed
-        .program
-        .actors
-        .iter()
-        .zip(precomputed_handlers)
-        .enumerate()
+    for (actor_index, (actor, (handler_map, handler_types, actor_own_structs, actor_own_enums))) in
+        parsed
+            .program
+            .actors
+            .iter()
+            .zip(precomputed_handlers)
+            .enumerate()
     {
         checker.current_actor = actor.name.text.clone();
         checker.functions.clear();
@@ -324,6 +343,7 @@ pub fn analyze(text: &str) -> Analysis {
         checker.handlers = handler_map;
         checker.effects_allowed = false;
         checker.structs = actor_own_structs;
+        checker.enums = actor_own_enums;
 
         // Pass 1: register all function signatures up-front (supporting forward & recursive calls)
         let mut fn_entries = Vec::new();
@@ -359,6 +379,7 @@ pub fn analyze(text: &str) -> Analysis {
             if is_builtin_callable(&function.name.text)
                 || checker.functions.contains_key(&function.name.text)
                 || checker.structs.contains_key(&function.name.text)
+                || checker.enums.contains_key(&function.name.text)
                 || checker.actor_symbols.contains_key(&function.name.text)
             {
                 checker.error(
@@ -469,7 +490,7 @@ pub fn analyze(text: &str) -> Analysis {
                     decl
                 }
                 None => {
-                    if matches!(actual, Type::Unknown | Type::NullPid) {
+                    if matches!(actual, Type::Unknown | Type::NullPid | Type::Never) {
                         checker.error(
                             "T002",
                             "cannot infer state type; add an explicit ': type' annotation (e.g. ': pid<Actor>')",
@@ -543,6 +564,15 @@ fn is_builtin_callable(name: &str) -> bool {
 
 type StructMap = HashMap<String, (usize, Vec<(String, Type)>)>;
 
+#[derive(Clone)]
+struct EnumEntry {
+    symbol: usize,
+    variant_symbols: HashMap<String, usize>,
+    variants: Vec<EnumVariantSchema>,
+}
+
+type EnumMap = HashMap<String, EnumEntry>;
+
 const MAX_EXPR_DEPTH: usize = 64;
 
 struct Checker {
@@ -552,6 +582,7 @@ struct Checker {
     actor_symbols: HashMap<String, usize>,
     actor_handlers: HashMap<String, HashMap<String, usize>>,
     actor_structs: HashMap<String, StructMap>,
+    actor_enums: HashMap<String, EnumMap>,
     target_actors: HashMap<(usize, usize), String>,
     current_actor: String,
     functions: HashMap<String, (usize, usize)>,
@@ -560,6 +591,7 @@ struct Checker {
     effects_allowed: bool,
     in_state_initializer: bool,
     structs: StructMap,
+    enums: EnumMap,
     shorthand_spans: HashSet<(usize, usize)>,
     expr_depth: usize,
 }

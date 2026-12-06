@@ -264,6 +264,7 @@ pub(crate) fn remap_operation(operation: &Operation, map: &[usize]) -> Operation
         Operation::IntToString(value) => Operation::IntToString(map[value]),
         Operation::BoolToString(value) => Operation::BoolToString(map[value]),
         Operation::Collect => Operation::Collect,
+        Operation::Fail(message) => Operation::Fail(message.map(|reg| map[reg])),
         Operation::RecordNew {
             schema,
             ref arguments,

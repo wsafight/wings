@@ -172,6 +172,17 @@ fn emit_inline_is_empty_ints(
     builder.block_params(done_block)[0]
 }
 
+pub(super) fn emit_fail_none(builder: &mut FunctionBuilder<'_>, exit: Block) -> Value {
+    let status = builder
+        .ins()
+        .iconst(types::I32, i64::from(wings_abi::STATUS_FAILED));
+    builder.ins().jump(exit, &[status]);
+    let dead = builder.create_block();
+    builder.switch_to_block(dead);
+    builder.seal_block(dead);
+    builder.ins().iconst(types::I64, 0)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_heap_op(
     builder: &mut FunctionBuilder<'_>,
@@ -538,6 +549,27 @@ pub(super) fn emit_heap_op(
                 )
             },
         ),
+        Operation::Fail(Some(message)) => {
+            let value = call_heap(
+                builder,
+                pointer_type,
+                context,
+                budget,
+                heap_signature,
+                wings_abi::HEAP_FAIL_MESSAGE,
+                registers[message],
+                output,
+                exit,
+            );
+            let status = builder
+                .ins()
+                .iconst(types::I32, i64::from(wings_abi::STATUS_FAILED));
+            builder.ins().jump(exit, &[status]);
+            let dead = builder.create_block();
+            builder.switch_to_block(dead);
+            builder.seal_block(dead);
+            value
+        }
         Operation::Collect => {
             let argument = builder.ins().iconst(types::I64, 0);
             call_heap(

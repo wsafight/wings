@@ -487,6 +487,7 @@ impl RecordAnalysis {
                 || matches!(
                     op,
                     Operation::Collect
+                        | Operation::Fail(_)
                         | Operation::RecordNew { .. }
                         | Operation::BytesLiteral(_)
                         | Operation::StringLiteral(_)

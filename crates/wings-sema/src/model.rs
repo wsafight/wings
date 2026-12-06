@@ -12,10 +12,12 @@ pub enum Type {
     Bytes,
     String,
     Struct(String),
+    Enum(String),
     Pid,
     ActorPid(String),
     NullPid,
     RequestId,
+    Never,
     Function {
         parameters: Vec<(String, Type)>,
         result: Box<Type>,
@@ -37,11 +39,12 @@ impl std::fmt::Display for Type {
             Self::IntList => formatter.write_str("[int]"),
             Self::Bytes => formatter.write_str("bytes"),
             Self::String => formatter.write_str("str"),
-            Self::Struct(name) => formatter.write_str(name),
+            Self::Struct(name) | Self::Enum(name) => formatter.write_str(name),
             Self::Pid => formatter.write_str("pid"),
             Self::ActorPid(name) => write!(formatter, "pid<{name}>"),
             Self::NullPid => formatter.write_str("null"),
             Self::RequestId => formatter.write_str("req"),
+            Self::Never => formatter.write_str("!"),
             Self::Function { parameters, result } => {
                 formatter.write_str("(")?;
                 for (index, (name, ty)) in parameters.iter().enumerate() {
@@ -82,6 +85,8 @@ impl std::fmt::Display for Type {
 pub enum SymbolKind {
     Actor,
     Struct,
+    Enum,
+    EnumVariant,
     Handler,
     Function,
     Parameter,
@@ -112,6 +117,31 @@ pub struct StructSchema {
     pub fields: Vec<(String, Type)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnumVariantFieldsSchema {
+    Unit,
+    Tuple(Vec<Type>),
+    Named(Vec<(String, Type)>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumVariantSchema {
+    pub name: String,
+    pub fields: EnumVariantFieldsSchema,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumSchema {
+    pub name: String,
+    pub variants: Vec<EnumVariantSchema>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeDeclKind {
+    Struct(usize),
+    Enum(usize),
+}
+
 /// A handler's resolved signature: parameter names with types in declaration
 /// order, the reply type when declared, and whether this is an `on reply`
 /// completion handler.
@@ -139,6 +169,8 @@ pub struct FunctionSignature {
 #[derive(Clone, Debug, Default)]
 pub struct ActorTables {
     pub structs: Vec<StructSchema>,
+    pub enums: Vec<EnumSchema>,
+    pub type_order: Vec<TypeDeclKind>,
     pub handlers: Vec<HandlerSignature>,
     pub functions: Vec<FunctionSignature>,
 }
