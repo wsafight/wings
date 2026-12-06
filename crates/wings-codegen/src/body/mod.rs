@@ -305,15 +305,7 @@ fn compile_body_inner(
             continue;
         }
         let inline_alloc = is_inline_alloc_op(function, &instruction.operation);
-        let non_self_tail_call = tail_call
-            && match instruction.operation {
-                Operation::Call {
-                    function: callee_idx,
-                    ..
-                } => self_loop_header.map(|(id, _)| id) != Some(callee_idx),
-                _ => false,
-            };
-        if needs_inline_roots(&instruction.operation) && !inline_alloc && !non_self_tail_call {
+        if needs_inline_roots(&instruction.operation) && !inline_alloc && !tail_call {
             let live = plan.at[index].as_slice();
             publish_roots_incremental(
                 &mut builder,

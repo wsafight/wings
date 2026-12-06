@@ -149,6 +149,17 @@ pub(crate) fn scan_brace_expr(
                     } else {
                         return None;
                     }
+                } else if ch == '/' && bytes.get(offset + 1) == Some(&b'/') {
+                    if stop_at_newline {
+                        return None;
+                    }
+                    offset += 2;
+                    while let Some(c) = text[offset..].chars().next() {
+                        if matches!(c, '\n' | '\r') {
+                            break;
+                        }
+                        offset += c.len_utf8();
+                    }
                 } else if ch == '}' {
                     stack.pop();
                     if stack.is_empty() {

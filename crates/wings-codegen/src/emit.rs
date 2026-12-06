@@ -133,7 +133,9 @@ pub(super) fn needs_inline_roots(operation: &Operation) -> bool {
     is_deferrable_op(operation)
         && !matches!(
             operation,
-            Operation::RecordField { .. }
+            Operation::Loop(_)
+                | Operation::While(_, _)
+                | Operation::RecordField { .. }
                 | Operation::HeadInt(_)
                 | Operation::TailInts(_)
                 | Operation::IsEmptyInts(_)

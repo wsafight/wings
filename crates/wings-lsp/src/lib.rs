@@ -227,7 +227,8 @@ impl Server {
                         let Some(new_name) = params.get("newName").and_then(Value::as_str) else {
                             return vec![error(id, -32602, "expected newName string")];
                         };
-                        if !wings_syntax::is_valid_identifier(new_name)
+                        if new_name == "_"
+                            || !wings_syntax::is_valid_identifier(new_name)
                             || wings_sema::is_reserved_name(new_name)
                         {
                             return vec![error(
@@ -238,6 +239,22 @@ impl Server {
                         }
                         match find_symbol_index(&document.analysis, offset) {
                             Some(sym_idx) => {
+                                if let Some(symbol) = document.analysis.symbols.get(sym_idx) {
+                                    if matches!(
+                                        symbol.kind,
+                                        SymbolKind::Actor | SymbolKind::Struct
+                                    ) && !new_name
+                                        .as_bytes()
+                                        .first()
+                                        .is_some_and(u8::is_ascii_uppercase)
+                                    {
+                                        return vec![error(
+                                            id,
+                                            -32602,
+                                            "actor and struct names must start with an uppercase ASCII letter",
+                                        )];
+                                    }
+                                }
                                 let mut edits = Vec::new();
                                 let symbol_name = document
                                     .analysis
@@ -434,27 +451,45 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-fn find_symbol_index(analysis: &Analysis, offset: usize) -> Option<usize> {
-    analysis
+fn find_reference_at(analysis: &Analysis, offset: usize) -> Option<usize> {
+    let idx = analysis
         .references
-        .iter()
-        .find(|reference| reference.span.contains(offset))
-        .map(|reference| reference.symbol)
+        .partition_point(|reference| reference.span.start <= offset);
+    for reference in analysis.references[..idx].iter().rev() {
+        if reference.span.contains(offset) {
+            return Some(reference.symbol);
+        }
+        if reference.span.end < offset {
+            break;
+        }
+    }
+    None
+}
+
+fn find_reference_ending_at(analysis: &Analysis, offset: usize) -> Option<usize> {
+    let idx = analysis
+        .references
+        .partition_point(|reference| reference.span.start < offset);
+    for reference in analysis.references[..idx].iter().rev() {
+        if reference.span.end == offset {
+            return Some(reference.symbol);
+        }
+        if reference.span.end < offset {
+            break;
+        }
+    }
+    None
+}
+
+fn find_symbol_index(analysis: &Analysis, offset: usize) -> Option<usize> {
+    find_reference_at(analysis, offset)
         .or_else(|| {
             analysis
                 .symbols
                 .iter()
                 .position(|symbol| symbol.span.contains(offset))
         })
-        .or_else(|| {
-            analysis
-                .references
-                .iter()
-                .find(|reference| {
-                    reference.span.start < reference.span.end && reference.span.end == offset
-                })
-                .map(|reference| reference.symbol)
-        })
+        .or_else(|| find_reference_ending_at(analysis, offset))
         .or_else(|| {
             analysis
                 .symbols
