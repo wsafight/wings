@@ -235,10 +235,13 @@ mod imp {
                 )
             };
             if ready < 0 {
-                // Keep pending changes on EINTR so the interrupted registration
-                // is retried on the next wait; clear them on non-EINTR errors
-                // (e.g. EBADF) so a bad change cannot spin the reactor forever.
-                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                // Keep pending changes on EINTR/EINVAL (kevent did not consume
+                // changelist); clear them on other errors (e.g. EBADF) so a bad
+                // change cannot spin the reactor forever.
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted
+                    && err.raw_os_error() != Some(libc::EINVAL)
+                {
                     self.changes.clear();
                 }
                 return;
