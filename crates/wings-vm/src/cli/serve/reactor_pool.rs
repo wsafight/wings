@@ -231,7 +231,6 @@ pub(super) fn serve_reactor_on_listener(
             }
         }
 
-        let started_shutdown = Instant::now();
         let res = run_reactor_shard(
             0,
             protocol,
@@ -259,8 +258,10 @@ pub(super) fn serve_reactor_on_listener(
         }
         res?;
 
-        let _ = started_shutdown;
-        let _ = handle.drain(GRACEFUL_DRAIN_TIMEOUT.min(Duration::from_millis(250)));
+        let report = handle.drain(GRACEFUL_DRAIN_TIMEOUT.min(Duration::from_millis(250)));
+        if !report.drained {
+            eprintln!("wings-vm: scheduler drain incomplete: {report:?}");
+        }
         Ok(())
     })
 }

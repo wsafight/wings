@@ -25,7 +25,7 @@ struct TimerShard {
 /// global scheduler lock.
 pub(super) struct TimerHub {
     shards: Box<[TimerShard]>,
-    total_len: AtomicUsize,
+    pending: AtomicUsize,
     next_seq: AtomicU64,
     epoch: Instant,
 }
@@ -46,7 +46,7 @@ impl TimerHub {
         }
         Ok(Self {
             shards: shards.into_boxed_slice(),
-            total_len: AtomicUsize::new(0),
+            pending: AtomicUsize::new(0),
             next_seq: AtomicU64::new(0),
             epoch: Instant::now(),
         })
@@ -54,7 +54,11 @@ impl TimerHub {
 
     #[inline]
     pub(super) fn is_empty(&self) -> bool {
-        self.total_len.load(Ordering::Acquire) == 0
+        self.pending_count() == 0
+    }
+
+    pub(super) fn pending_count(&self) -> usize {
+        self.pending.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -76,12 +80,12 @@ impl TimerHub {
     }
 
     pub(super) fn try_reserve_slot(&self, max_timers: usize) -> bool {
-        let mut current = self.total_len.load(Ordering::Acquire);
+        let mut current = self.pending.load(Ordering::Acquire);
         loop {
             if current >= max_timers {
                 return false;
             }
-            match self.total_len.compare_exchange_weak(
+            match self.pending.compare_exchange_weak(
                 current,
                 current + 1,
                 Ordering::AcqRel,
@@ -94,11 +98,10 @@ impl TimerHub {
     }
 
     pub(super) fn release_slot(&self) {
-        self.total_len.fetch_sub(1, Ordering::AcqRel);
+        self.pending.fetch_sub(1, Ordering::AcqRel);
     }
 
     /// Inserts an already-admitted timer (caller must have succeeded in `try_reserve_slot`).
-    /// Returns `(inserted_at_global_head, global_earliest_deadline)`.
     pub(super) fn push_admitted(
         &self,
         target: SchedulerPid,
@@ -157,6 +160,7 @@ impl TimerHub {
         self.decode_ns(self.earliest_ns())
     }
 
+    /// Harvested entries retain their admission slots until delivery or discard.
     pub(super) fn pop_due_into(&self, now: Instant, out: &mut Vec<TimerEntry>) {
         if self.is_empty() {
             return;
@@ -177,7 +181,6 @@ impl TimerHub {
                     self.encode_earliest(wheel.next_deadline()),
                     Ordering::Release,
                 );
-                self.total_len.fetch_sub(popped, Ordering::AcqRel);
             }
         }
     }
@@ -209,7 +212,6 @@ impl TimerHub {
                 self.encode_earliest(wheel.next_deadline()),
                 Ordering::Release,
             );
-            self.total_len.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -231,7 +233,7 @@ impl TimerHub {
                 self.encode_earliest(wheel.next_deadline()),
                 Ordering::Release,
             );
-            self.total_len.fetch_sub(removed, Ordering::AcqRel);
+            self.pending.fetch_sub(removed, Ordering::AcqRel);
         }
     }
 
@@ -246,7 +248,7 @@ impl TimerHub {
             shard.len.store(0, Ordering::Release);
             shard.earliest_ns.store(u64::MAX, Ordering::Release);
         }
-        self.total_len.store(0, Ordering::Release);
+        self.pending.fetch_sub(out.len(), Ordering::AcqRel);
         out
     }
 }

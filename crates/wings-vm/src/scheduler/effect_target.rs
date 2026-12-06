@@ -131,45 +131,38 @@ impl Shared {
             let target = entry.0.target;
             if self.identity != target.scheduler || self.run_queues.closed.load(Ordering::Acquire) {
                 drop(entry);
+                self.timers.release_slot();
                 continue;
             }
-            let delivered = self.fast_slots.get(target.slot as usize).and_then(|slot| {
-                let mut envelope = entry.0.envelope.take();
-                let outcome =
-                    slot.with_mailbox(target.generation, self.fast_slot_contention(), |mailbox| {
-                        let msg = envelope.take().expect("timer envelope");
-                        match mailbox.try_push_fast_returning(&self.run_queues.closed, msg) {
-                            Ok(true) => Ok(None),
-                            Ok(false) => Ok(Some(mailbox.clone())),
-                            Err((FastPushError::MailboxFull, returned)) => Err(Some(returned)),
-                            Err((FastPushError::ClosedOrStopped, returned)) => {
-                                returned.discard(&mailbox.inner.account, &mailbox.inner.replies);
-                                Err(None)
-                            }
+            let mut envelope = entry.0.envelope.take();
+            let outcome = self.fast_slots.get(target.slot as usize).and_then(|slot| {
+                slot.with_mailbox(target.generation, self.fast_slot_contention(), |mailbox| {
+                    let msg = envelope.take().expect("timer envelope");
+                    match mailbox.try_push_fast_returning(&self.run_queues.closed, msg) {
+                        Ok(true) => Ok(None),
+                        Ok(false) => Ok(Some(mailbox.clone())),
+                        Err((FastPushError::MailboxFull, returned)) => Err(Some(returned)),
+                        Err((FastPushError::ClosedOrStopped, returned)) => {
+                            returned.discard(&mailbox.inner.account, &mailbox.inner.replies);
+                            Err(None)
                         }
-                    });
-                match outcome {
-                    Some(Ok(to_enqueue)) => Some(Ok(to_enqueue)),
-                    Some(Err(Some(returned))) => {
-                        entry.0.envelope = Some(returned);
-                        Some(Err(entry))
                     }
-                    Some(Err(None)) => None,
-                    None => {
-                        entry.0.envelope = envelope;
-                        None
-                    }
-                }
+                })
             });
-            match delivered {
+            match outcome {
                 Some(Ok(Some(mailbox))) => {
                     self.run_queues.enqueue_fast_pushed(mailbox);
                 }
-                Some(Ok(None)) | None => {}
-                Some(Err(deferred_entry)) => {
-                    deferred.push(deferred_entry);
+                Some(Ok(None)) | Some(Err(None)) => {}
+                Some(Err(Some(returned))) => {
+                    entry.0.envelope = Some(returned);
+                    deferred.push(entry);
+                    continue;
                 }
+                None => entry.0.envelope = envelope,
             }
+            drop(entry);
+            self.timers.release_slot();
         }
         if !deferred.is_empty() {
             self.timers.requeue_deferred(deferred, now);

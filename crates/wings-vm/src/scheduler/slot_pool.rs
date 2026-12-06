@@ -148,22 +148,6 @@ impl SlotPool {
         }
     }
 
-    #[inline]
-    pub(super) fn any_live_slot(&self, mut predicate: impl FnMut(usize) -> bool) -> bool {
-        for (w, word) in self.live_bits.iter().enumerate() {
-            let mut bits = word.load(Ordering::Acquire);
-            let base = w * 64;
-            while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                if predicate(base + bit) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
     pub(super) fn clear_all_live(&self) {
         for word in &self.live_bits {
             word.store(0, Ordering::Release);

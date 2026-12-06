@@ -243,7 +243,11 @@ impl RequestHub {
 
     #[inline]
     pub(super) fn is_empty_fast(&self) -> bool {
-        self.active_total.load(Ordering::Acquire) == 0
+        self.pending_count() == 0
+    }
+
+    pub(super) fn pending_count(&self) -> usize {
+        self.active_total.load(Ordering::Acquire)
     }
 
     #[inline]

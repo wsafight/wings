@@ -98,6 +98,9 @@ pub struct DrainReport {
     pub elapsed_ms: u64,
     pub remaining_active: usize,
     pub remaining_queued: usize,
+    pub remaining_timers: usize,
+    pub remaining_requests: usize,
+    pub remaining_monitor_notifications: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
