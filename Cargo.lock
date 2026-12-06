@@ -571,6 +571,7 @@ dependencies = [
 name = "wings-sema"
 version = "0.0.3"
 dependencies = [
+ "wings-abi",
  "wings-source",
  "wings-syntax",
 ]

@@ -136,12 +136,12 @@ impl Program {
             call_edges.push(self.validate_call_signatures(&procedure.function)?);
             own_roots.push(procedure.function.root_plan().capacity);
         }
-        let acyclic_paths = compute_acyclic_call_paths(&call_edges, &own_roots);
-        for path in acyclic_paths.iter().flatten() {
-            if path.0 > 32 {
+        let acyclic_paths = compute_static_call_paths(&call_edges, &own_roots);
+        for (depth, path_roots) in &acyclic_paths {
+            if *depth > 32 {
                 return Err("function call chain exceeds 32".into());
             }
-            if path.1 > MAX_SHADOW_ROOTS {
+            if *path_roots > MAX_SHADOW_ROOTS {
                 return Err("managed call path exceeds 64 shadow roots".into());
             }
         }
@@ -431,69 +431,31 @@ impl Program {
     fn validate_entry_calls(
         &self,
         function: &Function,
-        acyclic_paths: &[Option<(usize, usize)>],
+        acyclic_paths: &[(usize, usize)],
     ) -> Result<(), String> {
         let callees = self.validate_call_signatures(function)?;
         let mut child_roots = 0usize;
-        let mut reaches_cycle = false;
         for target in callees {
-            match acyclic_paths[target] {
-                Some((_, roots)) => child_roots = child_roots.max(roots),
-                None => reaches_cycle = true,
-            }
+            child_roots = child_roots.max(acyclic_paths[target].1);
         }
-        if !reaches_cycle && function.root_plan().capacity + child_roots > MAX_SHADOW_ROOTS {
+        if function.root_plan().capacity + child_roots > MAX_SHADOW_ROOTS {
             return Err("managed call path exceeds 64 shadow roots".into());
         }
         Ok(())
     }
 }
 
-fn compute_acyclic_call_paths(
-    edges: &[Vec<usize>],
-    own_roots: &[usize],
-) -> Vec<Option<(usize, usize)>> {
-    let n = edges.len();
-    let mut state = vec![0u8; n];
-    let mut memo: Vec<Option<(usize, usize)>> = vec![None; n];
-
-    fn dfs(
-        u: usize,
-        edges: &[Vec<usize>],
-        own_roots: &[usize],
-        state: &mut [u8],
-        memo: &mut [Option<(usize, usize)>],
-    ) -> Option<(usize, usize)> {
-        if state[u] == 1 {
-            return None;
-        }
-        if state[u] == 2 {
-            return memo[u];
-        }
-        state[u] = 1;
-        let mut depth = 1usize;
-        let mut child_roots = 0usize;
-        let mut reaches_cycle = false;
-        for &v in &edges[u] {
-            match dfs(v, edges, own_roots, state, memo) {
-                Some((d, r)) => {
-                    depth = depth.max(1 + d);
-                    child_roots = child_roots.max(r);
-                }
-                None => reaches_cycle = true,
-            }
-        }
-        state[u] = 2;
-        memo[u] = (!reaches_cycle).then_some((depth, own_roots[u] + child_roots));
-        memo[u]
-    }
-
-    for i in 0..n {
-        if state[i] == 0 {
-            dfs(i, edges, own_roots, &mut state, &mut memo);
-        }
-    }
-    memo
+fn compute_static_call_paths(edges: &[Vec<usize>], own_roots: &[usize]) -> Vec<(usize, usize)> {
+    // Both measures come from the SCC-condensed call DAG: edges inside a
+    // strongly connected component are recursion (bounded dynamically by the
+    // runtime step/stack/root budgets) and contribute a single entry, while
+    // edges between components accumulate exactly. Treating any chain that
+    // merely reaches recursion as unverifiable instead let an arbitrarily
+    // deep acyclic prefix skip both static limits.
+    let unit_weights = vec![1usize; edges.len()];
+    let depths = wings_abi::calls::acyclic_chain_costs(edges, &unit_weights);
+    let roots = wings_abi::calls::acyclic_chain_costs(edges, own_roots);
+    depths.into_iter().zip(roots).collect()
 }
 
 fn is_effect(operation: &Operation) -> bool {

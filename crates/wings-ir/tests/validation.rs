@@ -478,6 +478,50 @@ fn managed_calls_validate_signatures_scope_recursion_and_acyclic_depth_bounds() 
 }
 
 #[test]
+fn recursion_does_not_contaminate_acyclic_chain_bounds() {
+    // f0 is self-recursive and f1..f32 form an acyclic chain into it: the
+    // cycle must not excuse the 33-deep static prefix from the depth bound.
+    let mut program = valid_program();
+    let mut leaf = identity_procedure(ValueType::Int);
+    leaf.function.instructions.push(instruction(
+        ValueType::Int,
+        Operation::Call {
+            function: 0,
+            arguments: vec![1],
+        },
+    ));
+    leaf.function.reply = 2;
+    program.functions.push(leaf);
+    for index in 1..32 {
+        let mut procedure = identity_procedure(ValueType::Int);
+        procedure.function.instructions.push(instruction(
+            ValueType::Int,
+            Operation::Call {
+                function: index - 1,
+                arguments: vec![1],
+            },
+        ));
+        procedure.function.reply = 2;
+        program.functions.push(procedure);
+    }
+    // 32 nodes in total (the recursive leaf plus 31 acyclic callers) pass.
+    program.validate().unwrap();
+    // One more acyclic caller makes the deepest chain 33 and must be rejected
+    // even though the chain ends in recursion.
+    let mut procedure = identity_procedure(ValueType::Int);
+    procedure.function.instructions.push(instruction(
+        ValueType::Int,
+        Operation::Call {
+            function: 31,
+            arguments: vec![1],
+        },
+    ));
+    procedure.function.reply = 2;
+    program.functions.push(procedure);
+    rejects(&program, "chain exceeds 32");
+}
+
+#[test]
 fn managed_call_paths_bound_aggregate_roots_and_total_ir_before_codegen() {
     let mut program = valid_program();
     let mut procedure = identity_procedure(ValueType::RecordRef(0));

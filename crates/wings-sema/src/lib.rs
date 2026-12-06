@@ -25,44 +25,15 @@ fn is_snake_case(text: &str) -> bool {
 
 type HandlerTriple = (Vec<(String, Type, Span)>, Option<Type>);
 
-fn check_acyclic_function_depths(edges: &[Vec<usize>]) -> Vec<Option<usize>> {
-    // 0 = unvisited, 1 = visiting, 2 = done
-    let n = edges.len();
-    let mut state = vec![0u8; n];
-    let mut memo: Vec<Option<usize>> = vec![None; n];
-
-    fn dfs(
-        u: usize,
-        edges: &[Vec<usize>],
-        state: &mut [u8],
-        memo: &mut [Option<usize>],
-    ) -> Option<usize> {
-        if state[u] == 1 {
-            return None;
-        }
-        if state[u] == 2 {
-            return memo[u];
-        }
-        state[u] = 1;
-        let mut max_depth = 1usize;
-        let mut reaches_cycle = false;
-        for &v in &edges[u] {
-            match dfs(v, edges, state, memo) {
-                Some(child_depth) => max_depth = max_depth.max(1 + child_depth),
-                None => reaches_cycle = true,
-            }
-        }
-        state[u] = 2;
-        memo[u] = (!reaches_cycle).then_some(max_depth);
-        memo[u]
-    }
-
-    for i in 0..n {
-        if state[i] == 0 {
-            dfs(i, edges, &mut state, &mut memo);
-        }
-    }
-    memo
+fn check_static_function_depths(edges: &[Vec<usize>]) -> Vec<usize> {
+    // Depths come from the SCC-condensed call DAG: edges inside a strongly
+    // connected component are recursion (bounded dynamically at runtime) and
+    // contribute a single entry, while edges between components accumulate
+    // exactly. Plain depth-first accounting instead infects every caller of a
+    // recursive leaf with "reaches a cycle", skipping the depth check for
+    // arbitrarily long acyclic chains that merely end in recursion.
+    let weights = vec![1usize; edges.len()];
+    wings_abi::calls::acyclic_chain_costs(edges, &weights)
 }
 
 pub fn analyze(text: &str) -> Analysis {
@@ -403,11 +374,11 @@ pub fn analyze(text: &str) -> Analysis {
             call_edges[fn_idx] = std::mem::take(&mut checker.current_call_targets);
         }
 
-        for (fn_idx, depth_opt) in check_acyclic_function_depths(&call_edges)
+        for (fn_idx, depth) in check_static_function_depths(&call_edges)
             .into_iter()
             .enumerate()
         {
-            if depth_opt.is_some_and(|depth| depth > 32) {
+            if depth > 32 {
                 checker.error(
                     "T017",
                     "function call chain exceeds 32",

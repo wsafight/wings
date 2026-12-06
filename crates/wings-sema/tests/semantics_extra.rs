@@ -1109,6 +1109,52 @@ fn deep_function_call_chains_are_bounded() {
 }
 
 #[test]
+fn deep_chains_ending_in_recursion_are_still_bounded() {
+    // 33-deep chain whose leaf is self-recursive: recursion must not
+    // contaminate the acyclic prefix out of the depth check
+    let contaminated = {
+        let mut src = String::from(
+            "actor P {
+",
+        );
+        for i in 0..32 {
+            src.push_str(&format!("fn f{i}(n: int) -> int => f{}(n)\n", i + 1));
+        }
+        src.push_str(
+            "fn f32(n: int) -> int => if n == 0 { 0 } else { f32(n - 1) }
+",
+        );
+        src.push_str(
+            "on run -> int => f0(0)
+}",
+        );
+        src
+    };
+    assert_error(&contaminated, "T017", "exceeds 32");
+
+    // the same leaf at depth 32 stays inside the bound
+    let within_bound = {
+        let mut src = String::from(
+            "actor P {
+",
+        );
+        for i in 0..31 {
+            src.push_str(&format!("fn f{i}(n: int) -> int => f{}(n)\n", i + 1));
+        }
+        src.push_str(
+            "fn f31(n: int) -> int => if n == 0 { 0 } else { f31(n - 1) }
+",
+        );
+        src.push_str(
+            "on run -> int => f0(0)
+}",
+        );
+        src
+    };
+    checked(&within_bound);
+}
+
+#[test]
 fn recursive_functions_do_not_trigger_depth_errors() {
     // direct recursion is allowed (the cycle is excluded from depth accounting)
     checked(
