@@ -235,6 +235,9 @@ mod imp {
                 )
             };
             if ready < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    self.changes.clear();
+                }
                 return;
             }
             self.changes.clear();

@@ -289,7 +289,7 @@ pub(super) fn accept_connections(
         };
         let Some(ticket) = ActiveConnTicket::try_acquire(active_conns, MAX_REACTOR_CONNECTIONS)
         else {
-            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_nonblocking(true);
             protocol.write_rejection(&mut stream, b"{\"error\":\"server_busy\"}\n");
             continue;
         };
@@ -300,7 +300,7 @@ pub(super) fn accept_connections(
             Ok(acc) => acc,
             Err(_) => {
                 drop(ticket);
-                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nonblocking(true);
                 protocol.write_rejection(&mut stream, b"{\"error\":\"resource_exhausted\"}\n");
                 continue;
             }

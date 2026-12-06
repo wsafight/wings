@@ -111,6 +111,13 @@ impl Program {
             if ext.handlers.len() > MAX_HANDLERS {
                 return Err("external actor exceeds 128 handlers".into());
             }
+            if ext
+                .handlers
+                .iter()
+                .any(|handler| handler.parameters.len() > MAX_PARAMETERS)
+            {
+                return Err("external actor handler exceeds 64 parameters".into());
+            }
         }
         let mut call_edges = Vec::with_capacity(self.functions.len());
         let mut own_roots = Vec::with_capacity(self.functions.len());

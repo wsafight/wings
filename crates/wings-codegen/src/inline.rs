@@ -21,7 +21,8 @@ pub(crate) fn optimize_procedures(procedures: &[Procedure]) -> Vec<Procedure> {
         let mut changed = false;
         for proc in &mut current {
             let before_len = proc.function.instructions.len();
-            let inlined = inline_small_leaf_calls(&proc.function, &snapshot);
+            let max_roots = proc.function.root_plan().capacity;
+            let inlined = inline_small_leaf_calls_with_budget(&proc.function, &snapshot, max_roots);
             if inlined.instructions.len() != before_len
                 || inlined
                     .instructions
@@ -48,6 +49,48 @@ pub(crate) fn optimize_procedures(procedures: &[Procedure]) -> Vec<Procedure> {
 /// `RecordAnalysis` (SRA) and `DirectSummary` can eliminate temporary structs
 /// and managed call frames across helper boundaries.
 pub(crate) fn inline_small_leaf_calls(caller: &Function, procedures: &[Procedure]) -> Function {
+    inline_small_leaf_calls_with_budget(caller, procedures, MAX_SHADOW_ROOTS)
+}
+
+fn procedure_chain_roots(procedures: &[Procedure]) -> Vec<usize> {
+    let own: Vec<usize> = procedures
+        .iter()
+        .map(|proc| proc.function.root_plan().capacity)
+        .collect();
+    let mut chain = own.clone();
+    for _ in 0..procedures.len() {
+        let mut changed = false;
+        for (idx, proc) in procedures.iter().enumerate() {
+            let mut max_callee = 0usize;
+            for inst in &proc.function.instructions {
+                if let Operation::Call {
+                    function: callee_idx,
+                    ..
+                } = inst.operation
+                {
+                    if callee_idx < procedures.len() && callee_idx != idx {
+                        max_callee = max_callee.max(chain[callee_idx]);
+                    }
+                }
+            }
+            let updated = own[idx].saturating_add(max_callee).min(MAX_SHADOW_ROOTS);
+            if updated > chain[idx] {
+                chain[idx] = updated;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    chain
+}
+
+fn inline_small_leaf_calls_with_budget(
+    caller: &Function,
+    procedures: &[Procedure],
+    max_total_roots: usize,
+) -> Function {
     if !caller
         .instructions
         .iter()
@@ -115,7 +158,23 @@ pub(crate) fn inline_small_leaf_calls(caller: &Function, procedures: &[Procedure
         state: caller_map[caller.state],
         reply: caller_map[caller.reply],
     };
-    if candidate.root_plan().capacity > MAX_SHADOW_ROOTS {
+    let callee_chain_roots = procedure_chain_roots(procedures);
+    let remaining_callee_roots = candidate
+        .instructions
+        .iter()
+        .filter_map(|inst| match inst.operation {
+            Operation::Call {
+                function: callee_idx,
+                ..
+            } => callee_chain_roots.get(callee_idx).copied(),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let candidate_roots = candidate.root_plan().capacity;
+    if candidate_roots > max_total_roots
+        || candidate_roots.saturating_add(remaining_callee_roots) > MAX_SHADOW_ROOTS
+    {
         return caller.clone();
     }
     candidate
@@ -396,7 +455,7 @@ mod tests {
                 .iter()
                 .any(|inst| matches!(inst.operation, Operation::Call { .. }))
         );
-        let analysis = RecordAnalysis::analyze(&inlined);
+        let mut analysis = RecordAnalysis::analyze(&inlined);
         assert!(analysis.elided.iter().any(|&flag| flag));
         let mut plan = inlined.root_plan();
         analysis.rewrite_root_plan(&inlined, &mut plan);

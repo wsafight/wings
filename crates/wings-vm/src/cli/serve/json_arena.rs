@@ -6,6 +6,8 @@ use super::rpc::RouteError;
 use super::trim_ascii;
 
 const SHRINK_CAP: usize = 4096;
+const MAX_JSON_NODES: usize = 4096;
+const MAX_JSON_OBJECT_FIELDS: usize = 256;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct StrSpan {
@@ -37,11 +39,13 @@ pub(super) struct JsonScratch {
     strings: String,
     items: Vec<JNode>,
     fields: Vec<(StrSpan, JNode)>,
+    nodes: usize,
 }
 
 impl JsonScratch {
     #[inline]
     pub(super) fn reset(&mut self) {
+        self.nodes = 0;
         self.strings.clear();
         if self.strings.capacity() > SHRINK_CAP {
             self.strings.shrink_to(SHRINK_CAP);
@@ -56,18 +60,24 @@ impl JsonScratch {
         }
     }
 
+    #[inline]
+    fn charge_node<E: de::Error>(&mut self) -> Result<(), E> {
+        self.nodes += 1;
+        if self.nodes > MAX_JSON_NODES {
+            return Err(E::custom("JSON request exceeds node limit"));
+        }
+        Ok(())
+    }
+
     pub(super) fn parse_envelope<'a>(
         &'a mut self,
         input: &'a [u8],
     ) -> Result<(JsonView<'a>, &'a str, &'a [JNode]), String> {
         self.reset();
-        let base = input.as_ptr() as usize;
-        let end = base + input.len();
         let mut de = serde_json::Deserializer::from_slice(input);
         let (msg_span, args_range) = EnvelopeSeed {
             scratch: self,
-            base,
-            end,
+            input,
         }
         .deserialize(&mut de)
         .map_err(|e| e.to_string())?;
@@ -106,13 +116,10 @@ impl JsonScratch {
             };
             return Ok((view, handler_name, &[]));
         }
-        let base = trimmed.as_ptr() as usize;
-        let end = base + trimmed.len();
         let mut de = serde_json::Deserializer::from_slice(trimmed);
         let root = NodeSeed {
             scratch: self,
-            base,
-            end,
+            input: trimmed,
         }
         .deserialize(&mut de)
         .map_err(|e| RouteError::BadRequest(e.to_string()))?;
@@ -290,8 +297,7 @@ impl<'a> JsonView<'a> {
 
 struct StrSeed<'s> {
     scratch: &'s mut JsonScratch,
-    base: usize,
-    end: usize,
+    input: &'s [u8],
 }
 
 impl<'de> DeserializeSeed<'de> for StrSeed<'_> {
@@ -313,7 +319,9 @@ impl<'de> Visitor<'de> for StrSeed<'_> {
     }
 
     fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
-        Ok(self.scratch.record_borrowed_str(v, self.base, self.end))
+        let base = self.input.as_ptr() as usize;
+        let end = base + self.input.len();
+        Ok(self.scratch.record_borrowed_str(v, base, end))
     }
 
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
@@ -323,8 +331,7 @@ impl<'de> Visitor<'de> for StrSeed<'_> {
 
 struct NodeSeed<'s> {
     scratch: &'s mut JsonScratch,
-    base: usize,
-    end: usize,
+    input: &'s [u8],
 }
 
 impl<'de> DeserializeSeed<'de> for NodeSeed<'_> {
@@ -334,6 +341,7 @@ impl<'de> DeserializeSeed<'de> for NodeSeed<'_> {
         self,
         deserializer: D,
     ) -> Result<Self::Value, D::Error> {
+        self.scratch.charge_node()?;
         deserializer.deserialize_any(self)
     }
 }
@@ -366,9 +374,9 @@ impl<'de> Visitor<'de> for NodeSeed<'_> {
     }
 
     fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
-        Ok(JNode::Str(
-            self.scratch.record_borrowed_str(v, self.base, self.end),
-        ))
+        let base = self.input.as_ptr() as usize;
+        let end = base + self.input.len();
+        Ok(JNode::Str(self.scratch.record_borrowed_str(v, base, end)))
     }
 
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
@@ -376,7 +384,7 @@ impl<'de> Visitor<'de> for NodeSeed<'_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-        let (start, len) = collect_seq_nodes(self.scratch, self.base, self.end, seq)?;
+        let (start, len) = collect_seq_nodes(self.scratch, self.input, seq)?;
         Ok(JNode::Array { start, len })
     }
 
@@ -389,28 +397,22 @@ impl<'de> Visitor<'de> for NodeSeed<'_> {
         let mut inline = [(dummy, JNode::Null); 16];
         let mut count = 0usize;
         let mut overflow: Option<Vec<(StrSpan, JNode)>> = None;
-        fn resolve_span(s: StrSpan, strings: &str, base: usize) -> &str {
+        fn resolve_span<'a>(s: StrSpan, strings: &'a str, input: &'a [u8]) -> &'a str {
             let r = s.start as usize..(s.start + s.len) as usize;
             if s.escaped {
                 &strings[r]
             } else {
-                unsafe {
-                    std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-                        (base + r.start) as *const u8,
-                        r.len(),
-                    ))
-                }
+                // Safety: `StrSpan` came from a valid UTF-8 `&str` borrowed from `input`.
+                unsafe { std::str::from_utf8_unchecked(&input[r]) }
             }
         }
         while let Some(key) = map.next_key_seed(StrSeed {
             scratch: self.scratch,
-            base: self.base,
-            end: self.end,
+            input: self.input,
         })? {
             let val = map.next_value_seed(NodeSeed {
                 scratch: self.scratch,
-                base: self.base,
-                end: self.end,
+                input: self.input,
             })?;
             let entries: &mut [(StrSpan, JNode)] = match overflow.as_mut() {
                 Some(vec) => vec.as_mut_slice(),
@@ -418,11 +420,14 @@ impl<'de> Visitor<'de> for NodeSeed<'_> {
             };
             if let Some(existing) = entries.iter_mut().find(|(k, _)| {
                 (k.escaped, k.start, k.len) == (key.escaped, key.start, key.len)
-                    || resolve_span(*k, &self.scratch.strings, self.base)
-                        == resolve_span(key, &self.scratch.strings, self.base)
+                    || resolve_span(*k, &self.scratch.strings, self.input)
+                        == resolve_span(key, &self.scratch.strings, self.input)
             }) {
                 existing.1 = val;
             } else if let Some(ref mut vec) = overflow {
+                if vec.len() >= MAX_JSON_OBJECT_FIELDS {
+                    return Err(de::Error::custom("JSON object exceeds field limit"));
+                }
                 vec.push((key, val));
             } else if count < inline.len() {
                 inline[count] = (key, val);
@@ -451,14 +456,13 @@ impl<'de> Visitor<'de> for NodeSeed<'_> {
 
 fn collect_seq_nodes<'de, A: SeqAccess<'de>>(
     scratch: &mut JsonScratch,
-    base: usize,
-    end: usize,
+    input: &[u8],
     mut seq: A,
 ) -> Result<(u32, u32), A::Error> {
     let mut inline = [JNode::Null; 64];
     let mut count = 0usize;
     let mut overflow: Option<Vec<JNode>> = None;
-    while let Some(item) = seq.next_element_seed(NodeSeed { scratch, base, end })? {
+    while let Some(item) = seq.next_element_seed(NodeSeed { scratch, input })? {
         if let Some(ref mut vec) = overflow {
             vec.push(item);
         } else if count < inline.len() {
@@ -484,8 +488,7 @@ fn collect_seq_nodes<'de, A: SeqAccess<'de>>(
 
 struct ArgsSeqSeed<'s> {
     scratch: &'s mut JsonScratch,
-    base: usize,
-    end: usize,
+    input: &'s [u8],
 }
 
 impl<'de> DeserializeSeed<'de> for ArgsSeqSeed<'_> {
@@ -507,14 +510,13 @@ impl<'de> Visitor<'de> for ArgsSeqSeed<'_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-        collect_seq_nodes(self.scratch, self.base, self.end, seq)
+        collect_seq_nodes(self.scratch, self.input, seq)
     }
 }
 
 struct EnvelopeSeed<'s> {
     scratch: &'s mut JsonScratch,
-    base: usize,
-    end: usize,
+    input: &'s [u8],
 }
 
 impl<'de> DeserializeSeed<'de> for EnvelopeSeed<'_> {
@@ -540,17 +542,16 @@ impl<'de> Visitor<'de> for EnvelopeSeed<'_> {
         let mut args: Option<(u32, u32)> = None;
         while let Some(key) = map.next_key_seed(StrSeed {
             scratch: self.scratch,
-            base: self.base,
-            end: self.end,
+            input: self.input,
         })? {
             let key_str = if key.escaped {
                 &self.scratch.strings[key.start as usize..(key.start + key.len) as usize]
             } else {
+                // Safety: `StrSpan` came from a valid UTF-8 `&str` borrowed from `input`.
                 unsafe {
-                    std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-                        (self.base + key.start as usize) as *const u8,
-                        key.len as usize,
-                    ))
+                    std::str::from_utf8_unchecked(
+                        &self.input[key.start as usize..(key.start + key.len) as usize],
+                    )
                 }
             };
             match key_str {
@@ -560,8 +561,7 @@ impl<'de> Visitor<'de> for EnvelopeSeed<'_> {
                     }
                     message = Some(map.next_value_seed(StrSeed {
                         scratch: self.scratch,
-                        base: self.base,
-                        end: self.end,
+                        input: self.input,
                     })?);
                 }
                 "args" => {
@@ -570,8 +570,7 @@ impl<'de> Visitor<'de> for EnvelopeSeed<'_> {
                     }
                     args = Some(map.next_value_seed(ArgsSeqSeed {
                         scratch: self.scratch,
-                        base: self.base,
-                        end: self.end,
+                        input: self.input,
                     })?);
                 }
                 unknown => {

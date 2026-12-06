@@ -248,7 +248,10 @@ impl ReactorConn {
         let _ = serde_json::to_writer(&mut *scratch, &ErrorResponse { error: &message });
         scratch.push(b'\n');
         match protocol {
-            ServeProtocol::Tcp => self.write_buf.extend_from_slice(scratch),
+            ServeProtocol::Tcp => {
+                self.write_buf.extend_from_slice(scratch);
+                self.close_after_write |= close;
+            }
             ServeProtocol::Http => {
                 let (code, text) = err.http_status();
                 self.queue_http_json(code, text, scratch, close);

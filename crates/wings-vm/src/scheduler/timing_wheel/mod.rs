@@ -175,11 +175,7 @@ impl TimerHub {
                 .wheel
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut popped = 0usize;
-            while let Some(entry) = wheel.pop_due(now) {
-                out.push(entry);
-                popped += 1;
-            }
+            let popped = wheel.pop_due_into(now, out);
             if popped > 0 {
                 shard.len.store(wheel.len(), Ordering::Release);
                 shard.earliest_ns.store(

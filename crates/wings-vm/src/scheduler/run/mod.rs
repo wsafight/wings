@@ -136,7 +136,10 @@ pub(super) fn worker(
             let mask = shared.run_queues.ready_mask.load(Ordering::Acquire);
             let timer_due = shared.run_queues.timer_due();
             let closed = shared.run_queues.closed.load(Ordering::Acquire);
-            if closed || (mask & WAKE_GLOBAL_BIT) != 0 || timer_due {
+            if timer_due {
+                shared.drain_due_timers(Instant::now());
+            }
+            if closed || (mask & WAKE_GLOBAL_BIT) != 0 {
                 let (wake, should_exit) = {
                     let mut state = shared.worker_lock(index, LockPhase::Claim);
                     let wake = state.maintain(shared.identity);

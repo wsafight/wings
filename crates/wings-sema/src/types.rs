@@ -272,4 +272,25 @@ impl Checker {
             self.error("T005", format!("expected {expected}, found {actual}"), span);
         }
     }
+
+    pub(super) fn join_branch_types(&mut self, first: &Type, second: &Type, span: Span) -> Type {
+        if matches!(first, Type::Unknown) {
+            return second.clone();
+        }
+        if matches!(second, Type::Unknown) {
+            return first.clone();
+        }
+        if first == second {
+            return first.clone();
+        }
+        match (first, second) {
+            (Type::NullPid, Type::Pid | Type::ActorPid(_)) => second.clone(),
+            (Type::Pid | Type::ActorPid(_), Type::NullPid) => first.clone(),
+            (Type::Pid, Type::ActorPid(_)) | (Type::ActorPid(_), Type::Pid) => Type::Pid,
+            _ => {
+                self.require(second, first, span);
+                first.clone()
+            }
+        }
+    }
 }

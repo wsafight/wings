@@ -18,7 +18,7 @@ impl Shared {
         let payload = effect.bytes.segment_slice(1, args[1]);
         let capability =
             std::str::from_utf8(cap_raw).map_err(|_| wings_abi::STATUS_INVALID_STRING)?;
-        let (account, grant) = {
+        let (account, grant, cancellation) = {
             let state = self.lock();
             if state.closed {
                 return Err(wings_abi::STATUS_CANCELLED);
@@ -36,9 +36,9 @@ impl Shared {
                     .as_deref()
                     .cloned()
                     .unwrap_or_default(),
+                actor.mailbox.inner.cancellation.clone(),
             )
         };
-        let cancellation = crate::CancellationToken::default();
         let timeout = Duration::from_millis(effect.timeout_ms as u64);
         match self.host_capabilities.call(
             &grant,

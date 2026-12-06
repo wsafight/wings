@@ -307,7 +307,40 @@ impl TimerWheel {
         self.len += 1;
     }
 
+    /// Pops every timer whose deadline is `<= now` in `(deadline, seq)` order
+    /// and refreshes `earliest` once at the end of the batch.
+    pub(in crate::scheduler) fn pop_due_into(
+        &mut self,
+        now: Instant,
+        out: &mut Vec<TimerEntry>,
+    ) -> usize {
+        if self.earliest.is_none_or(|head| head > now) {
+            return 0;
+        }
+        self.harvest_due(now);
+        let mut popped = 0usize;
+        while self
+            .ready
+            .peek()
+            .is_some_and(|id| node_ref(&self.nodes, id).entry.0.deadline <= now)
+        {
+            let Some(id) = self.ready.pop(&mut self.nodes, HeapKind::Ready) else {
+                break;
+            };
+            self.unlink_target(id);
+            let entry = self.free_node(id);
+            self.len -= 1;
+            out.push(entry);
+            popped += 1;
+        }
+        if popped > 0 {
+            self.refresh_earliest();
+        }
+        popped
+    }
+
     /// Pops the earliest `(deadline, seq)` timer whose deadline is `<= now`.
+    #[allow(dead_code)]
     pub(in crate::scheduler) fn pop_due(&mut self, now: Instant) -> Option<TimerEntry> {
         if self.earliest.is_none_or(|head| head > now) {
             return None;
@@ -468,10 +501,13 @@ impl TimerWheel {
         {
             min_deadline = Some(min_deadline.map_or(ov, |cur| cur.min(ov)));
         }
-        let mut mask = self.occupied;
-        while mask != 0 {
-            let idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
+        if self.occupied != 0 {
+            // Wheel slots are partitioned by 1ms ticks starting at
+            // `current_tick`, so the first occupied slot clockwise from
+            // `current_tick` strictly precedes every later occupied slot.
+            let base = (self.current_tick as usize) & (WHEEL_SLOTS - 1);
+            let offset = self.occupied.rotate_right(base as u32).trailing_zeros() as usize;
+            let idx = (base + offset) & (WHEEL_SLOTS - 1);
             for &id in &self.slots[idx] {
                 let d = node_ref(&self.nodes, id).entry.0.deadline;
                 min_deadline = Some(min_deadline.map_or(d, |cur| cur.min(d)));

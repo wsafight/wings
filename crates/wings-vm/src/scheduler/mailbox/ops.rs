@@ -183,7 +183,7 @@ impl SharedMailbox {
             self.inner.claimed.fetch_add(1, Ordering::Acquire);
         }
         let message = unsafe { (*slot.data.get()).assume_init_read() };
-        slot.seq.store(pos + n, Ordering::Relaxed);
+        slot.seq.store(pos + n, Ordering::Release);
         self.prefetch(pos + 1);
         (message, direct)
     }
@@ -210,7 +210,7 @@ impl SharedMailbox {
             backoff.snooze();
         }
         let message = unsafe { (*slot.data.get()).assume_init_read() };
-        slot.seq.store(pos + n, Ordering::Relaxed);
+        slot.seq.store(pos + n, Ordering::Release);
         self.prefetch(pos + 1);
         message
     }
@@ -244,7 +244,7 @@ impl SharedMailbox {
                 break;
             }
             let message = unsafe { (*slot.data.get()).assume_init_read() };
-            slot.seq.store(pos + n, Ordering::Relaxed);
+            slot.seq.store(pos + n, Ordering::Release);
             stash.push_back(message);
             moved += 1;
         }
@@ -384,7 +384,7 @@ impl SharedMailbox {
             backoff.snooze();
         }
         let message = unsafe { (*slot.data.get()).assume_init_read() };
-        slot.seq.store(pos + n, Ordering::Relaxed);
+        slot.seq.store(pos + n, Ordering::Release);
         self.prefetch(pos + 1);
         Some((message, true))
     }

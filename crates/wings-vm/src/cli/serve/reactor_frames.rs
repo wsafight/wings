@@ -72,12 +72,13 @@ pub(super) fn dispatch_http_frame(
     bufs: &mut ReactorBuffers,
 ) -> bool {
     let unconsumed = &conn.read_buf[conn.read_pos..];
-    let Some(header_end) = unconsumed
+    let header_scan = &unconsumed[..unconsumed.len().min(MAX_HTTP_HEADERS_BYTES)];
+    let Some(header_end) = header_scan
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map(|pos| pos + 4)
     else {
-        if unconsumed.len() > MAX_HTTP_HEADERS_BYTES {
+        if unconsumed.len() >= MAX_HTTP_HEADERS_BYTES {
             conn.queue_http_json(
                 400,
                 "Bad Request",

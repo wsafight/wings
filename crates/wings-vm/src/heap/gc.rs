@@ -114,10 +114,13 @@ impl RecordHeap {
                 }
             }
             CollectionPhase::Sweep => {
-                let word_index = collection.cursor;
+                let mut word_index = collection.cursor;
                 let total_words = self.free_bits.len();
                 let mut reclaimed_bytes = 0u64;
-                if word_index < total_words {
+                // Skip up to 8 completely empty words per chunk to avoid
+                // redundant checkpoint round-trips on sparse heaps.
+                let mut skipped_empty = 0usize;
+                while word_index < total_words && skipped_empty < 8 {
                     let base = word_index * 64;
                     let count = self.slots.len().saturating_sub(base).min(64);
                     let valid_mask = if count == 64 {
@@ -126,6 +129,11 @@ impl RecordHeap {
                         (1u64 << count) - 1
                     };
                     let occupied_approx = (!self.free_bits.as_slice()[word_index]) & valid_mask;
+                    if occupied_approx == 0 {
+                        word_index += 1;
+                        skipped_empty += 1;
+                        continue;
+                    }
                     let marked = collection.mark_bits[word_index];
                     collection.retained += (occupied_approx & marked).count_ones() as usize;
                     let mut dead = occupied_approx & !marked;
@@ -172,8 +180,10 @@ impl RecordHeap {
                             self.free_hint = self.free_hint.min(slot_index);
                         }
                     }
-                    collection.cursor = word_index + 1;
+                    word_index += 1;
+                    break;
                 }
+                collection.cursor = word_index;
                 self.account.refund_bytes(reclaimed_bytes);
                 if collection.cursor >= total_words {
                     if let Some(pool) = self.overflow.as_mut() {

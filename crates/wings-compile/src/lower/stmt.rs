@@ -122,7 +122,10 @@ impl Lowerer<'_> {
                 Statement::Let { name, value, .. } => {
                     let register = self.expression(value)?;
                     if name.text != "_" && !name.text.is_empty() {
-                        self.bindings.insert(name.text.clone(), register);
+                        let prev = self.bindings.insert(name.text.clone(), register);
+                        if let Some(scope) = self.shadow_scopes.last_mut() {
+                            scope.entry(name.text.clone()).or_insert(prev);
+                        }
                     }
                 }
                 Statement::Assign {

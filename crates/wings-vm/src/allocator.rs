@@ -308,6 +308,13 @@ impl WingsAllocator {
 
     #[inline]
     fn release(&self, req_delta: u64, usable_delta: u64) {
+        if ACTIVE_LIMIT.0.load(Ordering::Relaxed) != 0 {
+            flush_active(ActivePending {
+                requested: -(req_delta as i64),
+                usable: -(usable_delta as i64),
+            });
+            return;
+        }
         active_add(-(req_delta as i64), -(usable_delta as i64));
     }
 }

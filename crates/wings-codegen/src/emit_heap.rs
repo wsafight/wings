@@ -271,7 +271,7 @@ pub(super) fn emit_heap_op(
                     [Some(value), Some(start), Some(length)],
                 ),
                 Operation::ConcatStrings(left, right) => {
-                    let inplace = left != right
+                    let inplace = analysis.alias_class(left) != analysis.alias_class(right)
                         && analysis.inplace_safe(
                             left,
                             index,

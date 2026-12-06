@@ -310,8 +310,8 @@ impl ScalarModule {
         actor_index: Option<usize>,
     ) -> Result<Self, String> {
         let init_sym = match actor_index {
-            Some(a) => bundle_initializer_symbol(a),
-            None => INITIALIZER_SYMBOL.to_string(),
+            Some(a) => format!("{}\0", bundle_initializer_symbol(a)),
+            None => format!("{INITIALIZER_SYMBOL}\0"),
         };
         let meta_sym = match actor_index {
             Some(a) => format!("{}\0", bundle_direct_meta_symbol(a)),
@@ -332,8 +332,8 @@ impl ScalarModule {
             .map_err(|error| error.to_string())?;
         for index in 0..manifest.handlers.len() {
             let h_sym = match actor_index {
-                Some(a) => bundle_handler_symbol(a, index),
-                None => handler_symbol(index),
+                Some(a) => format!("{}\0", bundle_handler_symbol(a, index)),
+                None => format!("{}\0", handler_symbol(index)),
             };
             entries.push(unsafe {
                 *library
@@ -341,8 +341,8 @@ impl ScalarModule {
                     .map_err(|error| error.to_string())?
             });
             let d_sym = match actor_index {
-                Some(a) => bundle_direct_handler_symbol(a, index),
-                None => direct_handler_symbol(index),
+                Some(a) => format!("{}\0", bundle_direct_handler_symbol(a, index)),
+                None => format!("{}\0", direct_handler_symbol(index)),
             };
             let direct = unsafe {
                 library

@@ -130,6 +130,22 @@ pub struct Token {
     pub span: Span,
 }
 
+enum InterpFrame {
+    Brace,
+    String { is_fstring: bool, escaped: bool },
+}
+
+fn is_fstring_prefix(bytes: &[u8], quote_offset: usize) -> bool {
+    if quote_offset == 0 || bytes[quote_offset - 1] != b'f' {
+        return false;
+    }
+    if quote_offset == 1 {
+        return true;
+    }
+    let prev = bytes[quote_offset - 2];
+    !(prev.is_ascii_alphanumeric() || prev == b'_')
+}
+
 fn scan_string_body(
     text: &str,
     mut offset: usize,
@@ -138,30 +154,73 @@ fn scan_string_body(
 ) -> (usize, bool) {
     let bytes = text.as_bytes();
     let mut escaped = false;
-    let mut brace_depth = 0usize;
-    let mut in_nested_string = false;
-    let mut nested_escaped = false;
+    let mut stack: Vec<InterpFrame> = Vec::new();
     while let Some(next) = text[offset..].chars().next() {
         if matches!(next, '\n' | '\r') {
             return (offset, false);
         }
         let step = next.len_utf8();
-        if brace_depth > 0 {
-            offset += step;
-            if in_nested_string {
-                if nested_escaped {
-                    nested_escaped = false;
-                } else if next == '\\' {
-                    nested_escaped = true;
-                } else if next == '"' {
-                    in_nested_string = false;
+        if let Some(top) = stack.last_mut() {
+            match top {
+                InterpFrame::String {
+                    is_fstring: nested_f,
+                    escaped: nested_esc,
+                } => {
+                    if *nested_esc {
+                        *nested_esc = false;
+                        offset += step;
+                    } else if next == '\\' {
+                        *nested_esc = true;
+                        offset += step;
+                    } else if next == '"' {
+                        stack.pop();
+                        offset += step;
+                    } else if *nested_f && next == '{' {
+                        if bytes.get(offset + 1) == Some(&b'{') {
+                            offset += 2;
+                        } else if stack.len() < 64 {
+                            stack.push(InterpFrame::Brace);
+                            offset += 1;
+                        } else {
+                            return (offset, false);
+                        }
+                    } else if !*nested_f && next == '$' && bytes.get(offset + 1) == Some(&b'{') {
+                        if stack.len() < 64 {
+                            stack.push(InterpFrame::Brace);
+                            offset += 2;
+                        } else {
+                            return (offset, false);
+                        }
+                    } else {
+                        offset += step;
+                    }
                 }
-            } else if next == '"' {
-                in_nested_string = true;
-            } else if next == '{' {
-                brace_depth += 1;
-            } else if next == '}' {
-                brace_depth -= 1;
+                InterpFrame::Brace => {
+                    if next == '"' {
+                        if stack.len() < 64 {
+                            let nested_f = is_fstring_prefix(bytes, offset);
+                            stack.push(InterpFrame::String {
+                                is_fstring: nested_f,
+                                escaped: false,
+                            });
+                            offset += step;
+                        } else {
+                            return (offset, false);
+                        }
+                    } else if next == '{' {
+                        if stack.len() < 64 {
+                            stack.push(InterpFrame::Brace);
+                            offset += step;
+                        } else {
+                            return (offset, false);
+                        }
+                    } else if next == '}' {
+                        stack.pop();
+                        offset += step;
+                    } else {
+                        offset += step;
+                    }
+                }
             }
             continue;
         }
@@ -184,12 +243,12 @@ fn scan_string_body(
                 offset += 2;
                 continue;
             }
-            brace_depth = 1;
+            stack.push(InterpFrame::Brace);
             offset += 1;
             continue;
         }
         if allow_dollar_interp && next == '$' && bytes.get(offset + 1) == Some(&b'{') {
-            brace_depth = 1;
+            stack.push(InterpFrame::Brace);
             offset += 2;
             continue;
         }

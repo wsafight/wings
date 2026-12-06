@@ -230,6 +230,12 @@ pub(crate) unsafe fn allocate_host_bytes(
         return Err(STATUS_INVALID_CONTROL);
     }
     unsafe { AotHeap::sync_from_context_ptr(context) };
+    let result = unsafe { allocate_host_bytes_inner(context, bytes) };
+    unsafe { AotHeap::sync_to_context_ptr(context) };
+    result
+}
+
+unsafe fn allocate_host_bytes_inner(context: &mut ScalarContext, bytes: &[u8]) -> Result<u64, u32> {
     let pointer = context.heap_data.cast::<AotHeap>();
     let mut buffer = unsafe { acquire_managed_buffer(context, bytes.len()) }?;
     buffer.as_mut_vec().extend_from_slice(bytes);
@@ -243,7 +249,6 @@ pub(crate) unsafe fn allocate_host_bytes(
                 .allocate_bytes_chunk(&mut buffer, &mut cursor);
             match result {
                 Ok(Some(reference)) => {
-                    unsafe { AotHeap::sync_to_context_ptr(context) };
                     return Ok(reference.encoded());
                 }
                 Ok(None) => {}
@@ -254,7 +259,6 @@ pub(crate) unsafe fn allocate_host_bytes(
             unsafe { collect_managed(context) }?;
         }
     }
-    unsafe { AotHeap::sync_to_context_ptr(context) };
     Err(STATUS_HEAP_EXHAUSTED)
 }
 

@@ -630,6 +630,15 @@ fn reactor_rejects_http_smuggling_headers_with_400() {
         "got: {chunked}"
     );
 
+    let mut oversized_headers = Vec::from(&b"GET /healthz HTTP/1.1\r\nHost: x\r\nX-Pad: "[..]);
+    oversized_headers.resize(oversized_headers.len() + 9000, b'a');
+    oversized_headers.extend_from_slice(b"\r\n\r\n");
+    let oversized = exchange(&oversized_headers);
+    assert!(
+        oversized.starts_with("HTTP/1.1 400 Bad Request"),
+        "got: {oversized}"
+    );
+
     // Well-formed requests still pass through unaffected.
     let health = exchange(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     assert!(health.starts_with("HTTP/1.1 200 OK"), "got: {health}");
@@ -638,4 +647,22 @@ fn reactor_rejects_http_smuggling_headers_with_400() {
     server.join().unwrap();
     drop((handle, scheduler, tenant));
     assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn json_scratch_rejects_oversized_object_fields() {
+    let mut body = String::from(r#"{"message":"ping","args":[{"#);
+    for idx in 0..300 {
+        if idx > 0 {
+            body.push(',');
+        }
+        body.push_str(&format!("\"k{idx}\":1"));
+    }
+    body.push_str("}]}");
+    let mut scratch = super::json_arena::JsonScratch::default();
+    let err = scratch
+        .parse_envelope(body.as_bytes())
+        .err()
+        .expect("object with >256 fields must be rejected");
+    assert!(err.contains("field limit"), "unexpected error: {err}");
 }

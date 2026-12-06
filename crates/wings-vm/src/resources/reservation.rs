@@ -459,13 +459,13 @@ impl Reservation {
 
 impl EnvelopeCharge {
     pub(crate) fn into_raw(self) -> (u32, bool, bool) {
-        let me = std::mem::ManuallyDrop::new(self);
+        let mut me = std::mem::ManuallyDrop::new(self);
         let bytes = me.bytes;
         let has_msg = me.messages != 0;
         let gated = me.gated;
         // Safety: `ManuallyDrop` skips `EnvelopeCharge::drop` (which would
         // refund the charge); we still drop the owned `ResourceAccount` `Arc`.
-        unsafe { std::ptr::drop_in_place(std::ptr::from_ref(&me.account) as *mut ResourceAccount) };
+        unsafe { std::ptr::drop_in_place(&mut me.account) };
         (bytes, has_msg, gated)
     }
 
@@ -537,25 +537,25 @@ impl Drop for EnvelopeCharge {
 impl Reservation {
     #[inline]
     pub(crate) fn into_raw_bytes(self) -> u64 {
-        let me = std::mem::ManuallyDrop::new(self);
+        let mut me = std::mem::ManuallyDrop::new(self);
         debug_assert!(
             me.amount.processes == 0 && me.amount.messages == 0 && me.amount.requests == 0
         );
         let bytes = me.amount.bytes;
         // Safety: `ManuallyDrop` skips `Reservation::drop` (which would refund
         // the charge); we still drop the owned `ResourceAccount` `Arc`.
-        unsafe { std::ptr::drop_in_place(std::ptr::from_ref(&me.account) as *mut ResourceAccount) };
+        unsafe { std::ptr::drop_in_place(&mut me.account) };
         bytes
     }
 
     #[inline]
     pub(crate) fn into_raw_actor_bytes(self) -> u64 {
-        let me = std::mem::ManuallyDrop::new(self);
+        let mut me = std::mem::ManuallyDrop::new(self);
         debug_assert!(
             me.amount.processes == 1 && me.amount.messages == 0 && me.amount.requests == 0
         );
         let bytes = me.amount.bytes;
-        unsafe { std::ptr::drop_in_place(std::ptr::from_ref(&me.account) as *mut ResourceAccount) };
+        unsafe { std::ptr::drop_in_place(&mut me.account) };
         bytes
     }
 

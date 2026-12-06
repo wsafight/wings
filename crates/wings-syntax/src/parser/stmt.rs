@@ -77,6 +77,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
         // restore, each nested block silently refunded the outer counter and
         // unbounded `else if` chains bypassed the 256-node limit entirely.
         let outer_expression_nodes = self.expression_nodes;
+        let outer_limit_reported = self.expression_limit_reported;
         let start = self
             .expect(TokenKind::LeftBrace, "expected '{' before block")
             .start;
@@ -177,6 +178,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
             .end;
         self.block_depth -= 1;
         self.expression_nodes = outer_expression_nodes;
+        self.expression_limit_reported = outer_limit_reported;
         Block {
             statements,
             tail,

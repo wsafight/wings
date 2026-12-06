@@ -329,8 +329,12 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
             if self.at(TokenKind::If) {
                 self.expression_nodes += 1;
                 if self.expression_nodes > 256 {
-                    self.error("expression exceeds the 256-node frontend limit");
+                    if !self.expression_limit_reported {
+                        self.error("expression exceeds the 256-node frontend limit");
+                        self.expression_limit_reported = true;
+                    }
                     let err_span = self.current().span;
+                    self.recover_expression_tail();
                     final_else = Some(Block {
                         statements: Vec::new(),
                         tail: Some(Box::new(Expr {

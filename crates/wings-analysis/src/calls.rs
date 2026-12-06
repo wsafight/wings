@@ -113,14 +113,16 @@ pub fn acyclic_chain_costs(edges: &[Vec<usize>], weights: &[usize]) -> Vec<usize
     // processed.
     let mut cost = vec![0usize; n];
     for (component, members) in components.iter().enumerate() {
+        let mut scc_out = 0usize;
         for &member in members {
-            let mut best = 0usize;
             for &target in &edges[member] {
                 if target < n && component_of[target] != component {
-                    best = best.max(cost[target]);
+                    scc_out = scc_out.max(cost[target]);
                 }
             }
-            cost[member] = weights[member].saturating_add(best);
+        }
+        for &member in members {
+            cost[member] = weights[member].saturating_add(scc_out);
         }
     }
     cost
@@ -159,8 +161,8 @@ mod tests {
         let costs = acyclic_chain_costs(&graph, &unit);
         // 0 counts itself plus the best outgoing chain (2 -> 3).
         assert_eq!(costs[0], 3);
-        // 1 counts itself plus outgoing entries into 0's component once.
-        assert_eq!(costs[1], 1);
+        // 1 can reach the same outgoing chain via 0 inside the shared SCC.
+        assert_eq!(costs[1], 3);
         assert_eq!(costs[2], 2);
         assert_eq!(costs[3], 1);
     }
