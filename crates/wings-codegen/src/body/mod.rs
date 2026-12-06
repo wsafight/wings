@@ -152,38 +152,13 @@ pub(super) fn compile_body(
     let exit = builder.create_block();
     builder.append_block_param(exit, types::I32);
     let roots = frame::setup_shadow_roots(&mut builder, pointer_type, context_ptr, plan.capacity);
-    let heap_output = uses_heap.then(|| {
-        let slot = builder.create_sized_stack_slot(StackSlotData::new(
-            StackSlotKind::ExplicitSlot,
-            if function
-                .instructions
-                .iter()
-                .enumerate()
-                .any(|(index, instruction)| {
-                    !analysis.elided[index]
-                        && matches!(instruction.operation, Operation::RecordNew { .. })
-                })
-            {
-                80
-            } else {
-                24
-            },
-            3,
-        ));
-        builder.ins().stack_addr(pointer_type, slot, 0)
-    });
-    let effect_arguments = function
-        .instructions
-        .iter()
-        .any(|instruction| effects::is_effect_op(&instruction.operation))
-        .then(|| {
-            let slot = builder.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                64 * 8 + EFFECT_ARGUMENT_OFFSET as u32,
-                3,
-            ));
-            builder.ins().stack_addr(pointer_type, slot, 0)
-        });
+    let (heap_output, effect_arguments) = frame::setup_call_scratches(
+        &mut builder,
+        pointer_type,
+        function,
+        &analysis.elided,
+        uses_heap,
+    );
     let mut registers = Vec::new();
     let mut branches: Vec<(Block, Block, bool)> = Vec::new();
     let mut loops = Vec::new();
@@ -469,6 +444,26 @@ pub(super) fn compile_body(
                 literals[index],
                 wings_abi::HEAP_STRING_LITERAL,
                 value.len(),
+                exit,
+            )?,
+            Operation::FormatString {
+                ref blob,
+                ref pieces,
+                ref arguments,
+            } => literals::emit_format_string_op(
+                &mut builder,
+                pointer_type,
+                context_ptr,
+                budget,
+                heap_signature,
+                heap_output,
+                literals[index],
+                function,
+                blob.len(),
+                pieces,
+                arguments,
+                &plan.at[index + 1],
+                &registers,
                 exit,
             )?,
             Operation::BytesLiteral(ref value) => literals::emit_literal_op(

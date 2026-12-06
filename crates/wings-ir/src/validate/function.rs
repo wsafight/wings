@@ -45,6 +45,38 @@ impl Function {
                 Operation::StringLiteral(ref value) => {
                     instruction.ty == ValueType::StringRef && value.len() <= 65536
                 }
+                Operation::FormatString {
+                    ref blob,
+                    ref pieces,
+                    ref arguments,
+                } => {
+                    instruction.ty == ValueType::StringRef
+                        && !pieces.is_empty()
+                        && pieces.len() <= wings_abi::MAX_FORMAT_PIECES
+                        && arguments.len() <= pieces.len()
+                        && blob.len() <= 65536
+                        && pieces.iter().all(|piece| match *piece {
+                            FormatPiece::Literal { offset, len } => (offset as usize)
+                                .checked_add(len as usize)
+                                .is_some_and(|end| {
+                                    end <= blob.len()
+                                        && blob.is_char_boundary(offset as usize)
+                                        && blob.is_char_boundary(end)
+                                }),
+                            FormatPiece::String(idx) => {
+                                arguments.get(idx).and_then(|&r| types.get(r))
+                                    == Some(&ValueType::StringRef)
+                            }
+                            FormatPiece::Int(idx) => {
+                                arguments.get(idx).and_then(|&r| types.get(r))
+                                    == Some(&ValueType::Int)
+                            }
+                            FormatPiece::Bool(idx) => {
+                                arguments.get(idx).and_then(|&r| types.get(r))
+                                    == Some(&ValueType::Bool)
+                            }
+                        })
+                }
                 Operation::BytesLiteral(ref value) => {
                     instruction.ty == ValueType::BytesRef && value.len() <= 65536
                 }
@@ -467,6 +499,7 @@ pub fn operands(operation: &Operation) -> impl Iterator<Item = Register> + '_ {
             ..
         } => ([Some(delay), None], arguments),
         Operation::Call { ref arguments, .. } => ([None, None], arguments),
+        Operation::FormatString { ref arguments, .. } => ([None, None], arguments),
         Operation::RecordNew { ref arguments, .. } => ([None, None], arguments),
         Operation::RecordField { value, .. } => ([Some(value), None], &[]),
         Operation::Send {

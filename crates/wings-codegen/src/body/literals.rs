@@ -11,6 +11,7 @@ pub(super) fn declare_literals(
     for instruction in &function.instructions {
         let raw_bytes: Option<&[u8]> = match &instruction.operation {
             Operation::StringLiteral(value) => Some(value.as_bytes()),
+            Operation::FormatString { blob, .. } if !blob.is_empty() => Some(blob.as_bytes()),
             Operation::BytesLiteral(value) => Some(value.as_slice()),
             _ => None,
         };
@@ -92,6 +93,100 @@ pub(super) fn emit_to_string_op(
         op_code,
         operand,
         heap_output.ok_or("missing heap operation scratch")?,
+        exit,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_format_string_op(
+    builder: &mut FunctionBuilder<'_>,
+    pointer_type: types::Type,
+    context_ptr: Value,
+    budget: BudgetVars,
+    heap_signature: SigRef,
+    heap_output: Option<Value>,
+    literal: Option<GlobalValue>,
+    function: &Function,
+    blob_len: usize,
+    pieces: &[wings_ir::FormatPiece],
+    arguments: &[usize],
+    live_after: &[usize],
+    registers: &[Value],
+    exit: Block,
+) -> Result<Value, String> {
+    let output = heap_output.ok_or("missing format string scratch")?;
+    let blob_addr = if blob_len == 0 {
+        builder.ins().iconst(pointer_type, 0)
+    } else {
+        builder
+            .ins()
+            .global_value(pointer_type, literal.ok_or("missing format literal data")?)
+    };
+    let blob_addr_i64 = if pointer_type == types::I64 {
+        blob_addr
+    } else {
+        builder.ins().uextend(types::I64, blob_addr)
+    };
+    builder
+        .ins()
+        .store(MemFlags::new(), blob_addr_i64, output, 0);
+    let header = (blob_len as u64) | ((pieces.len() as u64) << 32);
+    let header_val = builder.ins().iconst(types::I64, header as i64);
+    builder.ins().store(MemFlags::new(), header_val, output, 8);
+    let zero = builder.ins().iconst(types::I64, 0);
+    for (idx, piece) in pieces.iter().enumerate() {
+        let (desc, val) = match *piece {
+            wings_ir::FormatPiece::Literal { offset, len } => {
+                let d = wings_abi::FORMAT_PIECE_LITERAL
+                    | (u64::from(offset) << 8)
+                    | (u64::from(len) << 32);
+                (d, zero)
+            }
+            wings_ir::FormatPiece::String(arg_i) => {
+                (wings_abi::FORMAT_PIECE_STRING, registers[arguments[arg_i]])
+            }
+            wings_ir::FormatPiece::Int(arg_i) => {
+                (wings_abi::FORMAT_PIECE_INT, registers[arguments[arg_i]])
+            }
+            wings_ir::FormatPiece::Bool(arg_i) => {
+                (wings_abi::FORMAT_PIECE_BOOL, registers[arguments[arg_i]])
+            }
+        };
+        let desc_val = builder.ins().iconst(types::I64, desc as i64);
+        let base_off = (16 + idx * 16) as i32;
+        builder
+            .ins()
+            .store(MemFlags::new(), desc_val, output, base_off);
+        builder
+            .ins()
+            .store(MemFlags::new(), val, output, base_off + 8);
+    }
+    let inplace = matches!(pieces.first(), Some(wings_ir::FormatPiece::String(0)))
+        && arguments.first().is_some_and(|&arg0| {
+            !live_after.contains(&arg0)
+                && function.state != arg0
+                && function.reply != arg0
+                && !arguments[1..].contains(&arg0)
+        });
+    let op_code = if inplace {
+        wings_abi::HEAP_FORMAT_STRING | wings_abi::HEAP_OP_INPLACE_FLAG
+    } else {
+        wings_abi::HEAP_FORMAT_STRING
+    };
+    let arg_i64 = if pointer_type == types::I64 {
+        output
+    } else {
+        builder.ins().uextend(types::I64, output)
+    };
+    Ok(call_heap(
+        builder,
+        pointer_type,
+        context_ptr,
+        budget,
+        heap_signature,
+        op_code,
+        arg_i64,
+        output,
         exit,
     ))
 }

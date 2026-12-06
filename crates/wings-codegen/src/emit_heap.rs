@@ -267,10 +267,18 @@ pub(super) fn emit_heap_op(
                     wings_abi::HEAP_STRING_SLICE,
                     [Some(value), Some(start), Some(length)],
                 ),
-                Operation::ConcatStrings(left, right) => (
-                    wings_abi::HEAP_CONCAT_STRINGS,
-                    [Some(left), Some(right), None],
-                ),
+                Operation::ConcatStrings(left, right) => {
+                    let inplace = left != right
+                        && !live_after.contains(&left)
+                        && function.state != left
+                        && function.reply != left;
+                    let op = if inplace {
+                        wings_abi::HEAP_CONCAT_STRINGS | wings_abi::HEAP_OP_INPLACE_FLAG
+                    } else {
+                        wings_abi::HEAP_CONCAT_STRINGS
+                    };
+                    (op, [Some(left), Some(right), None])
+                }
                 Operation::FillBytes(length, value) => (
                     wings_abi::HEAP_FILL_BYTES,
                     [Some(length), Some(value), None],

@@ -127,6 +127,7 @@ impl Drop for AotHeap {
     }
 }
 
+mod format;
 mod hibernate;
 mod ops;
 mod record_transfer;
@@ -309,6 +310,7 @@ impl AotHeap {
         } else if ty == wings_abi::ValueType::StringRef {
             let reference = self.heap.import_reference(encoded as u64)?;
             self.heap.string_bytes(reference)?;
+            self.heap.shrink_string_slack(reference);
             self.heap.pin_shared(reference);
             let previous = self.committed.replace(reference);
             if let Some(old_ref) = previous {

@@ -2558,3 +2558,115 @@ fn slot_unique_flag_tracks_inline_records_cons_cells_commits_children_and_gc() {
     drop((heap, acc, tenant));
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn format_string_fuses_parts_reuses_unique_slot_in_place_and_refunds_slack_on_commit() {
+    let limits = Resources {
+        bytes: 128 << 10,
+        ..Resources::default()
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant(limits).unwrap();
+    let account = tenant.process(limits).unwrap();
+    let mut heap = AotHeap::new(&account, 4).unwrap();
+    let flag = std::sync::atomic::AtomicU32::new(0);
+    let mut ctx = context(&mut heap, &flag);
+    ctx.remaining_steps = 100_000;
+    ctx.slice_remaining = 100_000;
+
+    // Allocate initial unique string "start:"
+    let init_lit = "start:🚀";
+    let mut out = 0u64;
+    let init_args = [init_lit.as_ptr() as usize as i64, init_lit.len() as i64, 0];
+    assert_eq!(
+        unsafe {
+            heap_call(
+                &mut ctx,
+                wings_abi::HEAP_STRING_LITERAL,
+                init_args.as_ptr() as usize as u64,
+                &mut out,
+            )
+        },
+        STATUS_OK
+    );
+    let mut acc = out;
+    let initial_collections = heap.stats().collections;
+
+    // Perform 200 in-place `FormatString` appends on a 4-slot heap without triggering GC!
+    let sep = "#";
+    for step in 0..200i64 {
+        let mut scratch = [0u64; 2 + 6];
+        scratch[0] = sep.as_ptr() as usize as u64;
+        scratch[1] = (sep.len() as u64) | (3u64 << 32);
+        // Piece 0: String(acc)
+        scratch[2] = wings_abi::FORMAT_PIECE_STRING;
+        scratch[3] = acc;
+        // Piece 1: Literal("#")
+        scratch[4] = wings_abi::FORMAT_PIECE_LITERAL | ((sep.len() as u64) << 32);
+        scratch[5] = 0;
+        // Piece 2: Int(step)
+        scratch[6] = wings_abi::FORMAT_PIECE_INT;
+        scratch[7] = step as u64;
+
+        let mut next_out = 0u64;
+        assert_eq!(
+            unsafe {
+                heap_call(
+                    &mut ctx,
+                    wings_abi::HEAP_FORMAT_STRING | wings_abi::HEAP_OP_INPLACE_FLAG,
+                    scratch.as_ptr() as usize as u64,
+                    &mut next_out,
+                )
+            },
+            STATUS_OK
+        );
+        // Same slot index reused with bumped generation.
+        assert_eq!(next_out as u32, acc as u32);
+        assert_ne!(next_out >> 32, acc >> 32);
+        acc = next_out;
+    }
+    assert_eq!(heap.stats().collections, initial_collections);
+    assert_eq!(heap.stats().allocated, 1);
+
+    let mut expected = String::from(init_lit);
+    for step in 0..200 {
+        expected.push('#');
+        expected.push_str(&step.to_string());
+    }
+    let acc_ref = heap.heap.import_reference(acc).unwrap();
+    let (bytes, char_len) = heap.heap.string_view(acc_ref).unwrap();
+    assert_eq!(bytes, expected.as_bytes());
+    assert_eq!(char_len, expected.chars().count());
+
+    // Committing shrinks over-reserved 2x amortized slack and pins unique -> 0.
+    heap.commit_typed(wings_abi::ValueType::StringRef, acc as i64)
+        .unwrap();
+    let mut next_scratch = [0u64; 2 + 4];
+    next_scratch[0] = sep.as_ptr() as usize as u64;
+    next_scratch[1] = (sep.len() as u64) | (2u64 << 32);
+    next_scratch[2] = wings_abi::FORMAT_PIECE_STRING;
+    next_scratch[3] = acc;
+    next_scratch[4] = wings_abi::FORMAT_PIECE_BOOL;
+    next_scratch[5] = 1;
+    let mut after_commit = 0u64;
+    assert_eq!(
+        unsafe {
+            heap_call(
+                &mut ctx,
+                wings_abi::HEAP_FORMAT_STRING | wings_abi::HEAP_OP_INPLACE_FLAG,
+                next_scratch.as_ptr() as usize as u64,
+                &mut after_commit,
+            )
+        },
+        STATUS_OK
+    );
+    // Committed state was NOT mutated in place; a distinct slot was allocated!
+    assert_ne!(after_commit as u32, acc as u32);
+    assert_eq!(
+        heap.heap.string_bytes(acc_ref).unwrap(),
+        expected.as_bytes()
+    );
+
+    drop((heap, account, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}

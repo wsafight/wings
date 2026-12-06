@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use wings_abi::ValueType;
 use wings_ir::{
-    Comparison, ExternalActor, ExternalHandler, Function, Handler, Instruction, MAX_OPERATIONS,
-    Operation, Operator, Procedure, Program, Register,
+    Comparison, ExternalActor, ExternalHandler, FormatPiece, Function, Handler, Instruction,
+    MAX_OPERATIONS, Operation, Operator, Procedure, Program, Register,
 };
 use wings_sema::{Analysis, Type};
 use wings_syntax::ast::{

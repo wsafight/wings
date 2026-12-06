@@ -30,10 +30,23 @@ pub enum Comparison {
     GreaterEqual,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormatPiece {
+    Literal { offset: u32, len: u32 },
+    String(usize),
+    Int(usize),
+    Bool(usize),
+}
+
 #[derive(Clone, Debug)]
 pub enum Operation {
     Constant(i64),
     StringLiteral(String),
+    FormatString {
+        blob: String,
+        pieces: Vec<FormatPiece>,
+        arguments: Vec<Register>,
+    },
     BytesLiteral(Vec<u8>),
     IntToString(Register),
     BoolToString(Register),

@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicU32;
 
 use serde::{Deserialize, Serialize};
 
-pub const SCALAR_ABI_VERSION: u32 = 30;
+pub const SCALAR_ABI_VERSION: u32 = 31;
 pub const HEAP_SLOT_BYTES: u32 = 32;
 pub const HEAP_SLOT_SHIFT: u32 = 5;
 pub const HEAP_SLOT_INLINE_OFFSET: i32 = 0;
@@ -78,6 +78,12 @@ pub const HEAP_STRING_SLICE: u32 = 23;
 pub const HEAP_INT_TO_STRING: u32 = 24;
 pub const HEAP_BOOL_TO_STRING: u32 = 25;
 pub const HEAP_BYTES_LITERAL: u32 = 26;
+pub const HEAP_FORMAT_STRING: u32 = 27;
+pub const MAX_FORMAT_PIECES: usize = 16;
+pub const FORMAT_PIECE_LITERAL: u64 = 0;
+pub const FORMAT_PIECE_STRING: u64 = 1;
+pub const FORMAT_PIECE_INT: u64 = 2;
+pub const FORMAT_PIECE_BOOL: u64 = 3;
 /// Bit flag on `HEAP_REPLACE_BYTE` / `HEAP_REPLACE_I64_BE` indicating the
 /// compiler proved the source reference is linearly consumed (dead after the
 /// operation), permitting FBIP in-place mutation when uniquely owned.
