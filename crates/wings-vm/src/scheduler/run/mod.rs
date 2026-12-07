@@ -37,8 +37,6 @@ struct Claim {
     image: DetachedProcess,
     message: Envelope,
     mailbox: SharedMailbox,
-    fused_direct: Option<PreparedDirect>,
-    prechecked_direct: bool,
 }
 
 pub(super) struct AcquiredActor {
@@ -63,6 +61,37 @@ fn map_outcome(result: Result<ExecutionStatus, String>) -> Result<Option<Request
         Ok(ExecutionStatus::CompleteString(reply)) => Ok(Some(RequestOutcome::ReplyString(reply))),
         Ok(ExecutionStatus::CompleteRecord(reply)) => Ok(Some(RequestOutcome::ReplyRecord(reply))),
         Err(error) => Err(error),
+    }
+}
+
+impl Shared {
+    pub(super) fn push_stealable_suspended(&self, running: run::Running, from_worker: usize) {
+        let mut queue = self
+            .suspended_steal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.push_back(running);
+        self.suspended_steal_count.fetch_add(1, Ordering::Release);
+        drop(queue);
+        self.run_queues.changed.wake_one_other(1u32 << from_worker);
+    }
+
+    pub(super) fn try_steal_suspended(&self) -> Option<run::Running> {
+        if self.suspended_steal_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut queue = self
+            .suspended_steal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let running = queue.pop_front()?;
+        self.suspended_steal_count.fetch_sub(1, Ordering::Release);
+        Some(running)
+    }
+
+    #[inline]
+    pub(super) fn has_stealable_suspended(&self) -> bool {
+        self.suspended_steal_count.load(Ordering::Acquire) > 0
     }
 }
 
@@ -170,19 +199,7 @@ pub(super) fn worker(
                 continue;
             }
         }
-        let (mut claim, wake, should_exit) = if let Some(mut fused) = pending_claim.take() {
-            if fibers.can_run_direct_image_index(
-                &fused.mailbox.inner.module,
-                &fused.image,
-                fused.message.handler_index(),
-                fused.message.max_steps,
-                shared.config.slice_steps,
-                yield_observed,
-            ) {
-                fused.fused_direct = fibers
-                    .prepare_direct_account(fused.image.is_failed(), &fused.mailbox.inner.account)
-                    .ok();
-            }
+        let (mut claim, wake, should_exit) = if let Some(fused) = pending_claim.take() {
             (Some(fused), WakeSignal::NONE, false)
         } else {
             let mask = shared.run_queues.ready_mask.load(Ordering::Acquire);
@@ -192,6 +209,7 @@ pub(super) fn worker(
                 && shared.run_queues.is_empty(index)
                 && (mask & watch) == 0
                 && !can_steal
+                && !shared.has_stealable_suspended()
                 && !timer_due
             {
                 // Nothing is queued for this worker and no global maintenance bit
@@ -215,7 +233,8 @@ pub(super) fn worker(
                         let mut state = shared.worker_lock(index, LockPhase::Claim);
                         let wake = state.maintain(shared.identity);
                         let closed_now = state.closed;
-                        let should_exit = closed_now && local.is_empty();
+                        let should_exit =
+                            closed_now && local.is_empty() && !shared.has_stealable_suspended();
                         (wake, closed_now, should_exit)
                     };
                     let acquired = if closed_now {
@@ -230,32 +249,11 @@ pub(super) fn worker(
                 // `exec.owner = Some(index)` is published, this worker is the
                 // exclusive consumer of `mailbox`.
                 let claim = acquired.map(|acquired| {
-                    let (message, fused_direct) = acquired.mailbox.pop_for_claim_direct(|front| {
-                        if fibers.can_run_direct_image_index(
-                            &acquired.mailbox.inner.module,
-                            &acquired.image,
-                            front.handler_index(),
-                            front.max_steps,
-                            shared.config.slice_steps,
-                            yield_observed,
-                        ) {
-                            fibers
-                                .prepare_direct_account(
-                                    acquired.image.is_failed(),
-                                    &acquired.mailbox.inner.account,
-                                )
-                                .ok()
-                        } else {
-                            None
-                        }
-                    });
-                    let prechecked_direct = fused_direct.is_some();
+                    let message = acquired.mailbox.pop_for_claim();
                     Claim {
                         image: acquired.image,
                         message,
                         mailbox: acquired.mailbox,
-                        fused_direct,
-                        prechecked_direct,
                     }
                 });
                 (claim, wake, should_exit)
@@ -266,9 +264,7 @@ pub(super) fn worker(
             break;
         }
         let attempted = claim.is_some();
-        if let Some(fast_claim) =
-            claim.take_if(|claim| claim.fused_direct.is_some() || claim.message.fast_eligible())
-        {
+        if let Some(fast_claim) = claim.take_if(|claim| claim.message.fast_eligible()) {
             let max_batch = if had_local { 1 } else { MAX_BACKLOG_BATCH };
             let (progressed, continued) = run_fast_claim(
                 &shared,
@@ -313,7 +309,19 @@ pub(super) fn worker(
                 }
                 None => {
                     prefer_local = false;
-                    local.pop_front()
+                    local.pop_front().or_else(|| {
+                        let stolen = shared.try_steal_suspended()?;
+                        {
+                            let mut exec = stolen.mailbox.exec_lock();
+                            if exec.owner != Some(index) {
+                                if exec.owner.is_some() {
+                                    exec.migrations = exec.migrations.saturating_add(1);
+                                }
+                                exec.owner = Some(index);
+                            }
+                        }
+                        Some(stolen)
+                    })
                 }
             };
             if let Some(active) = next_active {
@@ -357,6 +365,7 @@ pub(super) fn worker(
                         (m & bit) != 0
                             || ((m & !watch) != 0 && shared.run_queues.has_stealable(index))
                     }
+                    || shared.has_stealable_suspended()
                     || shared.run_queues.timer_due()
             };
             let mut backoff = super::locks::Backoff::new();
@@ -390,7 +399,8 @@ pub(super) fn worker(
         let (should_break, sleep_duration) = if !attempted
             && (!shared.run_queues.is_empty_seqcst(index)
                 || (shared.run_queues.ready_mask.load(Ordering::SeqCst) & watch) != 0
-                || shared.run_queues.has_stealable(index))
+                || shared.run_queues.has_stealable(index)
+                || shared.has_stealable_suspended())
         {
             (false, None)
         } else if !shared.run_queues.closed.load(Ordering::SeqCst) {
@@ -400,7 +410,7 @@ pub(super) fn worker(
             }
         } else {
             let mut state = shared.lock();
-            if state.closed && local.is_empty() {
+            if state.closed && local.is_empty() && !shared.has_stealable_suspended() {
                 shared.publish_signal(&mut state);
                 (true, None)
             } else {
@@ -422,6 +432,7 @@ pub(super) fn worker(
                 let woke_for_work = !shared.run_queues.is_empty(index)
                     || (shared.run_queues.ready_mask.load(Ordering::Acquire) & watch) != 0
                     || shared.run_queues.has_stealable(index)
+                    || shared.has_stealable_suspended()
                     || shared.run_queues.timer_due()
                     || shared.run_queues.closed.load(Ordering::Acquire);
                 if woke_for_work || attempted {
@@ -490,6 +501,10 @@ fn run_active_slice(
                             }
                             Err(status) => active.task.acknowledge_effect(status, 0),
                         }
+                    } else if effect.operation == wings_abi::EFFECT_ASYNC_HOSTCALL {
+                        let (status, req_id) =
+                            shared.execute_async_hostcall(active.pid, effect, active.max_steps);
+                        active.task.acknowledge_effect(status, req_id);
                     } else {
                         let (status, value) =
                             shared.effect(active.pid, effect, active.max_steps, pool);
@@ -502,7 +517,11 @@ fn run_active_slice(
                     active.mailbox.exec_lock().set_execution(snapshot);
                     active.snapshot_published = true;
                 }
-                local.push_back(active);
+                if shared.config.workers > 1 && !local.is_empty() {
+                    shared.push_stealable_suspended(active, index);
+                } else {
+                    local.push_back(active);
+                }
                 None
             } else {
                 finish(shared, index, active, map_outcome(result), allow_continue)

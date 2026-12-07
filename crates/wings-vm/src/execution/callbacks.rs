@@ -115,6 +115,7 @@ pub(crate) unsafe fn copy_effect_payload(
                     | wings_abi::EFFECT_REQUEST
                     | wings_abi::EFFECT_REQUEST_ACTOR
                     | wings_abi::EFFECT_HOSTCALL
+                    | wings_abi::EFFECT_ASYNC_HOSTCALL
             ))
     {
         return Err(wings_abi::STATUS_INVALID_CONTROL);

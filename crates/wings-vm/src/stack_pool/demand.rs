@@ -1,5 +1,11 @@
 use super::*;
 
+pub(super) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub(super) struct DemandState {
     pub(super) cached: Vec<CachedStack>,
     pub(super) direct_parked: Option<Reservation>,
@@ -84,14 +90,14 @@ impl StackPool {
             .try_reserve_exact(max_cached)
             .map_err(|_| "on-demand stack cache allocation failed")?;
         Ok(Self {
-            inner: Rc::new(PoolInner {
+            inner: Arc::new(PoolInner {
                 mapping: None,
                 mapping_bytes: 0,
                 slot_bytes,
                 page_bytes,
                 capacity,
                 max_cached,
-                state: RefCell::new(PoolState {
+                state: crate::native_sync::mutex(PoolState {
                     free: Vec::new(),
                     cached: Vec::new(),
                     active: 0,
@@ -103,7 +109,7 @@ impl StackPool {
                     _metadata: metadata,
                     charged_bytes: metadata_bytes as u64,
                 }),
-                demand: Some(RefCell::new(DemandState {
+                demand: Some(crate::native_sync::mutex(DemandState {
                     cached,
                     direct_parked: None,
                     active: 0,
@@ -118,13 +124,12 @@ impl StackPool {
         self.inner.max_cached
     }
 
-    fn demand_state(&self) -> Result<std::cell::RefMut<'_, DemandState>, String> {
-        self.inner
-            .demand
-            .as_ref()
-            .ok_or_else(|| "stack pool is not configured for on-demand allocation".to_string())?
-            .try_borrow_mut()
-            .map_err(|_| "on-demand stack pool state is already borrowed".to_string())
+    fn demand_state(&self) -> Result<MutexGuard<'_, DemandState>, String> {
+        let demand =
+            self.inner.demand.as_ref().ok_or_else(|| {
+                "stack pool is not configured for on-demand allocation".to_string()
+            })?;
+        Ok(lock_unpoisoned(demand))
     }
 
     pub(crate) fn allocate_fiber_stack(
@@ -163,44 +168,6 @@ impl StackPool {
         ))
     }
 
-    pub(crate) fn borrow_parked_fiber_direct(
-        &self,
-        charge: &Reservation,
-        process: &ResourceAccount,
-    ) -> Result<u64, String> {
-        let mut state = self.demand_state()?;
-        if state.active == self.inner.capacity {
-            return Err(crate::VmError::StackPoolExhausted.into());
-        }
-        let bytes = charge.amount().bytes;
-        if !process.try_add_bytes_local(bytes) {
-            return Err(crate::VmError::ResourceExhausted(process.level()).into());
-        }
-        state.parked = state.parked.saturating_sub(1);
-        state.active += 1;
-        Ok(bytes)
-    }
-
-    pub(crate) fn return_borrowed_parked_fiber(
-        &self,
-        process: &ResourceAccount,
-        bytes: u64,
-        allow_park: bool,
-    ) -> bool {
-        let Some(demand) = self.inner.demand.as_ref() else {
-            return false;
-        };
-        let mut state = demand.borrow_mut();
-        process.sub_bytes_local(bytes);
-        state.active = state.active.saturating_sub(1);
-        if allow_park && state.cached.len() + state.parked < self.inner.max_cached {
-            state.parked += 1;
-            true
-        } else {
-            false
-        }
-    }
-
     pub(crate) fn activate_parked_fiber(
         &self,
         charge: &mut Reservation,
@@ -220,7 +187,7 @@ impl StackPool {
         let Some(demand) = self.inner.demand.as_ref() else {
             return false;
         };
-        let mut state = demand.borrow_mut();
+        let mut state = lock_unpoisoned(demand);
         state.active = state.active.saturating_sub(1);
         if state.cached.len() + state.parked < self.inner.max_cached {
             if let Some(accounting) = self.inner.accounting.as_ref() {
@@ -235,14 +202,14 @@ impl StackPool {
 
     pub(crate) fn drop_parked_fiber(&self) {
         if let Some(demand) = self.inner.demand.as_ref() {
-            let mut state = demand.borrow_mut();
+            let mut state = lock_unpoisoned(demand);
             state.parked = state.parked.saturating_sub(1);
         }
     }
 
     pub(crate) fn drop_active_fiber(&self) {
         if let Some(demand) = self.inner.demand.as_ref() {
-            let mut state = demand.borrow_mut();
+            let mut state = lock_unpoisoned(demand);
             state.active = state.active.saturating_sub(1);
         }
     }
@@ -316,7 +283,7 @@ impl StackPool {
         let Some(demand) = self.inner.demand.as_ref() else {
             return;
         };
-        let mut state = demand.borrow_mut();
+        let mut state = lock_unpoisoned(demand);
         state.active = state.active.saturating_sub(1);
         match lease {
             DirectStackLease::Cached {
@@ -438,7 +405,7 @@ impl PooledStack {
         let Some(demand) = self.pool.demand.as_ref() else {
             return;
         };
-        let mut state = demand.borrow_mut();
+        let mut state = lock_unpoisoned(demand);
         let (Some(mapping), Some(mut charge)) = (self.mapping.take(), self.charge.take()) else {
             return;
         };
@@ -504,10 +471,8 @@ mod tests {
         assert!(fixed.allocate_fiber_stack(&process).is_err());
         assert!(fixed.acquire_direct_with_overhead(&process, 64).is_err());
         let mut charge = process.reserve_bytes(64).unwrap();
-        assert!(fixed.borrow_parked_fiber_direct(&charge, &process).is_err());
         assert!(fixed.activate_parked_fiber(&mut charge, &process).is_err());
         assert!(!fixed.park_active_fiber(&mut charge));
-        assert!(!fixed.return_borrowed_parked_fiber(&process, 64, true));
         fixed.drop_active_fiber();
         fixed.drop_parked_fiber();
         drop((charge, fixed, process, tenant));

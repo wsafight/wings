@@ -111,66 +111,15 @@ pub(crate) struct WorkerFibers {
     pub(super) native_stack_limit: usize,
 }
 
-pub(super) enum DirectFiberLease {
-    Parked(ParkedFiber),
-    ParkedBorrowed {
-        parked: ParkedFiber,
-        process: ResourceAccount,
-        bytes: u64,
-    },
-    Demand {
-        pool: StackPool,
-        lease: crate::stack_pool::DirectStackLease,
-    },
-}
-
 pub(crate) struct PreparedDirect {
-    pub(super) stack_lease: Option<DirectFiberLease>,
-    pub(super) _control_charge: Option<Reservation>,
+    pub(super) stack_lease: Option<(StackPool, crate::stack_pool::DirectStackLease)>,
     pub(super) native_stack_limit: usize,
 }
 
 impl Drop for PreparedDirect {
     fn drop(&mut self) {
-        if let Some(lease) = self.stack_lease.take() {
-            match lease {
-                DirectFiberLease::Parked(mut parked) => {
-                    if let Some(mut coroutine) = parked.coroutine.take() {
-                        if coroutine.started()
-                            && !coroutine.done()
-                            && !matches!(
-                                coroutine.resume(FiberCommand::Shutdown),
-                                CoroutineResult::Return(())
-                            )
-                        {
-                            std::process::abort();
-                        }
-                    }
-                    parked.pool.drop_active_fiber();
-                }
-                DirectFiberLease::ParkedBorrowed {
-                    mut parked,
-                    process,
-                    bytes,
-                } => {
-                    process.sub_bytes_local(bytes);
-                    if let Some(mut coroutine) = parked.coroutine.take() {
-                        if coroutine.started()
-                            && !coroutine.done()
-                            && !matches!(
-                                coroutine.resume(FiberCommand::Shutdown),
-                                CoroutineResult::Return(())
-                            )
-                        {
-                            std::process::abort();
-                        }
-                    }
-                    parked.pool.drop_active_fiber();
-                }
-                DirectFiberLease::Demand { pool, lease } => {
-                    pool.release_direct_stack_charge(lease);
-                }
-            }
+        if let Some((pool, lease)) = self.stack_lease.take() {
+            pool.release_direct_stack_charge(lease);
         }
     }
 }
@@ -212,100 +161,24 @@ impl WorkerFibers {
                 .is_some_and(|bound| bound <= max_steps && bound <= slice_steps)
     }
 
-    pub(crate) fn can_run_direct_image_index(
-        &self,
-        module: &ScalarModule,
-        image: &crate::DetachedProcess,
-        handler_index: usize,
-        max_steps: u64,
-        slice_steps: u64,
-        yield_observed: bool,
-    ) -> bool {
-        !yield_observed
-            && !image.is_failed()
-            && self.native_stack_limit != 0
-            && self.preemption.flag.load(Ordering::Relaxed) == 0
-            && module
-                .direct_max_steps(handler_index, image.heap_ref())
-                .is_some_and(|bound| bound <= max_steps && bound <= slice_steps)
-    }
-
-    pub(crate) fn prepare_direct_account(
-        &mut self,
-        failed: bool,
-        process_account: &ResourceAccount,
-    ) -> Result<PreparedDirect, String> {
-        if failed {
-            return Err(crate::VmError::ProcessFailed.into());
-        }
-        if process_account.level() != ResourceLevel::Process {
-            return Err(crate::VmError::StackPoolUnbound.into());
-        }
-        for slot in &mut self.slots[..self.limit] {
-            if let Some(mut parked) = slot.take() {
-                // Parked fiber stack charges already carry INVOCATION_OVERHEAD
-                // folded in by `recycle`, so reactivation moves the invocation
-                // quota inside the single charge transfer.
-                let Some(charge_ref) = parked.stack_charge.as_mut() else {
-                    *slot = Some(parked);
-                    return Err("parked fiber is missing stack charge".into());
-                };
-                if process_account.is_child_of(charge_ref.account()) {
-                    match self
-                        .pool
-                        .borrow_parked_fiber_direct(charge_ref, process_account)
-                    {
-                        Ok(bytes) => {
-                            return Ok(PreparedDirect {
-                                stack_lease: Some(DirectFiberLease::ParkedBorrowed {
-                                    parked,
-                                    process: process_account.clone(),
-                                    bytes,
-                                }),
-                                _control_charge: None,
-                                native_stack_limit: self.native_stack_limit,
-                            });
-                        }
-                        Err(error) => {
-                            *slot = Some(parked);
-                            return Err(error);
-                        }
-                    }
-                }
-                match self.pool.activate_parked_fiber(charge_ref, process_account) {
-                    Ok(()) => {
-                        return Ok(PreparedDirect {
-                            stack_lease: Some(DirectFiberLease::Parked(parked)),
-                            _control_charge: None,
-                            native_stack_limit: self.native_stack_limit,
-                        });
-                    }
-                    Err(error) => {
-                        *slot = Some(parked);
-                        return Err(error);
-                    }
-                }
-            }
-        }
-        let lease = self
-            .pool
-            .acquire_direct_with_overhead(process_account, INVOCATION_OVERHEAD)?;
-        Ok(PreparedDirect {
-            stack_lease: Some(DirectFiberLease::Demand {
-                pool: self.pool.clone(),
-                lease,
-            }),
-            _control_charge: None,
-            native_stack_limit: self.native_stack_limit,
-        })
-    }
-
     pub(crate) fn prepare_direct(
         &mut self,
         process: &ScalarProcess,
         process_account: &ResourceAccount,
     ) -> Result<PreparedDirect, String> {
-        self.prepare_direct_account(process.failed, process_account)
+        if process.failed {
+            return Err(crate::VmError::ProcessFailed.into());
+        }
+        if process_account.level() != ResourceLevel::Process {
+            return Err(crate::VmError::StackPoolUnbound.into());
+        }
+        let lease = self
+            .pool
+            .acquire_direct_with_overhead(process_account, INVOCATION_OVERHEAD)?;
+        Ok(PreparedDirect {
+            stack_lease: Some((self.pool.clone(), lease)),
+            native_stack_limit: self.native_stack_limit,
+        })
     }
 
     #[inline]

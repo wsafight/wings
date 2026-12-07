@@ -254,7 +254,7 @@ fn cli_build_emits_a_complete_artifact_and_refuses_to_replace_it() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("scalar AOT artifact built"));
     let manifest = fs::read(artifact.join("manifest.json")).unwrap();
     assert!(!manifest.is_empty());
-    assert!(!artifact.join("program.o").exists());
+    assert!(artifact.join("program.o").is_file());
     let output = cli(&arguments);
     assert_exit(&output, 1);
     assert!(String::from_utf8_lossy(&output.stderr).contains("create new artifact directory"));
@@ -285,7 +285,7 @@ fn cli_build_reports_lowering_errors_without_creating_output() {
     all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
 ))]
 #[test]
-fn cli_missing_linker_leaves_no_artifact() {
+fn cli_build_does_not_invoke_external_cc_linker() {
     let directory = Directory::new();
     let source = directory.source(SOURCE);
     let artifact = directory.artifact();
@@ -299,33 +299,9 @@ fn cli_missing_linker_leaves_no_artifact() {
         .env("CC", directory.0.join("missing-linker"))
         .output()
         .unwrap();
-    assert_exit(&output, 1);
-    assert!(String::from_utf8_lossy(&output.stderr).contains("start system linker (cc or CC)"));
-    assert!(!artifact.exists());
-}
-
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
-))]
-#[test]
-fn cli_nonzero_linker_exit_leaves_no_artifact() {
-    let directory = Directory::new();
-    let source = directory.source(SOURCE);
-    let artifact = directory.artifact();
-    let output = Command::new(env!("CARGO_BIN_EXE_wings-compile"))
-        .args([
-            OsStr::new("build"),
-            source.as_os_str(),
-            OsStr::new("-o"),
-            artifact.as_os_str(),
-        ])
-        .env("CC", "/usr/bin/false")
-        .output()
-        .unwrap();
-    assert_exit(&output, 1);
-    assert!(String::from_utf8_lossy(&output.stderr).contains("system linker failed:"));
-    assert!(!artifact.exists());
+    assert_exit(&output, 0);
+    assert!(artifact.join("manifest.json").is_file());
+    assert!(artifact.join("program.o").is_file());
 }
 
 #[cfg(any(
@@ -400,12 +376,7 @@ fn multi_actor_bundle_and_recursive_functions_build_via_cli() {
     ]);
     assert_exit(&output, 0);
     assert!(bundle.join("bundle.json").is_file());
-    let lib = if cfg!(target_os = "macos") {
-        "program.dylib"
-    } else {
-        "program.so"
-    };
-    assert!(bundle.join(lib).is_file());
+    assert!(bundle.join("program.o").is_file());
     assert!(!bundle.join("actors").exists());
     let manifest = fs::read_to_string(bundle.join("bundle.json")).unwrap();
     assert!(manifest.contains("\"Worker\"") && manifest.contains("\"Main\""));

@@ -827,13 +827,6 @@ fn library_and_symbols_are_fixed_independently_of_source_names() {
     assert_eq!(INITIALIZER_SYMBOL, "wings_scalar_init");
     assert_eq!(handler_symbol(0), "wings_scalar_handler_0");
     assert_eq!(handler_symbol(127), "wings_scalar_handler_127");
-    assert_eq!(
-        library_name(),
-        if cfg!(target_os = "macos") {
-            "program.dylib"
-        } else {
-            "program.so"
-        }
-    );
+    assert_eq!(library_name(), "program.o");
     assert_eq!(Path::new(library_name()).components().count(), 1);
 }

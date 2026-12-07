@@ -57,14 +57,6 @@ impl DetachedProcess {
         self.image.as_ref().map_or(0, |image| image.state)
     }
 
-    pub(crate) fn is_failed(&self) -> bool {
-        self.image.as_ref().is_none_or(|image| image.failed)
-    }
-
-    pub(crate) fn heap_ref(&self) -> Option<&AotHeap> {
-        self.image.as_ref()?.heap.as_deref()
-    }
-
     #[inline]
     pub(crate) fn hibernate_if_expanded(&mut self) {
         if let Some(heap) = self

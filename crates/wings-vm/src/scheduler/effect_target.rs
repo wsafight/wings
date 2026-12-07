@@ -57,6 +57,119 @@ impl Shared {
         }
     }
 
+    pub(super) fn submit_async_io(
+        self: &Arc<Self>,
+        pid: SchedulerPid,
+        callback_handler: usize,
+        capability: &str,
+        payload: &[u8],
+        timeout: Duration,
+        max_steps: u64,
+    ) -> Result<u64, crate::HostcallError> {
+        let (account, grant, cancellation, handler_id) = {
+            let state = self.lock();
+            if state.closed {
+                return Err(crate::HostcallError::Cancelled);
+            }
+            let Ok(actor) = state.actor(self.identity, pid) else {
+                return Err(crate::HostcallError::ExecutionFailed(
+                    "stale actor pid".into(),
+                ));
+            };
+            if actor.stopping {
+                return Err(crate::HostcallError::Cancelled);
+            }
+            let handler_id = actor
+                .module()
+                .handler_by_index(callback_handler)
+                .map_err(|_| {
+                    crate::HostcallError::ExecutionFailed("invalid callback handler".into())
+                })?;
+            let schema = handler_id.schema();
+            if schema.is_completion()
+                || schema.reply.is_some()
+                || schema.parameters.len() != 3
+                || schema.parameters[0].1 != wings_abi::ValueType::Int
+                || schema.parameters[1].1 != wings_abi::ValueType::Int
+                || schema.parameters[2].1 != wings_abi::ValueType::BytesRef
+            {
+                return Err(crate::HostcallError::ExecutionFailed(
+                    "async I/O callback must accept (int, int, bytes) with no reply".into(),
+                ));
+            }
+            (
+                actor.account().clone(),
+                actor
+                    .capability_grant
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_default(),
+                actor.mailbox.inner.cancellation.clone(),
+                handler_id,
+            )
+        };
+        let shared = Arc::clone(self);
+        self.async_driver.submit(
+            &grant,
+            &account,
+            &cancellation,
+            timeout,
+            capability,
+            payload,
+            Box::new(move |req_id, status, response| {
+                let bytes = response.as_ref().map_or(&[][..], |r| r.as_slice());
+                let handle = SchedulerHandle { shared };
+                let _ = handle.send_values(
+                    pid,
+                    &handler_id,
+                    &[
+                        MessageValue::Int(req_id as i64),
+                        MessageValue::Int(i64::from(status)),
+                        MessageValue::Bytes(bytes),
+                    ],
+                    max_steps,
+                );
+            }),
+        )
+    }
+
+    pub(super) fn execute_async_hostcall(
+        self: &Arc<Self>,
+        pid: SchedulerPid,
+        effect: crate::execution::ProcessEffect,
+        max_steps: u64,
+    ) -> (u32, i64) {
+        let args = effect.arguments.as_slice();
+        if args.len() != 2
+            || effect.timeout_ms < 0
+            || !effect.bytes.valid(args, 0b11)
+            || effect.bytes.string_mask != 0b01
+        {
+            return (wings_abi::STATUS_INVALID_CONTROL, 0);
+        }
+        let cap_raw = effect.bytes.segment_slice(0, args[0]);
+        let payload = effect.bytes.segment_slice(1, args[1]);
+        let Ok(capability) = std::str::from_utf8(cap_raw) else {
+            return (wings_abi::STATUS_INVALID_STRING, 0);
+        };
+        let timeout = Duration::from_millis(effect.timeout_ms as u64);
+        match self.submit_async_io(
+            pid,
+            effect.callback,
+            capability,
+            payload,
+            timeout,
+            max_steps,
+        ) {
+            Ok(req_id) => (wings_abi::STATUS_OK, req_id as i64),
+            Err(crate::HostcallError::Cancelled) => (wings_abi::STATUS_CANCELLED, 0),
+            Err(crate::HostcallError::ResourceExhausted(_)) => {
+                (wings_abi::STATUS_HEAP_EXHAUSTED, 0)
+            }
+            Err(_) => (wings_abi::STATUS_HOSTCALL_REJECTED, 0),
+        }
+    }
+
     pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
@@ -189,6 +302,7 @@ impl Shared {
         drop(state);
         DetachedFastSlot::reclaim_batch(detached, self.fast_slot_contention());
         wake.fire(&self.run_queues.changed);
+        self.async_driver.shutdown();
     }
 }
 

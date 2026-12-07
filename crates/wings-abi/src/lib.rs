@@ -57,6 +57,7 @@ pub const EFFECT_SEND_AFTER: u32 = 10;
 pub const EFFECT_SEND_AFTER_ACTOR: u32 = 11;
 pub const EFFECT_MONITOR: u32 = 12;
 pub const EFFECT_HOSTCALL: u32 = 13;
+pub const EFFECT_ASYNC_HOSTCALL: u32 = 14;
 pub const HEAP_COLLECT: u32 = 2;
 pub const HEAP_EMPTY_INTS: u32 = 3;
 pub const HEAP_PREPEND_INT: u32 = 4;

@@ -8,9 +8,6 @@ pub(super) fn start(
     preemption: &PreemptionToken,
     fibers: &mut WorkerFibers,
 ) -> Option<Running> {
-    if let Some(prepared) = claim.fused_direct.take() {
-        prepared.release(fibers);
-    }
     let pid = claim.mailbox.inner.pid;
     let capability = claim.mailbox.inner.capability;
     if claim.message.fast_eligible() {
@@ -150,12 +147,7 @@ pub(super) fn rollback_failed_start(shared: &Shared, index: usize, claim: Claim)
         exec.owner = None;
         exec.image = Some(claim.image);
     }
-    // A prechecked-direct pop never incremented `claimed`, so rolling it back
-    // must not decrement the counter either — otherwise `claimed` wraps to
-    // `usize::MAX` and every future push reads the mailbox as permanently full.
-    actor
-        .mailbox
-        .restore(claim.message, !claim.prechecked_direct);
+    actor.mailbox.restore(claim.message, true);
     let mut closed_termination = if closed {
         actor.termination.take()
     } else {
@@ -306,8 +298,6 @@ pub(super) fn finish_process(
                         image: claim_image,
                         message: next_msg,
                         mailbox,
-                        fused_direct: None,
-                        prechecked_direct: false,
                     });
                 }
             }
@@ -546,8 +536,6 @@ pub(super) fn finish_process(
             image: claim_image,
             message,
             mailbox: mailbox.clone(),
-            fused_direct: None,
-            prechecked_direct: false,
         })
     });
     drop(mailbox);

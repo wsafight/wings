@@ -11,6 +11,7 @@ use wings_artifact::Manifest;
 
 mod allocator;
 mod aot_heap;
+mod async_driver;
 mod control_flag;
 mod detached;
 mod error;
@@ -42,6 +43,7 @@ mod tests;
 pub use allocator::{
     NativeAllocatorStats, WingsAllocator, allocator_usable_size, global_allocator_stats,
 };
+pub use async_driver::{AsyncDriverConfig, AsyncHostCapability};
 pub use detached::DetachedProcess;
 pub use error::VmError;
 pub use execution::{

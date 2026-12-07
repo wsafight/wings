@@ -1,6 +1,5 @@
 use super::fibers::{
-    DirectFiberLease, FiberCommand, FiberEvent, FiberStart, PreparedDirect, PreparedFiber,
-    ReusableControl,
+    FiberCommand, FiberEvent, FiberStart, PreparedDirect, PreparedFiber, ReusableControl,
 };
 use super::*;
 
@@ -74,57 +73,9 @@ impl DirectBatchContext {
 }
 
 impl PreparedDirect {
-    pub(crate) fn release(mut self, fibers: &mut WorkerFibers) {
-        if let Some(lease) = self.stack_lease.take() {
-            match lease {
-                DirectFiberLease::Parked(mut parked) => {
-                    if let (Some(coroutine), Some(mut stack_charge)) =
-                        (parked.coroutine.take(), parked.stack_charge.take())
-                    {
-                        if let Some(control) = self._control_charge.take() {
-                            // Fold the invocation overhead into the stack charge so
-                            // the parked fiber carries it and the next direct
-                            // activation skips its own reservation.
-                            stack_charge.merge(control);
-                        }
-                        let pool = parked.pool.clone();
-                        fibers.recycle(coroutine, stack_charge, pool);
-                    }
-                }
-                DirectFiberLease::ParkedBorrowed {
-                    mut parked,
-                    process,
-                    bytes,
-                } => {
-                    if fibers
-                        .pool
-                        .return_borrowed_parked_fiber(&process, bytes, fibers.limit > 0)
-                    {
-                        for slot in &mut fibers.slots[..fibers.limit] {
-                            if slot.is_none() {
-                                *slot = Some(parked);
-                                return;
-                            }
-                        }
-                        drop(parked);
-                        return;
-                    }
-                    if let Some(mut coroutine) = parked.coroutine.take() {
-                        if coroutine.started()
-                            && !coroutine.done()
-                            && !matches!(
-                                coroutine.resume(FiberCommand::Shutdown),
-                                CoroutineResult::Return(())
-                            )
-                        {
-                            std::process::abort();
-                        }
-                    }
-                }
-                DirectFiberLease::Demand { pool, lease } => {
-                    pool.release_direct_stack_charge(lease);
-                }
-            }
+    pub(crate) fn release(mut self, _fibers: &mut WorkerFibers) {
+        if let Some((pool, lease)) = self.stack_lease.take() {
+            pool.release_direct_stack_charge(lease);
         }
     }
 
