@@ -1,5 +1,11 @@
 use super::*;
 
+pub(super) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub(super) struct DemandState {
     pub(super) cached: Vec<CachedStack>,
     pub(super) direct_parked: Option<Reservation>,
@@ -84,14 +90,14 @@ impl StackPool {
             .try_reserve_exact(max_cached)
             .map_err(|_| "on-demand stack cache allocation failed")?;
         Ok(Self {
-            inner: Rc::new(PoolInner {
+            inner: Arc::new(PoolInner {
                 mapping: None,
                 mapping_bytes: 0,
                 slot_bytes,
                 page_bytes,
                 capacity,
                 max_cached,
-                state: RefCell::new(PoolState {
+                state: crate::native_sync::mutex(PoolState {
                     free: Vec::new(),
                     cached: Vec::new(),
                     active: 0,
@@ -103,7 +109,7 @@ impl StackPool {
                     _metadata: metadata,
                     charged_bytes: metadata_bytes as u64,
                 }),
-                demand: Some(RefCell::new(DemandState {
+                demand: Some(crate::native_sync::mutex(DemandState {
                     cached,
                     direct_parked: None,
                     active: 0,
@@ -118,13 +124,12 @@ impl StackPool {
         self.inner.max_cached
     }
 
-    fn demand_state(&self) -> Result<std::cell::RefMut<'_, DemandState>, String> {
-        self.inner
-            .demand
-            .as_ref()
-            .ok_or_else(|| "stack pool is not configured for on-demand allocation".to_string())?
-            .try_borrow_mut()
-            .map_err(|_| "on-demand stack pool state is already borrowed".to_string())
+    fn demand_state(&self) -> Result<MutexGuard<'_, DemandState>, String> {
+        let demand =
+            self.inner.demand.as_ref().ok_or_else(|| {
+                "stack pool is not configured for on-demand allocation".to_string()
+            })?;
+        Ok(lock_unpoisoned(demand))
     }
 
     pub(crate) fn allocate_fiber_stack(
@@ -182,7 +187,7 @@ impl StackPool {
         let Some(demand) = self.inner.demand.as_ref() else {
             return false;
         };
-        let mut state = demand.borrow_mut();
+        let mut state = lock_unpoisoned(demand);
         state.active = state.active.saturating_sub(1);
         if state.cached.len() + state.parked < self.inner.max_cached {
             if let Some(accounting) = self.inner.accounting.as_ref() {
@@ -197,14 +202,14 @@ impl StackPool {
 
     pub(crate) fn drop_parked_fiber(&self) {
         if let Some(demand) = self.inner.demand.as_ref() {
-            let mut state = demand.borrow_mut();
+            let mut state = lock_unpoisoned(demand);
             state.parked = state.parked.saturating_sub(1);
         }
     }
 
     pub(crate) fn drop_active_fiber(&self) {
         if let Some(demand) = self.inner.demand.as_ref() {
-            let mut state = demand.borrow_mut();
+            let mut state = lock_unpoisoned(demand);
             state.active = state.active.saturating_sub(1);
         }
     }
@@ -278,7 +283,7 @@ impl StackPool {
         let Some(demand) = self.inner.demand.as_ref() else {
             return;
         };
-        let mut state = demand.borrow_mut();
+        let mut state = lock_unpoisoned(demand);
         state.active = state.active.saturating_sub(1);
         match lease {
             DirectStackLease::Cached {
@@ -400,7 +405,7 @@ impl PooledStack {
         let Some(demand) = self.pool.demand.as_ref() else {
             return;
         };
-        let mut state = demand.borrow_mut();
+        let mut state = lock_unpoisoned(demand);
         let (Some(mapping), Some(mut charge)) = (self.mapping.take(), self.charge.take()) else {
             return;
         };

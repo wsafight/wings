@@ -1,6 +1,5 @@
-use std::cell::RefCell;
 use std::ptr::NonNull;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use corosensei::stack::{DefaultStack, STACK_ALIGNMENT, Stack, StackPointer};
 
@@ -11,12 +10,12 @@ pub(crate) const SLOW_PATH_STACK_BYTES: usize = 64 * 1024;
 const MAX_POOL_SLOTS: usize = 2048;
 
 mod demand;
-use demand::DemandState;
+use demand::{DemandState, lock_unpoisoned};
 pub(crate) use demand::{DirectStackLease, FiberStack};
 
 #[derive(Clone)]
 pub struct StackPool {
-    inner: Rc<PoolInner>,
+    inner: Arc<PoolInner>,
     process: Option<ResourceAccount>,
 }
 
@@ -40,10 +39,15 @@ struct PoolInner {
     page_bytes: usize,
     capacity: usize,
     max_cached: usize,
-    state: RefCell<PoolState>,
-    demand: Option<RefCell<DemandState>>,
+    state: Mutex<PoolState>,
+    demand: Option<Mutex<DemandState>>,
     accounting: Option<PoolAccounting>,
 }
+
+// SAFETY: `mapping` points to an anonymous mmap region owned exclusively by
+// `PoolInner`, and all mutable slot/cache bookkeeping is guarded by `Mutex`.
+unsafe impl Send for PoolInner {}
+unsafe impl Sync for PoolInner {}
 
 struct PoolState {
     free: Vec<usize>,
@@ -60,11 +64,15 @@ struct PoolAccounting {
 }
 
 pub(crate) struct PooledStack {
-    pool: Rc<PoolInner>,
+    pool: Arc<PoolInner>,
     index: usize,
     charge: Option<Reservation>,
     mapping: Option<DefaultStack>,
 }
+
+// SAFETY: A `PooledStack` owns its exclusive stack slot or `DefaultStack` and
+// synchronizes pool return through `Arc<PoolInner>`'s `Mutex`.
+unsafe impl Send for PooledStack {}
 
 impl PooledStack {
     pub(crate) fn managed_limit(&self) -> usize {
@@ -202,14 +210,14 @@ impl StackPool {
             return Err("stack pool received a null mapping".into());
         };
         Ok(Self {
-            inner: Rc::new(PoolInner {
+            inner: Arc::new(PoolInner {
                 mapping: Some(mapping),
                 mapping_bytes,
                 slot_bytes,
                 page_bytes,
                 capacity,
                 max_cached,
-                state: RefCell::new(PoolState {
+                state: crate::native_sync::mutex(PoolState {
                     free,
                     cached,
                     active: 0,
@@ -225,9 +233,10 @@ impl StackPool {
 
     pub fn stats(&self) -> StackPoolStats {
         if let Some(state) = &self.inner.demand {
-            return self.demand_stats(&state.borrow());
+            let state = lock_unpoisoned(state);
+            return self.demand_stats(&state);
         }
-        let state = self.inner.state.borrow();
+        let state = lock_unpoisoned(&self.inner.state);
         StackPoolStats {
             capacity: self.inner.capacity,
             active: state.active,
@@ -247,12 +256,12 @@ impl StackPool {
 
     pub fn trim(&self) -> Result<(), String> {
         if let Some(state) = &self.inner.demand {
-            let mut state = state.borrow_mut();
+            let mut state = lock_unpoisoned(state);
             state.cached.clear();
             state.direct_parked = None;
             return Ok(());
         }
-        let mut state = self.inner.state.borrow_mut();
+        let mut state = lock_unpoisoned(&self.inner.state);
         while let Some(index) = state.cached.pop() {
             if let Err(error) = self.inner.reset(index) {
                 state.cached.push(index);
@@ -268,7 +277,7 @@ impl StackPool {
         if self.inner.demand.is_some() {
             return self.acquire_demand();
         }
-        let mut state = self.inner.state.borrow_mut();
+        let mut state = lock_unpoisoned(&self.inner.state);
         let index = state
             .cached
             .last()
@@ -394,7 +403,7 @@ impl Drop for PooledStack {
             self.release_demand();
             return;
         }
-        let mut state = self.pool.state.borrow_mut();
+        let mut state = lock_unpoisoned(&self.pool.state);
         let mut slot_reusable = self.pool.accounting.is_none();
         if let Some(mut charge) = self.charge.take() {
             if let Some(accounting) = self.pool.accounting.as_ref() {

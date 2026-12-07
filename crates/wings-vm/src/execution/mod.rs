@@ -50,6 +50,14 @@ enum InvocationBackend {
     Reusable(ActiveReusableFiber),
 }
 
+// SAFETY: Every value captured by `ExecutionCoroutine` and `ReusableCoroutine`
+// (`PooledStack`, `FiberStack`, `StackPool`, `AotHeap`, `ScalarModule`,
+// `CancellationToken`, `PreemptionToken`, `EffectSendTarget`) is `Send`, and
+// managed handlers never touch thread-local state across suspension points.
+// A suspended coroutine is exclusively owned by one `Invocation` at a time and
+// may therefore be migrated to and resumed on another worker thread.
+unsafe impl Send for InvocationBackend {}
+
 struct Checkpoint {
     remaining_steps: u64,
     heap: Option<HeapStats>,

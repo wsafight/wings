@@ -549,25 +549,30 @@ fn immutable_modules_and_handler_ids_are_send_sync_without_unsafe_impls() {
 }
 
 #[test]
-fn module_sharing_does_not_make_actor_execution_or_stack_pools_send_sync() {
-    trait AmbiguousIfSend<Marker> {
-        fn check() {}
-    }
-    impl<Value: ?Sized> AmbiguousIfSend<()> for Value {}
-    impl<Value: ?Sized + Send> AmbiguousIfSend<u8> for Value {}
-    trait AmbiguousIfSync<Marker> {
-        fn check() {}
-    }
-    impl<Value: ?Sized> AmbiguousIfSync<()> for Value {}
-    impl<Value: ?Sized + Sync> AmbiguousIfSync<u8> for Value {}
-    let _ = <StackPool as AmbiguousIfSend<_>>::check;
-    let _ = <StackPool as AmbiguousIfSync<_>>::check;
-    let _ = <ScalarProcess as AmbiguousIfSend<_>>::check;
-    let _ = <ScalarProcess as AmbiguousIfSync<_>>::check;
-    let _ = <ScalarTask as AmbiguousIfSend<_>>::check;
-    let _ = <ScalarTask as AmbiguousIfSync<_>>::check;
-    let _ = <ScalarExecution<'static> as AmbiguousIfSend<_>>::check;
-    let _ = <ScalarExecution<'static> as AmbiguousIfSync<_>>::check;
+fn stack_pools_and_suspended_tasks_are_send_for_cross_core_migration() {
+    fn assert_send<T: Send>() {}
+    fn assert_sync<T: Sync>() {}
+    assert_send::<StackPool>();
+    assert_sync::<StackPool>();
+    assert_send::<ScalarProcess>();
+    assert_send::<ScalarTask>();
+
+    // Suspend a task on the current thread and migrate it to another OS thread
+    // to verify cross-thread fiber resumption and stack pool return.
+    let module = module();
+    let pool = StackPool::new(2, 1).unwrap();
+    let process = module.instantiate_in_pool(&pool).unwrap();
+    let mut task = ScalarTask::new(process);
+    let handler = module.handler("Bump").unwrap();
+    let cancel = CancellationToken::default();
+    let preempt = PreemptionToken::default();
+    task.start(&handler, &[19], 64, &cancel, &preempt, &pool)
+        .unwrap();
+    let status = std::thread::spawn(move || task.resume(64))
+        .join()
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, ExecutionStatus::Complete(Some(19)));
 }
 
 #[test]

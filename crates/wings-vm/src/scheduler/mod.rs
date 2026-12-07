@@ -167,6 +167,8 @@ pub(crate) struct Shared {
     contention_observation: Option<Arc<locks::LockContentionObservation>>,
     fault_log: crate::telemetry::FaultLog,
     host_capabilities: crate::HostCapabilityRegistry,
+    suspended_steal: Mutex<std::collections::VecDeque<run::Running>>,
+    suspended_steal_count: AtomicUsize,
     _charge: Reservation,
 }
 
@@ -465,6 +467,8 @@ impl Scheduler {
             contention_observation,
             fault_log: crate::telemetry::FaultLog::default(),
             host_capabilities: crate::HostCapabilityRegistry::with_builtins(),
+            suspended_steal: crate::native_sync::mutex(std::collections::VecDeque::new()),
+            suspended_steal_count: AtomicUsize::new(0),
             _charge: charge,
         });
         let shared_timer = crate::timer::SharedDeadlineTimer::new(tenant, config.workers)?;

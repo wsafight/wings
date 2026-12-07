@@ -64,6 +64,37 @@ fn map_outcome(result: Result<ExecutionStatus, String>) -> Result<Option<Request
     }
 }
 
+impl Shared {
+    pub(super) fn push_stealable_suspended(&self, running: run::Running, from_worker: usize) {
+        let mut queue = self
+            .suspended_steal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.push_back(running);
+        self.suspended_steal_count.fetch_add(1, Ordering::Release);
+        drop(queue);
+        self.run_queues.changed.wake_one_other(1u32 << from_worker);
+    }
+
+    pub(super) fn try_steal_suspended(&self) -> Option<run::Running> {
+        if self.suspended_steal_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut queue = self
+            .suspended_steal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let running = queue.pop_front()?;
+        self.suspended_steal_count.fetch_sub(1, Ordering::Release);
+        Some(running)
+    }
+
+    #[inline]
+    pub(super) fn has_stealable_suspended(&self) -> bool {
+        self.suspended_steal_count.load(Ordering::Acquire) > 0
+    }
+}
+
 pub(super) fn worker(
     shared: Arc<Shared>,
     index: usize,
@@ -178,6 +209,7 @@ pub(super) fn worker(
                 && shared.run_queues.is_empty(index)
                 && (mask & watch) == 0
                 && !can_steal
+                && !shared.has_stealable_suspended()
                 && !timer_due
             {
                 // Nothing is queued for this worker and no global maintenance bit
@@ -201,7 +233,8 @@ pub(super) fn worker(
                         let mut state = shared.worker_lock(index, LockPhase::Claim);
                         let wake = state.maintain(shared.identity);
                         let closed_now = state.closed;
-                        let should_exit = closed_now && local.is_empty();
+                        let should_exit =
+                            closed_now && local.is_empty() && !shared.has_stealable_suspended();
                         (wake, closed_now, should_exit)
                     };
                     let acquired = if closed_now {
@@ -276,7 +309,19 @@ pub(super) fn worker(
                 }
                 None => {
                     prefer_local = false;
-                    local.pop_front()
+                    local.pop_front().or_else(|| {
+                        let stolen = shared.try_steal_suspended()?;
+                        {
+                            let mut exec = stolen.mailbox.exec_lock();
+                            if exec.owner != Some(index) {
+                                if exec.owner.is_some() {
+                                    exec.migrations = exec.migrations.saturating_add(1);
+                                }
+                                exec.owner = Some(index);
+                            }
+                        }
+                        Some(stolen)
+                    })
                 }
             };
             if let Some(active) = next_active {
@@ -320,6 +365,7 @@ pub(super) fn worker(
                         (m & bit) != 0
                             || ((m & !watch) != 0 && shared.run_queues.has_stealable(index))
                     }
+                    || shared.has_stealable_suspended()
                     || shared.run_queues.timer_due()
             };
             let mut backoff = super::locks::Backoff::new();
@@ -353,7 +399,8 @@ pub(super) fn worker(
         let (should_break, sleep_duration) = if !attempted
             && (!shared.run_queues.is_empty_seqcst(index)
                 || (shared.run_queues.ready_mask.load(Ordering::SeqCst) & watch) != 0
-                || shared.run_queues.has_stealable(index))
+                || shared.run_queues.has_stealable(index)
+                || shared.has_stealable_suspended())
         {
             (false, None)
         } else if !shared.run_queues.closed.load(Ordering::SeqCst) {
@@ -363,7 +410,7 @@ pub(super) fn worker(
             }
         } else {
             let mut state = shared.lock();
-            if state.closed && local.is_empty() {
+            if state.closed && local.is_empty() && !shared.has_stealable_suspended() {
                 shared.publish_signal(&mut state);
                 (true, None)
             } else {
@@ -385,6 +432,7 @@ pub(super) fn worker(
                 let woke_for_work = !shared.run_queues.is_empty(index)
                     || (shared.run_queues.ready_mask.load(Ordering::Acquire) & watch) != 0
                     || shared.run_queues.has_stealable(index)
+                    || shared.has_stealable_suspended()
                     || shared.run_queues.timer_due()
                     || shared.run_queues.closed.load(Ordering::Acquire);
                 if woke_for_work || attempted {
@@ -465,7 +513,11 @@ fn run_active_slice(
                     active.mailbox.exec_lock().set_execution(snapshot);
                     active.snapshot_published = true;
                 }
-                local.push_back(active);
+                if shared.config.workers > 1 && !local.is_empty() {
+                    shared.push_stealable_suspended(active, index);
+                } else {
+                    local.push_back(active);
+                }
                 None
             } else {
                 finish(shared, index, active, map_outcome(result), allow_continue)
