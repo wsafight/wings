@@ -91,15 +91,7 @@ impl Checker {
                 .resolve(name, scope)
                 .map_or(Type::Unknown, |symbol| self.symbols[symbol].ty.clone()),
             ExprKind::List { elements, tail } => {
-                for elem in elements {
-                    let ty = self.expression(elem, scope);
-                    self.require(&ty, &Type::Int, elem.span);
-                }
-                if let Some(tail_expr) = tail {
-                    let ty = self.expression(tail_expr, scope);
-                    self.require(&ty, &Type::IntList, tail_expr.span);
-                }
-                Type::IntList
+                self.check_list_literal(elements, tail.as_deref(), expression.span, scope)
             }
             ExprKind::StructInit { name, base, fields } => {
                 let Some((sym, schema)) = self.structs.get(&name.text).cloned() else {
@@ -209,13 +201,14 @@ impl Checker {
                 if matches!(recv_ty, Type::Unknown) {
                     return Type::Unknown;
                 }
+                if let Some(ty) =
+                    self.check_list_method(&recv_ty, method, arguments, &arg_types, expression.span)
+                {
+                    return ty;
+                }
                 let signature: Option<(&[Type], Type)> = match (&recv_ty, method.text.as_str()) {
                     (Type::Int, "to_str") => Some((&[], Type::String)),
                     (Type::Bool, "to_str") => Some((&[], Type::String)),
-                    (Type::IntList, "is_empty") => Some((&[], Type::Bool)),
-                    (Type::IntList, "head") => Some((&[], Type::Int)),
-                    (Type::IntList, "tail") => Some((&[], Type::IntList)),
-                    (Type::IntList, "push") => Some((&[Type::Int], Type::IntList)),
                     (Type::Bytes, "len") => Some((&[], Type::Int)),
                     (Type::Bytes, "is_empty") => Some((&[], Type::Bool)),
                     (Type::Bytes, "at") => Some((&[Type::Int], Type::Int)),
@@ -493,7 +486,8 @@ impl Checker {
                                     | Type::Enum(_)
                                     | Type::ExitReason
                                     | Type::Reply(_)
-                                    | Type::IntList
+                                    | Type::List(_)
+                                    | Type::EmptyList
                                     | Type::Bytes
                                     | Type::RequestId
                             ) || matches!(

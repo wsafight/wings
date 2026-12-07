@@ -2,10 +2,10 @@ use std::alloc::{Layout, alloc};
 use std::sync::Arc;
 
 use wings_abi::{
-    HEAP_COLLECT, HEAP_EMPTY_INTS, HEAP_HEAD_INT, HEAP_IS_EMPTY_INTS, HEAP_PREPEND_INT,
-    HEAP_TAIL_INTS, MAX_SHADOW_ROOTS, STATUS_EMPTY_LIST, STATUS_HEAP_EXHAUSTED,
-    STATUS_INVALID_CONTROL, STATUS_INVALID_ROOT, STATUS_OK, STATUS_REPLY_REJECTED, ScalarContext,
-    ShadowFrame,
+    HEAP_COLLECT, HEAP_EMPTY_INTS, HEAP_HEAD_INT, HEAP_HEAD_REF, HEAP_IS_EMPTY_INTS,
+    HEAP_PREPEND_INT, HEAP_PREPEND_REF, HEAP_TAIL_INTS, HEAP_TAIL_REFS, MAX_SHADOW_ROOTS,
+    STATUS_EMPTY_LIST, STATUS_HEAP_EXHAUSTED, STATUS_INVALID_CONTROL, STATUS_INVALID_ROOT,
+    STATUS_OK, STATUS_REPLY_REJECTED, ScalarContext, ShadowFrame,
 };
 
 use crate::message_values::{BytePayload, ListPayload, MAX_MESSAGE_BYTES};
@@ -26,7 +26,7 @@ impl SharedAotLayouts {
         }
         let mut schemas = Vec::new();
         schemas
-            .try_reserve_exact(2 + records.len())
+            .try_reserve_exact(3 + records.len())
             .map_err(|_| "shared schema table allocation failed")?;
         let mut empty_fields = [FieldType::Unit; 8];
         empty_fields[0] = FieldType::Unit;
@@ -39,6 +39,13 @@ impl SharedAotLayouts {
         cons_fields[1] = FieldType::Ref;
         schemas.push(crate::heap::Schema {
             fields: cons_fields,
+            count: 2,
+        });
+        let mut cons_ref_fields = [FieldType::Unit; 8];
+        cons_ref_fields[0] = FieldType::Ref;
+        cons_ref_fields[1] = FieldType::Ref;
+        schemas.push(crate::heap::Schema {
+            fields: cons_ref_fields,
             count: 2,
         });
         let mut named = Vec::new();
@@ -111,6 +118,7 @@ pub(crate) struct AotHeap {
     roots: ShadowRoots,
     empty_list: RecordLayout,
     cons_list: RecordLayout,
+    cons_ref_list: RecordLayout,
     cached_empty_list: Option<HeapRef>,
     committed: Option<HeapRef>,
     incoming_mask: u64,
@@ -204,6 +212,7 @@ impl AotHeap {
         })?;
         let empty_list = heap.layout_for_index(0);
         let cons_list = heap.layout_for_index(1);
+        let cons_ref_list = heap.layout_for_index(2);
         let roots = ShadowRoots::with_state_root(&heap)?;
         let pointer = unsafe { alloc(Layout::new::<Self>()) }.cast::<Self>();
         if pointer.is_null() {
@@ -218,6 +227,7 @@ impl AotHeap {
                 roots,
                 empty_list,
                 cons_list,
+                cons_ref_list,
                 cached_empty_list: None,
                 committed: None,
                 incoming_mask: 0,
@@ -380,8 +390,9 @@ impl AotHeap {
         let reference = self.heap.import_reference(encoded)?;
         if !self.heap.has_layout(reference, self.empty_list)?
             && !self.heap.has_layout(reference, self.cons_list)?
+            && !self.heap.has_layout(reference, self.cons_ref_list)?
         {
-            return Err("expected an IntList node".into());
+            return Err("expected a list node".into());
         }
         Ok(reference)
     }

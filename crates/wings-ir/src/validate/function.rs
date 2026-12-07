@@ -128,14 +128,25 @@ impl Function {
                 Operation::EmptyInts => instruction.ty == ValueType::ListRef,
                 Operation::PrependInt(value, tail) => {
                     instruction.ty == ValueType::ListRef
-                        && types.get(value) == Some(&ValueType::Int)
+                        && types
+                            .get(value)
+                            .is_some_and(|ty| !ty.is_reference() && *ty != ValueType::RequestId)
                         && types.get(tail) == Some(&ValueType::ListRef)
                 }
                 Operation::HeadInt(value) => {
-                    instruction.ty == ValueType::Int
+                    !instruction.ty.is_reference()
+                        && instruction.ty != ValueType::RequestId
                         && types.get(value) == Some(&ValueType::ListRef)
                 }
-                Operation::TailInts(value) => {
+                Operation::PrependRef(value, tail) => {
+                    instruction.ty == ValueType::ListRef
+                        && types.get(value).is_some_and(|ty| ty.is_reference())
+                        && types.get(tail) == Some(&ValueType::ListRef)
+                }
+                Operation::HeadRef(value) => {
+                    instruction.ty.is_reference() && types.get(value) == Some(&ValueType::ListRef)
+                }
+                Operation::TailInts(value) | Operation::TailRefs(value) => {
                     instruction.ty == ValueType::ListRef
                         && types.get(value) == Some(&ValueType::ListRef)
                 }
@@ -456,6 +467,8 @@ impl Function {
                         | Operation::RecordField { .. }
                         | Operation::HeadInt(_)
                         | Operation::TailInts(_)
+                        | Operation::HeadRef(_)
+                        | Operation::TailRefs(_)
                         | Operation::IsEmptyInts(_)
                         | Operation::BytesLen(_)
                         | Operation::StringLen(_)
@@ -501,6 +514,8 @@ pub fn operands(operation: &Operation) -> impl Iterator<Item = Register> + '_ {
         Operation::While(value, ref exit_values) => ([Some(value), None], exit_values.as_slice()),
         Operation::HeadInt(value)
         | Operation::TailInts(value)
+        | Operation::HeadRef(value)
+        | Operation::TailRefs(value)
         | Operation::IsEmptyInts(value)
         | Operation::BytesLen(value)
         | Operation::StringFromBytes(value)
@@ -520,7 +535,8 @@ pub fn operands(operation: &Operation) -> impl Iterator<Item = Register> + '_ {
         | Operation::EqualStrings(left, right)
         | Operation::ByteAt(left, right)
         | Operation::ReadI64Be(left, right)
-        | Operation::PrependInt(left, right) => ([Some(left), Some(right)], &[]),
+        | Operation::PrependInt(left, right)
+        | Operation::PrependRef(left, right) => ([Some(left), Some(right)], &[]),
         Operation::ReplaceByte(ref arguments) | Operation::ReplaceI64Be(ref arguments) => {
             ([None, None], arguments.as_slice())
         }

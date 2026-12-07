@@ -531,6 +531,9 @@ pub(super) fn try_compile_inline_body(
             | Operation::PrependInt(_, _)
             | Operation::HeadInt(_)
             | Operation::TailInts(_)
+            | Operation::PrependRef(_, _)
+            | Operation::HeadRef(_)
+            | Operation::TailRefs(_)
             | Operation::IsEmptyInts(_)
             | Operation::Collect
             | Operation::EmptyInts => emit_heap_op(

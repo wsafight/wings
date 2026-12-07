@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicU32;
 
 use serde::{Deserialize, Serialize};
 
-pub const SCALAR_ABI_VERSION: u32 = 33;
+pub const SCALAR_ABI_VERSION: u32 = 34;
 pub const CONTROL_CANCELLED: u32 = 1;
 pub const CONTROL_YIELD_REQUESTED: u32 = 2;
 pub const HEAP_SLOT_BYTES: u32 = 32;
@@ -20,7 +20,8 @@ pub const HEAP_SLOT_OCCUPIED_OFFSET: i32 = 30;
 pub const HEAP_SLOT_UNIQUE_OFFSET: i32 = 31;
 pub const HEAP_LAYOUT_EMPTY_LIST: u16 = 0;
 pub const HEAP_LAYOUT_CONS_LIST: u16 = 1;
-pub const HEAP_LAYOUT_NAMED_BASE: u16 = 2;
+pub const HEAP_LAYOUT_CONS_REF_LIST: u16 = 2;
+pub const HEAP_LAYOUT_NAMED_BASE: u16 = 3;
 pub const HEAP_LAYOUT_STRING: u16 = u16::MAX - 1;
 pub const HEAP_LAYOUT_BYTES: u16 = u16::MAX;
 pub const STATUS_OK: u32 = 0;
@@ -83,6 +84,9 @@ pub const HEAP_BOOL_TO_STRING: u32 = 25;
 pub const HEAP_BYTES_LITERAL: u32 = 26;
 pub const HEAP_FORMAT_STRING: u32 = 27;
 pub const HEAP_FAIL_MESSAGE: u32 = 28;
+pub const HEAP_PREPEND_REF: u32 = 29;
+pub const HEAP_HEAD_REF: u32 = 30;
+pub const HEAP_TAIL_REFS: u32 = 31;
 pub const MAX_FAULT_MESSAGE_BYTES: usize = 256;
 pub const MAX_FORMAT_PIECES: usize = 16;
 pub const FORMAT_PIECE_LITERAL: u64 = 0;

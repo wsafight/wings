@@ -110,14 +110,29 @@ impl Checker {
                         );
                     }
                     let list_ty = self.expression(list, scope);
-                    self.require(&list_ty, &Type::IntList, list.span);
+                    let elem_ty = match &list_ty {
+                        Type::List(elem) => {
+                            self.list_elem_types
+                                .insert((list.span.start, list.span.end), elem.as_ref().clone());
+                            elem.as_ref().clone()
+                        }
+                        Type::EmptyList | Type::Unknown => Type::Unknown,
+                        _ => {
+                            self.error(
+                                "T005",
+                                format!("for-in loop expects a list '[T]', found {list_ty}"),
+                                list.span,
+                            );
+                            Type::Unknown
+                        }
+                    };
                     let mut inner_scope = scope.clone();
                     if binding.text != "_" && !binding.text.is_empty() {
                         inner_scope.remove(&binding.text);
                         self.bind(
                             binding,
                             SymbolKind::Local,
-                            Type::Int,
+                            elem_ty,
                             body.span,
                             &mut inner_scope,
                         );
@@ -133,7 +148,15 @@ impl Checker {
                     let target_ty = self.check_assign_target(target, scope);
                     let actual = self.expression(value, scope);
                     match operator {
-                        None => self.require(&actual, &target_ty, value.span),
+                        None => {
+                            self.require(&actual, &target_ty, value.span);
+                            if let Type::List(ref elem) = target_ty {
+                                self.list_elem_types.insert(
+                                    (value.span.start, value.span.end),
+                                    elem.as_ref().clone(),
+                                );
+                            }
+                        }
                         Some(BinaryOperator::Add) => {
                             if matches!(target_ty, Type::Int | Type::String) {
                                 self.require(&actual, &target_ty, value.span);
@@ -163,11 +186,22 @@ impl Checker {
                     let declared = ty.as_ref().map(|ty_expr| self.resolve_type(ty_expr));
                     let bound_ty = if let Some(declared) = declared {
                         self.require(&actual, &declared, value.span);
+                        if let Type::List(ref elem) = declared {
+                            self.list_elem_types
+                                .insert((value.span.start, value.span.end), elem.as_ref().clone());
+                        }
                         declared
                     } else if actual == Type::Null {
                         self.error(
                             "T002",
                             "cannot infer optional type from 'null'; add an explicit ': T?' annotation",
+                            name.span,
+                        );
+                        Type::Unknown
+                    } else if actual == Type::EmptyList {
+                        self.error(
+                            "T002",
+                            "cannot infer list element type from '[]'; add an explicit ': [T]' annotation",
                             name.span,
                         );
                         Type::Unknown
@@ -231,7 +265,8 @@ impl Checker {
             Type::Int
                 | Type::Bool
                 | Type::String
-                | Type::IntList
+                | Type::List(_)
+                | Type::EmptyList
                 | Type::Enum(_)
                 | Type::ExitReason
                 | Type::Reply(_)
@@ -350,16 +385,25 @@ impl Checker {
                 self.require(&Type::String, scrutinee_ty, *pat_span);
             }
             MatchPattern::EmptyList(pat_span) => {
-                self.require(&Type::IntList, scrutinee_ty, *pat_span);
+                if !matches!(
+                    scrutinee_ty,
+                    Type::List(_) | Type::EmptyList | Type::Unknown
+                ) {
+                    self.error(
+                        "T005",
+                        format!("expected list '[T]', found {scrutinee_ty}"),
+                        *pat_span,
+                    );
+                }
             }
             MatchPattern::ConsList {
                 head,
                 tail,
                 span: pat_span,
             } => {
-                self.require(&Type::IntList, scrutinee_ty, *pat_span);
-                self.bind_pattern_name(head, Type::Int, body_span, seen_bindings, arm_scope);
-                self.bind_pattern_name(tail, Type::IntList, body_span, seen_bindings, arm_scope);
+                let (elem_ty, tail_ty) = self.check_list_cons_pattern(scrutinee_ty, *pat_span);
+                self.bind_pattern_name(head, elem_ty, body_span, seen_bindings, arm_scope);
+                self.bind_pattern_name(tail, tail_ty, body_span, seen_bindings, arm_scope);
             }
             MatchPattern::EnumVariant {
                 enum_name,

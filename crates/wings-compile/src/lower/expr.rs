@@ -53,16 +53,28 @@ impl Lowerer<'_> {
             },
             ExprKind::Name(name) => Ok(self.bindings[&name.text]),
             ExprKind::List { elements, tail } => {
+                let elem_vty = if elements.is_empty() {
+                    ValueType::Int
+                } else {
+                    self.resolve_list_elem_span(expression.span)?
+                };
                 let mut elem_regs = Vec::with_capacity(elements.len());
                 for elem in elements {
-                    elem_regs.push(self.expression(elem)?);
+                    let reg = self.expression(elem)?;
+                    elem_regs.push(self.coerce_value(reg, elem_vty)?);
                 }
                 let mut acc = match tail {
                     Some(tail_expr) => self.expression(tail_expr)?,
                     None => self.push(ValueType::ListRef, Operation::EmptyInts)?,
                 };
+                let is_ref = elem_vty.is_reference();
                 for &elem in elem_regs.iter().rev() {
-                    acc = self.push(ValueType::ListRef, Operation::PrependInt(elem, acc))?;
+                    let op = if is_ref {
+                        Operation::PrependRef(elem, acc)
+                    } else {
+                        Operation::PrependInt(elem, acc)
+                    };
+                    acc = self.push(ValueType::ListRef, op)?;
                 }
                 Ok(acc)
             }
@@ -228,13 +240,32 @@ impl Lowerer<'_> {
                         self.push(ValueType::Bool, Operation::IsEmptyInts(recv))
                     }
                     (ValueType::ListRef, "head") => {
-                        self.push(ValueType::Int, Operation::HeadInt(recv))
+                        let elem_vty = self.resolve_list_elem_span(expression.span)?;
+                        let op = if elem_vty.is_reference() {
+                            Operation::HeadRef(recv)
+                        } else {
+                            Operation::HeadInt(recv)
+                        };
+                        self.push(elem_vty, op)
                     }
                     (ValueType::ListRef, "tail") => {
-                        self.push(ValueType::ListRef, Operation::TailInts(recv))
+                        let elem_vty = self.resolve_list_elem_span(expression.span)?;
+                        let op = if elem_vty.is_reference() {
+                            Operation::TailRefs(recv)
+                        } else {
+                            Operation::TailInts(recv)
+                        };
+                        self.push(ValueType::ListRef, op)
                     }
                     (ValueType::ListRef, "push") => {
-                        self.push(ValueType::ListRef, Operation::PrependInt(args[0], recv))
+                        let elem_vty = self.resolve_list_elem_span(expression.span)?;
+                        let elem_reg = self.coerce_value(args[0], elem_vty)?;
+                        let op = if elem_vty.is_reference() {
+                            Operation::PrependRef(elem_reg, recv)
+                        } else {
+                            Operation::PrependInt(elem_reg, recv)
+                        };
+                        self.push(ValueType::ListRef, op)
                     }
                     (ValueType::BytesRef, "len") => {
                         self.push(ValueType::Int, Operation::BytesLen(recv))

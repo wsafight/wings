@@ -89,7 +89,7 @@ impl Checker {
         if target_actor == self.current_actor {
             return;
         }
-        if let Type::Optional(inner) | Type::Reply(inner) = ty {
+        if let Type::Optional(inner) | Type::Reply(inner) | Type::List(inner) = ty {
             self.check_cross_actor_struct(target_actor, inner, span);
             return;
         }
@@ -257,15 +257,53 @@ impl Checker {
         visit(&self.structs, &self.enums, ty, &mut nodes).then_some(nodes)
     }
 
+    pub(super) fn contains_non_int_list(&self, ty: &Type) -> bool {
+        fn visit(structs: &StructMap, enums: &EnumMap, ty: &Type, depth: usize) -> bool {
+            if depth > 64 {
+                return false;
+            }
+            match ty {
+                Type::List(inner) => !matches!(inner.as_ref(), Type::Int | Type::Unknown),
+                Type::Optional(inner) | Type::Reply(inner) => {
+                    visit(structs, enums, inner, depth + 1)
+                }
+                Type::Struct(name) => structs.get(name).is_some_and(|(_, fields)| {
+                    fields
+                        .iter()
+                        .any(|(_, field_ty)| visit(structs, enums, field_ty, depth + 1))
+                }),
+                Type::Enum(name) => enums.get(name).is_some_and(|entry| {
+                    entry.variants.iter().any(|v| match &v.fields {
+                        EnumVariantFieldsSchema::Unit => false,
+                        EnumVariantFieldsSchema::Tuple(ts) => {
+                            ts.iter().any(|t| visit(structs, enums, t, depth + 1))
+                        }
+                        EnumVariantFieldsSchema::Named(fs) => {
+                            fs.iter().any(|(_, t)| visit(structs, enums, t, depth + 1))
+                        }
+                    })
+                }),
+                _ => false,
+            }
+        }
+        visit(&self.structs, &self.enums, ty, 0)
+    }
+
     pub(super) fn resolve_type(&mut self, ty_expr: &TypeExpr) -> Type {
         match &ty_expr.kind {
             TypeKind::Unit => Type::Unit,
             TypeKind::List(inner) => {
                 let elem = self.resolve_type(inner);
-                if !matches!(elem, Type::Int | Type::Unknown) {
-                    self.error("T002", "only [int] lists are supported", ty_expr.span);
+                if matches!(elem, Type::RequestId | Type::Never) {
+                    self.error(
+                        "T002",
+                        format!("type '{elem}' cannot be stored in a list"),
+                        ty_expr.span,
+                    );
+                    Type::Unknown
+                } else {
+                    Type::List(Box::new(elem))
                 }
-                Type::IntList
             }
             TypeKind::ActorPid(actor_name) => {
                 if actor_name.text.is_empty() {
@@ -405,6 +443,8 @@ impl Checker {
         match (actual, expected) {
             (Type::ActorPid(_), Type::Pid) => true,
             (Type::Null, Type::Optional(_)) => true,
+            (Type::EmptyList, Type::List(_)) => true,
+            (Type::List(a), Type::List(b)) => self.types_compatible(a, b),
             (Type::Optional(a), Type::Optional(b)) => self.types_compatible(a, b),
             (Type::Reply(a), Type::Reply(b)) => self.types_compatible(a, b),
             (a, Type::Optional(inner)) => self.types_compatible(a, inner),
@@ -431,6 +471,11 @@ impl Checker {
         match (first, second) {
             (Type::Null, Type::Optional(_)) => second.clone(),
             (Type::Optional(_), Type::Null) => first.clone(),
+            (Type::EmptyList, Type::List(_)) => second.clone(),
+            (Type::List(_), Type::EmptyList) => first.clone(),
+            (Type::List(a), Type::List(b)) => {
+                Type::List(Box::new(self.join_branch_types(a, b, span)))
+            }
             (Type::Null, other) if !matches!(other, Type::Unit | Type::RequestId | Type::Null) => {
                 Type::Optional(Box::new(other.clone()))
             }

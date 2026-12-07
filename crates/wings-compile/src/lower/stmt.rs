@@ -322,6 +322,7 @@ impl Lowerer<'_> {
                     body,
                     ..
                 } => {
+                    let elem_vty = self.resolve_list_elem_span(list.span)?;
                     let list_reg = self.expression(list)?;
                     let cursor_key = self.fresh_temp("for_list");
                     self.bindings.insert(cursor_key.clone(), list_reg);
@@ -339,6 +340,7 @@ impl Lowerer<'_> {
                     carried.push(cursor_key.clone());
                     carried.sort();
 
+                    let is_ref = elem_vty.is_reference();
                     self.lower_loop_with(
                         &carried,
                         |this| {
@@ -352,8 +354,22 @@ impl Lowerer<'_> {
                         },
                         |this| {
                             let cur = this.bindings[&cursor_key];
-                            let head = this.push(ValueType::Int, Operation::HeadInt(cur))?;
-                            let tail = this.push(ValueType::ListRef, Operation::TailInts(cur))?;
+                            let head = this.push(
+                                elem_vty,
+                                if is_ref {
+                                    Operation::HeadRef(cur)
+                                } else {
+                                    Operation::HeadInt(cur)
+                                },
+                            )?;
+                            let tail = this.push(
+                                ValueType::ListRef,
+                                if is_ref {
+                                    Operation::TailRefs(cur)
+                                } else {
+                                    Operation::TailInts(cur)
+                                },
+                            )?;
                             this.bindings.insert(cursor_key.clone(), tail);
                             let saved_outer = this.bindings.get(&binding.text).copied();
                             if binding.text != "_" && !binding.text.is_empty() {

@@ -294,7 +294,7 @@ pub(super) fn sema_type_to_value_type_mut(
         Type::Int => Ok(ValueType::Int),
         Type::Bool => Ok(ValueType::Bool),
         Type::Unit => Ok(ValueType::Unit),
-        Type::IntList => Ok(ValueType::ListRef),
+        Type::List(_) | Type::EmptyList => Ok(ValueType::ListRef),
         Type::Bytes => Ok(ValueType::BytesRef),
         Type::String => Ok(ValueType::StringRef),
         Type::Pid | Type::ActorPid(_) | Type::Null => Ok(ValueType::Pid),

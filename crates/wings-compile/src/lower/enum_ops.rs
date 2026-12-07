@@ -127,6 +127,23 @@ impl Lowerer<'_> {
         )?))
     }
 
+    pub(super) fn resolve_list_elem_span(
+        &mut self,
+        span: wings_source::Span,
+    ) -> Result<ValueType, String> {
+        let Some(ty) = self
+            .list_elem_types
+            .and_then(|map| map.get(&(span.start, span.end)))
+            .cloned()
+        else {
+            return Ok(ValueType::Int);
+        };
+        if matches!(ty, Type::Unknown | Type::EmptyList) {
+            return Ok(ValueType::Int);
+        }
+        schema::sema_type_to_value_type_mut(&ty, &mut self.records, &mut self.opt_schemas)
+    }
+
     pub(super) fn coerce_value(
         &mut self,
         reg: Register,

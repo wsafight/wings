@@ -64,7 +64,9 @@ pub(super) fn covers_all_cases(
     cases.contains(&Fallback)
         || match ty {
             Type::Bool => cases.contains(&Boolean(true)) && cases.contains(&Boolean(false)),
-            Type::IntList => cases.contains(&EmptyList) && cases.contains(&NonemptyList),
+            Type::List(_) | Type::EmptyList => {
+                cases.contains(&EmptyList) && cases.contains(&NonemptyList)
+            }
             Type::Optional(_) => cases.contains(&Null) && cases.contains(&NonNull),
             Type::ExitReason => EXIT_REASON_VARIANTS
                 .iter()
@@ -161,7 +163,7 @@ impl Checker {
                         Type::Int
                             | Type::Bool
                             | Type::Unit
-                            | Type::IntList
+                            | Type::List(_)
                             | Type::Bytes
                             | Type::String
                             | Type::Struct(_)

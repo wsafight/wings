@@ -8,7 +8,8 @@ pub enum Type {
     Int,
     Bool,
     Unit,
-    IntList,
+    List(Box<Type>),
+    EmptyList,
     Bytes,
     String,
     Struct(String),
@@ -39,7 +40,8 @@ impl std::fmt::Display for Type {
             Self::Int => formatter.write_str("int"),
             Self::Bool => formatter.write_str("bool"),
             Self::Unit => formatter.write_str("()"),
-            Self::IntList => formatter.write_str("[int]"),
+            Self::List(inner) => write!(formatter, "[{inner}]"),
+            Self::EmptyList => formatter.write_str("[]"),
             Self::Bytes => formatter.write_str("bytes"),
             Self::String => formatter.write_str("str"),
             Self::Struct(name) | Self::Enum(name) => formatter.write_str(name),
@@ -193,6 +195,7 @@ pub struct Analysis {
     pub functions: Vec<FunctionSignature>,
     pub target_actors: HashMap<(usize, usize), String>,
     pub optional_expr_types: HashMap<(usize, usize), Type>,
+    pub list_elem_types: HashMap<(usize, usize), Type>,
     pub monitor_handlers: std::collections::HashSet<(String, String)>,
 }
 

@@ -275,15 +275,31 @@ impl Lowerer<'_> {
                 }
                 Ok(())
             }
-            MatchPattern::ConsList { head, tail, .. } => {
+            MatchPattern::ConsList { head, tail, span } => {
+                let elem_vty = self.resolve_list_elem_span(*span)?;
+                let is_ref = elem_vty.is_reference();
                 if head.text != "_" && !head.text.is_empty() {
                     saved.push((head.text.clone(), self.bindings.get(&head.text).copied()));
-                    let h = self.push(ValueType::Int, Operation::HeadInt(scrutinee))?;
+                    let h = self.push(
+                        elem_vty,
+                        if is_ref {
+                            Operation::HeadRef(scrutinee)
+                        } else {
+                            Operation::HeadInt(scrutinee)
+                        },
+                    )?;
                     self.bindings.insert(head.text.clone(), h);
                 }
                 if tail.text != "_" && !tail.text.is_empty() {
                     saved.push((tail.text.clone(), self.bindings.get(&tail.text).copied()));
-                    let t = self.push(ValueType::ListRef, Operation::TailInts(scrutinee))?;
+                    let t = self.push(
+                        ValueType::ListRef,
+                        if is_ref {
+                            Operation::TailRefs(scrutinee)
+                        } else {
+                            Operation::TailInts(scrutinee)
+                        },
+                    )?;
                     self.bindings.insert(tail.text.clone(), t);
                 }
                 Ok(())

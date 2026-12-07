@@ -12,6 +12,7 @@ mod decl;
 mod expr;
 mod expr_effects;
 mod expr_enum;
+mod expr_list;
 pub mod module;
 mod module_support;
 mod stmt;
@@ -66,6 +67,7 @@ pub(crate) fn analyze_parsed(
         actor_enums: HashMap::new(),
         target_actors: HashMap::new(),
         optional_expr_types: HashMap::new(),
+        list_elem_types: HashMap::new(),
         monitor_handlers: HashSet::new(),
         current_actor: String::new(),
         functions: HashMap::new(),
@@ -179,6 +181,14 @@ pub(crate) fn analyze_parsed(
                             ),
                             *span,
                         );
+                    } else if checker.contains_non_int_list(ty) {
+                        checker.error(
+                            "T011",
+                            format!(
+                                "{ty} is not supported in message parameters (only [int] lists can cross actor message boundaries)"
+                            ),
+                            *span,
+                        );
                     }
                 }
                 let mut total_nodes = 0usize;
@@ -214,6 +224,14 @@ pub(crate) fn analyze_parsed(
                     checker.error(
                         "T011",
                         format!("{ty} is not supported as a message reply"),
+                        span,
+                    );
+                } else if checker.contains_non_int_list(ty) {
+                    checker.error(
+                        "T011",
+                        format!(
+                            "{ty} is not supported as a message reply (only [int] lists can cross actor message boundaries)"
+                        ),
                         span,
                     );
                 }
@@ -365,10 +383,19 @@ pub(crate) fn analyze_parsed(
                 Some(ty_expr) => {
                     let decl = checker.resolve_type(ty_expr);
                     checker.require(&actual, &decl, state.default.span);
+                    if let Type::List(ref elem) = decl {
+                        checker.list_elem_types.insert(
+                            (state.default.span.start, state.default.span.end),
+                            elem.as_ref().clone(),
+                        );
+                    }
                     decl
                 }
                 None => {
-                    if matches!(actual, Type::Unknown | Type::Null | Type::Never) {
+                    if matches!(
+                        actual,
+                        Type::Unknown | Type::Null | Type::EmptyList | Type::Never
+                    ) {
                         checker.error(
                             "T002",
                             "cannot infer state type; add an explicit ': type' annotation (e.g. ': pid<Actor>')",
@@ -435,6 +462,7 @@ pub(crate) fn analyze_parsed(
         functions: top_functions,
         target_actors: checker.target_actors,
         optional_expr_types: checker.optional_expr_types,
+        list_elem_types: checker.list_elem_types,
         monitor_handlers: checker.monitor_handlers,
     }
 }
@@ -466,6 +494,7 @@ struct Checker {
     actor_enums: HashMap<String, EnumMap>,
     target_actors: HashMap<(usize, usize), String>,
     optional_expr_types: HashMap<(usize, usize), Type>,
+    list_elem_types: HashMap<(usize, usize), Type>,
     monitor_handlers: HashSet<(String, String)>,
     current_actor: String,
     functions: HashMap<String, (usize, usize)>,

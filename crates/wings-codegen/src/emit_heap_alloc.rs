@@ -12,6 +12,7 @@ pub(super) fn is_inline_alloc_op(function: &Function, operation: &Operation) -> 
                     .all(|&reg| function.instructions[reg].ty != wings_abi::ValueType::RequestId)
         }
         Operation::PrependInt(_, _)
+        | Operation::PrependRef(_, _)
         | Operation::EmptyInts
         | Operation::StringAt(_, _)
         | Operation::EqualStrings(_, _) => true,
@@ -178,7 +179,7 @@ pub(super) fn emit_inline_arg_check(
                     builder.ins().icmp_imm(
                         IntCC::UnsignedLessThanOrEqual,
                         slot_layout,
-                        i64::from(wings_abi::HEAP_LAYOUT_CONS_LIST),
+                        i64::from(wings_abi::HEAP_LAYOUT_CONS_REF_LIST),
                     )
                 },
             );

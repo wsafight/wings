@@ -238,12 +238,12 @@ fn for_list_loops_require_int_lists_and_bind_int_elements() {
     assert_error(
         &handler("for x in 5 { count += x }; count"),
         "T005",
-        "expected [int]",
+        "expects a list '[T]'",
     );
     assert_error(
         &handler("for x in \"abc\" { count += x }; count"),
         "T005",
-        "expected [int]",
+        "expects a list '[T]'",
     );
     assert_error(
         &handler("for x in [1] { let b: bool = x }; count"),
@@ -322,12 +322,12 @@ fn match_pattern_types_must_match_the_scrutinee() {
     assert_error(
         "actor P { on f(n: int) -> int => match n { [] => 1, _ => 0 } }",
         "T005",
-        "expected int, found [int]",
+        "expected list '[T]', found int",
     );
     assert_error(
         "actor P { on f(n: int) -> int => match n { [h, ..t] => h, _ => 0 } }",
         "T005",
-        "expected int, found [int]",
+        "expected list '[T]', found int",
     );
 }
 
@@ -803,28 +803,37 @@ fn list_literals_and_spread_tails_require_ints() {
         "let empty: [int] = []; if empty.is_empty() { 1 } else { 0 }",
     ));
     checked(&handler("let xs = [1]; let ys = [..xs]; ys.head()"));
-    assert_error(&handler("[true]"), "T005", "expected int");
+    checked(&handler(
+        "let bs = [true, false]; if bs.head() { 1 } else { 0 }",
+    ));
     assert_error(&handler("[1, \"x\"]"), "T005", "expected int");
     assert_error(
         &handler("let bad = [..1]; value"),
-        "T005",
-        "expected [int], found int",
+        "T002",
+        "list tail must be a list, found int",
     );
     assert_error(
         &handler("let bad = [1, ..[true]]; value"),
         "T005",
         "expected int, found bool",
     );
-    // list type annotations only support [int]
+    // generic list states are supported, while cross-actor handler boundaries restrict to [int]
+    checked("actor P { state xs: [str] = [] }");
+    checked("actor P { state xs: [bool] = [] }");
     assert_error(
-        "actor P { state xs: [str] = [] }",
-        "T002",
-        "only [int] lists are supported",
+        "actor P { on echo(xs: [str]) {} }",
+        "T011",
+        "only [int] lists can cross actor message boundaries",
     );
     assert_error(
-        "actor P { state xs: [bool] = [] }",
+        "actor P { on items -> [str] => [] }",
+        "T011",
+        "only [int] lists can cross actor message boundaries",
+    );
+    assert_error(
+        "actor P { on f { let xs = [] } }",
         "T002",
-        "only [int] lists are supported",
+        "cannot infer list element type from '[]'",
     );
 }
 
@@ -2256,7 +2265,7 @@ fn actor_states_record_resolved_types_in_order() {
         &vec![
             ("a".to_string(), Type::Int),
             ("b".to_string(), Type::String),
-            ("c".to_string(), Type::IntList),
+            ("c".to_string(), Type::List(Box::new(Type::Int))),
             ("d".to_string(), Type::Optional(Box::new(Type::Pid))),
             ("e".to_string(), Type::Struct("Info".to_string())),
         ]

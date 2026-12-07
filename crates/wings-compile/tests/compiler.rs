@@ -911,3 +911,84 @@ fn nested_enum_and_literal_match_patterns_compile_cleanly() {
     build(&analysis, &artifact).unwrap();
     assert!(artifact.join("manifest.json").is_file());
 }
+
+#[test]
+fn generic_immutable_lists_compile_for_scalars_refs_structs_enums_optionals_and_nested() {
+    let directory = Directory::new();
+    let source = r#"
+    struct Item { id: int, label: str }
+    enum Tag { Num(int), Text(str) }
+
+    fn count_strs(xs: [str]) -> int {
+      let n = 0
+      for s in xs {
+        n += s.len()
+      }
+      n
+    }
+
+    fn sum_matrix(rows: [[int]]) -> int {
+      let total = 0
+      for row in rows {
+        for v in row {
+          total += v
+        }
+      }
+      total
+    }
+
+    actor GenericLists {
+      state words: [str] = []
+      state items: [Item] = []
+      state tags: [Tag] = []
+      state flags: [bool] = [true, false]
+      state matrix: [[int]] = [[1, 2], [3, 4]]
+      state opts: [int?] = [null, 10, 20]
+
+      on add_word(w: str) -> int {
+        words = words.push(w)
+        gc()
+        match words {
+          [] => 0,
+          [h, ..t] => h.len() + count_strs(t),
+        }
+      }
+
+      on add_item(id: int, label: str) -> str {
+        items = [Item { id, label }, ..items]
+        tags = tags.push(Tag::Text(label))
+        gc()
+        items.head().label
+      }
+
+      on eval_all -> int {
+        let f_count = 0
+        for b in flags {
+          if b { f_count += 1 }
+        }
+        let opt_sum = 0
+        for o in opts {
+          opt_sum += o ?? 0
+        }
+        let tag_sum = 0
+        for t in tags {
+          tag_sum += match t {
+            Tag::Num(n) => n,
+            Tag::Text(s) => s.len(),
+          }
+        }
+        gc()
+        f_count + opt_sum + tag_sum + sum_matrix(matrix)
+      }
+    }
+    "#;
+    let analysis = check(source);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        analysis.diagnostics
+    );
+    let artifact = directory.artifact();
+    build(&analysis, &artifact).unwrap();
+    assert!(artifact.join("manifest.json").is_file());
+}

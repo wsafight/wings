@@ -139,6 +139,8 @@ pub(super) fn needs_inline_roots(operation: &Operation) -> bool {
                 | Operation::RecordField { .. }
                 | Operation::HeadInt(_)
                 | Operation::TailInts(_)
+                | Operation::HeadRef(_)
+                | Operation::TailRefs(_)
                 | Operation::IsEmptyInts(_)
                 | Operation::BytesLen(_)
                 | Operation::StringLen(_)
