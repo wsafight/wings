@@ -295,18 +295,16 @@ impl Drop for DetachedFastSlot {
 }
 
 impl FastSlot {
+    #[must_use]
     pub(in crate::scheduler) fn set(
         &self,
         generation: u32,
         mailbox: &SharedMailbox,
-        observation: Option<&locks::ContentionCounters>,
-    ) {
+    ) -> Option<DetachedFastSlot> {
         let raw = Arc::into_raw(Arc::clone(&mailbox.inner)) as *mut SharedMailboxInner;
         let previous = self.entry.swap(raw, Ordering::AcqRel);
         self.generation.store(generation, Ordering::Release);
-        if !previous.is_null() {
-            DetachedFastSlot(previous).reclaim(observation);
-        }
+        (!previous.is_null()).then(|| DetachedFastSlot(previous))
     }
 
     #[inline]
