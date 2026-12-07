@@ -327,7 +327,9 @@ def measurement(command, trace, destination, name, rate, memory_probe=None, *, r
                         events.append(event)
                 require(errors.stat().st_size <= 65536, "stderr limit")
             child.wait(timeout=max(0.001, wall_limit - (time.monotonic() - started)))
-        require(child.returncode == 0 and errors.stat().st_size == 0, f"child exit {child.returncode}")
+        child_stderr = errors.read_text(errors="replace")[:2048] if errors.stat().st_size else ""
+        require(child.returncode == 0 and not child_stderr,
+                f"child exit {child.returncode}: {child_stderr}")
         require(not buffer and len(events) == 3, "incomplete control output")
         require(events[0] == {"event": "start", "warmup_seconds": warmup_seconds, "sample_seconds": sample_seconds}, "start control")
         require(events[1].get("event") == "sampling" and integer(events[1]["elapsed_ns"]) >= warmup_ns, "sampling control")

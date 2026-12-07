@@ -215,4 +215,6 @@ jobs:
             target/bench-results-*/summary.json
             target/bench-results-*/*/report.json
             target/bench-results-*/*/environment.json
+            target/bench-results-*/*/*.stderr.txt
+            target/bench-results-*/*/*.json
           if-no-files-found: ignore
