@@ -1,0 +1,16 @@
+---
+import { getCollection } from 'astro:content';
+import BlogPostPage from '../../../components/BlogPostPage.astro';
+
+export async function getStaticPaths() {
+  const entries = await getCollection('blogZh');
+  return entries.map((entry) => ({
+    params: { slug: entry.id },
+    props: { entry },
+  }));
+}
+
+const { entry } = Astro.props;
+---
+
+<BlogPostPage locale="zh" entry={entry} />
