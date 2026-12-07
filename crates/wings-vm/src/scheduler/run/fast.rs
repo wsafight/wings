@@ -395,6 +395,10 @@ pub(super) fn run_fast_claim(
                             }
                             Err(status) => task.acknowledge_effect(status, 0),
                         }
+                    } else if effect.operation == wings_abi::EFFECT_ASYNC_HOSTCALL {
+                        let (status, req_id) =
+                            shared.execute_async_hostcall(pid, effect, max_steps);
+                        task.acknowledge_effect(status, req_id);
                     } else {
                         let (status, value) = shared.effect(pid, effect, max_steps, pool);
                         task.acknowledge_effect(status, value);

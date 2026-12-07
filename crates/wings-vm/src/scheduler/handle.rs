@@ -2,6 +2,23 @@ use super::*;
 
 impl SchedulerHandle {
     #[inline]
+    pub fn register_async_capability(&self, capability: Arc<dyn crate::AsyncHostCapability>) {
+        self.shared.async_driver.register(capability);
+    }
+
+    pub fn submit_async_io(
+        &self,
+        pid: SchedulerPid,
+        callback: &HandlerId,
+        capability: &str,
+        payload: &[u8],
+        timeout: Duration,
+        max_steps: u64,
+    ) -> Result<u64, crate::HostcallError> {
+        self.shared
+            .submit_async_io(pid, callback.index, capability, payload, timeout, max_steps)
+    }
+
     pub fn worker_count(&self) -> usize {
         self.shared.config.workers
     }
