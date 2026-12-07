@@ -149,47 +149,6 @@ impl SharedMailbox {
         self.pop_owner_unchecked()
     }
 
-    /// Owner-only: pops the next envelope and optionally prepares direct
-    /// execution before popping. When `try_direct` returns `Some(direct)`,
-    /// the caller guarantees immediate direct execution with no rollback path,
-    /// bypassing the paired `claimed` fetch_add/fetch_sub RMWs.
-    pub(in crate::scheduler) fn pop_for_claim_direct<T>(
-        &self,
-        try_direct: impl FnOnce(&Envelope) -> Option<T>,
-    ) -> (Envelope, Option<T>) {
-        let stash_len = self.inner.stash_count.load(Ordering::Relaxed);
-        if stash_len > 0 {
-            let stash = unsafe { &mut *self.inner.stash.get() };
-            if let Some(message) = stash.pop_front() {
-                let direct = try_direct(&message);
-                if direct.is_none() {
-                    self.inner.claimed.fetch_add(1, Ordering::Acquire);
-                }
-                self.inner.stash_count.store(stash.len(), Ordering::Relaxed);
-                return (message, direct);
-            }
-        }
-        let n = usize::from(self.inner.ring_len);
-        let pos = unsafe { *self.inner.head.get() };
-        let slot = self
-            .inner
-            .slot_if_allocated(self.inner.slot_index(pos))
-            .expect("published mailbox segment must be allocated");
-        let mut backoff = locks::Backoff::new();
-        while slot.seq.load(Ordering::Acquire) != pos + 1 {
-            backoff.snooze();
-        }
-        let front = unsafe { (*slot.data.get()).assume_init_ref() };
-        let direct = try_direct(front);
-        if direct.is_none() {
-            self.inner.claimed.fetch_add(1, Ordering::Acquire);
-        }
-        let message = unsafe { (*slot.data.get()).assume_init_read() };
-        slot.seq.store(pos + n, Ordering::Release);
-        self.prefetch(pos + 1);
-        (message, direct)
-    }
-
     fn pop_owner_unchecked(&self) -> Envelope {
         let stash_len = self.inner.stash_count.load(Ordering::Relaxed);
         if stash_len > 0 {
@@ -306,89 +265,31 @@ impl SharedMailbox {
         self.front_message().is_some_and(Envelope::fast_eligible)
     }
 
-    /// Owner-only batch pop: same rules as `pop_for_claim` plus the fast-path
-    /// eligibility check and the `stopping` guard. When `stash_count >= threshold`,
-    /// stays purely on the owner's local stash without touching producer-contended
-    /// `tail`/`head_atomic`. When `is_direct(front)` is true, the caller guarantees
-    /// immediate direct execution without any fallible setup, skipping the
-    /// paired `claimed` fetch_add/fetch_sub RMWs.
-    pub(in crate::scheduler) fn try_pop_batch_fast_with(
-        &self,
-        threshold: usize,
-        is_direct: impl FnOnce(&Envelope) -> bool,
-    ) -> Option<(Envelope, bool)> {
+    /// Owner-only batch pop: pops the next fast-eligible envelope when at least
+    /// `threshold` messages are queued and the actor is not stopping.
+    pub(in crate::scheduler) fn try_pop_batch_fast(&self, threshold: usize) -> Option<Envelope> {
         if self.inner.stopping.load(Ordering::Relaxed) {
             return None;
         }
         let stash_len = self.inner.stash_count.load(Ordering::Relaxed);
         if stash_len >= threshold {
             let stash = unsafe { &mut *self.inner.stash.get() };
-            let front = stash.front()?;
-            if !front.fast_eligible() {
+            if !stash.front()?.fast_eligible() {
                 return None;
             }
-            let direct = is_direct(front);
-            if !direct {
-                self.inner.claimed.fetch_add(1, Ordering::Acquire);
-            }
+            self.inner.claimed.fetch_add(1, Ordering::Acquire);
             self.inner
                 .stash_count
                 .store(stash_len - 1, Ordering::Relaxed);
-            return stash.pop_front().map(|message| (message, direct));
-        }
-        if stash_len == 0 && threshold == 1 {
-            let n = usize::from(self.inner.ring_len);
-            let pos = unsafe { *self.inner.head.get() };
-            let slot = self.inner.slot_if_allocated(self.inner.slot_index(pos))?;
-            if slot.seq.load(Ordering::Acquire) != pos + 1 {
-                return None;
-            }
-            let front = unsafe { (*slot.data.get()).assume_init_ref() };
-            if !front.fast_eligible() {
-                return None;
-            }
-            let direct = is_direct(front);
-            if !direct {
-                return Some((self.pop_for_claim(), false));
-            }
-            let message = unsafe { (*slot.data.get()).assume_init_read() };
-            slot.seq.store(pos + n, Ordering::Release);
-            self.prefetch(pos + 1);
-            return Some((message, true));
+            return stash.pop_front();
         }
         if self.count() < threshold {
             return None;
         }
-        let front = self.front_message()?;
-        if !front.fast_eligible() {
+        if !self.front_message()?.fast_eligible() {
             return None;
         }
-        let direct = is_direct(front);
-        if !direct {
-            return Some((self.pop_for_claim(), false));
-        }
-        if stash_len > 0 {
-            self.inner
-                .stash_count
-                .store(stash_len - 1, Ordering::Relaxed);
-            if let Some(stashed) = unsafe { (*self.inner.stash.get()).pop_front() } {
-                return Some((stashed, true));
-            }
-        }
-        let n = usize::from(self.inner.ring_len);
-        let pos = unsafe { *self.inner.head.get() };
-        let slot = self
-            .inner
-            .slot_if_allocated(self.inner.slot_index(pos))
-            .expect("published mailbox segment must be allocated");
-        let mut backoff = locks::Backoff::new();
-        while slot.seq.load(Ordering::Acquire) != pos + 1 {
-            backoff.snooze();
-        }
-        let message = unsafe { (*slot.data.get()).assume_init_read() };
-        slot.seq.store(pos + n, Ordering::Release);
-        self.prefetch(pos + 1);
-        Some((message, true))
+        Some(self.pop_for_claim())
     }
 
     #[cfg(test)]

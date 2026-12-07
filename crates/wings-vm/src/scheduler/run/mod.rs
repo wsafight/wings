@@ -37,8 +37,6 @@ struct Claim {
     image: DetachedProcess,
     message: Envelope,
     mailbox: SharedMailbox,
-    fused_direct: Option<PreparedDirect>,
-    prechecked_direct: bool,
 }
 
 pub(super) struct AcquiredActor {
@@ -170,19 +168,7 @@ pub(super) fn worker(
                 continue;
             }
         }
-        let (mut claim, wake, should_exit) = if let Some(mut fused) = pending_claim.take() {
-            if fibers.can_run_direct_image_index(
-                &fused.mailbox.inner.module,
-                &fused.image,
-                fused.message.handler_index(),
-                fused.message.max_steps,
-                shared.config.slice_steps,
-                yield_observed,
-            ) {
-                fused.fused_direct = fibers
-                    .prepare_direct_account(fused.image.is_failed(), &fused.mailbox.inner.account)
-                    .ok();
-            }
+        let (mut claim, wake, should_exit) = if let Some(fused) = pending_claim.take() {
             (Some(fused), WakeSignal::NONE, false)
         } else {
             let mask = shared.run_queues.ready_mask.load(Ordering::Acquire);
@@ -230,32 +216,11 @@ pub(super) fn worker(
                 // `exec.owner = Some(index)` is published, this worker is the
                 // exclusive consumer of `mailbox`.
                 let claim = acquired.map(|acquired| {
-                    let (message, fused_direct) = acquired.mailbox.pop_for_claim_direct(|front| {
-                        if fibers.can_run_direct_image_index(
-                            &acquired.mailbox.inner.module,
-                            &acquired.image,
-                            front.handler_index(),
-                            front.max_steps,
-                            shared.config.slice_steps,
-                            yield_observed,
-                        ) {
-                            fibers
-                                .prepare_direct_account(
-                                    acquired.image.is_failed(),
-                                    &acquired.mailbox.inner.account,
-                                )
-                                .ok()
-                        } else {
-                            None
-                        }
-                    });
-                    let prechecked_direct = fused_direct.is_some();
+                    let message = acquired.mailbox.pop_for_claim();
                     Claim {
                         image: acquired.image,
                         message,
                         mailbox: acquired.mailbox,
-                        fused_direct,
-                        prechecked_direct,
                     }
                 });
                 (claim, wake, should_exit)
@@ -266,9 +231,7 @@ pub(super) fn worker(
             break;
         }
         let attempted = claim.is_some();
-        if let Some(fast_claim) =
-            claim.take_if(|claim| claim.fused_direct.is_some() || claim.message.fast_eligible())
-        {
+        if let Some(fast_claim) = claim.take_if(|claim| claim.message.fast_eligible()) {
             let max_batch = if had_local { 1 } else { MAX_BACKLOG_BATCH };
             let (progressed, continued) = run_fast_claim(
                 &shared,

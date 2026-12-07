@@ -163,44 +163,6 @@ impl StackPool {
         ))
     }
 
-    pub(crate) fn borrow_parked_fiber_direct(
-        &self,
-        charge: &Reservation,
-        process: &ResourceAccount,
-    ) -> Result<u64, String> {
-        let mut state = self.demand_state()?;
-        if state.active == self.inner.capacity {
-            return Err(crate::VmError::StackPoolExhausted.into());
-        }
-        let bytes = charge.amount().bytes;
-        if !process.try_add_bytes_local(bytes) {
-            return Err(crate::VmError::ResourceExhausted(process.level()).into());
-        }
-        state.parked = state.parked.saturating_sub(1);
-        state.active += 1;
-        Ok(bytes)
-    }
-
-    pub(crate) fn return_borrowed_parked_fiber(
-        &self,
-        process: &ResourceAccount,
-        bytes: u64,
-        allow_park: bool,
-    ) -> bool {
-        let Some(demand) = self.inner.demand.as_ref() else {
-            return false;
-        };
-        let mut state = demand.borrow_mut();
-        process.sub_bytes_local(bytes);
-        state.active = state.active.saturating_sub(1);
-        if allow_park && state.cached.len() + state.parked < self.inner.max_cached {
-            state.parked += 1;
-            true
-        } else {
-            false
-        }
-    }
-
     pub(crate) fn activate_parked_fiber(
         &self,
         charge: &mut Reservation,
@@ -504,10 +466,8 @@ mod tests {
         assert!(fixed.allocate_fiber_stack(&process).is_err());
         assert!(fixed.acquire_direct_with_overhead(&process, 64).is_err());
         let mut charge = process.reserve_bytes(64).unwrap();
-        assert!(fixed.borrow_parked_fiber_direct(&charge, &process).is_err());
         assert!(fixed.activate_parked_fiber(&mut charge, &process).is_err());
         assert!(!fixed.park_active_fiber(&mut charge));
-        assert!(!fixed.return_borrowed_parked_fiber(&process, 64, true));
         fixed.drop_active_fiber();
         fixed.drop_parked_fiber();
         drop((charge, fixed, process, tenant));

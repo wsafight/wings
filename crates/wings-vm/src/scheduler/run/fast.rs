@@ -24,9 +24,6 @@ pub(super) fn run_fast_claim(
     let mut process = match claim.image.attach_trusted_scheduled() {
         Ok(process) => process,
         Err(_) => {
-            if let Some(prepared) = claim.fused_direct.take() {
-                prepared.release(fibers);
-            }
             rollback_failed_start(shared, index, claim);
             return (false, None);
         }
@@ -35,10 +32,9 @@ pub(super) fn run_fast_claim(
     let pid = mailbox.inner.pid;
     let capability = mailbox.inner.capability;
     let mut inline: Option<EffectSendTarget> = None;
-    let mut cached_direct = claim.fused_direct;
+    let mut cached_direct: Option<PreparedDirect> = None;
     let mut batch_ctx = crate::execution::DirectBatchContext::new();
     let mut current_message = Some(claim.message);
-    let mut prechecked_direct = claim.prechecked_direct;
     // Envelope charges of messages that complete inside this batch are accumulated
     // in stack registers and released in one call when the batch ends.
     let mut batch_bytes: u64 = 0;
@@ -76,9 +72,7 @@ pub(super) fn run_fast_claim(
                 *batch_gated = false;
             }
         };
-        let run_direct = if prechecked_direct {
-            true
-        } else if fibers.can_run_direct(
+        let run_direct = if fibers.can_run_direct(
             &process,
             message.handler_index(),
             message.max_steps,
@@ -102,8 +96,6 @@ pub(super) fn run_fast_claim(
                                 image: process.detach(),
                                 message,
                                 mailbox,
-                                fused_direct: None,
-                                prechecked_direct: false,
                             },
                         );
                         return (batch_step > 0, None);
@@ -119,14 +111,7 @@ pub(super) fn run_fast_claim(
         };
 
         let step = if let Some(direct) = run_direct.then_some(cached_direct.as_ref()).flatten() {
-            // Claim → handler start: the message stops counting against
-            // admission capacity only now, matching the old `in_flight`
-            // reservation released by `mark_started`. Pre-checked batch
-            // messages bypassed the `claimed` increment entirely.
-            if !prechecked_direct {
-                mailbox.mark_started();
-            }
-            prechecked_direct = false;
+            mailbox.mark_started();
             let handler = message.handler_index();
             let max_steps = message.max_steps;
             let reply = message.reply;
@@ -175,8 +160,6 @@ pub(super) fn run_fast_claim(
                             image: process.detach(),
                             message,
                             mailbox,
-                            fused_direct: None,
-                            prechecked_direct: false,
                         },
                     );
                     return (batch_step > 0, None);
@@ -273,20 +256,8 @@ pub(super) fn run_fast_claim(
                     } else {
                         1
                     };
-                    if let Some((next_msg, direct)) = can_batch_fast
-                        .then(|| {
-                            let has_direct_lease = cached_direct.is_some();
-                            mailbox.try_pop_batch_fast_with(fast_threshold, |front| {
-                                has_direct_lease
-                                    && fibers.can_run_direct(
-                                        &process,
-                                        front.handler_index(),
-                                        front.max_steps,
-                                        shared.config.slice_steps,
-                                        yield_observed,
-                                    )
-                            })
-                        })
+                    if let Some(next_msg) = can_batch_fast
+                        .then(|| mailbox.try_pop_batch_fast(fast_threshold))
                         .flatten()
                     {
                         if reply.is_some() {
@@ -308,7 +279,6 @@ pub(super) fn run_fast_claim(
                             batch_gated |= raw_charge.2;
                         }
                         batch_completed += 1;
-                        prechecked_direct = direct;
                         current_message = Some(next_msg);
                         continue;
                     }
