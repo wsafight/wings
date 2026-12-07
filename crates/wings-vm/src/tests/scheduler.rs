@@ -430,7 +430,7 @@ fn spinning_module() -> ScalarModule {
             direct_meta: Box::new([]),
             aot_layouts: std::sync::OnceLock::new(),
             record_schemas: std::sync::OnceLock::new(),
-            _library: None,
+            _image: None,
             lease: None,
         }),
     }

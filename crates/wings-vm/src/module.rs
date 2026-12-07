@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use libloading::Library;
+use crate::module_image::LoadedCodeImage;
 use wings_abi::{DirectScalarEntry, ScalarEntry};
 use wings_artifact::{
     DIRECT_META_SYMBOL, Handler, INITIALIZER_SYMBOL, MAX_LIBRARY_BYTES, Manifest,
@@ -137,7 +137,7 @@ pub(crate) struct ModuleData {
     pub direct_meta: Box<[DirectHandlerMeta]>,
     pub aot_layouts: std::sync::OnceLock<Arc<crate::aot_heap::SharedAotLayouts>>,
     pub record_schemas: std::sync::OnceLock<Arc<[wings_abi::RecordSchema]>>,
-    pub _library: Option<Arc<Library>>,
+    pub _image: Option<Arc<LoadedCodeImage>>,
     pub lease: Option<Arc<ModuleLease>>,
 }
 
@@ -145,10 +145,13 @@ pub(crate) struct ModuleLease {
     vm: ResourceAccount,
     _charge: Reservation,
     _library_charge: Option<Reservation>,
-    _image_charge: Option<Reservation>,
 }
 
-type OpenedLibrary = (std::path::PathBuf, Arc<Library>, Option<Arc<ModuleLease>>);
+type OpenedLibrary = (
+    std::path::PathBuf,
+    Arc<LoadedCodeImage>,
+    Option<Arc<ModuleLease>>,
+);
 
 #[derive(Clone)]
 pub struct HandlerId {
@@ -253,7 +256,6 @@ impl ScalarModule {
                     vm: vm.clone(),
                     _charge: charge,
                     _library_charge: None,
-                    _image_charge: None,
                 })
             })
             .transpose()?;
@@ -277,36 +279,33 @@ impl ScalarModule {
                 bytes: file_bytes,
                 ..Resources::default()
             })?);
-            let image_bytes = crate::module_image::read_image_bytes(&library_path, metadata.len())?;
-            lease._image_charge = Some(lease.vm.reserve(Resources {
-                bytes: image_bytes.saturating_sub(file_bytes),
-                ..Resources::default()
-            })?);
         }
-        let library =
-            Arc::new(unsafe { Library::new(&library_path) }.map_err(|error| error.to_string())?);
-        Ok((directory, library, lease.map(Arc::new)))
+        let image = Arc::new(LoadedCodeImage::load(
+            &library_path,
+            metadata.len(),
+            lease.as_ref().map(|l| &l.vm),
+        )?);
+        Ok((directory, image, lease.map(Arc::new)))
     }
 
     unsafe fn resolve_symbols(
         manifest: Manifest,
-        library: Arc<Library>,
+        image: Arc<LoadedCodeImage>,
         lease: Option<Arc<ModuleLease>>,
         actor_index: Option<usize>,
     ) -> Result<Self, String> {
         let init_sym = match actor_index {
-            Some(a) => format!("{}\0", bundle_initializer_symbol(a)),
-            None => format!("{INITIALIZER_SYMBOL}\0"),
+            Some(a) => bundle_initializer_symbol(a),
+            None => INITIALIZER_SYMBOL.to_string(),
         };
         let meta_sym = match actor_index {
-            Some(a) => format!("{}\0", bundle_direct_meta_symbol(a)),
-            None => format!("{DIRECT_META_SYMBOL}\0"),
+            Some(a) => bundle_direct_meta_symbol(a),
+            None => DIRECT_META_SYMBOL.to_string(),
         };
-        let initializer = unsafe {
-            *library
-                .get::<ScalarEntry>(init_sym.as_bytes())
-                .map_err(|error| error.to_string())?
-        };
+        let init_ptr = image
+            .symbol(&init_sym)
+            .ok_or_else(|| format!("missing initializer symbol: {init_sym}"))?;
+        let initializer: ScalarEntry = unsafe { std::mem::transmute(init_ptr) };
         let mut entries = Vec::new();
         entries
             .try_reserve_exact(manifest.handlers.len())
@@ -317,50 +316,41 @@ impl ScalarModule {
             .map_err(|error| error.to_string())?;
         for index in 0..manifest.handlers.len() {
             let h_sym = match actor_index {
-                Some(a) => format!("{}\0", bundle_handler_symbol(a, index)),
-                None => format!("{}\0", handler_symbol(index)),
+                Some(a) => bundle_handler_symbol(a, index),
+                None => handler_symbol(index),
             };
-            entries.push(unsafe {
-                *library
-                    .get::<ScalarEntry>(h_sym.as_bytes())
-                    .map_err(|error| error.to_string())?
-            });
+            let h_ptr = image
+                .symbol(&h_sym)
+                .ok_or_else(|| format!("missing handler symbol: {h_sym}"))?;
+            entries.push(unsafe { std::mem::transmute::<*const u8, ScalarEntry>(h_ptr) });
             let d_sym = match actor_index {
-                Some(a) => format!("{}\0", bundle_direct_handler_symbol(a, index)),
-                None => format!("{}\0", direct_handler_symbol(index)),
+                Some(a) => bundle_direct_handler_symbol(a, index),
+                None => direct_handler_symbol(index),
             };
-            let direct = unsafe {
-                library
-                    .get::<DirectScalarEntry>(d_sym.as_bytes())
-                    .ok()
-                    .map(|symbol| *symbol)
-            };
+            let direct = image
+                .symbol(&d_sym)
+                .map(|ptr| unsafe { std::mem::transmute::<*const u8, DirectScalarEntry>(ptr) });
             direct_entries.push(direct);
         }
         let mut direct_meta = Vec::new();
-        if let Ok(raw_meta) = unsafe { library.get::<*const u64>(meta_sym.as_bytes()) } {
-            let base_ptr = *raw_meta;
+        if let Some(meta_ptr) = image.symbol(&meta_sym) {
+            let base_ptr = meta_ptr.cast::<u64>();
             if !base_ptr.is_null()
                 && direct_meta
                     .try_reserve_exact(manifest.handlers.len())
                     .is_ok()
             {
                 for (index, handler) in manifest.handlers.iter().enumerate() {
-                    let word0 = unsafe { base_ptr.add(index * 2).read_unaligned() };
-                    let word1 = unsafe { base_ptr.add(index * 2 + 1).read_unaligned() };
                     let has_ref_boundary = handler
                         .reply
                         .is_some_and(wings_abi::ValueType::is_reference)
                         || handler.parameters.iter().any(|(_, ty)| ty.is_reference());
                     direct_meta.push(if has_ref_boundary {
-                        DirectHandlerMeta {
-                            base_steps: 0,
-                            flags: 0,
-                        }
+                        DirectHandlerMeta::default()
                     } else {
                         DirectHandlerMeta {
-                            base_steps: word0,
-                            flags: word1,
+                            base_steps: unsafe { base_ptr.add(index * 2).read_unaligned() },
+                            flags: unsafe { base_ptr.add(index * 2 + 1).read_unaligned() },
                         }
                     });
                 }
@@ -375,7 +365,7 @@ impl ScalarModule {
                 direct_meta: direct_meta.into_boxed_slice(),
                 aot_layouts: std::sync::OnceLock::new(),
                 record_schemas: std::sync::OnceLock::new(),
-                _library: Some(library),
+                _image: Some(image),
                 lease,
             }),
         })
@@ -459,6 +449,21 @@ impl ScalarModule {
             index,
             meta,
         })
+    }
+
+    pub fn raw_initializer(&self) -> ScalarEntry {
+        self.inner.initializer
+    }
+
+    pub fn raw_handler_entry(&self, index: usize) -> Option<ScalarEntry> {
+        self.inner.entries.get(index).copied()
+    }
+
+    pub fn has_symbol(&self, name: &str) -> bool {
+        self.inner
+            ._image
+            .as_ref()
+            .is_some_and(|image| image.symbol(name).is_some())
     }
 
     pub fn instantiate(&self) -> Result<ScalarProcess, String> {
@@ -709,7 +714,7 @@ mod tests {
                 direct_meta: Box::new([]),
                 aot_layouts: std::sync::OnceLock::new(),
                 record_schemas: std::sync::OnceLock::new(),
-                _library: None,
+                _image: None,
                 lease: None,
             }),
         };
@@ -815,11 +820,10 @@ mod tests {
                 direct_meta: Box::new([]),
                 aot_layouts: std::sync::OnceLock::new(),
                 record_schemas: std::sync::OnceLock::new(),
-                _library: None,
+                _image: None,
                 lease: Some(Arc::new(ModuleLease {
                     vm: vm.clone(),
                     _library_charge: None,
-                    _image_charge: None,
                     _charge: vm
                         .reserve(Resources {
                             bytes: 1024,
@@ -898,13 +902,7 @@ mod tests {
             .unwrap();
         let library_charge = vm
             .reserve(Resources {
-                bytes: 256,
-                ..Resources::default()
-            })
-            .unwrap();
-        let image_charge = vm
-            .reserve(Resources {
-                bytes: 256,
+                bytes: 512,
                 ..Resources::default()
             })
             .unwrap();
@@ -935,12 +933,11 @@ mod tests {
                 direct_meta: Box::new([]),
                 aot_layouts: std::sync::OnceLock::new(),
                 record_schemas: std::sync::OnceLock::new(),
-                _library: None,
+                _image: None,
                 lease: Some(Arc::new(ModuleLease {
                     vm: vm.clone(),
                     _charge: charge,
                     _library_charge: Some(library_charge),
-                    _image_charge: Some(image_charge),
                 })),
             }),
         };

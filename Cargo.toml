@@ -39,7 +39,6 @@ cranelift-frontend = "=0.118.0"
 cranelift-module = "=0.118.0"
 cranelift-object = "=0.118.0"
 cranelift-native = "=0.118.0"
-libloading = "0.8.9"
 
 [profile.dev.package.cranelift-codegen]
 opt-level = 2

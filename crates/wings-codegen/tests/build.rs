@@ -122,7 +122,7 @@ fn builds_a_host_library_and_matching_manifest_without_leaving_object_files() {
             .len()
             > 0
     );
-    assert!(!directory.artifact().join("program.o").exists());
+    assert!(directory.artifact().join("program.o").is_file());
     assert_eq!(fs::read_dir(directory.artifact()).unwrap().count(), 2);
 }
 

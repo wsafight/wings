@@ -187,11 +187,7 @@ pub fn bundle_direct_meta_symbol(actor_index: usize) -> String {
 }
 
 pub fn library_name() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "program.dylib"
-    } else {
-        "program.so"
-    }
+    "program.o"
 }
 
 impl Manifest {

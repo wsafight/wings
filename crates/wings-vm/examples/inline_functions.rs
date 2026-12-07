@@ -10,12 +10,7 @@ fn main() {
     assert!(arguments.len() == 2 && arguments[0] == "--trusted");
     let module = unsafe { ScalarModule::load_trusted(Path::new(&arguments[1])) }.unwrap();
     assert!(module.handler("fresh").is_err());
-    let library = unsafe {
-        libloading::Library::new(Path::new(&arguments[1]).join(wings_artifact::library_name()))
-    }
-    .unwrap();
-    assert!(unsafe { library.get::<wings_abi::ScalarEntry>(b"wings_managed_function_0") }.is_err());
-    drop(library);
+    assert!(!module.has_symbol("wings_managed_function_0"));
     let limits = Resources {
         bytes: 16 << 20,
         ..Resources::default()

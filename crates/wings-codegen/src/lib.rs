@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 use cranelift_codegen::ir::{
     AbiParam, Block, InstBuilder, MemFlags, SigRef, StackSlotData, StackSlotKind, Value,
@@ -149,40 +148,7 @@ fn new_object_module() -> Result<ObjectModule, String> {
 }
 
 fn link_object_to_library(directory: &Path, object_bytes: Vec<u8>) -> Result<(), String> {
-    let directory = directory
-        .canonicalize()
-        .map_err(|error| error.to_string())?;
-    let object_path = directory.join("program.o");
-    fs::write(&object_path, object_bytes).map_err(|error| error.to_string())?;
-    let mut command = match std::env::var("CC") {
-        Ok(cc) => {
-            let mut parts = cc.split_whitespace();
-            let program = parts.next().unwrap_or("cc");
-            let mut cmd = Command::new(program);
-            cmd.args(parts);
-            cmd
-        }
-        Err(_) => Command::new("cc"),
-    };
-    if cfg!(target_os = "macos") {
-        command.arg("-dynamiclib");
-    } else {
-        command.args(["-shared", "-Wl,-z,defs", "-Wl,-z,noexecstack"]);
-    }
-    let output = command
-        .arg(&object_path)
-        .arg("-o")
-        .arg(directory.join(library_name()))
-        .output()
-        .map_err(|error| format!("start system linker (cc or CC): {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "system linker failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    fs::remove_file(&object_path).map_err(|error| error.to_string())?;
-    Ok(())
+    fs::write(directory.join(library_name()), object_bytes).map_err(|error| error.to_string())
 }
 
 fn compile_actor_into_module(

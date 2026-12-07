@@ -3,9 +3,9 @@ use std::sync::atomic::AtomicU32;
 
 use corosensei::stack::DefaultStack;
 use corosensei::{Coroutine, CoroutineResult, Yielder};
-use libloading::Library;
-use wings_abi::{STATUS_OK, STATUS_STACK_EXHAUSTED, ScalarContext, ScalarEntry, ScalarOutput};
-use wings_artifact::{Manifest, handler_symbol, library_name};
+use wings_abi::{STATUS_OK, STATUS_STACK_EXHAUSTED, ScalarContext, ScalarOutput};
+use wings_artifact::Manifest;
+use wings_vm::ScalarModule;
 
 fn stack_pointer() -> usize {
     let address: usize;
@@ -30,12 +30,8 @@ fn main() {
         .iter()
         .position(|handler| handler.name == "work")
         .unwrap();
-    let library = unsafe { Library::new(directory.join(library_name())) }.unwrap();
-    let handler = unsafe {
-        *library
-            .get::<ScalarEntry>(handler_symbol(index).as_bytes())
-            .unwrap()
-    };
+    let module = unsafe { ScalarModule::load_trusted(directory) }.unwrap();
+    let handler = module.raw_handler_entry(index).unwrap();
     for available in [8 * 1024, 128 * 1024] {
         let mut coroutine = Coroutine::with_stack(
             DefaultStack::new(256 * 1024).unwrap(),

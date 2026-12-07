@@ -3,9 +3,9 @@ use std::sync::atomic::AtomicU32;
 
 use corosensei::stack::DefaultStack;
 use corosensei::{Coroutine, CoroutineResult, Yielder};
-use libloading::Library;
-use wings_abi::{STATUS_OK, STATUS_STACK_EXHAUSTED, ScalarContext, ScalarEntry, ScalarOutput};
-use wings_artifact::{INITIALIZER_SYMBOL, Manifest, handler_symbol, library_name};
+use wings_abi::{STATUS_OK, STATUS_STACK_EXHAUSTED, ScalarContext, ScalarOutput};
+use wings_artifact::Manifest;
+use wings_vm::ScalarModule;
 
 fn stack_pointer() -> usize {
     let address: usize;
@@ -32,17 +32,9 @@ fn verify(directory: &Path, name: &str, argument: i64, expected: i64) {
         .iter()
         .position(|handler| handler.name == name)
         .expect("handler");
-    let library = unsafe { Library::new(directory.join(library_name())) }.expect("trusted library");
-    let initializer = unsafe {
-        *library
-            .get::<ScalarEntry>(INITIALIZER_SYMBOL.as_bytes())
-            .expect("initializer")
-    };
-    let handler = unsafe {
-        *library
-            .get::<ScalarEntry>(handler_symbol(index).as_bytes())
-            .expect("handler")
-    };
+    let module = unsafe { ScalarModule::load_trusted(directory) }.expect("trusted module");
+    let initializer = module.raw_initializer();
+    let handler = module.raw_handler_entry(index).expect("handler");
     for (entry, reply) in [(initializer, 0), (handler, expected)] {
         for mode in 0..4 {
             let mut coroutine = Coroutine::with_stack(
