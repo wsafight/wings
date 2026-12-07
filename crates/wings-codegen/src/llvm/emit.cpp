@@ -56,8 +56,15 @@ int wings_llvm_emit_object(
   *object_size = 0;
   *error = nullptr;
 
+  // Managed code never unwinds: Rust panics may not cross the C ABI, so
+  // .eh_frame/__compact_unwind carry no runtime value. Drop them so the W^X
+  // loader only sees text/data sections it knows how to map. `uwtable` is an
+  // enum attribute, so it must be removed through the enum overload; the
+  // string overload only covers string attributes.
+  module->setUwtable(llvm::UWTableKind::None);
   for (llvm::Function &function : *module) {
     if (!function.isDeclaration()) {
+      function.removeFnAttr(llvm::Attribute::UWTable);
       function.addFnAttr("warn-stack-size", "0");
     }
   }
