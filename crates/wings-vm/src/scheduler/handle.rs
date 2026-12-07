@@ -301,10 +301,13 @@ impl Shared {
         if !state.closed {
             state.slots[index].generation = generation;
             state.slots[index].creating = false;
-            self.fast_slots[index].set(generation, &actor.mailbox, self.fast_slot_contention());
+            let displaced = self.fast_slots[index].set(generation, &actor.mailbox);
             state.slots[index].actor = Some(actor);
             self.slot_pool.mark_installed(index);
             drop(state);
+            if let Some(prev) = displaced {
+                prev.reclaim(self.fast_slot_contention());
+            }
             Ok((pid, capability))
         } else {
             drop(state);

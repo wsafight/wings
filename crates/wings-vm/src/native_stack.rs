@@ -23,6 +23,18 @@ pub(crate) fn check_current(maximum: usize) -> Result<(), &'static str> {
     range.validate(maximum, std::ptr::from_ref(&range) as usize)
 }
 
+/// Validates a scheduler worker thread's native stack bounds. On Linux, glibc's
+/// `nptl` stack cache may recycle a previously exited 8 MiB default thread stack
+/// when satisfying a 2 MiB `pthread_attr_setstacksize` request (4x reuse rule),
+/// without allocating new memory.
+pub(crate) fn check_worker_current(maximum: usize) -> Result<(), &'static str> {
+    #[cfg(target_os = "linux")]
+    let effective_max = maximum.max(8 << 20);
+    #[cfg(not(target_os = "linux"))]
+    let effective_max = maximum;
+    check_current(effective_max)
+}
+
 pub(crate) fn current_managed_limit() -> Result<usize, &'static str> {
     let range = current()?;
     range.validate(usize::MAX, std::ptr::from_ref(&range) as usize)?;

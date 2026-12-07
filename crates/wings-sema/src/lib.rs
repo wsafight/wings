@@ -9,6 +9,7 @@ use wings_syntax::parse;
 
 mod builtin_enums;
 mod decl;
+mod exhaustiveness;
 mod expr;
 mod expr_effects;
 mod expr_enum;

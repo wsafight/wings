@@ -151,6 +151,7 @@ impl RequestHub {
         if inner.slots[local_idx].generation == generation {
             if let Some(pending) = &mut inner.slots[local_idx].pending {
                 pending.delivering = false;
+                pending.publisher = false;
             }
             inner.retire_local(local_idx);
             self.sync_shard_counts(shard, &inner);
@@ -166,6 +167,7 @@ impl RequestHub {
             if let Some(pending) = &mut inner.slots[local_idx].pending {
                 pending.delivering = false;
                 pending.owner_retired = true;
+                pending.publisher = false;
             }
             inner.retire_local(local_idx);
             self.sync_shard_counts(shard, &inner);

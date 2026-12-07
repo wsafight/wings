@@ -289,11 +289,15 @@ impl StackPool {
                 .process
                 .as_ref()
                 .ok_or(crate::VmError::StackPoolUnbound)?;
-            let charge = state.charges[index]
-                .as_mut()
-                .ok_or("available stack charge is missing")?;
-            charge.transfer(process)?;
-            state.charges[index].take()
+            if let Some(charge) = state.charges[index].as_mut() {
+                charge.transfer(process)?;
+                state.charges[index].take()
+            } else {
+                Some(process.reserve(Resources {
+                    bytes: self.inner.slot_bytes as u64,
+                    ..Resources::default()
+                })?)
+            }
         } else {
             None
         };
@@ -311,18 +315,14 @@ impl StackPool {
             };
             if status != 0 {
                 let error = std::io::Error::last_os_error();
-                let mut slot_reusable = self.inner.accounting.is_none();
                 if let Some(mut ticket) = charge.take() {
                     if let Some(accounting) = self.inner.accounting.as_ref() {
                         if ticket.transfer(&accounting.tenant).is_ok() {
                             state.charges[index] = Some(ticket);
-                            slot_reusable = true;
                         }
                     }
                 }
-                if slot_reusable {
-                    state.free.push(index);
-                }
+                state.free.push(index);
                 return Err(format!("activate stack slot: {error}"));
             }
             index
@@ -415,8 +415,11 @@ impl Drop for PooledStack {
         }
         state.active = state.active.saturating_sub(1);
         if !slot_reusable {
-            if self.pool.reset(self.index).is_err() {
+            if self.pool.reset(self.index).is_ok() {
+                state.free.push(self.index);
+            } else {
                 state.reset_failures = state.reset_failures.saturating_add(1);
+                state.cached.push(self.index);
             }
             return;
         }
