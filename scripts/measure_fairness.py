@@ -13,7 +13,7 @@ import sys
 import measure_memory
 import measure_cpu
 import measure_open_loop as measure
-import verify_scalar_aot as aot
+import aot_support as aot
 import verify_resource_receipt as receipts
 from verify_fairness import quantiles
 from verify_open_loop import integer, require

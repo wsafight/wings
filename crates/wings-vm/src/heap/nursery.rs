@@ -1,7 +1,7 @@
 use super::*;
 
 /// Tracks old-generation membership in a compact bitmap so every newly
-/// allocated slot (whether from Rust or Cranelift AOT inline allocation)
+/// allocated slot (whether from Rust or LLVM AOT inline allocation)
 /// starts in the young generation with zero allocation-path overhead.
 ///
 /// Because Wings business values are strictly immutable, old-generation

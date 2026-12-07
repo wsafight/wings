@@ -1,11 +1,11 @@
 use super::*;
-use cranelift_frontend::Variable;
+use crate::llvm::Variable;
 
 /// Register-resident effective step budget (`min(remaining_steps, slice_remaining)`).
 ///
 /// Both `ScalarContext::remaining_steps` and `ScalarContext::slice_remaining`
 /// decrement by the exact same step count between runtime callbacks, so keeping
-/// their minimum in a Cranelift SSA `Variable` (mapped to a physical register)
+/// their minimum in LLVM SSA values (promoted from entry allocas by `mem2reg`)
 /// eliminates per-safepoint and per-loop-iteration memory loads/stores to
 /// `ScalarContext`. The delta `synced - current` is flushed back only at
 /// runtime callbacks, managed calls, slow-path checks, and function exits.
@@ -275,11 +275,10 @@ pub(super) fn poll_control(
 
     builder.switch_to_block(poll);
     let owed = builder.block_params(poll)[0];
-    // Single aligned 32-bit control-word load (`CONTROL_CANCELLED | CONTROL_YIELD_REQUESTED`):
-    // single-copy atomic on x86-64 and AArch64 without `ldar` barriers on the hot path.
-    let control_word = builder
-        .ins()
-        .load(types::I32, MemFlags::new(), control_ptr, 0);
+    // Single aligned 32-bit control-word load (`CONTROL_CANCELLED | CONTROL_YIELD_REQUESTED`).
+    // Atomic monotonic ordering keeps each poll observable to LLVM's loop
+    // optimizers while lowering to an ordinary load on x86-64 and AArch64.
+    let control_word = builder.ins().load_atomic(types::I32, control_ptr, 0);
     let effective = builder.use_var(budget.current);
     let clean_flags = builder.ins().icmp_imm(IntCC::Equal, control_word, 0);
     let has_budget = builder

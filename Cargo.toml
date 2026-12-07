@@ -34,18 +34,4 @@ wings-artifact = { version = "0.0.4", path = "crates/wings-artifact" }
 wings-codegen = { version = "0.0.4", path = "crates/wings-codegen" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-cranelift-codegen = "=0.118.0"
-cranelift-frontend = "=0.118.0"
-cranelift-module = "=0.118.0"
-cranelift-object = "=0.118.0"
-cranelift-native = "=0.118.0"
-
-[profile.dev.package.cranelift-codegen]
-opt-level = 2
-debug-assertions = true
-overflow-checks = true
-
-[profile.dev.package.regalloc2]
-opt-level = 2
-debug-assertions = true
-overflow-checks = true
+llvm-sys = { version = "=231.0.4", features = ["prefer-dynamic"] }

@@ -13,7 +13,7 @@ import {
 interface Props {
   title: string;
   description?: string;
-  activeNav?: 'home' | 'docs';
+  activeNav?: 'home' | 'docs' | 'blog';
   locale?: Locale;
 }
 
@@ -125,6 +125,12 @@ const searchEntries = [
               class:list={['nav-link', 'nav-hide-mobile', { active: isEvalActive }]}
             >
               {copy.nav.evaluation}
+            </a>
+            <a
+              href={localePath(locale, '/blog/')}
+              class:list={['nav-link', { active: activeNav === 'blog' }]}
+            >
+              {copy.nav.blog}
             </a>
           </nav>
         </div>

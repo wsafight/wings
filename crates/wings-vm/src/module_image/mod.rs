@@ -102,6 +102,13 @@ impl LoadedCodeImage {
                 SectionKind::Data | SectionKind::UninitializedData => {
                     rw_sections.push(section.index())
                 }
+                // Unwind metadata (.eh_frame, SHT_X86_64_UNWIND on x86-64 ELF)
+                // carries no value for managed code: Rust panics never cross
+                // the managed C ABI, so the runtime never consumes unwind
+                // tables. LLVM emits them by default where Cranelift did not,
+                // and they only reference text addresses they do not need
+                // patched for the VM to execute correctly.
+                SectionKind::Elf(object::elf::SHT_X86_64_UNWIND) => {}
                 SectionKind::Metadata
                 | SectionKind::Debug
                 | SectionKind::DebugString

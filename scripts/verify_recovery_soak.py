@@ -8,7 +8,7 @@ import tempfile
 
 import measure_failure_soak as driver
 import measure_recovery_soak as recovery
-import verify_scalar_aot as aot
+import aot_support as aot
 from verify_open_loop import require
 
 

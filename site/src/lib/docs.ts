@@ -31,9 +31,9 @@ export const DOC_ITEMS_BY_LOCALE: Record<Locale, DocMeta[]> = {
       title: 'Architecture',
       shortTitle: 'Architecture',
       summary:
-        '10-crate workspace dependency isolation, Cranelift AOT pipeline, managed C ABI boundary, and precise CFG root liveness.',
+        '11-crate workspace dependency isolation, LLVM AOT pipeline, managed C ABI boundary, and precise CFG root liveness.',
       sourceFile: 'docs/architecture.md',
-      keywords: ['cranelift', 'aot', 'abi', 'ssa', 'cfg', 'crates', 'shadowframe', 'safepoint'],
+      keywords: ['llvm', 'aot', 'abi', 'ssa', 'cfg', 'crates', 'shadowframe', 'safepoint'],
     },
     {
       slug: 'language',
@@ -108,9 +108,9 @@ export const DOC_ITEMS_BY_LOCALE: Record<Locale, DocMeta[]> = {
       group: '定位与设计',
       title: '架构设计',
       shortTitle: '架构设计',
-      summary: '10 个 Workspace Crate 依赖隔离、Cranelift AOT 编译管线、受管 C ABI 与精确 CFG 引用根。',
+      summary: '11 个 Workspace Crate 依赖隔离、LLVM AOT 编译管线、受管 C ABI 与精确 CFG 引用根。',
       sourceFile: 'docs/zh/architecture.md',
-      keywords: ['cranelift', 'aot', 'abi', '架构', '编译管线', 'shadowframe', 'safepoint'],
+      keywords: ['llvm', 'aot', 'abi', '架构', '编译管线', 'shadowframe', 'safepoint'],
     },
     {
       slug: 'language',
@@ -221,6 +221,7 @@ export const UI_COPY = {
       language: 'Language',
       architecture: 'Architecture',
       evaluation: 'Benchmarks',
+      blog: 'Blog',
       searchPlaceholder: 'Jump to docs…',
       searchModalPlaceholder: 'Search documentation, runtime topics, CLI workflows…',
       searchEmpty: 'No matching chapters found.',
@@ -231,7 +232,7 @@ export const UI_COPY = {
     },
     footer: {
       tagline:
-        'Managed AOT microprocess virtual machine built with Rust & Cranelift. Apache-2.0 licensed; rapid 0.0.x iteration with zero legacy baggage.',
+        'Managed AOT microprocess virtual machine built with Rust & LLVM. Apache-2.0 licensed; rapid 0.0.x iteration with zero legacy baggage.',
       colDocs: 'Documentation',
       colRuntime: 'Engineering',
       colLinks: 'Ecosystem',
@@ -276,6 +277,7 @@ export const UI_COPY = {
       language: '语言',
       architecture: '架构',
       evaluation: '评测',
+      blog: '博客',
       searchPlaceholder: '搜索文档…',
       searchModalPlaceholder: '搜索章节、运行时机制、CLI 命令与基准测试…',
       searchEmpty: '未找到匹配的文档章节。',
@@ -286,7 +288,7 @@ export const UI_COPY = {
     },
     footer: {
       tagline:
-        '基于 Rust 与 Cranelift 构建的受管 AOT 微进程虚拟机。遵循 Apache-2.0 许可，处于 0.0.x 无包袱快速演进阶段。',
+        '基于 Rust 与 LLVM 构建的受管 AOT 微进程虚拟机。遵循 Apache-2.0 许可，处于 0.0.x 无包袱快速演进阶段。',
       colDocs: '核心文档',
       colRuntime: '工程与验收',
       colLinks: '开源生态',

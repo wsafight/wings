@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import verify_scalar_aot as aot
+import aot_support as aot
 
 
 class TcpStartupVerification(unittest.TestCase):

@@ -1,0 +1,119 @@
+---
+import { getCollection } from 'astro:content';
+import BaseLayout from '../layouts/BaseLayout.astro';
+import { type Locale, localePath } from '../lib/docs';
+
+interface Props {
+  locale?: Locale;
+}
+
+const { locale = 'en' } = Astro.props;
+const isZh = locale === 'zh';
+
+const posts = (await getCollection(isZh ? 'blogZh' : 'blogEn'))
+  .slice()
+  .sort((a, b) => String(b.data.date ?? '').localeCompare(String(a.data.date ?? '')));
+
+const copy = isZh
+  ? {
+      title: '博客',
+      heading: '工程博客',
+      lead: '关于 Wings 编译器与运行时设计取舍的深度笔记。',
+      readMore: '阅读全文',
+    }
+  : {
+      title: 'Blog',
+      heading: 'Engineering Blog',
+      lead: 'In-depth notes on design trade-offs in the Wings compiler and runtime.',
+      readMore: 'Read the post',
+    };
+---
+
+<BaseLayout
+  locale={locale}
+  title={`${copy.title} — Wings`}
+  description={copy.lead}
+  activeNav="blog"
+>
+  <div class="container blog-shell">
+    <header class="blog-header">
+      <h1>{copy.heading}</h1>
+      <p>{copy.lead}</p>
+    </header>
+    <ul class="blog-list">
+      {
+        posts.map((post) => (
+          <li class="blog-card">
+            <a href={localePath(locale, `/blog/${post.id}/`)}>
+              <h2>{post.data.title ?? post.id}</h2>
+              {post.data.summary && <p class="blog-summary">{post.data.summary}</p>}
+              <span class="blog-meta">
+                {post.data.date && <time>{post.data.date}</time>}
+                <span class="blog-readmore">{copy.readMore} →</span>
+              </span>
+            </a>
+          </li>
+        ))
+      }
+    </ul>
+  </div>
+</BaseLayout>
+
+<style>
+  .blog-shell {
+    padding-top: 3rem;
+    padding-bottom: 3rem;
+    max-width: 780px;
+  }
+  .blog-header h1 {
+    margin: 0 0 0.4rem;
+    font-size: 2rem;
+  }
+  .blog-header p {
+    margin: 0 0 2.2rem;
+    color: var(--text-muted);
+  }
+  .blog-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1.1rem;
+  }
+  .blog-card a {
+    display: block;
+    padding: 1.4rem 1.6rem;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--bg-card);
+    box-shadow: var(--shadow-card);
+    text-decoration: none;
+    color: inherit;
+    transition: border-color 0.15s ease;
+  }
+  .blog-card a:hover {
+    border-color: var(--accent, #6e8eff);
+  }
+  .blog-card h2 {
+    margin: 0 0 0.5rem;
+    font-size: 1.25rem;
+    line-height: 1.4;
+  }
+  .blog-summary {
+    margin: 0 0 0.9rem;
+    color: var(--text-muted);
+    font-size: 0.92rem;
+    line-height: 1.65;
+  }
+  .blog-meta {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    font-size: 0.82rem;
+    color: var(--text-dim);
+  }
+  .blog-readmore {
+    color: var(--accent, #6e8eff);
+  }
+</style>

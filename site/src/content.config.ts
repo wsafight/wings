@@ -11,4 +11,14 @@ const docsZh = defineCollection({
   schema: z.object({}).passthrough(),
 });
 
-export const collections = { docsEn, docsZh };
+const blogEn = defineCollection({
+  loader: glob({ pattern: '*.md', base: '../blog' }),
+  schema: z.object({}).passthrough(),
+});
+
+const blogZh = defineCollection({
+  loader: glob({ pattern: '*.md', base: '../blog/zh' }),
+  schema: z.object({}).passthrough(),
+});
+
+export const collections = { docsEn, docsZh, blogEn, blogZh };

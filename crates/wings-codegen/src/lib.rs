@@ -1,14 +1,11 @@
 use std::fs;
 use std::path::Path;
 
-use cranelift_codegen::ir::{
-    AbiParam, Block, InstBuilder, MemFlags, SigRef, StackSlotData, StackSlotKind, Value,
-    condcodes::IntCC, types,
+use crate::llvm::{
+    AbiParam, Block, CallConv, DataDescription, DataId, FrameFeedback, FramePolicy, FuncId,
+    FunctionBuilder, FunctionBuilderContext, IntCC, Linkage, MemFlags, Module, ObjectModule,
+    SigRef, StackSlotData, Value, types,
 };
-use cranelift_codegen::settings::{self, Configurable};
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{DataDescription, FuncId, Linkage, Module, default_libcall_names};
-use cranelift_object::{ObjectBuilder, ObjectModule};
 use wings_abi::{
     HEAP_COLLECT, HEAP_EMPTY_INTS, HEAP_HEAD_INT, HEAP_HEAD_REF, HEAP_IS_EMPTY_INTS,
     HEAP_PREPEND_INT, HEAP_PREPEND_REF, HEAP_TAIL_INTS, HEAP_TAIL_REFS, SCALAR_ABI_VERSION,
@@ -31,6 +28,7 @@ mod emit_heap_alloc;
 mod emit_heap_reuse;
 mod emit_string;
 mod inline;
+mod llvm;
 mod sra;
 mod sra_alias;
 
@@ -51,19 +49,20 @@ pub fn build_app(programs: &[Program], directory: &Path) -> Result<(), String> {
     if programs.is_empty() || programs.len() > wings_artifact::MAX_BUNDLE_ACTORS {
         return Err("application bundle requires 1..=32 actors".into());
     }
-    let mut manifests = Vec::with_capacity(programs.len());
-    let mut module = new_object_module()?;
-    let mut literal_pool = std::collections::HashMap::new();
-    for (actor_index, program) in programs.iter().enumerate() {
-        let manifest = compile_actor_into_module(
-            &mut module,
-            program,
-            MAX_SCALAR_FRAME_BYTES,
-            Some(actor_index),
-            &mut literal_pool,
-        )?;
-        manifests.push(manifest);
-    }
+    let (bytes, manifests) = compile_with_frame_feedback(|module, literal_pool| {
+        let mut manifests = Vec::with_capacity(programs.len());
+        for (actor_index, program) in programs.iter().enumerate() {
+            manifests.push(compile_actor_into_module(
+                module,
+                program,
+                MAX_SCALAR_FRAME_BYTES,
+                ENTRY_STACK_MARGIN,
+                Some(actor_index),
+                literal_pool,
+            )?);
+        }
+        Ok(manifests)
+    })?;
     let entry = manifests
         .iter()
         .find(|m| m.process.as_str() == "Main")
@@ -78,7 +77,6 @@ pub fn build_app(programs: &[Program], directory: &Path) -> Result<(), String> {
         actors: manifests,
     }
     .encode()?;
-    let bytes = module.finish().emit().map_err(|error| error.to_string())?;
     fs::create_dir(directory).map_err(|error| format!("create new bundle directory: {error}"))?;
     let write_inner = (|| -> Result<(), String> {
         link_object_to_library(directory, bytes)?;
@@ -100,17 +98,21 @@ pub fn build_with_frame_limit(
     if max_frame_bytes == 0 || max_frame_bytes > MAX_SCALAR_FRAME_BYTES {
         return Err("scalar frame limit must be within 1..=65536 bytes".into());
     }
-    let mut module = new_object_module()?;
-    let mut literal_pool = std::collections::HashMap::new();
-    let manifest = compile_actor_into_module(
-        &mut module,
-        program,
-        max_frame_bytes,
-        None,
-        &mut literal_pool,
-    )?;
+    let (bytes, manifests) = compile_with_frame_feedback(|module, literal_pool| {
+        Ok(vec![compile_actor_into_module(
+            module,
+            program,
+            max_frame_bytes,
+            ENTRY_STACK_MARGIN,
+            None,
+            literal_pool,
+        )?])
+    })?;
+    let manifest = manifests
+        .into_iter()
+        .next()
+        .ok_or_else(|| "scalar compilation produced no manifest".to_string())?;
     let manifest_bytes = manifest.encode()?;
-    let bytes = module.finish().emit().map_err(|error| error.to_string())?;
     fs::create_dir(directory).map_err(|error| format!("create new artifact directory: {error}"))?;
     let write_inner = (|| -> Result<(), String> {
         link_object_to_library(directory, bytes)?;
@@ -124,27 +126,34 @@ pub fn build_with_frame_limit(
     write_inner
 }
 
-fn new_object_module() -> Result<ObjectModule, String> {
-    let mut flags = settings::builder();
-    flags
-        .set("is_pic", "true")
-        .map_err(|error| error.to_string())?;
-    flags
-        .set("opt_level", "speed")
-        .map_err(|error| error.to_string())?;
-    flags
-        .set("enable_pinned_reg", "true")
-        .map_err(|error| error.to_string())?;
-    flags
-        .set("preserve_frame_pointers", "true")
-        .map_err(|error| error.to_string())?;
-    let isa = cranelift_native::builder_with_options(false)
-        .map_err(|error| error.to_string())?
-        .finish(settings::Flags::new(flags))
-        .map_err(|error| error.to_string())?;
-    let object = ObjectBuilder::new(isa, "wings_scalar", default_libcall_names())
-        .map_err(|error| error.to_string())?;
-    Ok(ObjectModule::new(object))
+type LiteralPool = std::collections::HashMap<Vec<u8>, DataId>;
+
+/// LLVM cannot report the final frame until register allocation and prologue
+/// insertion. Compile once to measure PEI-final frames, then rebuild with
+/// those exact values in managed stack probes and direct-stack summaries.
+/// Function sets can change when a measured inline leaf exceeds the 4 KiB
+/// eligibility margin, so iterate until both the set and frames are stable.
+fn compile_with_frame_feedback(
+    mut compile: impl FnMut(&mut ObjectModule, &mut LiteralPool) -> Result<Vec<Manifest>, String>,
+) -> Result<(Vec<u8>, Vec<Manifest>), String> {
+    const MAX_FRAME_PASSES: usize = 12;
+
+    let mut feedback = FrameFeedback::default();
+    for pass in 0..MAX_FRAME_PASSES {
+        let mut module = ObjectModule::new(feedback.clone())?;
+        let mut literal_pool = LiteralPool::new();
+        let manifests = compile(&mut module, &mut literal_pool)?;
+        let emission = module.finish().emit()?;
+        if !emission.needs_retry {
+            return Ok((emission.bytes, manifests));
+        }
+        if pass + 1 == MAX_FRAME_PASSES {
+            return Err("LLVM scalar stack frames did not stabilize".into());
+        }
+        feedback.hints = emission.frames;
+        feedback.inline_rejections.extend(emission.rejected_inline);
+    }
+    unreachable!("frame feedback loop exits on the final pass")
 }
 
 fn link_object_to_library(directory: &Path, object_bytes: Vec<u8>) -> Result<(), String> {
@@ -155,8 +164,9 @@ fn compile_actor_into_module(
     module: &mut ObjectModule,
     program: &Program,
     max_frame_bytes: u32,
+    inline_frame_bytes: u32,
     actor_index: Option<usize>,
-    literal_pool: &mut std::collections::HashMap<Vec<u8>, cranelift_module::DataId>,
+    literal_pool: &mut std::collections::HashMap<Vec<u8>, DataId>,
 ) -> Result<Manifest, String> {
     program.validate()?;
     let manifest = Manifest {
@@ -194,7 +204,8 @@ fn compile_actor_into_module(
     let mut procedures = Vec::with_capacity(program.functions.len());
     for (index, procedure) in program.functions.iter().enumerate() {
         let mut proc_sig = module.make_signature();
-        proc_sig.call_conv = cranelift_codegen::isa::CallConv::Tail;
+        proc_sig.call_conv = CallConv::Tail;
+        proc_sig.managed_context = true;
         proc_sig.params = vec![AbiParam::new(types::I64); procedure.parameters.len()];
         proc_sig.returns = vec![AbiParam::new(types::I32), AbiParam::new(types::I64)];
         let func_id = module
@@ -252,6 +263,7 @@ fn compile_actor_into_module(
         &init_symbol,
         &inlined_initializer,
         max_frame_bytes,
+        inline_frame_bytes,
         Linkage::Export,
         None,
         &procedures,
@@ -273,25 +285,41 @@ fn compile_actor_into_module(
             &h_sym,
             &inlined_handler,
             max_frame_bytes,
+            inline_frame_bytes,
             Linkage::Export,
             None,
             &procedures,
             literal_pool,
             &mut handler_analysis,
         )?;
-        let summary = summarize_direct_function(
+        let d_sym = match actor_index {
+            Some(a) => bundle_direct_handler_symbol(a, index),
+            None => direct_handler_symbol(index),
+        };
+        let preview = summarize_direct_function(
             &inlined_handler,
             entry_frame,
             &procedure_summaries,
             &handler_analysis,
         );
-        if summary.eligible && !summary.uses_heap && !summary.uses_inline_effects {
-            let d_sym = match actor_index {
-                Some(a) => bundle_direct_handler_symbol(a, index),
-                None => direct_handler_symbol(index),
-            };
-            direct::try_compile_direct_scalar(module, &d_sym, &inlined_handler, &handler_analysis)?;
-        }
+        // Stack metadata can disable the fast path, but must not remove the
+        // symbol on the next pass: absent frame hints would otherwise make
+        // emission alternate forever around the 32 KiB eligibility cutoff.
+        let emit_direct = preview.eligible && !preview.uses_heap && !preview.uses_inline_effects;
+        let direct_id = if emit_direct {
+            direct::try_compile_direct_scalar(module, &d_sym, &inlined_handler, &handler_analysis)?
+        } else {
+            None
+        };
+        let summary_frame = direct_id
+            .and_then(|identifier| identifier.frame_hint)
+            .unwrap_or(entry_frame);
+        let summary = summarize_direct_function(
+            &inlined_handler,
+            summary_frame,
+            &procedure_summaries,
+            &handler_analysis,
+        );
         let (word0, word1) = summary.encode();
         direct_meta_bytes.extend_from_slice(&word0.to_ne_bytes());
         direct_meta_bytes.extend_from_slice(&word1.to_ne_bytes());
@@ -322,7 +350,7 @@ fn compile_procedure(
     max_frame_bytes: u32,
     declared_id: FuncId,
     procedures: &[FuncId],
-    literal_pool: &mut std::collections::HashMap<Vec<u8>, cranelift_module::DataId>,
+    literal_pool: &mut std::collections::HashMap<Vec<u8>, DataId>,
     analysis: &mut sra::RecordAnalysis,
 ) -> Result<(FuncId, u32), String> {
     let (body, frame_bytes) = compile_body(
@@ -342,17 +370,20 @@ fn compile_procedure(
     )?;
     let mut context = module.make_context();
     let pointer_type = module.target_config().pointer_type();
-    context.func.signature.call_conv = cranelift_codegen::isa::CallConv::Tail;
+    context.func.signature.call_conv = CallConv::Tail;
+    context.func.signature.managed_context = true;
     context.func.signature.params = vec![AbiParam::new(types::I64); arity];
     context.func.signature.returns = vec![AbiParam::new(types::I32), AbiParam::new(types::I64)];
     let body = module.declare_func_in_func(body, &mut context.func);
     let mut builder_context = FunctionBuilderContext::new();
+    context.func.identifier = Some(declared_id);
     let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
     let entry = builder.create_block();
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
-    let parameters = builder.block_params(entry).to_vec();
-    let context_ptr = builder.ins().get_pinned_reg(pointer_type);
+    let mut parameters = builder.block_params(entry).to_vec();
+    let context_ptr = builder.context_parameter(pointer_type);
+    parameters.truncate(arity);
     let limit = builder.ins().load(
         pointer_type,
         MemFlags::new(),
@@ -403,15 +434,12 @@ fn compile_procedure(
     module
         .define_function(declared_id, &mut context)
         .map_err(|error| error.to_string())?;
-    let entry_bytes = context
-        .compiled_code()
-        .ok_or("backend did not produce scalar procedure entry machine code")?
-        .frame_size;
-    if entry_bytes > ENTRY_STACK_MARGIN {
-        return Err(format!(
-            "scalar entry frame for {name} requires {entry_bytes} bytes, limit is {ENTRY_STACK_MARGIN}"
-        ));
-    }
+    module.require_frame(
+        declared_id,
+        &format!("{name} entry"),
+        ENTRY_STACK_MARGIN,
+        FramePolicy::Reject,
+    );
     module.clear_context(&mut context);
     Ok((declared_id, frame_bytes + ENTRY_STACK_MARGIN))
 }
@@ -422,10 +450,11 @@ fn compile_function(
     name: &str,
     function: &Function,
     max_frame_bytes: u32,
+    inline_frame_bytes: u32,
     linkage: Linkage,
     declared_id: Option<FuncId>,
     procedures: &[FuncId],
-    literal_pool: &mut std::collections::HashMap<Vec<u8>, cranelift_module::DataId>,
+    literal_pool: &mut std::collections::HashMap<Vec<u8>, DataId>,
     analysis: &mut sra::RecordAnalysis,
 ) -> Result<(FuncId, u32), String> {
     let is_leaf_handler = !function
@@ -438,7 +467,7 @@ fn compile_function(
         analysis,
     };
     if is_leaf_handler
-        && max_frame_bytes >= ENTRY_STACK_MARGIN
+        && max_frame_bytes >= inline_frame_bytes
         && function.instructions.len() <= 256
     {
         if let Some((identifier, frame_bytes)) = body::try_compile_inline_body(
@@ -449,7 +478,7 @@ fn compile_function(
                 linkage,
                 declared_id,
             },
-            ENTRY_STACK_MARGIN,
+            inline_frame_bytes,
             &mut body_ctx,
         )? {
             return Ok((identifier, frame_bytes + ENTRY_STACK_MARGIN));
@@ -486,6 +515,7 @@ fn compile_function(
     };
     let body = module.declare_func_in_func(body, &mut context.func);
     let mut builder_context = FunctionBuilderContext::new();
+    context.func.identifier = Some(identifier);
     let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
     let entry = builder.create_block();
     builder.append_block_params_for_function_params(entry);
@@ -511,54 +541,114 @@ fn compile_function(
         i64::from(frame_bytes + ENTRY_STACK_MARGIN),
     );
     fail_if(&mut builder, insufficient, STATUS_STACK_EXHAUSTED);
-    let status = if is_leaf_handler {
-        let call = builder.ins().call(
-            body,
-            &[
-                parameters[0],
-                parameters[1],
-                parameters[2],
-                parameters[3],
-                parameters[4],
-                parameters[5],
-            ],
-        );
-        builder.inst_results(call)[0]
-    } else {
-        // Pin `ScalarContext*` in Cranelift's dedicated callee-saved pinned
-        // register (`r15` on x86-64 / `x21` on AArch64) across the entire
-        // managed call tree and restore the caller's value before returning.
-        let saved_pinned = builder.ins().get_pinned_reg(pointer_type);
-        builder.ins().set_pinned_reg(parameters[5]);
-        let call = builder.ins().call(
-            body,
-            &[
-                parameters[0],
-                parameters[1],
-                parameters[2],
-                parameters[3],
-                parameters[4],
-            ],
-        );
-        let status = builder.inst_results(call)[0];
-        builder.ins().set_pinned_reg(saved_pinned);
-        status
-    };
+    let call = builder.ins().call(
+        body,
+        &[
+            parameters[0],
+            parameters[1],
+            parameters[2],
+            parameters[3],
+            parameters[4],
+        ],
+    );
+    let status = builder.inst_results(call)[0];
     builder.ins().return_(&[status]);
     builder.seal_all_blocks();
     builder.finalize();
     module
         .define_function(identifier, &mut context)
         .map_err(|error| error.to_string())?;
-    let entry_bytes = context
-        .compiled_code()
-        .ok_or("backend did not produce scalar entry machine code")?
-        .frame_size;
-    if entry_bytes > ENTRY_STACK_MARGIN {
-        return Err(format!(
-            "scalar entry frame for {name} requires {entry_bytes} bytes, limit is {ENTRY_STACK_MARGIN}"
-        ));
-    }
+    module.require_frame(
+        identifier,
+        &format!("{name} entry"),
+        ENTRY_STACK_MARGIN,
+        FramePolicy::Reject,
+    );
     module.clear_context(&mut context);
     Ok((identifier, frame_bytes + ENTRY_STACK_MARGIN))
+}
+
+#[cfg(test)]
+mod frame_feedback_tests {
+    use super::*;
+    use wings_abi::ValueType;
+    use wings_ir::{Handler, Instruction, Operation};
+
+    fn instruction(ty: ValueType, operation: Operation) -> Instruction {
+        Instruction { ty, operation }
+    }
+
+    #[test]
+    fn rejected_inline_leaf_stays_on_wrapper_and_body_path() {
+        let mut instructions = vec![
+            instruction(ValueType::Int, Operation::State),
+            instruction(ValueType::Int, Operation::Argument(0)),
+        ];
+        let mut live = Vec::new();
+        for value in 0..80 {
+            let constant = instructions.len();
+            instructions.push(instruction(ValueType::Int, Operation::Constant(value)));
+            live.push(instructions.len());
+            instructions.push(instruction(
+                ValueType::Int,
+                Operation::Binary(Operator::Add, 1, constant),
+            ));
+        }
+        let mut total = live[0];
+        for register in live.into_iter().skip(1) {
+            let next = instructions.len();
+            instructions.push(instruction(
+                ValueType::Int,
+                Operation::Binary(Operator::Add, total, register),
+            ));
+            total = next;
+        }
+
+        let program = Program {
+            records: Vec::new(),
+            external_actors: Vec::new(),
+            name: "FrameFeedback".into(),
+            state: ValueType::Int,
+            functions: Vec::new(),
+            initializer: Function {
+                instructions: vec![
+                    instruction(ValueType::Int, Operation::Constant(0)),
+                    instruction(ValueType::Unit, Operation::Constant(0)),
+                ],
+                state: 0,
+                reply: 1,
+            },
+            handlers: vec![Handler {
+                name: "Add".into(),
+                parameters: vec![("delta".into(), ValueType::Int)],
+                reply: Some(ValueType::Int),
+                source_parameters: None,
+                completion: None,
+                function: Function {
+                    instructions,
+                    state: 0,
+                    reply: total,
+                },
+            }],
+        };
+
+        let (object, _) = compile_with_frame_feedback(|module, literal_pool| {
+            compile_actor_into_module(
+                module,
+                &program,
+                MAX_SCALAR_FRAME_BYTES,
+                128,
+                None,
+                literal_pool,
+            )
+            .map(|manifest| vec![manifest])
+        })
+        .expect("inline rejection should converge to a wrapper");
+        let body_symbol = b"wings_scalar_handler_0_body";
+        assert!(
+            object
+                .windows(body_symbol.len())
+                .any(|window| window == body_symbol)
+        );
+    }
 }

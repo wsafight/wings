@@ -10,7 +10,7 @@ import tempfile
 
 import measure_open_loop as measure
 import verify_memory
-import verify_scalar_aot as aot
+import aot_support as aot
 from verify_multi_counter import invoke
 from verify_open_loop import require, target
 

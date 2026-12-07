@@ -143,8 +143,8 @@ fn main() {
         .div_ceil(4096)
         * 4096
         + (2 << 20);
-    let bytes: u64 = arguments.last().unwrap().parse().unwrap();
-    assert!(bytes >= file_bytes);
+    let minimum_bytes: u64 = arguments.last().unwrap().parse().unwrap();
+    assert!(minimum_bytes >= file_bytes);
     let vm = ResourceAccount::vm(limits(32 << 20));
     let tenant = vm.tenant(limits(16 << 20)).unwrap();
     let account = tenant.process(limits(8 << 20)).unwrap();
@@ -152,6 +152,14 @@ fn main() {
         assert!(unsafe { ScalarModule::load_accounted(directory, invalid) }.is_err());
         assert_eq!(vm.used(), Resources::default());
     }
+    let module = unsafe { ScalarModule::load_accounted(directory, &vm) }.unwrap();
+    // The loader retains both the rounded source-object admission charge and
+    // the final section-layout image charge. The script supplies the portable
+    // source-file minimum; derive the exact image total from this real load,
+    // then prove that one byte less is rejected below.
+    let bytes = vm.used().bytes;
+    assert!(bytes >= minimum_bytes);
+    assert!(bytes >= file_bytes + 4096);
     let small = ResourceAccount::vm(limits(bytes - 1));
     assert!(
         unsafe { ScalarModule::load_accounted(directory, &small) }
@@ -160,7 +168,6 @@ fn main() {
             .contains("resource_exhausted at Vm account")
     );
     assert_eq!(small.used(), Resources::default());
-    let module = unsafe { ScalarModule::load_accounted(directory, &vm) }.unwrap();
     assert_eq!(
         vm.used(),
         Resources {

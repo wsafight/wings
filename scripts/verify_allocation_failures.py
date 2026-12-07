@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 
-import verify_scalar_aot as aot
+import aot_support as aot
 
 
 def validate(report):

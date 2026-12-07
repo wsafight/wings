@@ -1,12 +1,11 @@
 use super::*;
 use crate::emit::{BudgetVars, call_heap};
-use cranelift_codegen::ir::GlobalValue;
-use cranelift_module::DataId;
+use crate::llvm::{DataId, GlobalValue};
 use std::collections::HashMap;
 
 pub(super) fn declare_literals(
     module: &mut ObjectModule,
-    func: &mut cranelift_codegen::ir::Function,
+    func: &mut crate::llvm::module::FunctionDecl,
     function: &Function,
     pool: &mut HashMap<Vec<u8>, DataId>,
 ) -> Result<Vec<Option<GlobalValue>>, String> {

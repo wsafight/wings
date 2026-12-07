@@ -4,14 +4,15 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-import verify_scalar_aot as aot
+import aot_support as aot
 
 
 def main():
     parser = argparse.ArgumentParser(description="Run bounded counter, session, TCP and HTTP AOT smoke checks")
     parser.add_argument("--target-dir", type=Path, default=aot.ROOT / "target")
+    parser.add_argument("--profile", default="debug")
     arguments = parser.parse_args()
-    compiler = arguments.target_dir.resolve() / "debug" / "wings-compile"
+    compiler = arguments.target_dir.resolve() / arguments.profile / "wings-compile"
     vm = compiler.with_name("wings-vm")
     runner = compiler.parent / "examples" / "mvp_runtime"
     for executable in (compiler, vm, runner):

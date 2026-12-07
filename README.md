@@ -4,7 +4,7 @@
 
 A managed AOT microprocess virtual machine for high-concurrency stateful applications.
 
-Wings implements its runtime in Rust and compiles `wings-lang` business logic ahead-of-time (AOT) into managed native machine code via Cranelift. Its goal is to **deliver higher sustained throughput and lower memory footprint than BEAM under identical stateful workloads**, while preserving message isolation, preemptive fairness, hierarchical resource quotas, and fault recovery.
+Wings implements its runtime in Rust and compiles `wings-lang` business logic ahead-of-time (AOT) into managed native machine code via LLVM. Its goal is to **deliver higher sustained throughput and lower memory footprint than BEAM under identical stateful workloads**, while preserving message isolation, preemptive fairness, hierarchical resource quotas, and fault recovery.
 
 - **Throughput Goal**: Achieve higher sustained throughput under identical CPU quotas and tail-latency (p99 / p999) constraints.
 - **Memory Goal**: Lower total machine memory footprint and raise single-node process density under identical session state, mailbox depth, and active ratios.
@@ -23,7 +23,9 @@ Wings implements its runtime in Rust and compiles `wings-lang` business logic ah
 
 ## Quick Start
 
-Prerequisites: Rust `1.85+` and a system C linker (`cc`, overridable via `CC`). Install the CLI toolchain directly from crates.io:
+Prerequisites: Rust `1.85+`, LLVM `23.1` development files, and a C++17 compiler for the emitter shim (`CXX` is respected). `llvm-config` must be on `PATH`, or set `LLVM_SYS_231_PREFIX` to the LLVM installation prefix. macOS can use `brew install llvm`; Linux packages are available from `apt.llvm.org` for LLVM 23. Only the compiler links LLVM; generated `program.o` artifacts require neither LLVM nor a system linker at build or load time.
+
+Install the CLI toolchain directly from crates.io:
 
 ```sh
 cargo install wings-compile wings-vm wings-lsp --version 0.0.4 --locked
@@ -70,7 +72,7 @@ python3 scripts/verify_incremental.py
 python3 scripts/verify_incremental.py --base main
 ```
 
-Routine CI uses the same incremental scheduler. Full dual-platform, MSRV, and AOT checks run manually through `release.yml` before publishing; paired BEAM benchmarks remain a separate manual workflow. See [Evaluation](docs/evaluation.md) for scope and cache rules.
+Routine CI uses the same incremental scheduler. Full dual-platform, MSRV, and release verification, including bounded end-to-end AOT smoke, runs manually through `release.yml` before publishing; paired BEAM benchmarks remain a separate manual workflow. See [Evaluation](docs/evaluation.md) for scope and cache rules.
 
 ## Documentation
 
@@ -79,7 +81,7 @@ Routine CI uses the same incremental scheduler. Full dual-platform, MSRV, and AO
 | Document | 中文文档 | Summary |
 |---|---|---|
 | [Product Positioning](docs/product.md) | [产品定位](docs/zh/product.md) | Performance & memory targets, target workloads, and trade-offs vs. BEAM / Tokio / Wasmtime |
-| [Architecture](docs/architecture.md) | [架构设计](docs/zh/architecture.md) | 11-crate workspace isolation, Cranelift AOT pipeline, managed C ABI, and precise GC |
+| [Architecture](docs/architecture.md) | [架构设计](docs/zh/architecture.md) | 11-crate workspace isolation, LLVM AOT pipeline, managed C ABI, and precise GC |
 | [Language Design](docs/language.md) | [语言设计](docs/zh/language.md) | `wings-lang` syntax, immutable value types, async messaging, timers, and monitors |
 | [Runtime](docs/runtime.md) | [运行时](docs/zh/runtime.md) | Microprocess layout, stack pooling, lock-free mailboxes, M:N preemption, and 3-level quotas |
 | [Evaluation & Acceptance](docs/evaluation.md) | [评测与验收](docs/zh/evaluation.md) | Paired BEAM benchmarks, dual-platform CI results, and optimization discipline |

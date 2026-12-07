@@ -1,0 +1,73 @@
+---
+import { render } from 'astro:content';
+import type { CollectionEntry } from 'astro:content';
+import BaseLayout from '../layouts/BaseLayout.astro';
+import { type Locale, localePath } from '../lib/docs';
+
+interface Props {
+  locale?: Locale;
+  entry: CollectionEntry<'blogEn'> | CollectionEntry<'blogZh'>;
+}
+
+const { locale = 'en', entry } = Astro.props;
+const isZh = locale === 'zh';
+const { Content } = await render(entry);
+
+const copy = isZh
+  ? { back: '← 返回博客列表', blogLabel: '博客' }
+  : { back: '← Back to all posts', blogLabel: 'Blog' };
+---
+
+<BaseLayout
+  locale={locale}
+  title={`${entry.data.title ?? entry.id} — Wings`}
+  description={entry.data.summary ?? ''}
+  activeNav="blog"
+>
+  <div class="container blogpost-shell">
+    <nav class="blogpost-nav" aria-label="Breadcrumb">
+      <a href={localePath(locale, '/blog/')}>{copy.back}</a>
+    </nav>
+    <header class="blogpost-header">
+      <h1>{entry.data.title ?? entry.id}</h1>
+      {entry.data.date && <time class="blogpost-date">{entry.data.date}</time>}
+    </header>
+    <article class="prose blogpost-prose">
+      <Content />
+    </article>
+  </div>
+</BaseLayout>
+
+<style>
+  .blogpost-shell {
+    padding-top: 2.4rem;
+    padding-bottom: 3.5rem;
+    max-width: 780px;
+  }
+  .blogpost-nav {
+    margin-bottom: 1.6rem;
+    font-size: 0.88rem;
+  }
+  .blogpost-nav a {
+    color: var(--text-muted);
+    text-decoration: none;
+  }
+  .blogpost-nav a:hover {
+    color: var(--text);
+  }
+  .blogpost-prose {
+    max-width: none;
+  }
+  .blogpost-header {
+    margin-bottom: 1.8rem;
+  }
+  .blogpost-header h1 {
+    margin: 0 0 0.5rem;
+    font-size: 1.9rem;
+    line-height: 1.3;
+  }
+  .blogpost-date {
+    color: var(--text-dim);
+    font-size: 0.86rem;
+  }
+</style>

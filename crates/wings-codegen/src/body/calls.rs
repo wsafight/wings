@@ -1,6 +1,6 @@
 use super::*;
 use crate::emit::{BudgetVars, ShadowRoots, flush_budget, reload_budget};
-use cranelift_codegen::ir::FuncRef;
+use crate::llvm::FuncRef;
 
 /// Returns `true` when `Operation::Call` at `index` inside a managed procedure
 /// is in strict tail position (its return value flows directly to `function.reply`
@@ -82,8 +82,8 @@ pub(super) fn emit_tail_call(
 
 /// Calls an internal managed procedure using direct register arguments and a
 /// two-register `(status: I32, result: I64)` return convention, avoiding stack
-/// argument marshaling and output slot spills. `ScalarContext*` is already
-/// resident in Cranelift's pinned register across the call.
+/// argument marshaling and output slot spills. `ScalarContext*` is passed as
+/// the final explicit argument to every managed procedure.
 pub(super) fn emit_managed_call(
     builder: &mut FunctionBuilder<'_>,
     context_ptr: Value,

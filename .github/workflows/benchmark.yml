@@ -45,6 +45,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install LLVM 23
+        run: ./scripts/install_llvm.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -213,4 +215,6 @@ jobs:
             target/bench-results-*/summary.json
             target/bench-results-*/*/report.json
             target/bench-results-*/*/environment.json
+            target/bench-results-*/*/*.stderr.txt
+            target/bench-results-*/*/*.json
           if-no-files-found: ignore

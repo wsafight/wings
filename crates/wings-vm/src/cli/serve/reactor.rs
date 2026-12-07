@@ -414,7 +414,7 @@ pub(super) fn run_reactor_shard(
             }
         }
 
-        if accept_ready && let Some(l) = listener {
+        if let Some(l) = listener.filter(|_| accept_ready) {
             accept_connections(
                 protocol,
                 l,

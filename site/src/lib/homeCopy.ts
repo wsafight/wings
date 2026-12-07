@@ -58,7 +58,7 @@ export function getHomeCopy(locale: Locale) {
   const cliCodeEn = `# 1. Static type, state & protocol verification
   $ wings-compile check examples/session-service.wings
 
-  # 2. Emit native AOT bundle (Cranelift 0.118 + ShadowFrame GC roots)
+  # 2. Emit native AOT bundle (LLVM 23 + ShadowFrame GC roots)
   $ wings-compile build-app examples/session-service.wings -o target/session-bundle
 
   # 3. Launch preemptive multi-worker HTTP JSON-RPC server
@@ -71,7 +71,7 @@ export function getHomeCopy(locale: Locale) {
   const cliCodeZh = `# 1. 静态类型、不可变值与消息协议检查
   $ wings-compile check examples/session-service.wings
 
-  # 2. 编译多 Actor 原生 AOT 产物包（Cranelift 0.118 + 精确 GC 根）
+  # 2. 编译多 Actor 原生 AOT 产物包（LLVM 23 + 精确 GC 根）
   $ wings-compile build-app examples/session-service.wings -o target/session-bundle
 
   # 3. 启动多 Worker 抢占式 HTTP JSON-RPC 服务
@@ -88,9 +88,9 @@ export function getHomeCopy(locale: Locale) {
       ? {
           pageTitle: 'Wings VM — 面向高并发有状态应用的受管 AOT 微进程虚拟机',
           pageDesc:
-            '通过 Cranelift 将静态类型 wings-lang AOT 编译为受管原生机器码，兼具消息隔离、强制抢占调度、精确 GC 与三级资源配额。',
+            '通过 LLVM 将静态类型 wings-lang AOT 编译为受管原生机器码，兼具消息隔离、强制抢占调度、精确 GC 与三级资源配额。',
           eyebrowTag: 'v0.0.4 PREVIEW',
-          eyebrow: 'Rust 微进程运行时 + Cranelift 0.118 原生 AOT',
+          eyebrow: 'Rust 微进程运行时 + LLVM 23 原生 AOT',
           h1Prefix: '面向高并发有状态应用的',
           h1Highlight: '受管 AOT 微进程虚拟机',
           lead: 'Wings 将静态不可变值语言 wings-lang 提前编译为带安全点插桩与精确引用根的原生机器码，在保留消息隔离、抢占式公平调度、监控恢复与三级配额账本的同时，面向高密度有状态会话追求更低的内存斜率与更高的吞吐上限。',
@@ -101,7 +101,7 @@ export function getHomeCopy(locale: Locale) {
           tabActor: 'session-service.wings',
           tabCli: 'AOT 编译与服务化',
           codeTag: '零共享可变内存 · 编译期契约',
-          pipeline: ['wings-lang AST', 'SSA + 精确根活跃分析', 'Cranelift 原生 AOT', 'wings-vm M:N 调度'],
+          pipeline: ['wings-lang AST', 'SSA + 精确根活跃分析', 'LLVM 原生 AOT', 'wings-vm M:N 调度'],
           metrics: [
             {
               value: '0 B',
@@ -139,7 +139,7 @@ export function getHomeCopy(locale: Locale) {
             },
             {
               step: 'STAGE 02 · AOT COMPILER',
-              title: 'SSA + Cranelift 0.118',
+              title: 'SSA + LLVM 23',
               items: ['CFG 精确活跃引用根分析', '回边/调用点强制 safepoint', '产物包 manifest / bundle.json'],
             },
             {
@@ -164,7 +164,7 @@ export function getHomeCopy(locale: Locale) {
               body: '一等公民 actor、共享不可变 struct/enum、顶层 pub fn、多 state、可空 T?、str / bytes / 泛型列表 [T] 与受管栈帧有界递归；采用非阻塞 .ask(..., timeout, then) 回调，配套轻量 wings-lsp。',
             },
             {
-              tag: 'Cranelift AOT & Precise GC',
+              tag: 'LLVM AOT & Precise GC',
               metric: 'Exact CFG Roots',
               title: '精确 CFG 引用根与分块非移动 GC',
               body: '在循环回边、调用点与分配点自动插桩步数/栈界检查与 ShadowFrame 根链；进程独立堆 mark-sweep GC 按 16 节点分块轮询预算与取消，彻底杜绝跨 ABI 栈展开。',
@@ -242,9 +242,9 @@ export function getHomeCopy(locale: Locale) {
       : {
           pageTitle: 'Wings VM — Managed AOT Microprocess VM for Stateful Concurrency',
           pageDesc:
-            'Ahead-of-time compile statically typed wings-lang actors to native code via Cranelift with message isolation, preemptive scheduling, precise GC, and 3-tier quotas.',
+            'Ahead-of-time compile statically typed wings-lang actors to native code via LLVM with message isolation, preemptive scheduling, precise GC, and 3-tier quotas.',
           eyebrowTag: 'v0.0.4 PREVIEW',
-          eyebrow: 'Rust Microprocess Runtime + Cranelift 0.118 Native AOT',
+          eyebrow: 'Rust Microprocess Runtime + LLVM 23 Native AOT',
           h1Prefix: 'Managed AOT Microprocess VM for ',
           h1Highlight: 'Stateful Concurrency',
           lead: 'Wings compiles the statically typed, immutable-value language wings-lang ahead-of-time into native machine code with compiler-enforced safepoints and exact GC roots—combining BEAM-grade fault isolation, preemptive fairness, and three-tier resource quotas with compact native value layouts.',
@@ -255,7 +255,7 @@ export function getHomeCopy(locale: Locale) {
           tabActor: 'session-service.wings',
           tabCli: 'Build & Serve CLI',
           codeTag: 'Zero Shared State · Typed Contracts',
-          pipeline: ['wings-lang AST', 'SSA + Exact Root Liveness', 'Cranelift Native AOT', 'wings-vm M:N Runtime'],
+          pipeline: ['wings-lang AST', 'SSA + Exact Root Liveness', 'LLVM Native AOT', 'wings-vm M:N Runtime'],
           metrics: [
             {
               value: '0 B',
@@ -294,7 +294,7 @@ export function getHomeCopy(locale: Locale) {
             },
             {
               step: 'STAGE 02 · AOT COMPILER',
-              title: 'SSA + Cranelift 0.118',
+              title: 'SSA + LLVM 23',
               items: ['Exact CFG root liveness', 'Backedge & call safepoints', 'manifest.json / bundle.json'],
             },
             {
@@ -320,7 +320,7 @@ export function getHomeCopy(locale: Locale) {
               body: 'First-class actors, shared immutable structs/enums, top-level pub fn, multi-state bindings, nullable T?, str / bytes / generic [T] lists, and bounded recursion—paired with non-blocking .ask(..., timeout, then) continuations and wings-lsp.',
             },
             {
-              tag: 'Cranelift AOT & Precise GC',
+              tag: 'LLVM AOT & Precise GC',
               metric: 'Exact CFG Roots',
               title: 'Exact CFG Root Liveness & Chunked Mark-Sweep',
               body: 'Automatically instruments loop backedges, calls, and allocations with reduction/stack checks and explicit ShadowFrame chains; per-process GC polls budget every 16 nodes with zero unwind across C ABI.',

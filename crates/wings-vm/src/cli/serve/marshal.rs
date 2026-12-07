@@ -9,10 +9,11 @@ pub(super) fn extract_bytes_array<'a>(
     if let Some(arr) = view.as_array(val) {
         return Ok(arr);
     }
-    if let Some(fields) = view.as_object(val)
-        && fields.len() == 1
-        && let Some(inner) = view.object_get(fields, "bytes")
-        && let Some(arr) = view.as_array(inner)
+    if let Some(arr) = view
+        .as_object(val)
+        .filter(|fields| fields.len() == 1)
+        .and_then(|fields| view.object_get(fields, "bytes"))
+        .and_then(|inner| view.as_array(inner))
     {
         return Ok(arr);
     }

@@ -10,7 +10,7 @@ import sys
 
 import measure_memory
 import measure_open_loop as measure
-import verify_scalar_aot as aot
+import aot_support as aot
 
 
 RATE = 80000

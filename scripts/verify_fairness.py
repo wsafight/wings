@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-import verify_scalar_aot as aot
+import aot_support as aot
 import verify_resource_receipt as receipts
 from verify_multi_counter import invoke
 from verify_open_loop import integer, require
