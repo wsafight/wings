@@ -137,6 +137,20 @@ impl IngressRequest {
         Ok(outcome)
     }
 
+    /// Non-blocking check against a caller-captured clock: a reactor polling
+    /// many in-flight requests reads the clock once per cycle instead of once
+    /// per slot. Mirrors `wait(Duration::ZERO)`; readiness is authoritative,
+    /// and `now` only decides whether the deadline branch is entered.
+    pub fn poll(&mut self, now: Instant) -> Result<Option<RequestOutcome>, String> {
+        if !self.active {
+            return Err(crate::VmError::RequestAlreadyConsumed.into());
+        }
+        if self.table.slots[self.slot].is_ready(Ordering::Acquire) || now >= self.deadline {
+            return self.try_take();
+        }
+        Ok(None)
+    }
+
     pub fn wait(&mut self, max_wait: Duration) -> Result<Option<RequestOutcome>, String> {
         // Guard against pathological overflow (e.g. `Duration::MAX`) while
         // deferring the `Instant::now()` clock read until we actually miss the
@@ -159,10 +173,7 @@ impl IngressRequest {
             return self.try_take();
         }
         if max_wait.is_zero() {
-            if Instant::now() >= self.deadline {
-                return self.try_take();
-            }
-            return Ok(None);
+            return self.poll(Instant::now());
         }
         let mut backoff = crate::scheduler::locks::Backoff::new();
         for _ in 0..16 {

@@ -822,7 +822,7 @@ fn scheduler_large_mailboxes_bound_queued_messages_and_release_full_queues_on_st
                     )
                     .err()
                     .unwrap(),
-                "ingress_requests_full"
+                crate::VmError::RequestTableFull.as_str()
             );
             assert_eq!(vm.used(), baseline);
         }
@@ -1479,7 +1479,7 @@ fn scheduler_shared_reply_capacity_spans_actors_and_preserves_mixed_types_after_
             )
             .err()
             .unwrap(),
-        "ingress_requests_full"
+        crate::VmError::RequestTableFull.as_str()
     );
     assert_eq!(vm.used(), baseline);
     assert_eq!(

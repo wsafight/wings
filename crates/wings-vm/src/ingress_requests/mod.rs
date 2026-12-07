@@ -456,7 +456,7 @@ impl ReplyTable {
                 },
             ));
         }
-        Err("ingress_requests_full".into())
+        Err(crate::VmError::RequestTableFull.into())
     }
 
     #[inline]

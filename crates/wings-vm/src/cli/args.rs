@@ -5,8 +5,15 @@ use std::os::unix::ffi::OsStrExt;
 use wings_abi::DEFAULT_MAX_STEPS;
 use wings_vm::{Reservation, ResourceAccount, ResourceLevel, Resources};
 
-pub const USAGE: &str = "Usage: wings-vm run --trusted <artifact-directory> [--max-steps <u64>] [--heap-records <1..=1024>]\n       wings-vm serve --trusted <bundle-or-artifact> [--workers <1..=16>] [--max-steps <u64>] [--heap-records <1..=1024>] [--tcp <ip:port> | --http <ip:port>]";
-const MAX_ARGUMENTS: usize = 11;
+pub const USAGE: &str = "Usage: wings-vm run --trusted <artifact-directory> [--max-steps <u64>] [--heap-records <1..=1024>]\n       wings-vm serve --trusted <bundle-or-artifact> [--workers <1..=16>] [--max-steps <u64>] [--heap-records <1..=1024>] [--mailbox <1..=256>] [--requests <1..=16384>] [--entry-instances <1..=16>] [--tcp <ip:port> | --http <ip:port>]";
+const MAX_ARGUMENTS: usize = 17;
+/// Scheduler mailbox hard cap (`MAX_MAILBOX`).
+pub const MAX_ENTRY_MAILBOX: usize = 256;
+/// Ingress reply table hard cap (`wings_abi::MAX_CAPABILITY_SLOTS`).
+pub const MAX_INGRESS_REQUESTS: usize = wings_abi::MAX_CAPABILITY_SLOTS as usize;
+pub const MAX_ENTRY_INSTANCES: usize = 16;
+pub const DEFAULT_ENTRY_MAILBOX: usize = 256;
+pub const DEFAULT_INGRESS_REQUESTS: usize = 1024;
 const MAX_BYTES: usize = 16 << 10;
 const CONTROL_BYTES: usize = 4 << 10;
 const STARTUP_BYTES: u64 = (MAX_BYTES + CONTROL_BYTES) as u64;
@@ -34,6 +41,9 @@ pub enum Command {
         workers: usize,
         max_steps: u64,
         heap_records: Option<usize>,
+        mailbox: usize,
+        requests: usize,
+        entry_instances: usize,
         listen: Option<ListenEndpoint>,
     },
 }
@@ -66,13 +76,17 @@ impl Startup {
         } else if ((values.first() == Some(&b"run".as_slice())
             && matches!(values.len(), 3 | 5 | 7))
             || (values.first() == Some(&b"serve".as_slice())
-                && matches!(values.len(), 3 | 5 | 7 | 9 | 11)))
+                && values.len() % 2 == 1
+                && values.len() <= MAX_ARGUMENTS))
             && values[1] == b"--trusted"
         {
             let is_serve = values[0] == b"serve";
             let mut steps = None;
             let mut heap_records = None;
             let mut workers = None;
+            let mut mailbox = None;
+            let mut requests = None;
+            let mut entry_instances = None;
             let mut listen = None;
             for option in values[3..].chunks_exact(2) {
                 match option[0] {
@@ -94,13 +108,28 @@ impl Startup {
                         );
                     }
                     b"--workers" if is_serve && workers.is_none() => {
-                        workers = Some(
-                            std::str::from_utf8(option[1])
-                                .ok()
-                                .and_then(|value| value.parse::<usize>().ok())
-                                .filter(|value| (1..=16).contains(value))
-                                .ok_or("--workers must be within 1..=16")?,
-                        );
+                        workers = Some(parse_bounded(option[1], 1..=16, "--workers")?);
+                    }
+                    b"--mailbox" if is_serve && mailbox.is_none() => {
+                        mailbox = Some(parse_bounded(
+                            option[1],
+                            1..=MAX_ENTRY_MAILBOX,
+                            "--mailbox",
+                        )?);
+                    }
+                    b"--requests" if is_serve && requests.is_none() => {
+                        requests = Some(parse_bounded(
+                            option[1],
+                            1..=MAX_INGRESS_REQUESTS,
+                            "--requests",
+                        )?);
+                    }
+                    b"--entry-instances" if is_serve && entry_instances.is_none() => {
+                        entry_instances = Some(parse_bounded(
+                            option[1],
+                            1..=MAX_ENTRY_INSTANCES,
+                            "--entry-instances",
+                        )?);
                     }
                     b"--tcp" if is_serve && listen.is_none() => {
                         let addr = std::str::from_utf8(option[1])
@@ -120,11 +149,19 @@ impl Startup {
                 }
             }
             if is_serve {
+                let workers = workers.unwrap_or(2);
+                let entry_instances = entry_instances.unwrap_or(1);
+                if entry_instances > workers {
+                    return Err("--entry-instances must not exceed --workers".into());
+                }
                 Command::Serve {
                     directory: std::ffi::OsStr::from_bytes(values[2]).to_os_string(),
-                    workers: workers.unwrap_or(2),
+                    workers,
                     max_steps: steps.unwrap_or(DEFAULT_MAX_STEPS),
                     heap_records,
+                    mailbox: mailbox.unwrap_or(DEFAULT_ENTRY_MAILBOX),
+                    requests: requests.unwrap_or(DEFAULT_INGRESS_REQUESTS),
+                    entry_instances,
                     listen,
                 }
             } else {
@@ -151,6 +188,18 @@ impl Startup {
 fn native() -> Result<Arguments<'static>, String> {
     let (count, pointers) = platform::raw();
     unsafe { Arguments::from_raw(count, pointers) }
+}
+
+fn parse_bounded(
+    raw: &[u8],
+    range: std::ops::RangeInclusive<usize>,
+    name: &str,
+) -> Result<usize, String> {
+    std::str::from_utf8(raw)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| range.contains(value))
+        .ok_or_else(|| format!("{name} must be within {}..={}", range.start(), range.end()))
 }
 
 impl<'argument> Arguments<'argument> {
@@ -293,7 +342,9 @@ mod tests {
                 let result = Startup::read(&account, || {
                     read.set(true);
                     Ok(Arguments {
-                        values: [b"--help", &[], &[], &[], &[], &[], &[], &[], &[], &[], &[]],
+                        values: std::array::from_fn(|i| {
+                            if i == 0 { b"--help".as_slice() } else { &[] }
+                        }),
                         length: 1,
                     })
                 });
@@ -442,7 +493,7 @@ mod tests {
 
     #[test]
     fn raw_count_null_pointer_and_exact_nul_inclusive_byte_limits_are_checked() {
-        for count in [-1, 0, 13, libc::c_int::MAX] {
+        for count in [-1, 0, MAX_ARGUMENTS as libc::c_int + 2, libc::c_int::MAX] {
             assert!(unsafe { Arguments::from_raw(count, std::ptr::null()) }.is_err());
         }
         assert!(unsafe { Arguments::from_raw(1, std::ptr::null()) }.is_err());
@@ -582,5 +633,134 @@ mod tests {
         ] {
             assert!(parse(&account, &invalid).is_err());
         }
+    }
+
+    #[test]
+    fn serve_capacity_flags_default_validate_and_bind_entry_instances_to_workers() {
+        let (_, _, account) = accounts();
+        let defaults = parse(
+            &account,
+            &[b"serve", b"--trusted", b"bundle", b"--http", b"127.0.0.1:0"],
+        )
+        .unwrap();
+        let Command::Serve {
+            mailbox,
+            requests,
+            entry_instances,
+            ..
+        } = defaults.command()
+        else {
+            panic!("expected serve")
+        };
+        assert_eq!(
+            (*mailbox, *requests, *entry_instances),
+            (DEFAULT_ENTRY_MAILBOX, DEFAULT_INGRESS_REQUESTS, 1)
+        );
+        drop(defaults);
+
+        let explicit = parse(
+            &account,
+            &[
+                b"serve",
+                b"--trusted",
+                b"bundle",
+                b"--workers",
+                b"4",
+                b"--mailbox",
+                b"256",
+                b"--requests",
+                b"16384",
+                b"--entry-instances",
+                b"4",
+                b"--tcp",
+                b"127.0.0.1:0",
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            explicit.command(),
+            Command::Serve {
+                workers: 4,
+                mailbox: 256,
+                requests: 16384,
+                entry_instances: 4,
+                ..
+            }
+        ));
+        drop(explicit);
+
+        for (option, values) in [
+            (
+                b"--mailbox".as_slice(),
+                vec![b"0".as_slice(), b"257", b"-1", b"", b"\xff"],
+            ),
+            (b"--requests", vec![b"0".as_slice(), b"16385", b"-1", b""]),
+            (
+                b"--entry-instances",
+                vec![b"0".as_slice(), b"17", b"-1", b""],
+            ),
+        ] {
+            for value in values {
+                let before = account.used();
+                assert!(
+                    parse(
+                        &account,
+                        &[
+                            b"serve",
+                            b"--trusted",
+                            b"bundle",
+                            b"--workers",
+                            b"4",
+                            option,
+                            value
+                        ]
+                    )
+                    .is_err()
+                );
+                assert_eq!(account.used(), before);
+            }
+            assert!(parse(&account, &[b"run", b"--trusted", b"artifact", option, b"1"]).is_err());
+        }
+        for (option, value) in [
+            (b"--mailbox".as_slice(), b"256".as_slice()),
+            (b"--requests", b"1024"),
+            (b"--entry-instances", b"1"),
+        ] {
+            assert!(
+                parse(
+                    &account,
+                    &[
+                        b"serve",
+                        b"--trusted",
+                        b"bundle",
+                        option,
+                        value,
+                        option,
+                        value
+                    ]
+                )
+                .is_err()
+            );
+        }
+
+        let before = account.used();
+        assert_eq!(
+            parse(
+                &account,
+                &[
+                    b"serve",
+                    b"--trusted",
+                    b"bundle",
+                    b"--workers",
+                    b"2",
+                    b"--entry-instances",
+                    b"3",
+                ]
+            )
+            .err()
+            .unwrap(),
+            "--entry-instances must not exceed --workers"
+        );
+        assert_eq!(account.used(), before);
     }
 }

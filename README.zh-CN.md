@@ -55,6 +55,8 @@ cargo run -p wings-vm -- serve --trusted target/session-bundle --workers 2 --htt
 cargo run -p wings-vm -- serve --trusted target/session-bundle --workers 2 --tcp 127.0.0.1:9000
 ```
 
+`serve` 还支持 `--mailbox <1..=256>` 与 `--requests <1..=16384>`，分别调整入口邮箱与在途请求表容量；`--entry-instances <1..=workers>` 将各网络分片绑定到独立的入口 Actor 实例，以利用多个 worker。各实例的 `state` 相互独立，仅适用于无状态或可按分片划分的处理器。
+
 ### 3. 开发与验证命令
 
 ```sh

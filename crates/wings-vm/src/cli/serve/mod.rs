@@ -116,7 +116,7 @@ pub fn serve_tcp(
     addr: SocketAddr,
     app_tenant: &ResourceAccount,
     entry_module: &ScalarModule,
-    entry_pid: SchedulerPid,
+    entry_pids: &[SchedulerPid],
     handle: &SchedulerHandle,
     max_steps: u64,
 ) -> Result<(), String> {
@@ -125,7 +125,7 @@ pub fn serve_tcp(
         addr,
         app_tenant,
         entry_module,
-        entry_pid,
+        entry_pids,
         handle,
         max_steps,
     )
@@ -135,7 +135,7 @@ pub fn serve_http(
     addr: SocketAddr,
     app_tenant: &ResourceAccount,
     entry_module: &ScalarModule,
-    entry_pid: SchedulerPid,
+    entry_pids: &[SchedulerPid],
     handle: &SchedulerHandle,
     max_steps: u64,
 ) -> Result<(), String> {
@@ -144,7 +144,7 @@ pub fn serve_http(
         addr,
         app_tenant,
         entry_module,
-        entry_pid,
+        entry_pids,
         handle,
         max_steps,
     )
@@ -155,7 +155,7 @@ fn serve_listener(
     addr: SocketAddr,
     app_tenant: &ResourceAccount,
     entry_module: &ScalarModule,
-    entry_pid: SchedulerPid,
+    entry_pids: &[SchedulerPid],
     handle: &SchedulerHandle,
     max_steps: u64,
 ) -> Result<(), String> {
@@ -164,7 +164,7 @@ fn serve_listener(
         addr,
         app_tenant,
         entry_module,
-        entry_pid,
+        entry_pids,
         handle,
         max_steps,
     )

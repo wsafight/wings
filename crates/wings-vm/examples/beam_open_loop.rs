@@ -572,7 +572,9 @@ fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result
                     "pending"
                 }
                 Err(error) if error == "mailbox_full" => "mailbox_full",
-                Err(error) if error == "ingress_requests_full" => "pending_full",
+                Err(error) if error == wings_vm::VmError::RequestTableFull.as_str() => {
+                    "pending_full"
+                }
                 Err(error) => return Err(error),
             }
         };

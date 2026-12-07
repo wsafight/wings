@@ -643,7 +643,7 @@ fn typed_host_preparation_cannot_publish_to_stopped_reused_or_closed_targets() {
                 )
                 .err()
                 .unwrap(),
-            "ingress_requests_full"
+            crate::VmError::RequestTableFull.as_str()
         );
         assert_eq!(vm.used(), full);
         drop((request, publisher));
