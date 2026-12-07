@@ -44,6 +44,7 @@ impl RecordHeap {
         self.slots = new_slots.into_boxed_slice();
         self.worklist = None;
         self.free_bits = new_free_bits;
+        self.nursery.grow(new_cap)?;
         self.table_charged_bytes +=
             u32::try_from(delta_charge.into_raw_bytes()).expect("record heap table delta fits");
         self.free_hint = self.free_hint.min(old_cap);
@@ -89,6 +90,7 @@ impl RecordHeap {
         self.slots = new_slots.into_boxed_slice();
         self.worklist = None;
         self.free_bits = new_free_bits;
+        self.nursery.shrink(target_cap)?;
         self.free_hint = self.free_hint.min(target_cap);
         self.drop_spare_buffer();
 

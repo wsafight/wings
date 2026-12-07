@@ -1,4 +1,5 @@
 mod gc;
+mod nursery;
 mod ops;
 mod roots;
 mod storage;
@@ -237,6 +238,7 @@ pub struct RecordHeap {
     identity: u64,
     slots: Box<[Slot]>,
     free_bits: FreeBits,
+    nursery: nursery::Nursery,
     schemas: SchemaTable,
     worklist: Option<Box<[u16]>>,
     overflow: Option<Box<OverflowPool>>,
@@ -474,6 +476,7 @@ impl RecordHeap {
             identity,
             slots: slots.into_boxed_slice(),
             free_bits,
+            nursery: nursery::Nursery::new(capacity)?,
             schemas: SchemaTable::Owned(schemas),
             worklist: None,
             overflow: None,
@@ -531,6 +534,7 @@ impl RecordHeap {
             identity,
             slots: slots.into_boxed_slice(),
             free_bits,
+            nursery: nursery::Nursery::new(capacity)?,
             schemas: SchemaTable::Shared(schemas),
             worklist: None,
             overflow: None,

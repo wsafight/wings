@@ -148,7 +148,9 @@ impl RecordHeap {
                         continue;
                     }
                     let marked = collection.mark_bits[word_index];
-                    collection.retained += (occupied_approx & marked).count_ones() as usize;
+                    let survived = occupied_approx & marked;
+                    collection.retained += survived.count_ones() as usize;
+                    self.nursery.promote_word(word_index, survived);
                     let mut dead = occupied_approx & !marked;
                     while dead != 0 {
                         let bit = dead.trailing_zeros() as usize;
@@ -183,6 +185,7 @@ impl RecordHeap {
                         }
                         slot.occupied = false;
                         slot.unique = 0;
+                        self.nursery.clear_old(word_index, bit);
                         slot.generation =
                             advance_generation(slot.generation, self.wrap_generations);
                         self.allocated -= 1;
