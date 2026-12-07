@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 import measure_lock_statistics as diagnostic
-import verify_scalar_aot as aot
+import aot_support as aot
 from verify_multi_counter import invoke
 
 

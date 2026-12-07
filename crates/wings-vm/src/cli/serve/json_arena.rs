@@ -143,12 +143,14 @@ impl JsonScratch {
                         )
                     }
                 };
-                if key_str == "args"
-                    && let JNode::Array {
+                let args_array = match val_node {
+                    JNode::Array {
                         start: a_start,
                         len: a_len,
-                    } = val_node
-                {
+                    } if key_str == "args" => Some((a_start, a_len)),
+                    _ => None,
+                };
+                if let Some((a_start, a_len)) = args_array {
                     (a_start, a_len)
                 } else {
                     let idx = self.items.len() as u32;

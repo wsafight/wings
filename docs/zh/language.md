@@ -401,7 +401,7 @@ pub actor SessionManager {
 
 ### 分阶段实施矩阵与依赖边界
 
-各阶段严格维持仓库无环依赖约束（`wings-lsp` 不依赖 IR/Cranelift/VM；`wings-vm` 不依赖前端/Sema/IR/Cranelift/`wings-compile`）：
+各阶段严格维持仓库无环依赖约束（`wings-lsp` 不依赖 IR/LLVM/VM；`wings-vm` 不依赖前端/Sema/IR/LLVM/`wings-compile`）：
 
 | 阶段 | 对应里程碑 | 主要涉及 Crate | 当前状态与验收标准 |
 |---|---|---|---|

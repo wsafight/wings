@@ -23,6 +23,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install LLVM 23
+        run: ./scripts/install_llvm.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -39,8 +41,8 @@ jobs:
       - run: cargo test --workspace --doc --locked
       - name: Build CLI binaries and examples
         run: cargo build --locked -p wings-compile -p wings-vm --bins --examples
-      - name: Verify end-to-end native AOT runtime
-        run: WINGS_PREBUILT_EXAMPLES=1 WINGS_TARGET_DIR="$PWD/target" python3 scripts/verify_scalar_aot.py
+      - name: Verify bounded end-to-end native AOT runtime
+        run: python3 scripts/verify_smoke.py --target-dir "$PWD/target"
       - name: Check source and execute native AOT Counter
         shell: bash
         run: |
@@ -53,8 +55,8 @@ jobs:
       - name: Verify dependency isolation
         shell: bash
         run: |
-          if cargo tree -p wings-lsp --locked --prefix none | grep -E '^(cranelift-|wings-(codegen|ir|vm|compile|abi|artifact) )'; then exit 1; fi
-          if cargo tree -p wings-vm --locked --prefix none | grep -E '^(cranelift-|wings-(codegen|ir|compile|source|syntax|sema|lsp) )'; then exit 1; fi
+          if cargo tree -p wings-lsp --locked --prefix none | grep -E '^(llvm-sys|wings-(codegen|ir|vm|compile|abi|artifact) )'; then exit 1; fi
+          if cargo tree -p wings-vm --locked --prefix none | grep -E '^(llvm-sys|wings-(codegen|ir|compile|source|syntax|sema|lsp) )'; then exit 1; fi
           if cargo tree -p wings-vm --locked -e features | grep -E 'corosensei feature "(default|unwind|asm-unwind)"'; then exit 1; fi
       - name: Preserve workspace test evidence
         if: always()
@@ -67,6 +69,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Install LLVM 23
+        run: ./scripts/install_llvm.sh
       - uses: dtolnay/rust-toolchain@1.85.0
       - uses: Swatinem/rust-cache@v2
         with:

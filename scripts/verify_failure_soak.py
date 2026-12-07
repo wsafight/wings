@@ -10,7 +10,7 @@ import traceback
 
 import measure_failure_soak as soak
 import verify_concurrent_failure as failure
-import verify_scalar_aot as aot
+import aot_support as aot
 from verify_open_loop import require
 
 

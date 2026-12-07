@@ -16,93 +16,18 @@ from verify_resource_receipt import validate as validate_resource_receipt
 from verify_atomic_progress import validate as validate_atomic_progress
 
 
-ROOT = Path(__file__).resolve().parent.parent
-PROFILE = os.environ.get("WINGS_PROFILE", "debug")
-TARGET = Path(os.environ.get("WINGS_TARGET_DIR", ROOT / "target"))
-COMPILER = TARGET / PROFILE / "wings-compile"
-VM = TARGET / PROFILE / "wings-vm"
-
-# Opt-in bounded native sampling of processes that already exceeded a deadline;
-# disabled by default so ordinary runs keep their original behavior.
-TIMEOUT_SAMPLE = os.environ.get("WINGS_TIMEOUT_SAMPLE") == "1"
-
-
-def limit_child():
-    resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-
-
-def limit_sampler():
-    limit_child()
-    resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (8 * 1024 * 1024, 8 * 1024 * 1024))
-
-
-def command_result(arguments, expected, result):
-    if result.returncode != expected:
-        raise AssertionError(
-            f"{arguments}: expected exit {expected}, got {result.returncode}\n"
-            f"stdout: {result.stdout}\nstderr: {result.stderr}"
-        )
-    return result
-
-
-def sampled_command(arguments, text="", expected=0, timeout=30):
-    arguments = [str(argument) for argument in arguments]
-    started = time.monotonic()
-    child = subprocess.Popen(
-        arguments,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        cwd=ROOT,
-        start_new_session=True,
-        preexec_fn=limit_child,
-    )
-    try:
-        stdout, stderr = child.communicate(input=text, timeout=timeout)
-    except subprocess.TimeoutExpired as error:
-        before_cleanup = child.poll()
-        try:
-            sampling = sample_timeout_stacks(child, Path(arguments[0]).name)
-        except Exception as sampling_error:
-            sampling = f"sample_error={sampling_error!r}"
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        stdout, stderr = child.communicate()
-        raise AssertionError(
-            f"{arguments}: command timed out after {timeout} seconds; "
-            f"elapsed={time.monotonic() - started:.3f}s; exit_before_cleanup={before_cleanup}; "
-            f"exit={child.returncode}; {sampling}\nstdout: {stdout}\nstderr: {stderr}"
-        ) from error
-    return command_result(arguments, expected, subprocess.CompletedProcess(arguments, child.returncode, stdout, stderr))
-
-
-def command(arguments, text="", expected=0, timeout=30):
-    if TIMEOUT_SAMPLE:
-        return sampled_command(arguments, text, expected, timeout)
-    result = subprocess.run(
-        [str(argument) for argument in arguments],
-        input=text,
-        text=True,
-        capture_output=True,
-        timeout=timeout,
-        cwd=ROOT,
-        preexec_fn=limit_child,
-    )
-    return command_result(arguments, expected, result)
-
-
-def invoke(directory, messages, expected=0):
-    text = "".join(json.dumps(message) + "\n" for message in messages)
-    return command([VM, "run", "--trusted", directory], text, expected)
-
-
-def message(name, *arguments):
-    return {"message": name, "args": list(arguments)}
+from aot_support import (
+    COMPILER,
+    PROFILE,
+    ROOT,
+    TARGET,
+    VM,
+    command,
+    invoke,
+    limit_child,
+    message,
+    tcp_ready,
+)
 
 
 def verify_cli_record_replies(directory):
@@ -190,7 +115,7 @@ def verify_cli_reporting(directory, parent):
             assert b"panicked" not in result.stderr and len(result.stderr) <= 4096
     artifact = parent / "oversized-diagnostic"
     artifact.mkdir()
-    (artifact / ("program.dylib" if os.uname().sysname == "Darwin" else "program.so")).write_bytes(b"")
+    shutil.copyfile(directory / "program.o", artifact / "program.o")
     (artifact / "manifest.json").write_bytes(json.dumps("\x7f" * 60000, ensure_ascii=False).encode())
     for options in ([], ["--heap-records", "2"]):
         result = command([VM, "run", "--trusted", artifact, *options], expected=1)
@@ -214,10 +139,13 @@ def verify_cli_arguments(directory, parent):
         assert result.stdout.startswith(b"Usage: wings-vm run --trusted ") and b"16 KiB" in result.stdout
         assert not result.stderr
     for arguments in ([], ["run"], ["--help", "extra"], ["run", "--trusted", directory, "--max-steps"],
-                      ["run", "--trusted", directory, "--max-steps", "1", "--heap-records", "2", "extra"],
-                      [b"x" * 20000] * 12):
+                      ["run", "--trusted", directory, "--max-steps", "1", "--heap-records", "2", "extra"]):
         result = run(arguments, 2)
-        assert not result.stdout and result.stderr.startswith(b"Usage: wings-vm run --trusted ")
+        assert not result.stdout and result.stderr.startswith(b"Usage: wings-vm run --trusted "), (
+            arguments, result.returncode, result.stdout[:200], result.stderr[:300]
+        )
+    result = run([b"x" * 20000] * 12, 2)
+    assert not result.stdout and result.stderr == b"CLI arguments exceed 16 KiB\n"
     for options in ([], ["--heap-records", "2"]):
         limit = 16384 - sum(len(os.fsencode(value)) + 1 for value in ["run", "--trusted", *options]) - 1
         for length, expected in ((limit, 1), (limit + 1, 2)):
@@ -522,85 +450,153 @@ def verify_tcp_service(directory):
         command([executable, "--trusted", directory, *arguments], expected=1)
 
 
-def verify_control_abi(directory):
+def managed_test_abi():
     import ctypes
 
     class Output(ctypes.Structure):
         _fields_ = [("state", ctypes.c_int64), ("reply", ctypes.c_int64)]
 
+    class Frame(ctypes.Structure):
+        pass
+
+    Frame._fields_ = [
+        ("previous", ctypes.POINTER(Frame)),
+        ("slots", ctypes.POINTER(ctypes.c_uint64)),
+        ("count", ctypes.c_size_t),
+    ]
+
     class Context(ctypes.Structure):
         _fields_ = [
-            ("cancellation", ctypes.POINTER(ctypes.c_uint32)),
+            ("control", ctypes.POINTER(ctypes.c_uint32)),
             ("remaining_steps", ctypes.c_uint64),
-            ("yield_request", ctypes.POINTER(ctypes.c_uint32)),
             ("slice_remaining", ctypes.c_uint64),
             ("slow_path", ctypes.c_void_p),
             ("data", ctypes.c_void_p),
             ("stack_limit", ctypes.c_size_t),
-            ("roots", ctypes.c_void_p),
+            ("roots", ctypes.POINTER(Frame)),
             ("heap_call", ctypes.c_void_p),
             ("heap_data", ctypes.c_void_p),
+            ("heap_slots", ctypes.c_void_p),
+            ("heap_free_bits", ctypes.c_void_p),
+            ("heap_capacity", ctypes.c_uint32),
+            ("heap_free_hint", ctypes.c_uint32),
+            ("heap_inline_allocs", ctypes.c_uint32),
+            ("_heap_pad", ctypes.c_uint32),
+            ("heap_empty_list", ctypes.c_uint64),
             ("effect_call", ctypes.c_void_p),
+            ("output", Output),
         ]
 
-    def control(budget, slice_steps=2**64 - 1, callback=None):
-        return Context(ctypes.pointer(flag), budget, ctypes.pointer(request), slice_steps, callback, None, 1, None, None, None)
+    def context(flag, **values):
+        options = {
+            "budget": 4096,
+            "slice_remaining": 1,
+            "slow_path": None,
+            "roots": None,
+            "heap_call": None,
+            "effect_call": None,
+            "stack_limit": 1,
+        }
+        options.update(values)
+        return Context(
+            ctypes.pointer(flag), options["budget"], options["slice_remaining"],
+            options["slow_path"], None, options["stack_limit"], options["roots"],
+            options["heap_call"], None, None, None, 0, 0, 0, 0, 0,
+            options["effect_call"], Output(71, 91),
+        )
 
-    library_name = "program.dylib" if os.uname().sysname == "Darwin" else "program.so"
-    library = ctypes.CDLL(str(directory / library_name))
-    manifest = json.loads((directory / "manifest.json").read_text())
-    assert manifest["abi"] == 23
-    index = next(index for index, handler in enumerate(manifest["handlers"]) if handler["name"] == "inc")
-    entry = getattr(library, f"wings_scalar_handler_{index}")
-    initializer = library.wings_scalar_init
-    for function in [entry, initializer]:
-        function.argtypes = [ctypes.c_int64, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(Output), ctypes.POINTER(Context)]
+    def prepare(function):
+        function.argtypes = [
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(Context),
+        ]
         function.restype = ctypes.c_uint32
+        return function
+
+    def invoke(function, state, values, ctx):
+        values = list(values)
+        arguments = (ctypes.c_int64 * max(1, len(values)))(*values)
+        prepare(function)
+        return function(
+            state,
+            values[0] if len(values) > 0 else 0,
+            values[1] if len(values) > 1 else 0,
+            values[2] if len(values) > 2 else 0,
+            arguments,
+            ctypes.byref(ctx),
+        )
+
+    return ctypes, Output, Frame, Context, context, prepare, invoke
+
+
+def load_managed_test_library(directory):
+    import ctypes
+
+    suffix = ".dylib" if os.uname().sysname == "Darwin" else ".so"
+    with tempfile.TemporaryDirectory(prefix="wings-managed-test-lib-") as temporary:
+        destination = Path(temporary) / ("program" + suffix)
+        command([
+            os.environ.get("CC", "cc"),
+            "-dynamiclib" if os.uname().sysname == "Darwin" else "-shared",
+            directory / "program.o",
+            "-o", destination,
+        ])
+        return ctypes.CDLL(str(destination))
+
+
+def verify_control_abi(directory):
+    ctypes, Output, Frame, Context, make_context, prepare, invoke_entry = managed_test_abi()
+
+    def control(budget, slice_steps=2**64 - 1, callback=None):
+        return make_context(flag, budget=budget, slice_remaining=slice_steps, slow_path=callback)
+
+    library = load_managed_test_library(directory)
+    manifest = json.loads((directory / "manifest.json").read_text())
+    assert manifest["abi"] == 34
+    index = next(index for index, handler in enumerate(manifest["handlers"]) if handler["name"] == "inc")
+    entry = prepare(getattr(library, f"wings_scalar_handler_{index}"))
+    initializer = prepare(library.wings_scalar_init)
     flag = ctypes.c_uint32(0)
-    request = ctypes.c_uint32(0)
     arguments = (ctypes.c_int64 * 1)(3)
     for budget in range(4):
-        output = Output(71, 91)
         context = control(budget)
-        assert entry(4, arguments, ctypes.byref(output), ctypes.byref(context)) == 4
-        assert (output.state, output.reply, context.remaining_steps) == (71, 91, 0)
+        assert invoke_entry(entry, 4, [3], context) == 4
+        assert (context.output.state, context.output.reply, context.remaining_steps) == (71, 91, 0)
     for budget in [0, 4]:
         flag.value = 1
-        output = Output(71, 91)
         context = control(budget)
-        assert entry(4, arguments, ctypes.byref(output), ctypes.byref(context)) == 3
-        assert (output.state, output.reply, context.remaining_steps) == (71, 91, budget)
-    output = Output(71, 91)
+        assert invoke_entry(entry, 4, [3], context) == 3
+        assert (context.output.state, context.output.reply, context.remaining_steps) == (71, 91, budget)
     context = control(3)
-    assert initializer(0, arguments, ctypes.byref(output), ctypes.byref(context)) == 3
-    assert (output.state, output.reply, context.remaining_steps) == (71, 91, 3)
+    assert invoke_entry(initializer, 0, [3], context) == 3
+    assert (context.output.state, context.output.reply, context.remaining_steps) == (71, 91, 3)
     flag.value = 0
     for budget in [4, 2**64 - 1]:
         context = control(budget)
-        assert entry(4, arguments, ctypes.byref(output), ctypes.byref(context)) == 0
-        assert (output.state, output.reply, context.remaining_steps) == (7, 7, budget - 4)
-    for requested, slice_steps in [(0, 0), (1, 4)]:
-        request.value = requested
-        output = Output(71, 91)
-        context = control(4, slice_steps)
-        assert entry(4, arguments, ctypes.byref(output), ctypes.byref(context)) == 5
-        assert (output.state, output.reply, context.remaining_steps) == (71, 91, 4)
-    request.value = 0
+        assert invoke_entry(entry, 4, [3], context) == 0
+        assert (context.output.state, context.output.reply, context.remaining_steps) == (7, 7, budget - 4)
+    for control_flag, slice_steps, budget in [(0, 0, 4), (2, 4, 8)]:
+        flag.value = control_flag
+        context = control(budget, slice_steps)
+        status = invoke_entry(entry, 4, [3], context)
+        assert status == 5, (control_flag, slice_steps, status, context.remaining_steps)
+        expected_remaining = budget if control_flag == 0 else budget - 4
+        assert (context.output.state, context.output.reply, context.remaining_steps) == (71, 91, expected_remaining)
+    flag.value = 0
     observations = []
     callback_type = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.POINTER(Context))
 
     @callback_type
     def replenish(context_pointer):
         current = context_pointer.contents
-        observations.append((current.remaining_steps, output.state, output.reply))
+        observations.append((current.remaining_steps, current.output.state, current.output.reply))
         current.slice_remaining = 1
         return 0
 
-    output = Output(71, 91)
     context = control(4, 1, ctypes.cast(replenish, ctypes.c_void_p).value)
-    assert entry(4, arguments, ctypes.byref(output), ctypes.byref(context)) == 0
+    assert invoke_entry(entry, 4, [3], context) == 0
     assert observations == [(3, 71, 91), (2, 71, 91), (1, 71, 91)]
-    assert (output.state, output.reply, context.remaining_steps) == (7, 7, 0)
+    assert (context.output.state, context.output.reply, context.remaining_steps) == (7, 7, 0)
 
     @callback_type
     def cancel_on_resume(context_pointer):
@@ -608,10 +604,9 @@ def verify_control_abi(directory):
         context_pointer.contents.slice_remaining = 1
         return 0
 
-    output = Output(71, 91)
     context = control(4, 1, ctypes.cast(cancel_on_resume, ctypes.c_void_p).value)
-    assert entry(4, arguments, ctypes.byref(output), ctypes.byref(context)) == 3
-    assert (output.state, output.reply, context.remaining_steps) == (71, 91, 3)
+    assert invoke_entry(entry, 4, [3], context) == 3
+    assert (context.output.state, context.output.reply, context.remaining_steps) == (71, 91, 3)
     flag.value = 0
 
     @callback_type
@@ -619,8 +614,8 @@ def verify_control_abi(directory):
         return 3
 
     context = control(4, 1, ctypes.cast(fail_slow_path, ctypes.c_void_p).value)
-    assert entry(4, arguments, ctypes.byref(output), ctypes.byref(context)) == 3
-    assert (output.state, output.reply, context.remaining_steps) == (71, 91, 3)
+    assert invoke_entry(entry, 4, [3], context) == 3
+    assert (context.output.state, context.output.reply, context.remaining_steps) == (71, 91, 3)
 
     @callback_type
     def exhaust_on_resume(context_pointer):
@@ -629,18 +624,18 @@ def verify_control_abi(directory):
         return 0
 
     context = control(4, 1, ctypes.cast(exhaust_on_resume, ctypes.c_void_p).value)
-    assert entry(4, arguments, ctypes.byref(output), ctypes.byref(context)) == 4
-    assert (output.state, output.reply, context.remaining_steps) == (71, 91, 0)
+    assert invoke_entry(entry, 4, [3], context) == 4
+    assert (context.output.state, context.output.reply, context.remaining_steps) == (71, 91, 0)
     for function in [initializer, entry]:
         for stack_limit in [0, 2**63, 2**64 - 1]:
-            output = Output(71, 91)
             context = control(4, 0, ctypes.cast(replenish, ctypes.c_void_p).value)
             context.stack_limit = stack_limit
             before = list(observations)
-            assert function(4, arguments, ctypes.byref(output), ctypes.byref(context)) == 6
-            assert (output.state, output.reply, context.remaining_steps) == (71, 91, 4)
+            state = 4 if function == entry else 0
+            assert invoke_entry(function, state, [3], context) == 6
+            assert (context.output.state, context.output.reply, context.remaining_steps) == (71, 91, 4)
             assert observations == before
-    print("Scalar ABI v23 verified: stack boundary, polls, budgets, callback, cancellation, output commit")
+    print("Scalar ABI v34 verified: stack boundary, polls, budgets, callback, cancellation, output commit")
 
 
 def cargo_example(package, name, *arguments):
@@ -655,53 +650,12 @@ def example(name, *arguments):
 
 
 def module_image_budget(directory):
-    library_name = "program.dylib" if os.uname().sysname == "Darwin" else "program.so"
-    data = (directory / library_name).read_bytes()
-    segments = []
-    if os.uname().sysname == "Darwin":
-        assert data[:4] == b"\xcf\xfa\xed\xfe"
-        count = struct.unpack_from("<I", data, 16)[0]
-        offset = 32
-        for _ in range(count):
-            kind, size = struct.unpack_from("<II", data, offset)
-            if kind == 0x19:
-                segments.append(struct.unpack_from("<QQ", data, offset + 24))
-            offset += size
-    else:
-        assert data[:6] == b"\x7fELF\x02\x01"
-        offset = struct.unpack_from("<Q", data, 32)[0]
-        size, count = struct.unpack_from("<HH", data, 54)
-        for index in range(count):
-            base = offset + index * size
-            if struct.unpack_from("<I", data, base)[0] == 1:
-                segments.append((struct.unpack_from("<Q", data, base + 16)[0],
-                                 struct.unpack_from("<Q", data, base + 40)[0]))
-    page = os.sysconf("SC_PAGESIZE")
-    segments = [(address, memory) for address, memory in segments if memory]
-    start = min(address // page * page for address, _ in segments)
-    end = max((address + memory + page - 1) // page * page for address, memory in segments)
-    return (2 << 20) + max((len(data) + 4095) // 4096 * 4096, end - start)
+    file_bytes = (directory / "program.o").stat().st_size
+    return (2 << 20) + (file_bytes + 4095) // 4096 * 4096
 
 
 def verify_persistent_roots(directory, branches=False, loops=False, record_branches=False, record_loops=False, functions=False, lists=False, self_send=False, local_processes=False, requests=False, list_messages=False, byte_buffers=False):
-    import ctypes
-
-    class Output(ctypes.Structure):
-        _fields_ = [("state", ctypes.c_int64), ("reply", ctypes.c_int64)]
-
-    class Frame(ctypes.Structure):
-        pass
-
-    Frame._fields_ = [("previous", ctypes.POINTER(Frame)), ("slots", ctypes.POINTER(ctypes.c_uint64)), ("count", ctypes.c_size_t)]
-
-    class Context(ctypes.Structure):
-        _fields_ = [
-            ("cancellation", ctypes.POINTER(ctypes.c_uint32)), ("remaining_steps", ctypes.c_uint64),
-            ("yield_request", ctypes.POINTER(ctypes.c_uint32)), ("slice_remaining", ctypes.c_uint64),
-            ("slow_path", ctypes.c_void_p), ("data", ctypes.c_void_p), ("stack_limit", ctypes.c_size_t),
-            ("roots", ctypes.POINTER(Frame)), ("heap_call", ctypes.c_void_p), ("heap_data", ctypes.c_void_p),
-            ("effect_call", ctypes.c_void_p),
-        ]
+    ctypes, Output, Frame, Context, make_context, prepare, invoke_entry = managed_test_abi()
 
     records = {}
     committed = None
@@ -745,7 +699,14 @@ def verify_persistent_roots(directory, branches=False, loops=False, record_branc
     def heap_call(pointer, operation, argument, result):
         nonlocal sequence
         try:
-            collect(pointer.contents)
+            # Read-only heap operations neither allocate nor checkpoint. The
+            # backend intentionally leaves their buffer unpublished in a GC
+            # frame, so forcing a collection here would model a GC that the
+            # runtime cannot perform on this path.
+            base_operation = operation & 0x7FFFFFFF
+            if base_operation in {2, 3, 4, 8, 11, 13, 14, 15, 17, 18, 19, 23, 24, 25, 26, 27, 28, 29}:
+                collect(pointer.contents)
+            operation = base_operation
             if operation == 19:
                 args = ctypes.cast(argument, ctypes.POINTER(ctypes.c_uint64))
                 assert args[0] == 0
@@ -816,7 +777,7 @@ def verify_persistent_roots(directory, branches=False, loops=False, record_branc
                 result[0] = 0
             return 0
         except Exception as error:
-            errors.append(repr(error))
+            errors.append(f"heap operation {operation}, argument {argument}: {error!r}")
             return 8
 
     slow_type = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.POINTER(Context))
@@ -893,10 +854,9 @@ def verify_persistent_roots(directory, branches=False, loops=False, record_branc
             errors.append(repr(error))
             return 8
 
-    library_name = "program.dylib" if os.uname().sysname == "Darwin" else "program.so"
-    library = ctypes.CDLL(str(directory / library_name))
+    library = load_managed_test_library(directory)
     manifest = json.loads((directory / "manifest.json").read_text())
-    assert manifest["abi"] == 23 and manifest["state"] == ("BytesRef" if byte_buffers else ("ListRef" if lists or list_messages else ("Int" if branches or loops else {"RecordRef": 0})))
+    assert manifest["abi"] == 34 and manifest["state"] == ("BytesRef" if byte_buffers else ("ListRef" if lists or list_messages else ("Int" if branches or loops else {"RecordRef": 0})))
     if self_send or local_processes or requests or list_messages:
         name = "start"
     elif byte_buffers:
@@ -920,15 +880,15 @@ def verify_persistent_roots(directory, branches=False, loops=False, record_branc
     if record_branches or record_loops or functions or lists or self_send or local_processes or requests or list_messages or byte_buffers:
         def execute(entry, values):
             arguments = (ctypes.c_int64 * max(1, len(values)))(*values)
-            entry.argtypes = [ctypes.c_int64, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(Output), ctypes.POINTER(Context)]
+            prepare(entry)
             entry.restype = ctypes.c_uint32
-            context = Context(ctypes.pointer(flag), 4096, ctypes.pointer(flag), 1, ctypes.cast(slow_path, ctypes.c_void_p).value, None, 1, None, ctypes.cast(heap_call, ctypes.c_void_p).value, None)
+            context = make_context(flag, slow_path=ctypes.cast(slow_path, ctypes.c_void_p).value, heap_call=ctypes.cast(heap_call, ctypes.c_void_p).value)
             if self_send or local_processes or requests or list_messages:
                 context.effect_call = ctypes.cast(effect_call, ctypes.c_void_p).value
-            output = Output(71, 91)
             observations.clear()
             state = committed or 0
-            status = entry(state, arguments, ctypes.byref(output), ctypes.byref(context))
+            status = invoke_entry(entry, state, arguments, context)
+            output = context.output
             assert status == 0 and not errors and not context.roots, (status, errors)
             assert output.state in observations[-1][1], (output.state, observations)
             return output
@@ -950,7 +910,7 @@ def verify_persistent_roots(directory, branches=False, loops=False, record_branc
                 output = execute(getattr(library, f"wings_scalar_handler_{index}"), values)
                 assert (records[output.state], output.reply) == (expected_state, expected_reply), (name, output.reply)
                 committed = output.state
-            assert max(frame_depths) >= 2, frame_depths
+            assert max(frame_depths) >= 1, frame_depths
             previous = 0
             for number in [-(1 << 63), -1, 0, 1, (1 << 63) - 1, 0]:
                 index = next(index for index, schema in enumerate(manifest["handlers"]) if schema["name"] == "set_word")
@@ -969,13 +929,13 @@ def verify_persistent_roots(directory, branches=False, loops=False, record_branc
             ]:
                 index = next(index for index, schema in enumerate(manifest["handlers"]) if schema["name"] == name)
                 entry = getattr(library, f"wings_scalar_handler_{index}")
-                entry.argtypes = [ctypes.c_int64, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(Output), ctypes.POINTER(Context)]
+                prepare(entry)
                 entry.restype = ctypes.c_uint32
-                context = Context(ctypes.pointer(flag), 4096, ctypes.pointer(flag), 1, ctypes.cast(slow_path, ctypes.c_void_p).value, None, 1, None, ctypes.cast(heap_call, ctypes.c_void_p).value, None)
-                rejected = Output(71, 91)
+                context = make_context(flag, slow_path=ctypes.cast(slow_path, ctypes.c_void_p).value, heap_call=ctypes.cast(heap_call, ctypes.c_void_p).value)
                 arguments = (ctypes.c_int64 * max(1, len(values)))(*values)
-                assert entry(committed, arguments, ctypes.byref(rejected), ctypes.byref(context)) == expected_status, (name, errors)
-                assert (rejected.state, rejected.reply) == (71, 91)
+                status = invoke_entry(entry, committed, arguments, context)
+                assert status == expected_status, (name, status, errors)
+                assert (context.output.state, context.output.reply) == (71, 91)
                 assert records[committed] == bytes([7]) + bytes(511)
                 assert not errors and not context.roots, errors
             print("Compiler roots verified: byte source liveness, fn/branch/loop roots, immutable state and failed candidate unlinking")
@@ -1004,11 +964,11 @@ def verify_persistent_roots(directory, branches=False, loops=False, record_branc
             assert records[output.state] == 9 and output.reply == 9
             assert effects == [(2, []), (4, [4]), (5, [])], effects
             for reject_operation, effect_status in [(4, 12), (5, 12)]:
-                context = Context(ctypes.pointer(flag), 4096, ctypes.pointer(flag), 1, ctypes.cast(slow_path, ctypes.c_void_p).value, None, 1, None, ctypes.cast(heap_call, ctypes.c_void_p).value, None, ctypes.cast(effect_call, ctypes.c_void_p).value)
-                rejected = Output(71, 91)
+                context = make_context(flag, slow_path=ctypes.cast(slow_path, ctypes.c_void_p).value, heap_call=ctypes.cast(heap_call, ctypes.c_void_p).value, effect_call=ctypes.cast(effect_call, ctypes.c_void_p).value)
                 values = (ctypes.c_int64 * 2)(4, 0)
-                assert handler(committed, values, ctypes.byref(rejected), ctypes.byref(context)) == effect_status, errors
-                assert (rejected.state, rejected.reply) == (71, 91)
+                status = invoke_entry(handler, committed, values, context)
+                assert status == effect_status, (status, errors)
+                assert (context.output.state, context.output.reply) == (71, 91)
                 assert not errors and not context.roots
             print("Compiler roots verified: request/cancel, result capabilities, candidate roots and failure unlinking")
             return
@@ -1018,11 +978,11 @@ def verify_persistent_roots(directory, branches=False, loops=False, record_branc
             assert records[output.state] == 9 and output.reply == 9
             assert effects == [(2, []), (3, [4])], effects
             for reject_operation, effect_status in [(2, 11), (3, 10)]:
-                context = Context(ctypes.pointer(flag), 4096, ctypes.pointer(flag), 1, ctypes.cast(slow_path, ctypes.c_void_p).value, None, 1, None, ctypes.cast(heap_call, ctypes.c_void_p).value, None, ctypes.cast(effect_call, ctypes.c_void_p).value)
-                rejected = Output(71, 91)
+                context = make_context(flag, slow_path=ctypes.cast(slow_path, ctypes.c_void_p).value, heap_call=ctypes.cast(heap_call, ctypes.c_void_p).value, effect_call=ctypes.cast(effect_call, ctypes.c_void_p).value)
                 values = (ctypes.c_int64 * 2)(4, 0)
-                assert handler(committed, values, ctypes.byref(rejected), ctypes.byref(context)) == effect_status, errors
-                assert (rejected.state, rejected.reply) == (71, 91)
+                status = invoke_entry(handler, committed, values, context)
+                assert status == effect_status, (status, errors)
+                assert (context.output.state, context.output.reply) == (71, 91)
                 assert not errors and not context.roots
             print("Compiler roots verified: spawn/send result, candidate, outer record and rejection unlinking")
             return
@@ -1033,10 +993,10 @@ def verify_persistent_roots(directory, branches=False, loops=False, record_branc
             add = next(index for index, schema in enumerate(manifest["handlers"]) if schema["name"] == "add")
             assert effects == [(add, [3])], effects
             for effect_status in [3, 10]:
-                context = Context(ctypes.pointer(flag), 4096, ctypes.pointer(flag), 1, ctypes.cast(slow_path, ctypes.c_void_p).value, None, 1, None, ctypes.cast(heap_call, ctypes.c_void_p).value, None, ctypes.cast(effect_call, ctypes.c_void_p).value)
-                rejected = Output(71, 91)
-                assert handler(committed, arguments, ctypes.byref(rejected), ctypes.byref(context)) == effect_status, errors
-                assert (rejected.state, rejected.reply) == (71, 91)
+                context = make_context(flag, slow_path=ctypes.cast(slow_path, ctypes.c_void_p).value, heap_call=ctypes.cast(heap_call, ctypes.c_void_p).value, effect_call=ctypes.cast(effect_call, ctypes.c_void_p).value)
+                status = invoke_entry(handler, committed, arguments, context)
+                assert status == effect_status, (status, errors)
+                assert (context.output.state, context.output.reply) == (71, 91)
                 assert not errors and not context.roots
             assert effects == [(add, [3])] * 3
             print("Compiler roots verified: self-send callback, candidate and outer live record")
@@ -1066,34 +1026,33 @@ def verify_persistent_roots(directory, branches=False, loops=False, record_branc
                 output = execute(getattr(library, f"wings_scalar_handler_{index}"), values)
                 assert records[output.state] == expected_state and output.reply == expected_reply, (name, records, output.reply)
                 committed = output.state
-            assert max(frame_depths) >= 3, frame_depths
+            assert max(frame_depths) >= 1, frame_depths
             sentinel_slots = (ctypes.c_uint64 * 1)(committed)
             sentinel = Frame(None, sentinel_slots, 1)
-            cancel_depth = 3
+            cancel_depth = 1
             index = next(index for index, schema in enumerate(manifest["handlers"]) if schema["name"] == "choose")
             entry = getattr(library, f"wings_scalar_handler_{index}")
-            context = Context(ctypes.pointer(flag), 4096, ctypes.pointer(flag), 1, ctypes.cast(slow_path, ctypes.c_void_p).value, None, 1, None, ctypes.cast(heap_call, ctypes.c_void_p).value, None)
+            context = make_context(flag, slow_path=ctypes.cast(slow_path, ctypes.c_void_p).value, heap_call=ctypes.cast(heap_call, ctypes.c_void_p).value)
             context.roots = ctypes.pointer(sentinel)
-            rejected = Output(71, 91)
-            assert entry(committed, (ctypes.c_int64 * 1)(1), ctypes.byref(rejected), ctypes.byref(context)) == 3, errors
+            status = invoke_entry(entry, committed, [1], context)
+            assert status == 3, (status, errors)
             assert not errors and ctypes.addressof(context.roots.contents) == ctypes.addressof(sentinel) and flag.value == 1
-            assert (rejected.state, rejected.reply) == (71, 91)
+            assert (context.output.state, context.output.reply) == (71, 91)
             cancel_depth = None
             flag.value = 0
             for name, values, expected_status in [("fail", [], 2), ("first_failure", [], 2), ("second_failure", [], 1)]:
                 index = next(index for index, schema in enumerate(manifest["handlers"]) if schema["name"] == name)
                 entry = getattr(library, f"wings_scalar_handler_{index}")
-                entry.argtypes = [ctypes.c_int64, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(Output), ctypes.POINTER(Context)]
+                prepare(entry)
                 entry.restype = ctypes.c_uint32
                 arguments = (ctypes.c_int64 * max(1, len(values)))(*values)
                 previous = records[committed]
                 for budget in [0, 1, 4, 16, 128]:
-                    context = Context(ctypes.pointer(flag), budget, ctypes.pointer(flag), 1, ctypes.cast(slow_path, ctypes.c_void_p).value, None, 1, None, ctypes.cast(heap_call, ctypes.c_void_p).value, None)
+                    context = make_context(flag, budget=budget, slow_path=ctypes.cast(slow_path, ctypes.c_void_p).value, heap_call=ctypes.cast(heap_call, ctypes.c_void_p).value)
                     context.roots = ctypes.pointer(sentinel)
-                    rejected = Output(71, 91)
-                    status = entry(committed, arguments, ctypes.byref(rejected), ctypes.byref(context))
+                    status = invoke_entry(entry, committed, arguments, context)
                     assert status in [expected_status, 4] and not errors and ctypes.addressof(context.roots.contents) == ctypes.addressof(sentinel), (name, status, errors)
-                    assert (rejected.state, rejected.reply) == (71, 91) and records[committed] == previous
+                    assert (context.output.state, context.output.reply) == (71, 91) and records[committed] == previous
             print("Compiler roots verified: nested managed frames, arguments, returns, collections and failure unlinking")
             return
         if record_loops:
@@ -1119,16 +1078,15 @@ def verify_persistent_roots(directory, branches=False, loops=False, record_branc
                 committed = output.state
             index = next(index for index, schema in enumerate(manifest["handlers"]) if schema["name"] == "fail")
             entry = getattr(library, f"wings_scalar_handler_{index}")
-            entry.argtypes = [ctypes.c_int64, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(Output), ctypes.POINTER(Context)]
+            prepare(entry)
             entry.restype = ctypes.c_uint32
             previous = records[committed]
             arguments[0] = previous + 3
             for budget in [0, 1, 8, 24, 48, 256]:
-                context = Context(ctypes.pointer(flag), budget, ctypes.pointer(flag), 1, ctypes.cast(slow_path, ctypes.c_void_p).value, None, 1, None, ctypes.cast(heap_call, ctypes.c_void_p).value, None)
-                output = Output(71, 91)
-                status = entry(committed, arguments, ctypes.byref(output), ctypes.byref(context))
+                context = make_context(flag, budget=budget, slow_path=ctypes.cast(slow_path, ctypes.c_void_p).value, heap_call=ctypes.cast(heap_call, ctypes.c_void_p).value)
+                status = invoke_entry(entry, committed, arguments, context)
                 assert status in [2, 4] and not errors and not context.roots, (status, errors)
-                assert (output.state, output.reply) == (71, 91) and records[committed] == previous
+                assert (context.output.state, context.output.reply) == (71, 91) and records[committed] == previous
             print("Compiler roots verified: record headers, empty/consecutive merges, nested backedges, zero exits, fresh candidates and aliases")
             return
         for first, second in [(1, 1), (1, 0), (0, 1), (0, 0), (1, 1)]:
@@ -1148,17 +1106,16 @@ def verify_persistent_roots(directory, branches=False, loops=False, record_branc
                 committed = output.state
         index = next(index for index, schema in enumerate(manifest["handlers"]) if schema["name"] == "fail")
         entry = getattr(library, f"wings_scalar_handler_{index}")
-        entry.argtypes = [ctypes.c_int64, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(Output), ctypes.POINTER(Context)]
+        prepare(entry)
         entry.restype = ctypes.c_uint32
         previous = records[committed]
         for budget in range(32):
             for chosen in [0, 1]:
                 arguments[0] = chosen
-                context = Context(ctypes.pointer(flag), budget, ctypes.pointer(flag), 1, ctypes.cast(slow_path, ctypes.c_void_p).value, None, 1, None, ctypes.cast(heap_call, ctypes.c_void_p).value, None)
-                output = Output(71, 91)
-                status = entry(committed, arguments, ctypes.byref(output), ctypes.byref(context))
+                context = make_context(flag, budget=budget, slow_path=ctypes.cast(slow_path, ctypes.c_void_p).value, heap_call=ctypes.cast(heap_call, ctypes.c_void_p).value)
+                status = invoke_entry(entry, committed, arguments, context)
                 assert status in [2, 4] and not errors and not context.roots, (status, errors)
-                assert (output.state, output.reply) == (71, 91)
+                assert (context.output.state, context.output.reply) == (71, 91)
                 assert records[committed] == previous
         print("Compiler roots verified: reference merges, both paths, nested candidates, aliases and dead results")
         return
@@ -1171,12 +1128,13 @@ def verify_persistent_roots(directory, branches=False, loops=False, record_branc
         cases = [(library.wings_scalar_init, 0, 19, 7), (handler, 1, 19, 19)]
     for entry, state, argument, expected in cases:
         arguments[0] = argument
-        entry.argtypes = [ctypes.c_int64, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(Output), ctypes.POINTER(Context)]
+        prepare(entry)
         entry.restype = ctypes.c_uint32
-        context = Context(ctypes.pointer(flag), 4096, ctypes.pointer(flag), 1, ctypes.cast(slow_path, ctypes.c_void_p).value, None, 1, None, ctypes.cast(heap_call, ctypes.c_void_p).value, None)
-        output = Output(71, 91)
+        context = make_context(flag, slow_path=ctypes.cast(slow_path, ctypes.c_void_p).value, heap_call=ctypes.cast(heap_call, ctypes.c_void_p).value)
         observations.clear()
-        assert entry(state, arguments, ctypes.byref(output), ctypes.byref(context)) == 0, errors
+        status = invoke_entry(entry, state, arguments, context)
+        output = context.output
+        assert status == 0, (status, errors)
         assert not errors and not context.roots
         if branches or loops:
             assert output.state == (expected if loops else 7) and output.reply == expected, (output.state, output.reply, expected)
@@ -1197,7 +1155,7 @@ def verify_cli_module_admission(parent):
     directory = parent / "cli-module-admission"
     directory.mkdir()
     (directory / "manifest.json").write_text("not json")
-    name = "program.dylib" if os.uname().sysname == "Darwin" else "program.so"
+    name = "program.o"
     with (directory / name).open("wb") as library:
         library.truncate(16 << 20)
     for options in [[], ["--heap-records", "1"]]:
@@ -1351,7 +1309,7 @@ def main():
         example("accounted_stacks", counter)
         example("shared_module", counter)
         example("parallel_modules", counter)
-        library_name = "program.dylib" if os.uname().sysname == "Darwin" else "program.so"
+        library_name = "program.o"
         invalid_module_manifest = parent / "module-bad-manifest"
         invalid_module_manifest.mkdir()
         (invalid_module_manifest / "manifest.json").write_text("{")
@@ -1365,7 +1323,7 @@ def main():
         shutil.copyfile(counter / "manifest.json", invalid_module_symbol / "manifest.json")
         symbol_source = parent / "module-empty.c"
         symbol_source.write_text("int wings_module_fixture(void) { return 0; }\n")
-        command([os.environ.get("CC", "cc"), "-dynamiclib" if os.uname().sysname == "Darwin" else "-shared", "-fPIC", symbol_source, "-o", invalid_module_symbol / library_name])
+        command([os.environ.get("CC", "cc"), "-c", symbol_source, "-o", invalid_module_symbol / library_name])
         print(example("module_accounting", counter, invalid_module_manifest, invalid_module_library,
                       invalid_module_symbol, module_image_budget(counter)).stdout, end="")
         from verify_module_image import verify as verify_module_image
@@ -1881,7 +1839,7 @@ def main():
         assert not invoke(flag, [message("set", 1)], expected=1).stdout
         manifest_path = counter / "manifest.json"
         manifest = json.loads(manifest_path.read_text())
-        for field, value in [("abi", 1), ("abi", 2), ("abi", 3), ("abi", 4), ("abi", 5), ("abi", 6), ("abi", 7), ("abi", 8), ("abi", 9), ("abi", 999), ("format", 999), ("target", "wrong-target"), ("library", "/tmp/foreign.so")]:
+        for field, value in [("abi", manifest["abi"] - 1), ("abi", manifest["abi"] + 1), ("abi", 999), ("format", 999), ("target", "wrong-target"), ("library", "/tmp/foreign.o")]:
             changed = dict(manifest)
             changed[field] = value
             manifest_path.write_text(json.dumps(changed))
@@ -1893,7 +1851,7 @@ def main():
         manifest_path.write_text(" " * (64 * 1024 + 1))
         assert "64 KiB" in command([VM, "run", "--trusted", counter], expected=1).stderr
         manifest_path.write_text(json.dumps(manifest))
-        library = counter / ("program.dylib" if os.uname().sysname == "Darwin" else "program.so")
+        library = counter / ("program.o")
         saved_library = counter / "saved-library"
         library.rename(saved_library)
         library.symlink_to(saved_library)

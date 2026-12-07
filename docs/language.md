@@ -401,7 +401,7 @@ pub actor SessionManager {
 
 ### Implementation Sequence & Crate Boundaries
 
-All phases strictly preserve the acyclic workspace graph (`wings-lsp` never depends on IR/Cranelift/VM; `wings-vm` never depends on frontend/sema/IR/Cranelift/`wings-compile`):
+All phases strictly preserve the acyclic workspace graph (`wings-lsp` never depends on IR/LLVM/VM; `wings-vm` never depends on frontend/sema/IR/LLVM/`wings-compile`):
 
 | Phase | Target Milestone | Primary Crates | Status & Acceptance Criteria |
 |---|---|---|---|

@@ -90,8 +90,10 @@ const headings =
 
       <h2 id="install">1. 安装工具链</h2>
       <p>
-        环境要求：<strong>Rust 1.85+</strong>，以及系统 C 链接器（<code>cc</code>，可通过环境变量 <code>CC</code>{' '}
-        指定）。首要支持 <strong>macOS AArch64（Apple Silicon）</strong> 与 <strong>Linux x86-64</strong>：
+        环境要求：<strong>Rust 1.85+</strong>、<strong>LLVM 23.1</strong> 开发文件，以及用于编译发射垫片的
+        C++17 编译器。若 <code>llvm-config</code> 不在 <code>PATH</code>，请设置{' '}
+        <code>LLVM_SYS_231_PREFIX</code>。首要支持 <strong>macOS AArch64（Apple Silicon）</strong> 与{' '}
+        <strong>Linux x86-64</strong>：
       </p>
       <Code code={installSnippet} lang="sh" theme="github-dark-default" />
       <p>也可以在克隆源码仓库后直接通过 Cargo 构建并运行全量工作区测试：</p>
@@ -100,7 +102,7 @@ const headings =
       <h2 id="single-actor">2. 单 Actor 编译与运行</h2>
       <p>
         使用 <code>wings-compile check</code> 进行静态类型与消息协议校验，<code>build</code>{' '}
-        生成原生 AOT 共享库与清单（输出目录须不存在），再由 <code>wings-vm run --trusted</code> 执行消息流：
+        生成原生可重定位目标文件与清单（输出目录须不存在），再由 <code>wings-vm run --trusted</code> 执行消息流：
       </p>
       <Code code={singleActorSnippet} lang="sh" theme="github-dark-default" />
 
@@ -150,8 +152,9 @@ const headings =
 
       <h2 id="install">1. Install the Toolchain</h2>
       <p>
-        Prerequisites: <strong>Rust 1.85+</strong> and a system C linker (<code>cc</code>, overridable via{' '}
-        <code>CC</code>). Primary supported targets are <strong>macOS AArch64 (Apple Silicon)</strong> and{' '}
+        Prerequisites: <strong>Rust 1.85+</strong>, <strong>LLVM 23.1</strong> development files, and a C++17
+        compiler for the emitter shim. Set <code>LLVM_SYS_231_PREFIX</code> if <code>llvm-config</code> is not on{' '}
+        <code>PATH</code>. Primary supported targets are <strong>macOS AArch64 (Apple Silicon)</strong> and{' '}
         <strong>Linux x86-64</strong>:
       </p>
       <Code code={installSnippet} lang="sh" theme="github-dark-default" />
@@ -161,7 +164,7 @@ const headings =
       <h2 id="single-actor">2. Single-Actor Build &amp; Run</h2>
       <p>
         Run <code>wings-compile check</code> for static type and protocol verification, <code>build</code> to emit a
-        native AOT shared library and manifest (the output directory must not already exist), and{' '}
+        native relocatable object and manifest (the output directory must not already exist), and{' '}
         <code>wings-vm run --trusted</code> to process a JSON Lines message stream:
       </p>
       <Code code={singleActorSnippet} lang="sh" theme="github-dark-default" />

@@ -1,6 +1,6 @@
 use super::*;
 use crate::emit::{BudgetVars, ShadowRoots, flush_budget};
-use cranelift_frontend::Variable;
+use crate::llvm::{CallConv, Context, FramePolicy, Variable};
 
 pub(super) fn import_runtime_signatures(
     module: &ObjectModule,
@@ -76,7 +76,6 @@ pub(super) fn setup_shadow_roots(
 ) -> Option<ShadowRoots> {
     if capacity != 0 {
         let slot = builder.create_sized_stack_slot(StackSlotData::new(
-            StackSlotKind::ExplicitSlot,
             (std::mem::size_of::<ShadowFrame>() + capacity * 8) as u32,
             3,
         ));
@@ -155,11 +154,7 @@ pub(super) fn setup_call_scratches(
         } else {
             24
         };
-        let slot = builder.create_sized_stack_slot(StackSlotData::new(
-            StackSlotKind::ExplicitSlot,
-            scratch_bytes,
-            3,
-        ));
+        let slot = builder.create_sized_stack_slot(StackSlotData::new(scratch_bytes, 3));
         builder.ins().stack_addr(pointer_type, slot, 0)
     });
     let effect_arguments = function
@@ -168,7 +163,6 @@ pub(super) fn setup_call_scratches(
         .any(|instruction| instruction.operation.is_effect())
         .then(|| {
             let slot = builder.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
                 64 * 8 + EFFECT_ARGUMENT_OFFSET as u32,
                 3,
             ));
@@ -234,24 +228,16 @@ pub(super) fn emit_epilogue(
 pub(super) fn finalize_function(
     module: &mut ObjectModule,
     identifier: FuncId,
-    context: &mut cranelift_codegen::Context,
+    context: &mut Context,
     name: &str,
     max_frame_bytes: u32,
 ) -> Result<(FuncId, u32), String> {
     module
         .define_function(identifier, context)
         .map_err(|error| error.to_string())?;
-    let frame_bytes = context
-        .compiled_code()
-        .ok_or("backend did not produce scalar machine code")?
-        .frame_size;
-    if frame_bytes > max_frame_bytes {
-        return Err(format!(
-            "scalar stack frame for {name} requires {frame_bytes} bytes, limit is {max_frame_bytes}"
-        ));
-    }
+    module.require_frame(identifier, name, max_frame_bytes, FramePolicy::Reject);
     module.clear_context(context);
-    Ok((identifier, frame_bytes))
+    Ok((identifier, identifier.frame_hint.unwrap_or(0)))
 }
 
 /// Compiles `context` and defines `identifier` only when its stack frame fits
@@ -261,54 +247,47 @@ pub(super) fn finalize_function(
 pub(super) fn try_finalize_inline_function(
     module: &mut ObjectModule,
     identifier: FuncId,
-    context: &mut cranelift_codegen::Context,
+    context: &mut Context,
     max_frame_bytes: u32,
 ) -> Result<Option<(FuncId, u32)>, String> {
-    let mut ctrl_plane = cranelift_codegen::control::ControlPlane::default();
-    let compiled = context
-        .compile(module.isa(), &mut ctrl_plane)
-        .map_err(|error| format!("{error:?}"))?;
-    let frame_bytes = compiled.frame_size;
-    if frame_bytes > max_frame_bytes {
+    if identifier
+        .frame_hint
+        .is_some_and(|frame_bytes| frame_bytes > max_frame_bytes)
+    {
+        unsafe { llvm_sys::core::LLVMDeleteFunction(identifier.function) };
         module.clear_context(context);
         return Ok(None);
     }
-    module
-        .define_function(identifier, context)
-        .map_err(|error| error.to_string())?;
+    module.define_function(identifier, context)?;
+    module.require_frame(
+        identifier,
+        "inline leaf handler",
+        max_frame_bytes,
+        FramePolicy::InlineCandidate,
+    );
     module.clear_context(context);
-    Ok(Some((identifier, frame_bytes)))
+    Ok(Some((identifier, identifier.frame_hint.unwrap_or(0))))
 }
 
 pub(super) fn configure_body_signature(
-    signature: &mut cranelift_codegen::ir::Signature,
+    signature: &mut crate::llvm::Signature,
     kind: BodyKind,
     pointer_type: types::Type,
 ) {
+    signature.managed_context = true;
     match kind {
-        BodyKind::Handler => {
+        BodyKind::Handler | BodyKind::LeafHandler | BodyKind::InlineLeafHandler { .. } => {
             signature.params = vec![
                 AbiParam::new(types::I64),
                 AbiParam::new(types::I64),
                 AbiParam::new(types::I64),
                 AbiParam::new(types::I64),
-                AbiParam::new(pointer_type),
-            ];
-            signature.returns = vec![AbiParam::new(types::I32)];
-        }
-        BodyKind::LeafHandler | BodyKind::InlineLeafHandler { .. } => {
-            signature.params = vec![
-                AbiParam::new(types::I64),
-                AbiParam::new(types::I64),
-                AbiParam::new(types::I64),
-                AbiParam::new(types::I64),
-                AbiParam::new(pointer_type),
                 AbiParam::new(pointer_type),
             ];
             signature.returns = vec![AbiParam::new(types::I32)];
         }
         BodyKind::Procedure { arity, .. } => {
-            signature.call_conv = cranelift_codegen::isa::CallConv::Tail;
+            signature.call_conv = CallConv::Tail;
             signature.params = vec![AbiParam::new(types::I64); arity];
             signature.returns = vec![AbiParam::new(types::I32), AbiParam::new(types::I64)];
         }

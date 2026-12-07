@@ -87,7 +87,7 @@ def make_plan(changes, graph, directories, all_tasks=False):
             python = True
             if filename == "scripts/verify_file_sizes.py":
                 file_sizes = True
-            if filename in {"scripts/verify_smoke.py", "scripts/verify_scalar_aot.py"}:
+            if filename in {"scripts/verify_smoke.py", "scripts/aot_support.py"}:
                 seeds.update({"wings-compile", "wings-vm"} & graph.keys())
                 smoke = True
         elif filename.startswith(("docs/", "site/")) or filename in {"README.md", "README.zh-CN.md"}:
@@ -216,8 +216,8 @@ def run_command(command, root, log, timeout=900):
 
 def verify_isolation(root, log):
     for package, forbidden in (
-        ("wings-lsp", r"^(?:cranelift-|wings-(?:codegen|ir|vm|compile|abi|artifact)\s)"),
-        ("wings-vm", r"^(?:cranelift-|wings-(?:codegen|ir|compile|source|syntax|sema|lsp)\s)"),
+        ("wings-lsp", r"^(?:llvm-sys|wings-(?:codegen|ir|vm|compile|abi|artifact)\s)"),
+        ("wings-vm", r"^(?:llvm-sys|wings-(?:codegen|ir|compile|source|syntax|sema|lsp)\s)"),
     ):
         output = subprocess.check_output(["cargo", "tree", "-p", package, "--locked", "--prefix", "none"], cwd=root, text=True)
         log.write(output)

@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 import measure_memory as memory
-import verify_scalar_aot as aot
+import aot_support as aot
 
 
 def require(condition, message):

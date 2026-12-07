@@ -26,7 +26,7 @@ pub(super) enum BodyKind {
 
 pub(super) struct BodyContext<'a> {
     pub(super) procedures: &'a [FuncId],
-    pub(super) literal_pool: &'a mut std::collections::HashMap<Vec<u8>, cranelift_module::DataId>,
+    pub(super) literal_pool: &'a mut std::collections::HashMap<Vec<u8>, crate::llvm::DataId>,
     pub(super) analysis: &'a mut crate::sra::RecordAnalysis,
 }
 
@@ -50,6 +50,9 @@ pub(super) fn try_compile_inline_body(
     max_frame_bytes: u32,
     ctx: &mut BodyContext<'_>,
 ) -> Result<Option<(FuncId, u32)>, String> {
+    if matches!(kind, BodyKind::InlineLeafHandler { .. }) && module.inline_rejected(name) {
+        return Ok(None);
+    }
     let BodyContext {
         procedures,
         literal_pool,
@@ -92,6 +95,7 @@ pub(super) fn try_compile_inline_body(
         .any(|(index, instruction)| {
             !analysis.is_no_op_heap(index) && frame::is_heap_op(&instruction.operation)
         });
+    context.func.identifier = Some(identifier);
     let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
     let (slow_signature, heap_signature, effect_signature) =
         frame::import_runtime_signatures(module, &mut builder, pointer_type);
@@ -99,12 +103,12 @@ pub(super) fn try_compile_inline_body(
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
     let mut parameters = builder.block_params(entry).to_vec();
-    let context_ptr = match kind {
-        BodyKind::LeafHandler | BodyKind::InlineLeafHandler { .. } => parameters[5],
-        BodyKind::Handler | BodyKind::Procedure { .. } => {
-            builder.ins().get_pinned_reg(pointer_type)
-        }
+    let context_ptr = builder.context_parameter(pointer_type);
+    let visible_parameters = match kind {
+        BodyKind::Procedure { arity, .. } => arity,
+        _ => 5,
     };
+    parameters.truncate(visible_parameters);
     if matches!(kind, BodyKind::InlineLeafHandler { .. }) {
         let limit = builder.ins().load(
             pointer_type,
@@ -121,17 +125,14 @@ pub(super) fn try_compile_inline_body(
         fail_if(&mut builder, below_limit, STATUS_STACK_EXHAUSTED);
         let available = builder.ins().isub(stack_pointer, limit);
         // The trampoline checks `frame_bytes + ENTRY_STACK_MARGIN` before
-        // tail-calling a leaf body; the inline leaf performs the body in the
-        // entry frame itself, so it must reserve the same budget up front —
-        // the body frame (bounded by `max_frame_bytes`, which is exactly
-        // `ENTRY_STACK_MARGIN` on this path) plus the margin the heap/effect
-        // C ABI callbacks require below it. Checking the margin alone let a
-        // large body frame consume the entire reserve and execute callbacks
-        // on a zero-margin stack.
+        // calling a leaf body; the inline leaf performs the body in the
+        // entry frame itself, so it reserves its own measured frame plus the
+        // margin required by heap/effect C ABI callbacks below it.
+        let frame_bytes = identifier.frame_hint.unwrap_or(0);
         let insufficient = builder.ins().icmp_imm(
             IntCC::UnsignedLessThan,
             available,
-            i64::from(max_frame_bytes + ENTRY_STACK_MARGIN),
+            i64::from(frame_bytes + ENTRY_STACK_MARGIN),
         );
         fail_if(&mut builder, insufficient, STATUS_STACK_EXHAUSTED);
     }
@@ -267,9 +268,7 @@ pub(super) fn try_compile_inline_body(
                 published_roots = None;
                 registers.extend_from_slice(builder.block_params(merge_block));
                 if !merge_reachable {
-                    builder
-                        .ins()
-                        .trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+                    builder.ins().trap(crate::llvm::TrapCode::unwrap_user(1));
                 }
                 values.len()
             }

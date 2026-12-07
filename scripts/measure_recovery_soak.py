@@ -9,7 +9,7 @@ import sys
 
 import measure_failure_soak as driver
 import verify_resource_receipt as receipts
-import verify_scalar_aot as aot
+import aot_support as aot
 from verify_open_loop import require
 
 

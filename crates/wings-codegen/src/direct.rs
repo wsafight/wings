@@ -1,9 +1,7 @@
-use cranelift_codegen::ir::{
-    AbiParam, Block, InstBuilder, MemFlags, Value, condcodes::IntCC, types,
+use crate::llvm::{
+    AbiParam, Block, FuncId, FunctionBuilder, FunctionBuilderContext, IntCC, Linkage, MemFlags,
+    Module, ObjectModule, Value, types,
 };
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{Linkage, Module};
-use cranelift_object::ObjectModule;
 use wings_abi::{DirectScalarIo, STATUS_BUDGET_EXHAUSTED, STATUS_CANCELLED};
 use wings_ir::{Function, Operation};
 
@@ -202,14 +200,14 @@ pub(super) fn try_compile_direct_scalar(
     symbol: &str,
     function: &Function,
     analysis: &RecordAnalysis,
-) -> Result<bool, String> {
+) -> Result<Option<FuncId>, String> {
     let pure_scalar_dag = function
         .instructions
         .iter()
         .enumerate()
         .all(|(index, inst)| is_direct_scalar_op(&inst.operation) || analysis.is_no_op_heap(index));
     if !pure_scalar_dag {
-        return Ok(false);
+        return Ok(None);
     }
 
     let pointer_type = module.target_config().pointer_type();
@@ -228,6 +226,7 @@ pub(super) fn try_compile_direct_scalar(
         .map_err(|error| error.to_string())?;
 
     let mut builder_context = FunctionBuilderContext::new();
+    context.func.identifier = Some(identifier);
     let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
     let entry = builder.create_block();
     builder.append_block_params_for_function_params(entry);
@@ -244,9 +243,7 @@ pub(super) fn try_compile_direct_scalar(
     let exit = builder.create_block();
     builder.append_block_param(exit, types::I32);
 
-    let cancelled_val = builder
-        .ins()
-        .load(types::I32, MemFlags::new(), cancellation_ptr, 0);
+    let cancelled_val = builder.ins().load_atomic(types::I32, cancellation_ptr, 0);
     let is_cancelled = builder.ins().icmp_imm(IntCC::NotEqual, cancelled_val, 0);
     let cancel_block = builder.create_block();
     builder.set_cold_block(cancel_block);
@@ -477,5 +474,5 @@ pub(super) fn try_compile_direct_scalar(
     module
         .define_function(identifier, &mut context)
         .map_err(|error| error.to_string())?;
-    Ok(true)
+    Ok(Some(identifier))
 }

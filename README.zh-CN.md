@@ -4,7 +4,7 @@
 
 面向高并发有状态应用的受管 AOT 微进程虚拟机。
 
-Wings 用 Rust 实现运行时，通过 Cranelift 将 `wings-lang` 业务代码 AOT 编译为受管原生机器码，目标是**在相同业务负载下，比 BEAM 更快、更省内存**，同时保留消息隔离、抢占调度、资源配额与故障恢复能力。
+Wings 用 Rust 实现运行时，通过 LLVM 将 `wings-lang` 业务代码 AOT 编译为受管原生机器码，目标是**在相同业务负载下，比 BEAM 更快、更省内存**，同时保留消息隔离、抢占调度、资源配额与故障恢复能力。
 
 - **性能目标**：在相同 CPU 配额和尾延迟要求下，取得更高的持续吞吐。
 - **内存目标**：在相同业务状态、邮箱深度和活跃比例下，降低整机内存占用，提高单机进程密度。
@@ -23,7 +23,9 @@ Wings 用 Rust 实现运行时，通过 Cranelift 将 `wings-lang` 业务代码 
 
 ## 快速开始
 
-环境要求：Rust `1.85+`，以及系统 C 链接器（`cc`，可通过环境变量 `CC` 指定）。可直接从 crates.io 安装命令行工具：
+环境要求：Rust `1.85+`、LLVM `23.1` 开发文件，以及用于编译目标码发射垫片的 C++17 编译器（支持 `CXX`）。`llvm-config` 需位于 `PATH`，或将 `LLVM_SYS_231_PREFIX` 指向 LLVM 安装前缀。macOS 可使用 `brew install llvm`；Linux 可通过 `apt.llvm.org` 安装 LLVM 23。仅编译器链接 LLVM；生成的 `program.o` 产物在构建和加载时都不需要 LLVM 或系统链接器。
+
+可直接从 crates.io 安装命令行工具：
 
 ```sh
 cargo install wings-compile wings-vm wings-lsp --version 0.0.4 --locked
@@ -70,7 +72,7 @@ python3 scripts/verify_incremental.py
 python3 scripts/verify_incremental.py --base main
 ```
 
-日常 CI 使用同一增量调度器；双平台、MSRV 与完整 AOT 检查仅在发布前手动运行 `release.yml`，BEAM 配对基准保留独立手动入口。验证范围与缓存规则见[评估与验收](docs/zh/evaluation.md)。
+日常 CI 使用同一增量调度器；双平台、MSRV 与包含有界端到端 AOT 冒烟的发布验证仅在发布前手动运行 `release.yml`，BEAM 配对基准保留独立手动入口。验证范围与缓存规则见[评估与验收](docs/zh/evaluation.md)。
 
 ## 文档导航
 
@@ -79,7 +81,7 @@ For English documentation, see **[README.md](README.md)** and `docs/`.
 | 文档 | English | 说明 |
 |---|---|---|
 | [产品定位](docs/zh/product.md) | [Product Positioning](docs/product.md) | 性能与内存目标、适用场景、与 BEAM / Tokio / Wasmtime 的取舍对照 |
-| [架构设计](docs/zh/architecture.md) | [Architecture](docs/architecture.md) | 11 个 Workspace Crate 边界、Cranelift AOT 管线、受管 C ABI 与精确 GC |
+| [架构设计](docs/zh/architecture.md) | [Architecture](docs/architecture.md) | 11 个 Workspace Crate 边界、LLVM AOT 管线、受管 C ABI 与精确 GC |
 | [语言设计](docs/zh/language.md) | [Language Design](docs/language.md) | `wings-lang` 语法、类型系统、异步消息、定时器与监控语义 |
 | [运行时](docs/zh/runtime.md) | [Runtime](docs/runtime.md) | 微进程表示、栈池、无锁邮箱、M:N 调度器、三级资源准入与网络服务入口 |
 | [评测与验收](docs/zh/evaluation.md) | [Evaluation](docs/evaluation.md) | BEAM 对照基准、双平台 CI 结果与优化实验纪律 |

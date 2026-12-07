@@ -10,7 +10,7 @@ import struct
 import subprocess
 import time
 
-import verify_scalar_aot as aot
+import aot_support as aot
 
 
 def frame(sequence, delta, operation=1, reserved=0):

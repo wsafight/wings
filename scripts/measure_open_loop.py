@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 
-import verify_scalar_aot as aot
+import aot_support as aot
 import verify_resource_receipt as receipts
 import measure_memory
 import measure_cpu

@@ -4,7 +4,7 @@
 
 ## Overview
 
-Wings uses a three-tier architecture combining a **single `wings-lang` frontend, a Cranelift AOT backend, and a Rust managed microprocess runtime**:
+Wings uses a three-tier architecture combining a **single `wings-lang` frontend, a LLVM AOT backend, and a Rust managed microprocess runtime**:
 
 ```text
 ┌──────────────────────────────────────────────────────────────┐
@@ -14,7 +14,7 @@ Wings uses a three-tier architecture combining a **single `wings-lang` frontend,
 │ Compiler & Tooling Pipeline (wings-compile / wings-lsp)      │
 │   Fault-tolerant CST/AST -> Semantic & protocol checking     │
 │   -> Structured register IR + precise CFG live-root analysis │
-│   -> Cranelift 0.118 PIC native code -> Shared lib + manifest│
+│   -> LLVM 23 PIC object code -> W^X loader + manifest │
 ├──────────────────────────────────────────────────────────────┤
 │ Managed Microprocess Runtime (wings-vm)                      │
 │   3-level resource ledger, pooled coroutine stacks,          │
@@ -35,12 +35,12 @@ The workspace is organized into 11 focused crates along a strict Directed Acycli
 | `wings-source` | lib | Source file IDs, UTF-8 byte spans, UTF-16 line/column mapping, diagnostics | Zero heavy external dependencies |
 | `wings-analysis` | lib | Dependency-free static analysis helpers (SCC-condensed call-chain cost accounting) shared across toolchain layers | No dependencies |
 | `wings-syntax` | lib | Lossless lexing, resilient recursive-descent parsing (with 64-level expression depth guard), AST definitions | Depends only on `wings-source` |
-| `wings-sema` | lib | Symbol resolution, type inference & checking, actor/struct/message validation | Independent of IR, Cranelift, and LSP wire types |
+| `wings-sema` | lib | Symbol resolution, type inference & checking, actor/struct/message validation | Independent of IR, LLVM, and LSP wire types |
 | `wings-lsp` | bin + lib | `stdio` JSON-RPC language server (diagnostics, hover, goto-def, references, document symbols, rename, completion) | **Must never depend on** `wings-ir`, `wings-codegen`, or `wings-vm` |
 | `wings-abi` | lib | Managed C ABI layouts (`ScalarContext`, `EffectRequest`, `ShadowFrame`), status codes, type schemas | Pure contract definitions; no compiler or runtime logic |
 | `wings-ir` | lib | Validated managed IR, frame/step accounting, backward CFG live-reference root analysis | Depends only on `wings-abi` and `wings-analysis` |
 | `wings-artifact` | lib | Bounded serialization & validation for `manifest.json` and multi-actor `bundle.json` | Depends only on `wings-abi` and `serde` |
-| `wings-codegen` | lib | IR-to-Cranelift machine code emission, superblock step coalescing, safepoints, native linking | Isolates heavy Cranelift dependencies |
+| `wings-codegen` | lib | IR optimization, LLVM O3 relocatable-object emission, exact PEI-final frame feedback, safepoints | Isolates LLVM and its C++ emitter shim |
 | `wings-compile` | bin + lib | End-to-end compilation driver, HIR lowering (`lower`), `check` / `build` / `build-app` CLI | Compiler toolchain entry point |
 | `wings-vm` | bin + lib | Native loader, coroutine execution, precise GC, M:N scheduler, 3-level ledger, `run` / `serve` CLI | **Must never depend on** frontend, IR, `wings-codegen`, or `wings-compile` (including dev-deps) |
 
@@ -56,8 +56,8 @@ CI enforces workspace dependency isolation automatically so `wings-lsp` stays li
    - `wings-ir` constructs a control-flow graph (CFG) isomorphic to machine-code emission and runs backward liveness analysis to compute exact live reference slots at every safepoint and call site, publishing them into a shrink-wrapped `ShadowFrame` chain (linked lazily only when a path actually publishes live roots) without conservative stack/register scanning.
    - `wings-vm` runs per-process non-moving mark-sweep GC starting from committed `state`, the `ShadowFrame` chain, entry arguments, and candidate reply roots, polling step budgets and yield flags every 16 visited nodes/roots while pooling backing byte buffers.
 4. **Artifact Verification & Loader Boundaries**:
-   - Single-actor builds emit `manifest.json` plus a native shared library (`program.dylib` / `program.so`); multi-actor bundles emit `bundle.json` with per-actor subdirectories.
-   - Before `dlopen`, `wings-vm` enforces regular-file manifests (≤ 64 KiB), pre-parses ELF64 / Mach-O64 load segments to admit page-aligned image spans (≤ 64 MiB), and verifies that dynamic libraries link only against base OS system libraries (`libSystem` on macOS, `libc` on Linux).
+   - Single-actor builds emit `manifest.json` plus a host-native relocatable object (`program.o`); multi-actor bundles emit `bundle.json` with per-actor object subdirectories. No linker or `dlopen` step is involved.
+   - Before mapping, `wings-vm` enforces regular-file manifests (≤ 64 KiB) and objects (≤ 64 MiB), accepts only host-matching ELF64 / Mach-O64 relocatable files, validates section kinds, alignment, symbols and relocations, and resolves external references only to internal module symbols or bounded compiler builtins such as `memcpy` / `memset`. Code, read-only data and writable data are mapped into separate page-aligned ranges with W^X permissions, followed by instruction-cache synchronization.
 
 ## Platform Scope
 

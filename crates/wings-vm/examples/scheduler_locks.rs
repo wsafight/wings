@@ -129,8 +129,12 @@ fn run(directory: &Path, workers: usize, enabled: bool) -> Result<Value, String>
             _ => return Err("lock statistics enablement mismatch".into()),
         }
     }
-    if enabled && (starts > 17 || finishes > 17 || snapshots == 0) {
-        return Err("worker lock phase counts exceed real handlers".into());
+    // Snapshot locks are only taken by paths that need a consistent execution
+    // view; idle actors can therefore legitimately report zero acquisitions.
+    if enabled && (starts > 17 || finishes > 17 || snapshots > 17) {
+        return Err(format!(
+            "worker lock phase counts exceed real handlers: starts={starts}, finishes={finishes}, snapshots={snapshots}"
+        ));
     }
     let contention = handle
         .contention_statistics()

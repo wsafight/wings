@@ -101,7 +101,7 @@ fn main() {
                         request.wait(Duration::from_secs(60)).unwrap(),
                         Some(RequestOutcome::Reply(expected))
                     );
-                    drop((request, scheduler));
+                    drop((request, scheduler, handle, foreign_handle));
                     assert_eq!(tenant.used(), Resources::default());
                     expected
                 })

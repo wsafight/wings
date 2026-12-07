@@ -15,7 +15,7 @@ import time
 import measure_open_loop as measure
 import verify_concurrent_failure as failure
 import verify_resource_receipt as receipts
-import verify_scalar_aot as aot
+import aot_support as aot
 from verify_counter_equivalence import strict_object
 from verify_open_loop import require
 

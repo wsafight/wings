@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 import verify_beam_workload as beam
-import verify_scalar_aot as aot
+import aot_support as aot
 import verify_resource_receipt as receipts
 
 

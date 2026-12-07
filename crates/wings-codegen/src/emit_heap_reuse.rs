@@ -262,7 +262,7 @@ pub(super) fn emit_inline_prepend_int(
             context,
             registers[value],
             slow_tail,
-            |builder, _| builder.ins().iconst(types::I8, 1),
+            |builder, _| builder.ins().iconst(types::I1, 1),
         );
         builder.ins().store(
             MemFlags::new(),

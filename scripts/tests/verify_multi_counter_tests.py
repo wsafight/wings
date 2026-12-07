@@ -9,7 +9,7 @@ import time
 import unittest
 
 import verify_multi_counter as counter
-import verify_scalar_aot as aot
+import aot_support as aot
 
 
 class MultiCounterCapture(unittest.TestCase):

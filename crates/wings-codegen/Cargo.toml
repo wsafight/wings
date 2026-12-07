@@ -1,6 +1,6 @@
 [package]
 name = "wings-codegen"
-description = "Cranelift AOT machine-code backend for Wings VM"
+description = "LLVM AOT machine-code backend for Wings VM"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,8 +14,7 @@ wings-abi.workspace = true
 wings-analysis.workspace = true
 wings-ir.workspace = true
 wings-artifact.workspace = true
-cranelift-codegen.workspace = true
-cranelift-frontend.workspace = true
-cranelift-module.workspace = true
-cranelift-object.workspace = true
-cranelift-native.workspace = true
+llvm-sys.workspace = true
+
+[build-dependencies]
+cc = "1"
