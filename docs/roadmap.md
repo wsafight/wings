@@ -30,7 +30,7 @@ Deferred beyond MVP: hot code swapping, transparent hibernation compaction, mult
 
 ## Post-MVP Milestones (M1–M5)
 
-- **M1–M2**: Multi-file `pub`/`import` modules, algebraic `enum`, nullable `T?`, and typed `Reply<T>`/`ExitReason` are implemented; next up are language-level declarative supervision specs, parameterized `spawn`, generic `[T]` lists, and extended 30s/60s bare-metal soak campaigns.
+- **M1–M2**: Multi-file `pub`/`import` modules, top-level `fn`/`pub fn`, algebraic `enum`, nested `match` patterns, nullable `T?`, typed `Reply<T>`/`ExitReason`, and actor-local generic `[T]` lists are implemented; next up are language-level declarative supervision specs, parameterized `spawn`, cross-actor non-`[int]` list serialization, and extended 30s/60s bare-metal soak campaigns.
 - **M3**: Evaluate adaptive cold/warm actor hibernation compaction and lower-overhead stack-root tables on million-session sparse workloads.
 - **M4**: Pilot production observability metrics and diagnostic tooling on real AI agent orchestration or session-gateway workloads.
 - **M5+**: Independently evaluate idle-boundary static code reload, bounded external I/O pools, Linux AArch64 support, and isolated out-of-process extension pools.

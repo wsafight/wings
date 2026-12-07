@@ -145,7 +145,7 @@ actor SessionManager {
 | `()` | 单元值 `()` | 单向 handler 和单元表达式的结果类型 |
 | `str` | 不可变 UTF-8 字符串 | 单值 `0..=64 KiB`，支持字面量转义、插值 `f"..."`、`+` 拼接、内容相等比较、按 Unicode 标量值 `.len()` / `.at(i)` / `.slice(start, len)` |
 | `bytes` | 不可变字节序列 | 单值 `0..=64 KiB`，支持 `b"..."`、`bytes::fill(len, byte)`、`.len()`、`.at(i)`、`.set(i, byte)`，以及大端 `.i64_at(offset)` / `.set_i64(offset, value)` |
-| `[int]` | 不可变持久化整数链表 | 支持 `[a, b, ..tail]`、`.is_empty()`、`.head()`、`.tail()`；`.push(v)` 在表头加值并返回新链表；跨消息/回复最多 64 个元素 |
+| `[T]` | 不可变持久化泛型链表 | 支持标量、`str`、`bytes`、`struct`、`enum`、`T?` 及嵌套 `[[T]]`，提供 `[a, b, ..tail]`、`.is_empty()`、`.head()`、`.tail()`、`.push(v)` 与精确 GC 扫描；跨 Actor 消息/回复边界当前限 `[int]`（最多 64 个元素） |
 | `struct` | 顶层共享或 Actor 内具名不可变记录 | 名义类型等价；每 Actor 最多 32 种 schema、每种最多 8 个字段；支持具名构造与 `Struct { field: v, ..base }` 更新 |
 | `enum` | 代数数据类型（单元、元组、具名变体） | 名义标签联合体，支持精确 GC 根追踪；通过 `Enum::Variant(...)` 构造并用 `match` 穷尽解构 |
 | `T?` | 通用可空类型 | 可包装任意值类型（含 `pid<Actor>?`、`int?`、`str?`、结构体、枚举）；接受 `null`，支持 `if let x = opt`、`match` 与短路 `opt ?? fallback` |
@@ -164,13 +164,13 @@ actor SessionManager {
 
 - **多 `state` 声明**：每个 `actor` 最多声明 8 个状态字段（支持从初始表达式推导类型）。handler 执行期间对状态变量的赋值只更新候选状态；**只有 handler 正常返回时才原子提交状态与回复**，算术错误、配额耗尽或预算超时均保留旧状态。
 - **表达式与语句**：换行或 `;` 分隔语句；不带 `;` 的末尾表达式提供块的结果。单向 handler、循环体和没有最终 `else` 的 `if` 分支都要求结果为 `()`；要丢弃末尾表达式的值，在末尾写 `;`。支持 `let` 绑定、结构体字段路径更新、`if / else if / else`、`while`、管道 `x |> fn_call(arg)`（将 `x` 作为第一个参数）与复合赋值（`+=`、`-=`、`*=`、`/=`、`%=`）。
-- **受管函数与有界递归**：Actor 内 `fn` 只访问参数、局部绑定与其他 `fn`（不直接读写 `state`），支持直接递归与互递归。每次调用前校验剩余原生栈空间与执行步数预算，并维护跨帧精确 GC 根链。
+- **受管函数与有界递归**：支持顶层 `fn` / `pub fn` 与 Actor 内 `fn`，只访问参数、局部绑定与其他 `fn`（不直接读写 `state`），支持直接递归与互递归。每次调用前校验剩余原生栈空间与执行步数预算，并维护跨帧精确 GC 根链。
 - **同名字段简写**：`Point { x, y, ..base }` 读取当前作用域的 `x`、`y` 绑定，其余字段沿用 `base`。
 - **时间字面量**：`10ms`、`2s`、`1m` 和 `1h` 在编译期转换为带溢出检查的毫秒 `int` 常量，可用于定时器、请求超时及其他接受 `int` 的位置。
-- **遍历**：`for item in items { ... }` 遍历不可变的 `[int]`，不分配迭代器。整数区间 `start..end` 不含终点，`start..=end` 包含终点。这两类循环都保留 safepoint。
-- **模式匹配与可空收窄**：`match value { pattern => expr, ... }` 支持整数、布尔、字符串字面量、`enum` 变体解构（`Enum::Var(x)` / `Enum::Var(field: x)`）、可空 `T?`（`null` 与绑定）、列表模式 `[]` 与 `[head, ..tail]`，以及兜底模式 `_`。匹配必须覆盖所有输入；`bool`、`enum`、`T?` 与列表均可在无 `_` 时实现穷尽，不可达分支会报错。`if let x = opt { ... }` 用于安全收窄 `T?`，`opt ?? fallback` 提供短路空值合并。
+- **遍历**：`for item in items { ... }` 遍历不可变泛型列表 `[T]`，不分配迭代器。整数区间 `start..end` 不含终点，`start..=end` 包含终点。这两类循环都保留 safepoint。
+- **模式匹配与可空收窄**：`match value { pattern => expr, ... }` 支持整数、布尔、字符串字面量、嵌套 `enum` 变体解构（`Outer::Wrap(Inner::Val(0))` / `Enum::Var(field: pat)`）、可空 `T?`（`null` 与绑定）、列表模式 `[]` 与 `[head, ..tail]`，以及兜底模式 `_`。匹配必须覆盖所有输入；`bool`、`enum`（含按变体聚合的嵌套模式）、`T?` 与列表均可在无 `_` 时实现穷尽，不可达分支会报错。`if let x = opt { ... }` 用于安全收窄 `T?`，`opt ?? fallback` 提供短路空值合并。
 - **受管失败**：`fail()` 和 `fail("消息")` 具有发散 never 类型（`!`），可用于任意产生值的分支（如 `if`/`match` 分支或 `??` 右侧），触发受管错误并保留已提交状态与已发出副作用。
-- **跨文件模块**：顶层 `struct`、`enum`、`actor` 默认仅当前文件可见，标记 `pub` 后可被其他文件通过 `import "./path" { ItemA, ItemB }` 显式导入。`wings-compile check` / `build` / `build-app` 按拓扑顺序解析模块，拦截循环导入（`M003`）与私有/缺失导入（`M004`/`M005`），并将可达 Actor 统一打包。
+- **跨文件模块**：顶层 `struct`、`enum`、`actor`、`fn` 默认仅当前文件可见，标记 `pub` 后可被其他文件通过 `import "./path" { ItemA, ItemB }` 显式导入。`wings-compile check` / `build` / `build-app` 按拓扑顺序解析模块，拦截循环导入（`M003`）与私有/缺失导入（`M004`/`M005`），并将可达 Actor 统一打包。
 - **编辑器重命名**：`wings-lsp` 要求当前文件无诊断；如果修改会引入错误或使引用指向其他声明，则拒绝重命名。重命名字段简写引用的变量时，自动展开为 `field: new_name`。
 
 ## 消息、定时器与监控语义
@@ -296,7 +296,7 @@ actor SessionManager {
      ```
    - 支持 `one_for_one` / `one_for_all` 策略与 `permanent` / `transient` / `temporary` 重启属性，重启超限时按树向上传播终止信号。
 3. **泛型不可变列表 `[T]`**：
-   - 将当前 `[int]` 泛化为任意受管值类型 `[T]`（如 `[str]`、`[SessionCommand]`、`[pid<SessionWorker>]`），保留不可变持久化链表语义、跨消息元素上限与精确 GC 扫描。
+   - Actor 内泛型不可变列表 `[T]`（含 `[str]`、`[Struct]`、`[Enum]`、`[T?]`、`[[T]]`）及精确 GC 扫描已落地；非 `[int]` 列表的跨 Actor 消息/回复序列化保留在 Phase 4 推进。
 
 ### 目标语法对照示例（重写 `SessionService`）
 
