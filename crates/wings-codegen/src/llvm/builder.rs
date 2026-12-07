@@ -298,11 +298,11 @@ impl<'a> FunctionBuilder<'a> {
         let call = self.build_call_raw(signature, callee, args, tail);
         let results = if signature.return_count == 2 {
             let mut extracted = Vec::with_capacity(2);
-            for index in 0..2 {
+            for (index, return_type) in signature.returns.iter().enumerate().take(2) {
                 let value = unsafe {
                     LLVMBuildExtractValue(self.builder, call.value, index as u32, c"".as_ptr())
                 };
-                extracted.push(Value::new(value, signature.returns[index].unwrap()));
+                extracted.push(Value::new(value, return_type.unwrap()));
             }
             extracted
         } else {
