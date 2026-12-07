@@ -85,55 +85,6 @@ pub(super) fn covers_all_cases(
         }
 }
 
-pub(super) fn promote_nested_variant_coverage<'p>(
-    pattern: &'p MatchPattern,
-    scrutinee_ty: &Type,
-    enums: &EnumMap,
-    nested: &mut HashMap<&'p str, HashSet<PatternCase<'p>>>,
-    cases: &mut HashSet<PatternCase<'p>>,
-) {
-    let MatchPattern::EnumVariant {
-        enum_name,
-        variant,
-        args,
-        ..
-    } = pattern
-    else {
-        return;
-    };
-    let subpat = match args {
-        EnumPatternArgs::Tuple(pats) if pats.len() == 1 => &pats[0],
-        EnumPatternArgs::Named(fields) if fields.len() == 1 => &fields[0].1,
-        _ => return,
-    };
-    let inner_ty = match (enum_name.text.as_str(), variant.text.as_str(), scrutinee_ty) {
-        ("Reply", "Ok", Type::Reply(inner)) => (**inner).clone(),
-        ("Reply", "Failed", Type::Reply(_)) => Type::ExitReason,
-        ("ExitReason", "Fault", Type::ExitReason) => Type::String,
-        (ename, vname, Type::Enum(target)) if ename == target => {
-            let Some(entry) = enums.get(ename) else {
-                return;
-            };
-            let Some(v) = entry.variants.iter().find(|v| v.name == vname) else {
-                return;
-            };
-            match &v.fields {
-                EnumVariantFieldsSchema::Tuple(ts) if ts.len() == 1 => ts[0].clone(),
-                EnumVariantFieldsSchema::Named(fs) if fs.len() == 1 => fs[0].1.clone(),
-                _ => return,
-            }
-        }
-        _ => return,
-    };
-    if let Some(sub_case) = pattern_case(subpat, &inner_ty) {
-        let entry = nested.entry(variant.text.as_str()).or_default();
-        entry.insert(sub_case);
-        if covers_all_cases(entry, &inner_ty, enums) {
-            cases.insert(PatternCase::EnumVariant(&variant.text));
-        }
-    }
-}
-
 pub(super) const EXIT_REASON_VARIANTS: &[&str] =
     &["Normal", "Fault", "OutOfMemory", "BudgetExceeded", "Killed"];
 

@@ -1,4 +1,5 @@
-use super::builtin_enums::{covers_all_cases, pattern_case, promote_nested_variant_coverage};
+use super::builtin_enums::{covers_all_cases, pattern_case};
+use super::exhaustiveness::patterns_cover_type;
 use super::*;
 
 impl Checker {
@@ -290,23 +291,16 @@ impl Checker {
         }
         let mut expected_result: Option<Type> = None;
         let mut cases = HashSet::new();
-        let mut nested_cases = HashMap::new();
+        let mut seen_patterns = Vec::with_capacity(arms.len());
 
         for arm in arms {
-            let already_exhaustive = covers_all_cases(&cases, &scrutinee_ty, &self.enums);
+            let already_exhaustive = covers_all_cases(&cases, &scrutinee_ty, &self.enums)
+                || patterns_cover_type(&seen_patterns, &scrutinee_ty, &self.enums);
             let duplicate = match pattern_case(&arm.pattern, &scrutinee_ty) {
                 Some(case) => !cases.insert(case),
-                None => {
-                    promote_nested_variant_coverage(
-                        &arm.pattern,
-                        &scrutinee_ty,
-                        &self.enums,
-                        &mut nested_cases,
-                        &mut cases,
-                    );
-                    false
-                }
+                None => false,
             };
+            seen_patterns.push(&arm.pattern);
             if already_exhaustive || duplicate {
                 self.error(
                     "T005",
@@ -332,7 +326,10 @@ impl Checker {
             }
         }
 
-        if scrutinee_ty != Type::Unknown && !covers_all_cases(&cases, &scrutinee_ty, &self.enums) {
+        if scrutinee_ty != Type::Unknown
+            && !covers_all_cases(&cases, &scrutinee_ty, &self.enums)
+            && !patterns_cover_type(&seen_patterns, &scrutinee_ty, &self.enums)
+        {
             self.error(
                 "T005",
                 "non-exhaustive match; add missing cases or a '_' fallback arm",
