@@ -326,7 +326,7 @@ impl Drop for Actor {
 
 impl Scheduler {
     pub fn new(tenant: &ResourceAccount, config: SchedulerConfig) -> Result<Self, String> {
-        Self::new_with_stack_check(tenant, config, crate::native_stack::check_current)
+        Self::new_with_stack_check(tenant, config, crate::native_stack::check_worker_current)
     }
 
     fn new_with_stack_check(
