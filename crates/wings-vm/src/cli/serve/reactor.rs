@@ -8,7 +8,9 @@ use super::poller::{
     TOKEN_SIGNAL_WAKE,
 };
 use super::reactor_frames::{drain_buffered_frames, handle_readable};
-use super::reactor_pool::{ActiveConnTicket, HandoffQueue, ReplyWakePipe, accept_connections};
+use super::reactor_pool::{
+    ActiveConnTicket, HandoffQueue, ReplyWakePipe, accept_connections, entry_for_shard,
+};
 use super::rpc::finish_rpc_outcome;
 use super::*;
 
@@ -284,12 +286,13 @@ pub(super) fn run_reactor_shard(
     shard_stop: &AtomicBool,
     wake_fd: Option<libc::c_int>,
     app_tenant: &ResourceAccount,
-    entry: Option<(&ScalarModule, SchedulerPid)>,
+    entries: Option<(&ScalarModule, &[SchedulerPid])>,
     handle: &SchedulerHandle,
     max_steps: u64,
     adapter: &cli::Adapter,
     reply_wake: Option<&ReplyWakePipe<'_>>,
 ) -> Result<(), String> {
+    let entry = entries.map(|(module, pids)| (module, entry_for_shard(pids, shard)));
     let mut poller = ReactorPoller::new()?;
     if let Some(l) = listener {
         poller.register_fixed(l.as_raw_fd(), TOKEN_LISTENER);
@@ -528,6 +531,7 @@ fn poll_pending_requests(
     poller: &mut ReactorPoller,
     bufs: &mut ReactorBuffers,
 ) {
+    let now = Instant::now();
     let mut i = 0;
     while i < pending_slots.len() {
         let slot = pending_slots[i];
@@ -540,7 +544,7 @@ fn poll_pending_requests(
             pending_slots.swap_remove(i);
             continue;
         };
-        match pending.request.wait(Duration::ZERO) {
+        match pending.request.poll(now) {
             Ok(None) => {
                 conn.pending = Some(pending);
                 i += 1;

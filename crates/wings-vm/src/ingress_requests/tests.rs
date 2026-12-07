@@ -61,6 +61,42 @@ fn unready_result_still_observes_deadline_and_retains_publisher_capacity() {
 }
 
 #[test]
+fn poll_uses_the_caller_clock_for_readiness_and_deadline() {
+    let account = ResourceAccount::vm(Resources {
+        bytes: 8192,
+        requests: 1,
+        ..Resources::default()
+    });
+    let table = ReplyTable::new(&account, 1).unwrap();
+    let now = Instant::now();
+    {
+        let (mut request, publisher) = table
+            .start(now + Duration::from_secs(60), &account, ValueType::Int)
+            .unwrap();
+        // A caller-captured instant before both readiness and deadline: none.
+        assert_eq!(request.poll(now).unwrap(), None);
+        assert_eq!(request.wait(Duration::ZERO).unwrap(), None);
+        publisher.complete(23);
+        // Readiness wins regardless of the captured clock, and the result is
+        // consumed exactly once; a later poll reports the consumed handle.
+        assert_eq!(request.poll(now).unwrap(), Some(RequestOutcome::Reply(23)));
+        assert!(request.poll(now).is_err());
+        assert_eq!(account.used().requests, 0);
+    }
+
+    // A captured instant at or past the deadline takes the timed-out result.
+    let due = Instant::now();
+    let (mut request, publisher) = table.start(due, &account, ValueType::Int).unwrap();
+    assert_eq!(request.poll(due).unwrap(), Some(RequestOutcome::TimedOut));
+    // A timed-out slot keeps its admission until the publisher retires.
+    assert_eq!(account.used().requests, 1);
+    drop(publisher);
+    assert_eq!(account.used().requests, 0);
+    drop((request, table));
+    assert_eq!(account.used(), Resources::default());
+}
+
+#[test]
 fn readiness_storage_is_admitted_before_allocation_at_each_tier() {
     let required = (std::mem::size_of::<ReplyTable>()
         + 64 * std::mem::size_of::<ReplySlot>()

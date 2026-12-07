@@ -2,7 +2,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use wings_vm::{
-    ResourceAccount, Resources, ScalarModule, Scheduler, SchedulerConfig, StackPool, WingsAllocator,
+    ResourceAccount, Resources, ScalarModule, Scheduler, SchedulerConfig, SchedulerPid, StackPool,
+    WingsAllocator,
 };
 
 #[global_allocator]
@@ -75,6 +76,9 @@ fn start(vm: &ResourceAccount, reporter: &mut cli_report::Reporter) -> Result<Ex
             workers,
             max_steps,
             heap_records,
+            mailbox,
+            requests,
+            entry_instances,
             listen,
         } => {
             serve(
@@ -83,6 +87,9 @@ fn start(vm: &ResourceAccount, reporter: &mut cli_report::Reporter) -> Result<Ex
                 *workers,
                 *max_steps,
                 *heap_records,
+                *mailbox,
+                *requests,
+                *entry_instances,
                 *listen,
             )?;
         }
@@ -90,19 +97,23 @@ fn start(vm: &ResourceAccount, reporter: &mut cli_report::Reporter) -> Result<Ex
     Ok(ExitCode::SUCCESS)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve(
     cli_account: &ResourceAccount,
     directory: &Path,
     workers: usize,
     max_steps: u64,
     heap_records: Option<usize>,
+    mailbox: usize,
+    requests: usize,
+    entry_instances: usize,
     listen: Option<cli_args::ListenEndpoint>,
 ) -> Result<(), String> {
     let app_limits = Resources {
         bytes: 256 << 20,
         processes: 1024,
         messages: 4096,
-        requests: 256,
+        requests: requests as u64,
     };
     let app_vm = ResourceAccount::vm_accounted(app_limits)?;
     let app_tenant = app_vm.tenant_accounted(app_limits)?;
@@ -117,7 +128,7 @@ fn serve(
         SchedulerConfig {
             workers,
             capacity: 256,
-            requests: 256,
+            requests,
             ..SchedulerConfig::default()
         },
     )?;
@@ -128,19 +139,27 @@ fn serve(
         bytes: 16 << 20,
         processes: 256,
         messages: 512,
-        requests: 128,
+        requests: requests as u64,
     };
-    let entry_pid = match heap_records {
-        Some(records) => handle.spawn_with_heap(entry_module, actor_limits, 64, records)?,
-        None => handle.spawn_with_heap(entry_module, actor_limits, 64, 256)?,
-    };
+    // Each network shard binds to its own entry instance (shard `i` routes to
+    // instance `i % entry_instances`), so `--entry-instances` lets TCP/HTTP
+    // serving use more than one scheduler worker. Instances share no state:
+    // only use this for stateless or shardable entry handlers.
+    let entry_pids: Vec<SchedulerPid> = (0..entry_instances)
+        .map(|_| {
+            let records = heap_records.unwrap_or(256);
+            handle.spawn_with_heap(entry_module, actor_limits, mailbox, records)
+        })
+        .collect::<Result<_, _>>()?;
     match listen {
-        None => cli_serve::serve_stdio(cli_account, entry_module, entry_pid, &handle, max_steps),
+        None => {
+            cli_serve::serve_stdio(cli_account, entry_module, entry_pids[0], &handle, max_steps)
+        }
         Some(cli_args::ListenEndpoint::Tcp(addr)) => cli_serve::serve_tcp(
             addr,
             &app_tenant,
             entry_module,
-            entry_pid,
+            &entry_pids,
             &handle,
             max_steps,
         ),
@@ -148,7 +167,7 @@ fn serve(
             addr,
             &app_tenant,
             entry_module,
-            entry_pid,
+            &entry_pids,
             &handle,
             max_steps,
         ),

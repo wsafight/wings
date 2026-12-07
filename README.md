@@ -55,6 +55,8 @@ cargo run -p wings-vm -- serve --trusted target/session-bundle --workers 2 --htt
 cargo run -p wings-vm -- serve --trusted target/session-bundle --workers 2 --tcp 127.0.0.1:9000
 ```
 
+`serve` also accepts `--mailbox <1..=256>` and `--requests <1..=16384>` to size the entry mailbox and in-flight request table. `--entry-instances <1..=workers>` binds each network shard to its own entry actor instance for multi-worker scaling; instances have independent `state`, so use it only for stateless or shardable handlers.
+
 ### 3. Development & Verification Commands
 
 ```sh

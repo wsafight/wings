@@ -7,6 +7,12 @@ use super::*;
 
 const REACTOR_THREAD_STACK: usize = 512 << 10;
 
+/// Binds reactor shard `shard` to one entry instance for the shard's lifetime.
+#[inline]
+pub(super) fn entry_for_shard<T: Copy>(entries: &[T], shard: u8) -> T {
+    entries[usize::from(shard) % entries.len()]
+}
+
 pub(super) struct ActiveConnTicket(Arc<AtomicUsize>);
 
 impl ActiveConnTicket {
@@ -123,7 +129,7 @@ pub(super) fn serve_reactor(
     addr: SocketAddr,
     app_tenant: &ResourceAccount,
     entry_module: &ScalarModule,
-    entry_pid: SchedulerPid,
+    entry_pids: &[SchedulerPid],
     handle: &SchedulerHandle,
     max_steps: u64,
 ) -> Result<(), String> {
@@ -141,12 +147,15 @@ pub(super) fn serve_reactor(
         &SHUTDOWN_REQUESTED,
         Some(signal_guard.wake_fd()),
         app_tenant,
-        Some((entry_module, entry_pid)),
+        Some((entry_module, entry_pids)),
         handle,
         max_steps,
     )
 }
 
+/// `entry` pairs the entry module with the spawned entry instances; every
+/// reactor shard `i` binds to `entries[i % entries.len()]` for its whole
+/// lifetime, so a shard never contends on another shard's entry mailbox.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn serve_reactor_on_listener(
     protocol: ServeProtocol,
@@ -154,7 +163,7 @@ pub(super) fn serve_reactor_on_listener(
     stop_flag: &AtomicBool,
     wake_fd: Option<libc::c_int>,
     app_tenant: &ResourceAccount,
-    entry: Option<(&ScalarModule, SchedulerPid)>,
+    entry: Option<(&ScalarModule, &[SchedulerPid])>,
     handle: &SchedulerHandle,
     max_steps: u64,
 ) -> Result<(), String> {
