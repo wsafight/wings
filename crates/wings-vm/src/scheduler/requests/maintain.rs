@@ -61,18 +61,17 @@ impl State {
                 };
                 let owner = pending.owner;
                 let Ok(actor) = self.actor(identity, owner) else {
-                    if inner.slots[local_idx]
+                    let pending_mut = inner.slots[local_idx]
                         .pending
                         .as_mut()
-                        .expect("pending completion")
-                        .completion
-                        .take()
-                        .is_some()
-                    {
+                        .expect("pending completion");
+                    if pending_mut.completion.take().is_some() {
                         self.requests
                             .completions_pending
                             .fetch_sub(1, Ordering::AcqRel);
                     }
+                    pending_mut.owner_retired = true;
+                    pending_mut.publisher = false;
                     inner.retire_local(local_idx);
                     continue;
                 };
@@ -87,6 +86,7 @@ impl State {
                             .fetch_sub(1, Ordering::AcqRel);
                     }
                     pending_mut.owner_retired = true;
+                    pending_mut.publisher = false;
                     inner.retire_local(local_idx);
                     continue;
                 }
@@ -108,6 +108,9 @@ impl State {
                 let owner_actor = self.actor_mut(identity, owner).expect("completion owner");
                 match owner_actor.mailbox.push_admitted(message) {
                     None => {
+                        if let Some(pending_mut) = inner.slots[local_idx].pending.as_mut() {
+                            pending_mut.publisher = false;
+                        }
                         self.requests
                             .completions_pending
                             .fetch_sub(1, Ordering::AcqRel);

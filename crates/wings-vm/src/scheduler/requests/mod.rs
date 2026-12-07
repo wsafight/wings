@@ -418,6 +418,7 @@ impl RequestHub {
                                 self.completions_pending.fetch_sub(1, Ordering::AcqRel);
                             }
                             pending.owner_retired = true;
+                            pending.publisher = false;
                         }
                         if pending.target == pid {
                             pending.publisher = false;
@@ -569,5 +570,31 @@ mod tests {
             assert!(slot.pending.is_none());
             assert_eq!(slot.generation, expected, "generation {start}");
         }
+    }
+
+    #[test]
+    fn timeout_fast_delivery_retires_slot_even_while_publisher_is_still_true() {
+        let limit = Resources {
+            bytes: 1 << 20,
+            processes: 2,
+            messages: 2,
+            requests: 2,
+        };
+        let account = ResourceAccount::vm(limit);
+        let hub = super::RequestHub::new(2, 1).unwrap();
+        let (idx, generation) = hub.claim_slot(0).unwrap();
+        let mut p = pending(&account);
+        p.publisher = true;
+        p.delivering = true;
+        hub.stage_claim(idx, p);
+        hub.completions_pending
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        hub.finish_fast_delivery(idx, generation);
+        assert!(hub.test_all_empty());
+        assert_eq!(hub.test_completions_pending(), 0);
+        let (idx2, generation2) = hub.claim_slot(0).unwrap();
+        assert_eq!(idx2, idx);
+        assert_eq!(generation2, generation + 1);
+        hub.abort_claim(idx2);
     }
 }
