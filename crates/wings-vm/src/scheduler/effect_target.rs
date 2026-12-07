@@ -1,5 +1,8 @@
 use super::*;
 
+const MAX_SYNC_HOSTCALL_TIMEOUT_MS: i64 = 30_000;
+const MAX_ASYNC_HOSTCALL_TIMEOUT_MS: i64 = 86_400_000;
+
 impl Shared {
     pub(super) fn execute_hostcall(
         &self,
@@ -9,6 +12,7 @@ impl Shared {
         let args = effect.arguments.as_slice();
         if args.len() != 2
             || effect.timeout_ms < 0
+            || effect.timeout_ms > MAX_SYNC_HOSTCALL_TIMEOUT_MS
             || !effect.bytes.valid(args, 0b11)
             || effect.bytes.string_mask != 0b01
         {
@@ -142,6 +146,7 @@ impl Shared {
         let args = effect.arguments.as_slice();
         if args.len() != 2
             || effect.timeout_ms < 0
+            || effect.timeout_ms > MAX_ASYNC_HOSTCALL_TIMEOUT_MS
             || !effect.bytes.valid(args, 0b11)
             || effect.bytes.string_mask != 0b01
         {
