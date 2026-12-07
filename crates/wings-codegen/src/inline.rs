@@ -230,6 +230,9 @@ pub(crate) fn remap_operation(operation: &Operation, map: &[usize]) -> Operation
         Operation::PrependInt(head, tail) => Operation::PrependInt(map[head], map[tail]),
         Operation::HeadInt(list) => Operation::HeadInt(map[list]),
         Operation::TailInts(list) => Operation::TailInts(map[list]),
+        Operation::PrependRef(head, tail) => Operation::PrependRef(map[head], map[tail]),
+        Operation::HeadRef(list) => Operation::HeadRef(map[list]),
+        Operation::TailRefs(list) => Operation::TailRefs(map[list]),
         Operation::IsEmptyInts(list) => Operation::IsEmptyInts(map[list]),
         Operation::FillBytes(len, byte) => Operation::FillBytes(map[len], map[byte]),
         Operation::BytesLen(value) => Operation::BytesLen(map[value]),
@@ -264,6 +267,7 @@ pub(crate) fn remap_operation(operation: &Operation, map: &[usize]) -> Operation
         Operation::IntToString(value) => Operation::IntToString(map[value]),
         Operation::BoolToString(value) => Operation::BoolToString(map[value]),
         Operation::Collect => Operation::Collect,
+        Operation::Fail(message) => Operation::Fail(message.map(|reg| map[reg])),
         Operation::RecordNew {
             schema,
             ref arguments,

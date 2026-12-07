@@ -56,11 +56,14 @@ actor Main {
     2
   }
 
-  on reply on_job_done(id: req, status: int, res: JobResult) {
-    if status == 0 {
-      completed += 1
-      total += res.value
-      all_even = all_even && res.even
+  on reply on_job_done(id: req, reply: Reply<JobResult>) {
+    match reply {
+      Reply::Ok(res) => {
+        completed += 1
+        total += res.value
+        all_even = all_even && res.even
+      }
+      _ => {}
     }
   }
 

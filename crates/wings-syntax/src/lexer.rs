@@ -9,6 +9,9 @@ pub enum TokenKind {
     Bytes,
     Actor,
     Struct,
+    Enum,
+    Pub,
+    Import,
     State,
     On,
     Fn,
@@ -35,6 +38,8 @@ pub enum TokenKind {
     FatArrow,
     NotEqual,
     Bang,
+    Question,
+    QuestionQuestion,
     AndAnd,
     OrOr,
     PipeGreater,
@@ -77,6 +82,9 @@ impl TokenKind {
 pub const KEYWORDS: &[(&str, TokenKind)] = &[
     ("actor", TokenKind::Actor),
     ("struct", TokenKind::Struct),
+    ("enum", TokenKind::Enum),
+    ("pub", TokenKind::Pub),
+    ("import", TokenKind::Import),
     ("state", TokenKind::State),
     ("on", TokenKind::On),
     ("fn", TokenKind::Fn),
@@ -291,6 +299,11 @@ pub fn lex(text: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                     TokenKind::NotEqual
                 }
                 '!' => TokenKind::Bang,
+                '?' if bytes.get(offset) == Some(&b'?') => {
+                    offset += 1;
+                    TokenKind::QuestionQuestion
+                }
+                '?' => TokenKind::Question,
                 '&' if bytes.get(offset) == Some(&b'&') => {
                     offset += 1;
                     TokenKind::AndAnd

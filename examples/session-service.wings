@@ -13,7 +13,7 @@ struct SessionStatus {
 
 actor SessionWorker {
   state turns = 0
-  state parent: pid = null
+  state parent: pid? = null
 
   on attach(owner: pid) -> pid {
     parent = owner
@@ -38,7 +38,7 @@ actor SessionWorker {
 }
 
 actor SessionManager {
-  state worker: pid<SessionWorker> = null
+  state worker: pid<SessionWorker>? = null
   state bound_ok = false
   state turns = 0
   state restarts = 0
@@ -60,38 +60,56 @@ actor SessionManager {
     ticks += 1
   }
 
-  on reply on_attached(id: req, status: int, who: pid) {
-    if status == 0 && who == worker {
-      bound_ok = true
-      worker ! ping_parent
+  on reply on_attached(id: req, res: Reply<pid>) {
+    if let w = worker {
+      match res {
+        Reply::Ok(who) => {
+          if who == w {
+            bound_ok = true
+            w ! ping_parent
+          }
+        }
+        _ => {}
+      }
     }
   }
 
-  on on_worker_down(dead: pid<SessionWorker>, reason: int) {
-    if dead == worker && reason != 0 {
-      restarts += 1
-      let next = spawn(SessionWorker)
-      worker = next
-      next.monitor(on_worker_down)
-      next.ask(attach(self), timeout: 500ms, then: on_attached);
+  on on_worker_down(dead: pid<SessionWorker>, reason: ExitReason) {
+    if let w = worker {
+      if dead == w {
+        match reason {
+          ExitReason::Normal => {}
+          _ => {
+            restarts += 1
+            let next = spawn(SessionWorker)
+            worker = next
+            next.monitor(on_worker_down)
+            next.ask(attach(self), timeout: 500ms, then: on_attached);
+          }
+        }
+      }
     }
   }
 
   on dispatch(cmd: SessionCommand) -> bool {
-    if worker.is_null() {
-      false
-    } else {
-      worker.ask(step(cmd), timeout: 500ms, then: on_step_done);
+    if let w = worker {
+      w.ask(step(cmd), timeout: 500ms, then: on_step_done);
       true
+    } else {
+      false
     }
   }
 
-  on reply on_step_done(id: req, status: int, text: str) {
-    if status == 0 {
-      turns += 1
-      last_reply = text
-    } else {
-      last_reply = f"err:{status}"
+  on reply on_step_done(id: req, res: Reply<str>) {
+    match res {
+      Reply::Ok(text) => {
+        turns += 1
+        last_reply = text
+      }
+      Reply::Timeout => { last_reply = "err:timeout" }
+      Reply::Cancelled => { last_reply = "err:cancelled" }
+      Reply::Dead => { last_reply = "err:dead" }
+      Reply::Failed(_) => { last_reply = "err:failed" }
     }
   }
 

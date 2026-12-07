@@ -7,7 +7,11 @@ impl Lowerer<'_> {
         left: Register,
         right: Register,
     ) -> Result<Register, String> {
-        if self.instructions[left].ty == ValueType::StringRef {
+        if self.instructions[left].ty == ValueType::StringRef
+            || self.instructions[right].ty == ValueType::StringRef
+        {
+            self.retype_diverging(left, ValueType::StringRef);
+            self.retype_diverging(right, ValueType::StringRef);
             match operator {
                 BinaryOperator::Add => {
                     return self.push(ValueType::StringRef, Operation::ConcatStrings(left, right));
@@ -26,6 +30,28 @@ impl Lowerer<'_> {
                 _ => return Err("unsupported string binary operator".into()),
             }
         }
+        if matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual) {
+            let left_null = self.null_regs.contains(&left);
+            let right_null = self.null_regs.contains(&right);
+            if left_null || right_null {
+                let other = if left_null { right } else { left };
+                return if operator == BinaryOperator::Equal {
+                    self.lower_opt_is_null(other)
+                } else {
+                    self.lower_opt_is_present(other)
+                };
+            }
+            let lt = self.instructions[left].ty;
+            let rt = self.instructions[right].ty;
+            if self.is_diverging(left) && !self.is_diverging(right) {
+                self.retype_diverging(left, rt);
+            } else if !self.is_diverging(left) && self.is_diverging(right) {
+                self.retype_diverging(right, lt);
+            }
+        } else {
+            self.retype_diverging(left, ValueType::Int);
+            self.retype_diverging(right, ValueType::Int);
+        }
         let operation = match operator {
             BinaryOperator::Add => Operation::Binary(Operator::Add, left, right),
             BinaryOperator::Subtract => Operation::Binary(Operator::Subtract, left, right),
@@ -40,7 +66,9 @@ impl Lowerer<'_> {
             BinaryOperator::GreaterEqual => {
                 Operation::Compare(Comparison::GreaterEqual, left, right)
             }
-            BinaryOperator::And | BinaryOperator::Or => unreachable!("short-circuit handled early"),
+            BinaryOperator::And | BinaryOperator::Or | BinaryOperator::Coalesce => {
+                unreachable!("short-circuit handled early")
+            }
         };
         let ty = if matches!(operation, Operation::Compare(..)) {
             ValueType::Bool
@@ -65,7 +93,10 @@ impl Lowerer<'_> {
     ) -> Result<Register, String> {
         if fields.is_empty() {
             return match operator {
-                None => Ok(rhs_reg),
+                None => {
+                    let target_ty = self.instructions[base_reg].ty;
+                    self.coerce_value(rhs_reg, target_ty)
+                }
                 Some(op) => self.apply_binary_op(op, base_reg, rhs_reg),
             };
         }
@@ -121,6 +152,11 @@ impl Lowerer<'_> {
             match statement {
                 Statement::Let { name, value, .. } => {
                     let register = self.expression(value)?;
+                    let register = if let Some(target_ty) = self.resolve_optional_span(name.span)? {
+                        self.coerce_value(register, target_ty)?
+                    } else {
+                        register
+                    };
                     if name.text != "_" && !name.text.is_empty() {
                         let prev = self.bindings.insert(name.text.clone(), register);
                         if let Some(scope) = self.shadow_scopes.last_mut() {
@@ -286,6 +322,7 @@ impl Lowerer<'_> {
                     body,
                     ..
                 } => {
+                    let elem_vty = self.resolve_list_elem_span(list.span)?;
                     let list_reg = self.expression(list)?;
                     let cursor_key = self.fresh_temp("for_list");
                     self.bindings.insert(cursor_key.clone(), list_reg);
@@ -303,6 +340,7 @@ impl Lowerer<'_> {
                     carried.push(cursor_key.clone());
                     carried.sort();
 
+                    let is_ref = elem_vty.is_reference();
                     self.lower_loop_with(
                         &carried,
                         |this| {
@@ -316,8 +354,22 @@ impl Lowerer<'_> {
                         },
                         |this| {
                             let cur = this.bindings[&cursor_key];
-                            let head = this.push(ValueType::Int, Operation::HeadInt(cur))?;
-                            let tail = this.push(ValueType::ListRef, Operation::TailInts(cur))?;
+                            let head = this.push(
+                                elem_vty,
+                                if is_ref {
+                                    Operation::HeadRef(cur)
+                                } else {
+                                    Operation::HeadInt(cur)
+                                },
+                            )?;
+                            let tail = this.push(
+                                ValueType::ListRef,
+                                if is_ref {
+                                    Operation::TailRefs(cur)
+                                } else {
+                                    Operation::TailInts(cur)
+                                },
+                            )?;
                             this.bindings.insert(cursor_key.clone(), tail);
                             let saved_outer = this.bindings.get(&binding.text).copied();
                             if binding.text != "_" && !binding.text.is_empty() {
@@ -337,119 +389,5 @@ impl Lowerer<'_> {
             }
         }
         Ok(())
-    }
-
-    pub(super) fn lower_match_arms(
-        &mut self,
-        scrutinee: Register,
-        arms: &[MatchArm],
-    ) -> Result<Register, String> {
-        // The merge-key set is the union of assignments across every arm and
-        // never shrinks as the chain descends, so compute it once here instead
-        // of rescanning all remaining arms at each level (O(K^2) -> O(N)).
-        let mut mutated = BTreeSet::new();
-        for arm in arms {
-            collect_assigned_arm(arm, &mut mutated);
-        }
-        let mutated_keys: Vec<String> = mutated
-            .into_iter()
-            .filter(|key| self.bindings.contains_key(key))
-            .collect();
-        self.lower_match_chain(scrutinee, arms, &mutated_keys)
-    }
-
-    fn lower_match_chain(
-        &mut self,
-        scrutinee: Register,
-        arms: &[MatchArm],
-        mutated_keys: &[String],
-    ) -> Result<Register, String> {
-        let [first, rest @ ..] = arms else {
-            return Err("empty match arms".into());
-        };
-        if rest.is_empty() || matches!(first.pattern, MatchPattern::Wildcard(_)) {
-            return self.lower_match_arm_body(scrutinee, first);
-        }
-
-        let cond = match &first.pattern {
-            MatchPattern::Wildcard(_) => unreachable!(),
-            MatchPattern::Null(_) => {
-                let target = self.push(ValueType::Pid, Operation::NullPid)?;
-                self.push(
-                    ValueType::Bool,
-                    Operation::Compare(Comparison::Equal, scrutinee, target),
-                )?
-            }
-            MatchPattern::Integer(val, _) => {
-                let target = self.push(ValueType::Int, Operation::Constant(*val))?;
-                self.push(
-                    ValueType::Bool,
-                    Operation::Compare(Comparison::Equal, scrutinee, target),
-                )?
-            }
-            MatchPattern::Boolean(val, _) => {
-                let target = self.push(ValueType::Bool, Operation::Constant(i64::from(*val)))?;
-                self.push(
-                    ValueType::Bool,
-                    Operation::Compare(Comparison::Equal, scrutinee, target),
-                )?
-            }
-            MatchPattern::String(lit, _) => {
-                let target =
-                    self.push(ValueType::StringRef, Operation::StringLiteral(lit.clone()))?;
-                self.push(ValueType::Bool, Operation::EqualStrings(scrutinee, target))?
-            }
-            MatchPattern::EmptyList(_) => {
-                self.push(ValueType::Bool, Operation::IsEmptyInts(scrutinee))?
-            }
-            MatchPattern::ConsList { .. } => {
-                let empty = self.push(ValueType::Bool, Operation::IsEmptyInts(scrutinee))?;
-                let zero = self.push(ValueType::Bool, Operation::Constant(0))?;
-                self.push(
-                    ValueType::Bool,
-                    Operation::Compare(Comparison::Equal, empty, zero),
-                )?
-            }
-        };
-
-        self.lower_branch_with(
-            cond,
-            mutated_keys,
-            |this| this.lower_match_arm_body(scrutinee, first),
-            |this| this.lower_match_chain(scrutinee, rest, mutated_keys),
-        )
-    }
-
-    pub(super) fn lower_match_arm_body(
-        &mut self,
-        scrutinee: Register,
-        arm: &MatchArm,
-    ) -> Result<Register, String> {
-        if let MatchPattern::ConsList { head, tail, .. } = &arm.pattern {
-            let saved_head = self.bindings.get(&head.text).copied();
-            let saved_tail = self.bindings.get(&tail.text).copied();
-            if head.text != "_" && !head.text.is_empty() {
-                let h = self.push(ValueType::Int, Operation::HeadInt(scrutinee))?;
-                self.bindings.insert(head.text.clone(), h);
-            }
-            if tail.text != "_" && !tail.text.is_empty() {
-                let t = self.push(ValueType::ListRef, Operation::TailInts(scrutinee))?;
-                self.bindings.insert(tail.text.clone(), t);
-            }
-            let res = self.block(&arm.body)?;
-            if let Some(prev) = saved_head {
-                self.bindings.insert(head.text.clone(), prev);
-            } else {
-                self.bindings.remove(&head.text);
-            }
-            if let Some(prev) = saved_tail {
-                self.bindings.insert(tail.text.clone(), prev);
-            } else {
-                self.bindings.remove(&tail.text);
-            }
-            Ok(res)
-        } else {
-            self.block(&arm.body)
-        }
     }
 }

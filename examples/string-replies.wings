@@ -25,12 +25,21 @@ actor StringReplies {
     data = bytes::fill(1, 9)
     9
   }
-  on reply done(id: req, status: int, result: str) {
+  on reply done(id: req, res: Reply<str>) {
     gc()
-    let bytes = result.bytes()
-    let length = bytes.len()
-    let edges = if length == 0 { 0 } else { bytes.at(0) + bytes.at(length - 1) }
-    data = bytes::fill(24, 0).set_i64(0, 9).set_i64(8, length).set_i64(16, edges)
+    let status = match res {
+      Reply::Ok(result) => {
+        let bytes = result.bytes()
+        let length = bytes.len()
+        let edges = if length == 0 { 0 } else { bytes.at(0) + bytes.at(length - 1) }
+        data = bytes::fill(24, 0).set_i64(0, 9).set_i64(8, length).set_i64(16, edges)
+        0
+      }
+      Reply::Timeout => { data = bytes::fill(24, 0).set_i64(0, 9); 1 }
+      Reply::Cancelled => { data = bytes::fill(24, 0).set_i64(0, 9); 2 }
+      Reply::Failed(_) => { data = bytes::fill(24, 0).set_i64(0, 9); 3 }
+      Reply::Dead => { data = bytes::fill(24, 0).set_i64(0, 9); 4 }
+    }
     gc()
     self ! mark(status)
   }

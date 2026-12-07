@@ -29,6 +29,8 @@ enum HeapReadKey {
     RecordField(usize, usize),
     HeadInt(usize),
     TailInts(usize),
+    HeadRef(usize),
+    TailRefs(usize),
     BytesLen(usize),
     StringLen(usize),
     IsEmptyInts(usize),
@@ -118,6 +120,36 @@ impl RecordAnalysis {
                         seen_undo.push(key);
                     }
                 }
+                Operation::HeadRef(value) => {
+                    let src = resolve(&forwarded, value);
+                    if let Operation::PrependRef(head, _) = function.instructions[src].operation {
+                        forwarded[index] = Some(resolve(&forwarded, head));
+                        forwarded_use[src] = true;
+                        continue;
+                    }
+                    let key = HeapReadKey::HeadRef(src);
+                    if let Some(&prev) = seen_reads.get(&key) {
+                        forwarded[index] = Some(prev);
+                    } else {
+                        seen_reads.insert(key, index);
+                        seen_undo.push(key);
+                    }
+                }
+                Operation::TailRefs(value) => {
+                    let src = resolve(&forwarded, value);
+                    if let Operation::PrependRef(_, tail) = function.instructions[src].operation {
+                        forwarded[index] = Some(resolve(&forwarded, tail));
+                        forwarded_use[src] = true;
+                        continue;
+                    }
+                    let key = HeapReadKey::TailRefs(src);
+                    if let Some(&prev) = seen_reads.get(&key) {
+                        forwarded[index] = Some(prev);
+                    } else {
+                        seen_reads.insert(key, index);
+                        seen_undo.push(key);
+                    }
+                }
                 Operation::BytesLen(value) => {
                     let key = HeapReadKey::BytesLen(resolve(&forwarded, value));
                     if let Some(&prev) = seen_reads.get(&key) {
@@ -191,7 +223,9 @@ impl RecordAnalysis {
             }
             if matches!(
                 function.instructions[index].operation,
-                Operation::RecordNew { .. } | Operation::PrependInt(_, _)
+                Operation::RecordNew { .. }
+                    | Operation::PrependInt(_, _)
+                    | Operation::PrependRef(_, _)
             ) && !escapes[index]
                 && forwarded_use[index]
             {
@@ -349,6 +383,10 @@ impl RecordAnalysis {
             Operation::PrependInt(_, tail) => {
                 self.retract_elided(function, tail);
             }
+            Operation::PrependRef(head, tail) => {
+                self.retract_elided(function, head);
+                self.retract_elided(function, tail);
+            }
             _ => {}
         }
     }
@@ -366,6 +404,14 @@ impl RecordAnalysis {
                 }
                 Operation::PrependInt(_, tail) if function.instructions[tail].ty.is_reference() => {
                     self.expand_root(function, tail, out);
+                }
+                Operation::PrependRef(head, tail) => {
+                    if function.instructions[head].ty.is_reference() {
+                        self.expand_root(function, head, out);
+                    }
+                    if function.instructions[tail].ty.is_reference() {
+                        self.expand_root(function, tail, out);
+                    }
                 }
                 _ => {}
             }
@@ -421,6 +467,8 @@ impl RecordAnalysis {
             if let Operation::RecordField { value, .. }
             | Operation::HeadInt(value)
             | Operation::TailInts(value)
+            | Operation::HeadRef(value)
+            | Operation::TailRefs(value)
             | Operation::IsEmptyInts(value) = *op
             {
                 let cand = resolve(&self.forwarded, value);
@@ -456,7 +504,7 @@ impl RecordAnalysis {
                             function.instructions[reg].ty != wings_abi::ValueType::RequestId
                         })
                 }
-                Operation::PrependInt(_, _) => true,
+                Operation::PrependInt(_, _) | Operation::PrependRef(_, _) => true,
                 _ => false,
             };
             if is_inline_target {
@@ -487,6 +535,7 @@ impl RecordAnalysis {
                 || matches!(
                     op,
                     Operation::Collect
+                        | Operation::Fail(_)
                         | Operation::RecordNew { .. }
                         | Operation::BytesLiteral(_)
                         | Operation::StringLiteral(_)

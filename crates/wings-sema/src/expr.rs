@@ -13,6 +13,10 @@ impl Checker {
         self.expr_depth += 1;
         let ty = self.expression_inner(expression, scope);
         self.expr_depth -= 1;
+        if matches!(ty, Type::Optional(_)) {
+            self.optional_expr_types
+                .insert((expression.span.start, expression.span.end), ty.clone());
+        }
         ty
     }
 
@@ -40,7 +44,7 @@ impl Checker {
             ExprKind::Bytes(_) => Type::Bytes,
             ExprKind::Boolean(_) => Type::Bool,
             ExprKind::Unit => Type::Unit,
-            ExprKind::Null => Type::NullPid,
+            ExprKind::Null => Type::Null,
             ExprKind::SelfPid => {
                 if !self.effects_allowed {
                     self.error(
@@ -87,15 +91,7 @@ impl Checker {
                 .resolve(name, scope)
                 .map_or(Type::Unknown, |symbol| self.symbols[symbol].ty.clone()),
             ExprKind::List { elements, tail } => {
-                for elem in elements {
-                    let ty = self.expression(elem, scope);
-                    self.require(&ty, &Type::Int, elem.span);
-                }
-                if let Some(tail_expr) = tail {
-                    let ty = self.expression(tail_expr, scope);
-                    self.require(&ty, &Type::IntList, tail_expr.span);
-                }
-                Type::IntList
+                self.check_list_literal(elements, tail.as_deref(), expression.span, scope)
             }
             ExprKind::StructInit { name, base, fields } => {
                 let Some((sym, schema)) = self.structs.get(&name.text).cloned() else {
@@ -177,44 +173,20 @@ impl Checker {
                 }
                 Type::Unknown
             }
+            ExprKind::Path { namespace, member } => {
+                self.check_path_expr(namespace, member, expression.span)
+            }
             ExprKind::StaticCall {
                 namespace,
                 method,
                 arguments,
+            } => self.check_static_call_expr(namespace, method, arguments, expression.span, scope),
+            ExprKind::NamedStaticCall {
+                namespace,
+                method,
+                fields,
             } => {
-                let arg_types: Vec<Type> = arguments
-                    .iter()
-                    .map(|arg| self.expression(arg, scope))
-                    .collect();
-                match (namespace.text.as_str(), method.text.as_str()) {
-                    ("bytes", "fill") => {
-                        if arguments.len() != 2 {
-                            self.error(
-                                "T013",
-                                format!(
-                                    "bytes::fill expects 2 arguments (len, byte), found {}",
-                                    arguments.len()
-                                ),
-                                expression.span,
-                            );
-                        }
-                        for (ty, arg) in arg_types.iter().zip(arguments) {
-                            self.require(ty, &Type::Int, arg.span);
-                        }
-                        Type::Bytes
-                    }
-                    _ => {
-                        self.error(
-                            "T012",
-                            format!(
-                                "unknown static function '{}::{}'",
-                                namespace.text, method.text
-                            ),
-                            expression.span,
-                        );
-                        Type::Unknown
-                    }
-                }
+                self.check_named_static_call_expr(namespace, method, fields, expression.span, scope)
             }
             ExprKind::MethodCall {
                 receiver,
@@ -229,13 +201,14 @@ impl Checker {
                 if matches!(recv_ty, Type::Unknown) {
                     return Type::Unknown;
                 }
+                if let Some(ty) =
+                    self.check_list_method(&recv_ty, method, arguments, &arg_types, expression.span)
+                {
+                    return ty;
+                }
                 let signature: Option<(&[Type], Type)> = match (&recv_ty, method.text.as_str()) {
                     (Type::Int, "to_str") => Some((&[], Type::String)),
                     (Type::Bool, "to_str") => Some((&[], Type::String)),
-                    (Type::IntList, "is_empty") => Some((&[], Type::Bool)),
-                    (Type::IntList, "head") => Some((&[], Type::Int)),
-                    (Type::IntList, "tail") => Some((&[], Type::IntList)),
-                    (Type::IntList, "push") => Some((&[Type::Int], Type::IntList)),
                     (Type::Bytes, "len") => Some((&[], Type::Int)),
                     (Type::Bytes, "is_empty") => Some((&[], Type::Bool)),
                     (Type::Bytes, "at") => Some((&[Type::Int], Type::Int)),
@@ -248,9 +221,7 @@ impl Checker {
                     (Type::String, "at") => Some((&[Type::Int], Type::Int)),
                     (Type::String, "slice") => Some((&[Type::Int, Type::Int], Type::String)),
                     (Type::String, "bytes") => Some((&[], Type::Bytes)),
-                    (Type::Pid | Type::ActorPid(_) | Type::NullPid, "is_null") => {
-                        Some((&[], Type::Bool))
-                    }
+                    (Type::Optional(_) | Type::Null, "is_null") => Some((&[], Type::Bool)),
                     (Type::RequestId, "cancel") => {
                         if !self.effects_allowed {
                             self.error(
@@ -380,7 +351,7 @@ impl Checker {
                         } else if let Some(arg) = arguments.first() {
                             self.require(&arg_types[0], &Type::String, arg.span);
                         }
-                        Type::Unit
+                        Type::Never
                     }
                     "hostcall" => {
                         if !self.effects_allowed {
@@ -416,52 +387,7 @@ impl Checker {
                     }
                 }
             }
-            ExprKind::If {
-                condition,
-                then_branch,
-                else_branch,
-            } => {
-                // Iteratively walk `else if` chains so valid >64-branch chains
-                // folded by the parser do not trip `MAX_EXPR_DEPTH`.
-                let mut cur_cond = condition;
-                let mut cur_then = then_branch;
-                let mut cur_else = else_branch;
-                let mut branch_types: Vec<(Type, Span)> = Vec::new();
-                loop {
-                    let condition_type = self.expression(cur_cond, scope);
-                    self.require(&condition_type, &Type::Bool, cur_cond.span);
-                    let then_type = self.block(cur_then, &mut scope.clone());
-                    branch_types.push((then_type, cur_then.span));
-                    let Some(else_block) = cur_else else {
-                        for (ty, span) in branch_types {
-                            self.require(&ty, &Type::Unit, span);
-                        }
-                        break Type::Unit;
-                    };
-                    if let Some(Expr {
-                        kind:
-                            ExprKind::If {
-                                condition: next_cond,
-                                then_branch: next_then,
-                                else_branch: next_else,
-                            },
-                        ..
-                    }) = else_block.sole_if_expression()
-                    {
-                        cur_cond = next_cond;
-                        cur_then = next_then;
-                        cur_else = next_else;
-                        continue;
-                    }
-                    let mut acc = self.block(else_block, &mut scope.clone());
-                    let mut acc_span = else_block.span;
-                    for (ty, span) in branch_types.into_iter().rev() {
-                        acc = self.join_branch_types(&ty, &acc, acc_span);
-                        acc_span = span;
-                    }
-                    break acc;
-                }
-            }
+            ExprKind::If { .. } | ExprKind::IfLet { .. } => self.check_if_chain(expression, scope),
             ExprKind::Match { scrutinee, arms } => {
                 self.check_match(scrutinee, arms, expression.span, scope)
             }
@@ -498,37 +424,85 @@ impl Checker {
         for (operator, left_span, right, expr_span) in chain.into_iter().rev() {
             let right_type = self.expression(right, scope);
             left_type = match operator {
+                BinaryOperator::Coalesce => match &left_type {
+                    Type::Optional(inner) => {
+                        if matches!(right_type, Type::Optional(_) | Type::Null)
+                            && self.types_compatible(&right_type, &left_type)
+                        {
+                            left_type
+                        } else {
+                            self.require(&right_type, inner, right.span);
+                            (**inner).clone()
+                        }
+                    }
+                    Type::Null => right_type,
+                    Type::Unknown | Type::Never => right_type,
+                    other => {
+                        self.error(
+                            "T005",
+                            format!("'??' requires an optional type 'T?', found {other}"),
+                            left_span,
+                        );
+                        right_type
+                    }
+                },
                 BinaryOperator::And | BinaryOperator::Or => {
                     self.require(&left_type, &Type::Bool, left_span);
                     self.require(&right_type, &Type::Bool, right.span);
                     Type::Bool
                 }
                 BinaryOperator::Equal | BinaryOperator::NotEqual => {
-                    // Equality is symmetric: `a == b` must be well-typed
-                    // exactly when `b == a` is. Compatibility in either
-                    // direction means the types overlap (identical, null
-                    // against any pid, or a typed pid against bare `pid`).
-                    if !self.types_compatible(&left_type, &right_type)
-                        && !self.types_compatible(&right_type, &left_type)
-                    {
-                        self.error(
-                            "T005",
-                            format!("cannot compare {left_type} with {right_type}"),
-                            expr_span,
-                        );
-                    }
-                    if matches!(
-                        left_type,
-                        Type::Struct(_) | Type::IntList | Type::Bytes | Type::RequestId
-                    ) || matches!(
-                        right_type,
-                        Type::Struct(_) | Type::IntList | Type::Bytes | Type::RequestId
-                    ) {
-                        self.error(
-                            "T015",
-                            "heap references and request capabilities cannot be compared with == or !=",
-                            expr_span,
-                        );
+                    let either_null = left_type == Type::Null || right_type == Type::Null;
+                    if either_null {
+                        let non_null = if left_type == Type::Null {
+                            &right_type
+                        } else {
+                            &left_type
+                        };
+                        if !matches!(
+                            non_null,
+                            Type::Optional(_) | Type::Null | Type::Unknown | Type::Never
+                        ) {
+                            self.error(
+                                "T005",
+                                format!("cannot compare {left_type} with {right_type}"),
+                                expr_span,
+                            );
+                        }
+                    } else {
+                        if !self.types_compatible(&left_type, &right_type)
+                            && !self.types_compatible(&right_type, &left_type)
+                        {
+                            self.error(
+                                "T005",
+                                format!("cannot compare {left_type} with {right_type}"),
+                                expr_span,
+                            );
+                        }
+                        let is_uncomparable = |ty: &Type| {
+                            matches!(
+                                ty,
+                                Type::Struct(_)
+                                    | Type::Enum(_)
+                                    | Type::ExitReason
+                                    | Type::Reply(_)
+                                    | Type::List(_)
+                                    | Type::EmptyList
+                                    | Type::Bytes
+                                    | Type::RequestId
+                            ) || matches!(
+                                ty,
+                                Type::Optional(inner)
+                                    if !matches!(inner.as_ref(), Type::Pid | Type::ActorPid(_))
+                            )
+                        };
+                        if is_uncomparable(&left_type) || is_uncomparable(&right_type) {
+                            self.error(
+                                "T015",
+                                "heap references and request capabilities cannot be compared with == or !=",
+                                expr_span,
+                            );
+                        }
                     }
                     Type::Bool
                 }
@@ -536,10 +510,14 @@ impl Checker {
                     if left_type == Type::String {
                         self.require(&right_type, &Type::String, right.span);
                         Type::String
-                    } else if left_type == Type::Unknown && right_type == Type::String {
+                    } else if matches!(left_type, Type::Unknown | Type::Never)
+                        && right_type == Type::String
+                    {
                         Type::String
                     } else if left_type == Type::Unknown && right_type == Type::Unknown {
                         Type::Unknown
+                    } else if left_type == Type::Never && right_type == Type::Never {
+                        Type::Never
                     } else {
                         self.require(&left_type, &Type::Int, left_span);
                         self.require(&right_type, &Type::Int, right.span);
@@ -563,6 +541,10 @@ impl Checker {
                     Type::Int
                 }
             };
+            if matches!(left_type, Type::Optional(_)) {
+                self.optional_expr_types
+                    .insert((expr_span.start, expr_span.end), left_type.clone());
+            }
         }
         left_type
     }

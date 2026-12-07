@@ -2,11 +2,15 @@ mod lower;
 
 use std::path::Path;
 
-use wings_sema::{Analysis, analyze};
+use wings_sema::{Analysis, ModuleAnalysis, analyze, analyze_file};
 use wings_source::{SourceFile, SourceId};
 
 pub fn check(text: &str) -> Analysis {
     analyze(text)
+}
+
+pub fn check_file(path: &Path) -> ModuleAnalysis {
+    analyze_file(path)
 }
 
 /// Builds from an already-completed [`Analysis`] so callers that ran [`check`]
@@ -40,6 +44,30 @@ pub fn render_diagnostics(path: &str, text: &str, analysis: &Analysis) -> String
             position.character + 1,
             diagnostic.code,
             diagnostic.message,
+        ));
+    }
+    output
+}
+
+pub fn render_module_diagnostics(result: &ModuleAnalysis) -> String {
+    let mut output = String::new();
+    for entry in &result.diagnostics {
+        let text = result
+            .sources
+            .get(&entry.path)
+            .map(String::as_str)
+            .unwrap_or("");
+        let source = SourceFile::new(SourceId(0), text);
+        let position = source
+            .position(entry.diagnostic.span.start)
+            .unwrap_or_default();
+        output.push_str(&format!(
+            "{}:{}:{}: error[{}]: {}\n",
+            entry.path.display(),
+            position.line + 1,
+            position.character + 1,
+            entry.diagnostic.code,
+            entry.diagnostic.message,
         ));
     }
     output

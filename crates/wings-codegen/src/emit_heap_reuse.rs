@@ -213,12 +213,23 @@ pub(super) fn emit_inline_prepend_int(
     output: Value,
     value: usize,
     tail: usize,
+    is_ref_head: bool,
     donor: Option<Value>,
     roots: Option<ShadowRoots>,
     live: &[usize],
     registers: &[Value],
     exit: Block,
 ) -> Value {
+    let layout = if is_ref_head {
+        wings_abi::HEAP_LAYOUT_CONS_REF_LIST
+    } else {
+        wings_abi::HEAP_LAYOUT_CONS_LIST
+    };
+    let slow_op = if is_ref_head {
+        HEAP_PREPEND_REF
+    } else {
+        HEAP_PREPEND_INT
+    };
     let slow_tail = builder.create_block();
     builder.set_cold_block(slow_tail);
     let done = builder.create_block();
@@ -233,7 +244,7 @@ pub(super) fn emit_inline_prepend_int(
             builder.ins().icmp_imm(
                 IntCC::UnsignedLessThanOrEqual,
                 slot_layout,
-                i64::from(wings_abi::HEAP_LAYOUT_CONS_LIST),
+                i64::from(wings_abi::HEAP_LAYOUT_CONS_REF_LIST),
             )
         },
     );
@@ -244,12 +255,28 @@ pub(super) fn emit_inline_prepend_int(
         tail_slot_ptr,
         wings_abi::HEAP_SLOT_UNIQUE_OFFSET,
     );
+    if is_ref_head {
+        let (head_slot_ptr, _) = emit_inline_slot_checked(
+            builder,
+            pointer_type,
+            context,
+            registers[value],
+            slow_tail,
+            |builder, _| builder.ins().iconst(types::I8, 1),
+        );
+        builder.ins().store(
+            MemFlags::new(),
+            zero_i8,
+            head_slot_ptr,
+            wings_abi::HEAP_SLOT_UNIQUE_OFFSET,
+        );
+    }
     let alloc_fresh = |builder: &mut FunctionBuilder<'_>| {
         emit_inline_slot_alloc(
             builder,
             pointer_type,
             context,
-            wings_abi::HEAP_LAYOUT_CONS_LIST,
+            layout,
             registers[value],
             registers[tail],
             roots,
@@ -265,7 +292,7 @@ pub(super) fn emit_inline_prepend_int(
                     context,
                     budget,
                     heap_signature,
-                    HEAP_PREPEND_INT,
+                    slow_op,
                     registers[value],
                     output,
                     exit,
@@ -279,7 +306,7 @@ pub(super) fn emit_inline_prepend_int(
             pointer_type,
             context,
             donor_val,
-            wings_abi::HEAP_LAYOUT_CONS_LIST,
+            layout,
             registers[value],
             registers[tail],
             alloc_fresh,
@@ -300,7 +327,7 @@ pub(super) fn emit_inline_prepend_int(
         context,
         budget,
         heap_signature,
-        HEAP_PREPEND_INT,
+        slow_op,
         registers[value],
         output,
         exit,

@@ -62,15 +62,40 @@ pub(super) fn collect_assigned_block(
 
 pub(super) fn collect_assigned_arm(arm: &MatchArm, out: &mut BTreeSet<String>) {
     let mut shadowed = BTreeSet::new();
-    if let MatchPattern::ConsList { head, tail, .. } = &arm.pattern {
-        if head.text != "_" && !head.text.is_empty() {
-            shadowed.insert(head.text.clone());
-        }
-        if tail.text != "_" && !tail.text.is_empty() {
-            shadowed.insert(tail.text.clone());
-        }
-    }
+    collect_pattern_bindings(&arm.pattern, &mut shadowed);
     collect_assigned_block(&arm.body, &mut shadowed, out);
+}
+
+fn collect_pattern_bindings(pattern: &MatchPattern, shadowed: &mut BTreeSet<String>) {
+    match pattern {
+        MatchPattern::Binding(name) => {
+            if name.text != "_" && !name.text.is_empty() {
+                shadowed.insert(name.text.clone());
+            }
+        }
+        MatchPattern::ConsList { head, tail, .. } => {
+            if head.text != "_" && !head.text.is_empty() {
+                shadowed.insert(head.text.clone());
+            }
+            if tail.text != "_" && !tail.text.is_empty() {
+                shadowed.insert(tail.text.clone());
+            }
+        }
+        MatchPattern::EnumVariant { args, .. } => match args {
+            wings_syntax::ast::EnumPatternArgs::Unit => {}
+            wings_syntax::ast::EnumPatternArgs::Tuple(subpats) => {
+                for p in subpats {
+                    collect_pattern_bindings(p, shadowed);
+                }
+            }
+            wings_syntax::ast::EnumPatternArgs::Named(fields) => {
+                for (_, p) in fields {
+                    collect_pattern_bindings(p, shadowed);
+                }
+            }
+        },
+        _ => {}
+    }
 }
 
 pub(super) fn collect_assigned_expr(
@@ -115,6 +140,11 @@ pub(super) fn collect_assigned_expr(
                 collect_assigned_expr(arg, shadowed, out);
             }
         }
+        ExprKind::NamedStaticCall { fields, .. } => {
+            for (_, val) in fields {
+                collect_assigned_expr(val, shadowed, out);
+            }
+        }
         ExprKind::StaticCall { arguments, .. } | ExprKind::Call { arguments, .. } => {
             for arg in arguments {
                 collect_assigned_expr(arg, shadowed, out);
@@ -153,6 +183,23 @@ pub(super) fn collect_assigned_expr(
             collect_assigned_expr(timeout, shadowed, out);
             for arg in arguments {
                 collect_assigned_expr(arg, shadowed, out);
+            }
+        }
+        ExprKind::IfLet {
+            binding,
+            value,
+            then_branch,
+            else_branch,
+        } => {
+            collect_assigned_expr(value, shadowed, out);
+            let mut inner_shadow = shadowed.clone();
+            if binding.text != "_" && !binding.text.is_empty() {
+                inner_shadow.insert(binding.text.clone());
+            }
+            collect_assigned_block(then_branch, &mut inner_shadow, out);
+            if let Some(else_blk) = else_branch {
+                let mut else_shadow = shadowed.clone();
+                collect_assigned_block(else_blk, &mut else_shadow, out);
             }
         }
         ExprKind::If {

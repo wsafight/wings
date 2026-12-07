@@ -18,7 +18,7 @@ actor Helper {
   }
 }
 actor Main {
-  state helper: pid<Helper> = null
+  state helper: pid<Helper>? = null
   on boot -> int {
     let child = spawn(Helper)
     let pair = Pair { a: 1, b: 2 }
@@ -126,7 +126,7 @@ fn hover_position_boundaries_are_start_inclusive_and_end_exclusive() {
 #[test]
 fn hover_formats_message_types_for_one_way_and_reply_handlers() {
     let mut srv = server();
-    let text = "actor P { on tick(delta: int) { let x = 1 } on ask_me -> int => 1 on reply done(id: req, status: int, value: int) { let y = 1 } }";
+    let text = "actor P { on tick(delta: int) { let x = 1 } on ask_me -> int => 1 on reply done(id: req, res: Reply<int>) { let y = 1 } }";
     open_clean(&mut srv, text);
     let one_way = hover_value(&mut srv, text, text.find("tick").unwrap());
     assert_eq!(one_way["contents"]["value"], "tick: (delta: int) (one-way)");
@@ -135,7 +135,7 @@ fn hover_formats_message_types_for_one_way_and_reply_handlers() {
     let reply = hover_value(&mut srv, text, text.find("done").unwrap());
     assert_eq!(
         reply["contents"]["value"],
-        "done: (id: req, status: int, value: int) (reply)"
+        "done: (id: req, res: Reply<int>) (reply)"
     );
 }
 
@@ -377,7 +377,7 @@ fn completion_includes_keywords_types_builtins_methods_and_visible_symbols() {
 #[test]
 fn completion_suggests_reply_only_as_a_handler_modifier() {
     let mut srv = server();
-    let text = "actor P { on reply done(_: req, _: int, _: int) {} }";
+    let text = "actor P { on reply done(_: req, _: Reply<int>) {} }";
     open_clean(&mut srv, text);
     let start = text.find("reply").unwrap();
     for offset in [start, start + 2, start + "reply".len()] {

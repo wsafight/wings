@@ -12,8 +12,12 @@ use wings_syntax::ast::{
 };
 
 mod assigned;
+mod builtin_enums;
 mod effects;
+mod enum_ops;
 mod expr;
+mod format;
+mod match_ops;
 mod schema;
 mod stmt;
 
@@ -22,7 +26,7 @@ mod lowering_tests;
 
 use assigned::{collect_assigned_arm, collect_assigned_block, collect_assigned_expr};
 
-use schema::{build_external_actors, collect_actor_records, sema_type_to_value_type};
+use schema::{EnumLayout, build_external_actors, collect_actor_types, sema_type_to_value_type_mut};
 
 pub fn lower(analysis: &Analysis) -> Result<Program, String> {
     if !analysis.diagnostics.is_empty() {
@@ -71,11 +75,16 @@ fn lower_actor(
     let actor = &analysis.parsed.program.actors[actor_idx];
     let resolved_states = &analysis.actor_states[actor_idx];
     let tables = &analysis.actor_tables[actor_idx];
-    let mut records = collect_actor_records(&tables.structs)?;
+    let (mut records, enums, mut opt_schemas) = collect_actor_types(tables)?;
 
     let state_fields: Vec<(String, ValueType)> = resolved_states
         .iter()
-        .map(|(name, ty)| Ok((name.clone(), sema_type_to_value_type(ty, &records)?)))
+        .map(|(name, ty)| {
+            Ok((
+                name.clone(),
+                sema_type_to_value_type_mut(ty, &mut records, &mut opt_schemas)?,
+            ))
+        })
         .collect::<Result<_, String>>()?;
 
     let (state_type, multi_state_schema) = match state_fields.as_slice() {
@@ -91,25 +100,33 @@ fn lower_actor(
         }
     };
 
-    let functions: HashMap<&str, (usize, ValueType)> = actor
-        .functions
+    let all_functions: Vec<(&wings_syntax::ast::Function, &wings_sema::FunctionSignature)> =
+        analysis
+            .parsed
+            .program
+            .functions
+            .iter()
+            .zip(&analysis.functions)
+            .chain(actor.functions.iter().zip(&tables.functions))
+            .collect();
+
+    let functions: HashMap<&str, (usize, ValueType, Vec<ValueType>)> = all_functions
         .iter()
-        .zip(&tables.functions)
         .enumerate()
         .map(|(index, (function, signature))| {
-            let ret = sema_type_to_value_type(&signature.result, &records)?;
-            Ok((function.name.text.as_str(), (index, ret)))
+            let ret =
+                sema_type_to_value_type_mut(&signature.result, &mut records, &mut opt_schemas)?;
+            let params = signature
+                .parameters
+                .iter()
+                .map(|(_, ty)| sema_type_to_value_type_mut(ty, &mut records, &mut opt_schemas))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((function.name.text.as_str(), (index, ret, params)))
         })
         .collect::<Result<_, String>>()?;
 
     let mut procedures = Vec::new();
-    for (function, signature) in actor.functions.iter().zip(&tables.functions) {
-        let mut lowerer = Lowerer {
-            functions: functions.clone(),
-            records: &records,
-            ..Lowerer::default()
-        };
-        let state = lowerer.push(ValueType::Unit, Operation::Constant(0))?;
+    for (function, signature) in &all_functions {
         let parameters = signature
             .parameters
             .iter()
@@ -117,10 +134,22 @@ fn lower_actor(
             .map(|(index, (name, ty))| {
                 Ok((
                     positional_parameter_name(name, index),
-                    sema_type_to_value_type(ty, &records)?,
+                    sema_type_to_value_type_mut(ty, &mut records, &mut opt_schemas)?,
                 ))
             })
             .collect::<Result<Vec<_>, String>>()?;
+        let result_ty =
+            sema_type_to_value_type_mut(&signature.result, &mut records, &mut opt_schemas)?;
+        let mut lowerer = Lowerer {
+            functions: functions.clone(),
+            records: std::mem::take(&mut records),
+            opt_schemas: std::mem::take(&mut opt_schemas),
+            optional_expr_types: Some(&analysis.optional_expr_types),
+            list_elem_types: Some(&analysis.list_elem_types),
+            enums: Some(&enums),
+            ..Lowerer::default()
+        };
+        let state = lowerer.push(ValueType::Unit, Operation::Constant(0))?;
         for (index, (name, ty)) in parameters.iter().enumerate() {
             let register = lowerer.push(*ty, Operation::Argument(index))?;
             if !name.starts_with('$') {
@@ -128,7 +157,9 @@ fn lower_actor(
             }
         }
         let reply = lowerer.block(&function.body)?;
-        let result_ty = sema_type_to_value_type(&signature.result, &records)?;
+        let reply = lowerer.coerce_value(reply, result_ty)?;
+        records = lowerer.records;
+        opt_schemas = lowerer.opt_schemas;
         procedures.push(Procedure {
             name: function.name.text.clone(),
             parameters,
@@ -150,17 +181,25 @@ fn lower_actor(
 
     let mut init_lowerer = Lowerer {
         functions: functions.clone(),
-        records: &records,
+        records: std::mem::take(&mut records),
+        opt_schemas: std::mem::take(&mut opt_schemas),
+        optional_expr_types: Some(&analysis.optional_expr_types),
+        list_elem_types: Some(&analysis.list_elem_types),
+        enums: Some(&enums),
         handlers: handler_ids.clone(),
         ..Lowerer::default()
     };
     let initial_state = match (actor.states.as_slice(), multi_state_schema) {
         ([], None) => init_lowerer.push(ValueType::Unit, Operation::Constant(0))?,
-        ([single], None) => init_lowerer.expression(&single.default)?,
+        ([single], None) => {
+            let reg = init_lowerer.expression(&single.default)?;
+            init_lowerer.coerce_value(reg, state_type)?
+        }
         (many, Some(schema)) => {
             let mut init_args = Vec::with_capacity(many.len());
-            for state_decl in many {
+            for (state_decl, (_, field_ty)) in many.iter().zip(&state_fields) {
                 let reg = init_lowerer.expression(&state_decl.default)?;
+                let reg = init_lowerer.coerce_value(reg, *field_ty)?;
                 if state_decl.name.text != "_" {
                     init_lowerer
                         .bindings
@@ -179,6 +218,8 @@ fn lower_actor(
         _ => unreachable!(),
     };
     let initial_reply = init_lowerer.push(ValueType::Unit, Operation::Constant(0))?;
+    records = init_lowerer.records;
+    opt_schemas = init_lowerer.opt_schemas;
     let initializer = Function {
         instructions: init_lowerer.instructions,
         state: initial_state,
@@ -190,12 +231,34 @@ fn lower_actor(
         if signature.parameters.len() > 64 {
             return Err("too many parameters: message exceeds 64 source parameters".into());
         }
+        let is_monitor = analysis
+            .monitor_handlers
+            .contains(&(actor.name.text.clone(), handler.name.text.clone()));
+        let builtin_enums::HandlerParamBridge {
+            source_parameters,
+            reply_bridge,
+            monitor_bridge,
+        } = builtin_enums::resolve_handler_params(
+            signature,
+            is_monitor,
+            &mut records,
+            &mut opt_schemas,
+        )?;
+        let reply_ty = signature
+            .reply
+            .as_ref()
+            .map(|ty| sema_type_to_value_type_mut(ty, &mut records, &mut opt_schemas))
+            .transpose()?;
         let mut lowerer = Lowerer {
             actor_name: actor.name.text.as_str(),
             external_actors,
             target_actors: Some(&analysis.target_actors),
+            optional_expr_types: Some(&analysis.optional_expr_types),
+            list_elem_types: Some(&analysis.list_elem_types),
             functions: functions.clone(),
-            records: &records,
+            records: std::mem::take(&mut records),
+            opt_schemas: std::mem::take(&mut opt_schemas),
+            enums: Some(&enums),
             handlers: handler_ids.clone(),
             ..Lowerer::default()
         };
@@ -222,17 +285,6 @@ fn lower_actor(
             _ => unreachable!(),
         }
 
-        let source_parameters = signature
-            .parameters
-            .iter()
-            .enumerate()
-            .map(|(index, (name, ty))| {
-                Ok((
-                    positional_parameter_name(name, index),
-                    sema_type_to_value_type(ty, &records)?,
-                ))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
         let expanded = source_parameters
             .iter()
             .any(|(_, ty)| matches!(ty, ValueType::RecordRef(_)));
@@ -252,18 +304,34 @@ fn lower_actor(
 
         let mut parameters = Vec::new();
         let mut nodes = 0;
+        let mut param_regs = Vec::with_capacity(source_parameters.len());
         for (index, (name, ty)) in source_parameters.iter().enumerate() {
             if completion.is_some() && index == 2 {
                 nodes = 0;
             }
             let register =
                 lowerer.message_parameter(*ty, name, expanded, &mut parameters, &mut nodes)?;
+            param_regs.push(register);
             if !name.starts_with('$') {
                 lowerer.bindings.insert(name.clone(), register);
             }
         }
+        if let Some((res_name, inner_vty)) = reply_bridge {
+            let synth =
+                lowerer.synthesize_reply_from_status(param_regs[1], param_regs[2], inner_vty)?;
+            if !res_name.starts_with('$') {
+                lowerer.bindings.insert(res_name, synth);
+            }
+        }
+        if let Some(reason_name) = monitor_bridge {
+            let synth = lowerer.synthesize_exit_reason_from_code(param_regs[1])?;
+            if !reason_name.starts_with('$') {
+                lowerer.bindings.insert(reason_name, synth);
+            }
+        }
 
         let reply = lowerer.block(&handler.body)?;
+        let reply = lowerer.coerce_value(reply, reply_ty.unwrap_or(ValueType::Unit))?;
 
         let final_state = match (state_fields.as_slice(), multi_state_schema) {
             ([], None) => raw_state,
@@ -287,17 +355,15 @@ fn lower_actor(
             }
             _ => unreachable!(),
         };
+        records = lowerer.records;
+        opt_schemas = lowerer.opt_schemas;
 
         handlers.push(Handler {
             name: handler.name.text.clone(),
             parameters,
             source_parameters: (expanded && !signature.is_reply)
                 .then(|| source_parameters.iter().map(|(_, ty)| *ty).collect()),
-            reply: signature
-                .reply
-                .as_ref()
-                .map(|ty| sema_type_to_value_type(ty, &records))
-                .transpose()?,
+            reply: reply_ty,
             completion,
             function: Function {
                 instructions: lowerer.instructions,
@@ -325,14 +391,21 @@ struct Lowerer<'program> {
     actor_name: &'program str,
     external_actors: &'program [ExternalActor],
     target_actors: Option<&'program HashMap<(usize, usize), String>>,
-    records: &'program [wings_abi::RecordSchema],
+    optional_expr_types: Option<&'program HashMap<(usize, usize), Type>>,
+    list_elem_types: Option<&'program HashMap<(usize, usize), Type>>,
+    records: Vec<wings_abi::RecordSchema>,
+    opt_schemas: Vec<(ValueType, u16)>,
+    enums: Option<&'program HashMap<String, EnumLayout>>,
     bindings: BTreeMap<String, Register>,
     shadow_scopes: Vec<BTreeMap<String, Option<Register>>>,
     instructions: Vec<Instruction>,
-    functions: HashMap<&'program str, (usize, ValueType)>,
+    functions: HashMap<&'program str, (usize, ValueType, Vec<ValueType>)>,
     expression_depth: usize,
     handlers: HashMap<&'program str, usize>,
     temp_counter: usize,
+    diverging: std::collections::HashSet<Register>,
+    diverging_branch_inputs: HashMap<Register, (Register, Register)>,
+    null_regs: std::collections::HashSet<Register>,
 }
 
 impl Lowerer<'_> {
@@ -507,206 +580,7 @@ impl Lowerer<'_> {
         }
         Ok(())
     }
-
-    fn lower_branch_with<FThen, FElse>(
-        &mut self,
-        condition: Register,
-        mutated_keys: &[String],
-        mut emit_then: FThen,
-        mut emit_else: FElse,
-    ) -> Result<Register, String>
-    where
-        FThen: FnMut(&mut Self) -> Result<Register, String>,
-        FElse: FnMut(&mut Self) -> Result<Register, String>,
-    {
-        let outer = self.bindings.clone();
-        self.push(ValueType::Unit, Operation::If(condition))?;
-
-        self.bindings = outer.clone();
-        let then_val = emit_then(self)?;
-        let then_bindings = self.bindings.clone();
-
-        let mut then_vec = Vec::with_capacity(1 + mutated_keys.len());
-        then_vec.push(then_val);
-        for key in mutated_keys {
-            then_vec.push(then_bindings[key]);
-        }
-        let phi_types: Vec<ValueType> = then_vec
-            .iter()
-            .map(|&reg| self.instructions[reg].ty)
-            .collect();
-        self.push(ValueType::Unit, Operation::Else(then_vec))?;
-
-        self.bindings = outer.clone();
-        let else_val = emit_else(self)?;
-        let mut else_vec = Vec::with_capacity(1 + mutated_keys.len());
-        else_vec.push(else_val);
-        for key in mutated_keys {
-            else_vec.push(self.bindings[key]);
-        }
-
-        let merged_base = self.push(phi_types[0], Operation::EndIf(else_vec))?;
-        for (idx, &ty) in phi_types.iter().enumerate().skip(1) {
-            self.push(ty, Operation::PhiValue(idx))?;
-        }
-        self.bindings = outer;
-        for (idx, key) in mutated_keys.iter().enumerate() {
-            self.bindings.insert(key.clone(), merged_base + 1 + idx);
-        }
-        Ok(merged_base)
-    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::check;
-
-    #[test]
-    fn named_message_parameters_expand_to_typed_leaves_and_rebuild_independent_records() {
-        let program = lower(&check(
-            r#"
-            actor P {
-                struct Empty {}
-                struct Saved { value: int }
-                struct A { text: str, values: [int] }
-                struct B { a: A, empty: Empty, saved: Saved, data: bytes, flag: bool, unit: () }
-                state n = 0
-                fn make() -> B => B {
-                    a: A { text: "中", values: [] },
-                    empty: Empty {},
-                    saved: Saved { value: 7 },
-                    data: b"",
-                    flag: true,
-                    unit: (),
-                }
-                on store(value: B) { gc(); n = value.a.text.len() }
-                on start { self ! store(make()) }
-                on query(value: B) -> int { value.saved.value; 1 }
-                on reply done(id: req, status: int, result: int) {}
-                on ask_it { let _ = self.ask(query(make()), timeout: 1_000, then: done) }
-            }
-            "#,
-        ))
-        .unwrap();
-        for index in [0, 2] {
-            assert_eq!(
-                program.handlers[index]
-                    .parameters
-                    .iter()
-                    .map(|(_, ty)| *ty)
-                    .collect::<Vec<_>>(),
-                vec![
-                    ValueType::StringRef,
-                    ValueType::ListRef,
-                    ValueType::Int,
-                    ValueType::BytesRef,
-                    ValueType::Bool,
-                    ValueType::Unit
-                ]
-            );
-            assert_eq!(
-                program.handlers[index]
-                    .function
-                    .instructions
-                    .iter()
-                    .filter(|instruction| matches!(
-                        instruction.operation,
-                        Operation::RecordNew { .. }
-                    ))
-                    .count(),
-                4
-            );
-        }
-        let start = &program.handlers[1].function;
-        assert!(start.instructions.iter().any(|instruction| matches!(
-            &instruction.operation,
-            Operation::SendSelf { arguments, .. } if arguments.len() == 6
-        )));
-    }
-
-    #[test]
-    fn multi_state_and_loops_and_deep_assign_validate_cleanly() {
-        let program = lower(&check(
-            r#"
-            actor Demo {
-                struct Inner { count: int, label: str }
-                struct Outer { inner: Inner, ok: bool }
-                state count = 0
-                state tag = "init"
-                state data = Outer { inner: Inner { count: 1, label: "a" }, ok: true }
-
-                fn sum_range(limit: int) -> int {
-                    let total = 0
-                    for i in 1..=limit {
-                        if i % 2 == 0 {
-                            total += i
-                        }
-                    }
-                    total
-                }
-
-                on step(n: int) -> str {
-                    count += sum_range(n)
-                    data.inner.count += 1
-                    data.inner.label += "!"
-                    tag = f"{data.inner.label}:{count}"
-                    tag
-                }
-
-                on read_only -> int => count
-            }
-            "#,
-        ))
-        .unwrap();
-        program.validate().unwrap();
-        assert_eq!(program.records.len(), 3); // Inner, Outer, $State
-        // read_only handler does not allocate a new $State record!
-        assert!(
-            !program.handlers[1]
-                .function
-                .instructions
-                .iter()
-                .any(|inst| matches!(inst.operation, Operation::RecordNew { .. }))
-        );
-    }
-
-    #[test]
-    fn rejects_empty_and_multiple_actors_after_static_check() {
-        for source in [
-            "",
-            "actor A { state count = 0 } actor B { state count = 0 }",
-        ] {
-            assert!(check(source).diagnostics.is_empty());
-            assert!(
-                lower(&check(source))
-                    .unwrap_err()
-                    .contains("exactly one actor")
-            );
-        }
-    }
-
-    #[test]
-    fn lowering_operation_limit_is_inclusive() {
-        let source = format!(
-            "actor P {{ state count = 0; on work {{ {} }} }}",
-            "0;".repeat(MAX_OPERATIONS - 2)
-        );
-        assert!(check(&source).diagnostics.is_empty());
-        let program = lower(&check(&source)).unwrap();
-        assert_eq!(
-            program.handlers[0].function.instructions.len(),
-            MAX_OPERATIONS
-        );
-        let source = format!(
-            "actor P {{ state count = 0; on work {{ {} }} }}",
-            "0;".repeat(MAX_OPERATIONS - 1)
-        );
-        assert!(check(&source).diagnostics.is_empty());
-        assert!(
-            lower(&check(&source))
-                .unwrap_err()
-                .contains("exceeds 4096 operations")
-        );
-    }
-}
+mod tests;

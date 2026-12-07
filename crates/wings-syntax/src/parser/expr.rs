@@ -279,19 +279,20 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                 continue;
             }
             let (operator, precedence) = match self.current().kind {
-                TokenKind::OrOr => (BinaryOperator::Or, 3),
-                TokenKind::AndAnd => (BinaryOperator::And, 4),
-                TokenKind::EqualEqual => (BinaryOperator::Equal, 5),
-                TokenKind::NotEqual => (BinaryOperator::NotEqual, 5),
-                TokenKind::Less => (BinaryOperator::Less, 5),
-                TokenKind::LessEqual => (BinaryOperator::LessEqual, 5),
-                TokenKind::Greater => (BinaryOperator::Greater, 5),
-                TokenKind::GreaterEqual => (BinaryOperator::GreaterEqual, 5),
-                TokenKind::Plus => (BinaryOperator::Add, 6),
-                TokenKind::Minus => (BinaryOperator::Subtract, 6),
-                TokenKind::Star => (BinaryOperator::Multiply, 7),
-                TokenKind::Slash => (BinaryOperator::Divide, 7),
-                TokenKind::Percent => (BinaryOperator::Remainder, 7),
+                TokenKind::QuestionQuestion => (BinaryOperator::Coalesce, 3),
+                TokenKind::OrOr => (BinaryOperator::Or, 4),
+                TokenKind::AndAnd => (BinaryOperator::And, 5),
+                TokenKind::EqualEqual => (BinaryOperator::Equal, 6),
+                TokenKind::NotEqual => (BinaryOperator::NotEqual, 6),
+                TokenKind::Less => (BinaryOperator::Less, 6),
+                TokenKind::LessEqual => (BinaryOperator::LessEqual, 6),
+                TokenKind::Greater => (BinaryOperator::Greater, 6),
+                TokenKind::GreaterEqual => (BinaryOperator::GreaterEqual, 6),
+                TokenKind::Plus => (BinaryOperator::Add, 7),
+                TokenKind::Minus => (BinaryOperator::Subtract, 7),
+                TokenKind::Star => (BinaryOperator::Multiply, 8),
+                TokenKind::Slash => (BinaryOperator::Divide, 8),
+                TokenKind::Percent => (BinaryOperator::Remainder, 8),
                 _ => break,
             };
             if precedence < minimum {

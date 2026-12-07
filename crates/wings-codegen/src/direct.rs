@@ -106,6 +106,8 @@ pub(super) fn summarize_direct_function(
             | Operation::IsEmptyInts(_)
             | Operation::HeadInt(_)
             | Operation::TailInts(_)
+            | Operation::HeadRef(_)
+            | Operation::TailRefs(_)
             | Operation::RecordField { .. } => {
                 uses_heap = true;
                 let Some(next) = base_steps.checked_add(2) else {
@@ -113,7 +115,10 @@ pub(super) fn summarize_direct_function(
                 };
                 base_steps = next;
             }
-            Operation::EmptyInts | Operation::PrependInt(_, _) | Operation::RecordNew { .. } => {
+            Operation::EmptyInts
+            | Operation::PrependInt(_, _)
+            | Operation::PrependRef(_, _)
+            | Operation::RecordNew { .. } => {
                 uses_heap = true;
                 let Some(next) = base_steps.checked_add(2) else {
                     return DirectSummary::default();

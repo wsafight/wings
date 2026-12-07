@@ -7,9 +7,13 @@ pub const BUILTIN_TYPES: &[(&str, Type)] = &[
     ("bytes", Type::Bytes),
     ("pid", Type::Pid),
     ("req", Type::RequestId),
+    ("ExitReason", Type::ExitReason),
 ];
 
-fn builtin_type(name: &str) -> Option<Type> {
+pub(super) fn builtin_type(name: &str) -> Option<Type> {
+    if name == "Reply" {
+        return Some(Type::Reply(Box::new(Type::Unknown)));
+    }
     BUILTIN_TYPES
         .iter()
         .find(|(spelling, _)| *spelling == name)
@@ -33,6 +37,7 @@ impl Checker {
             self.error("T020", "struct names must use PascalCase", decl.name.span);
         }
         if self.structs.contains_key(&decl.name.text)
+            || self.enums.contains_key(&decl.name.text)
             || self.actor_symbols.contains_key(&decl.name.text)
             || builtin_type(&decl.name.text).is_some()
         {
@@ -84,6 +89,10 @@ impl Checker {
         if target_actor == self.current_actor {
             return;
         }
+        if let Type::Optional(inner) | Type::Reply(inner) | Type::List(inner) = ty {
+            self.check_cross_actor_struct(target_actor, inner, span);
+            return;
+        }
         if let Type::Struct(struct_name) = ty {
             let caller_fields = self.structs.get(struct_name).map(|(_, f)| f);
             let target_fields = self
@@ -108,60 +117,176 @@ impl Checker {
                     );
                 }
             }
+        } else if let Type::Enum(enum_name) = ty {
+            let caller_variants = self.enums.get(enum_name).map(|e| &e.variants);
+            let target_variants = self
+                .actor_enums
+                .get(target_actor)
+                .and_then(|e| e.get(enum_name))
+                .map(|e| &e.variants);
+            match (caller_variants, target_variants) {
+                (Some(cv), Some(tv)) if cv == tv => {
+                    let variants_clone = cv.clone();
+                    for v in &variants_clone {
+                        match &v.fields {
+                            EnumVariantFieldsSchema::Unit => {}
+                            EnumVariantFieldsSchema::Tuple(ts) => {
+                                for t in ts {
+                                    self.check_cross_actor_struct(target_actor, t, span);
+                                }
+                            }
+                            EnumVariantFieldsSchema::Named(fs) => {
+                                for (_, t) in fs {
+                                    self.check_cross_actor_struct(target_actor, t, span);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    self.error(
+                        "T019",
+                        format!(
+                            "cross-actor message enum '{enum_name}' must be declared as a shared top-level enum"
+                        ),
+                        span,
+                    );
+                }
+            }
         }
     }
 
     pub(super) fn expandable_struct(&self, root: &str) -> bool {
-        pub(super) fn visit(structs: &StructMap, name: &str, nodes: &mut usize) -> bool {
-            *nodes += 1;
-            if *nodes > 64 {
-                return false;
-            }
-            let Some((_, fields)) = structs.get(name) else {
-                return false;
-            };
-            for (_, ty) in fields {
-                if let Type::Struct(nested) = ty {
-                    if !visit(structs, nested, nodes) {
-                        return false;
-                    }
-                } else {
-                    *nodes += 1;
-                    if *nodes > 64 {
-                        return false;
-                    }
-                }
-            }
-            true
-        }
-        let mut nodes = 0;
-        visit(&self.structs, root, &mut nodes)
+        self.message_nodes(&Type::Struct(root.to_owned()))
+            .is_some_and(|nodes| nodes <= 64)
+    }
+
+    pub(super) fn expandable_enum(&self, root: &str) -> bool {
+        self.message_nodes(&Type::Enum(root.to_owned()))
+            .is_some_and(|nodes| nodes <= 64)
     }
 
     pub(super) fn message_nodes(&self, ty: &Type) -> Option<usize> {
         // Saturate at 65 nodes once the budget is exceeded instead of reporting
-        // the type as unresolvable: `None` is reserved for struct types missing
-        // from the schema map, so oversized expansions still surface at the
-        // call site as T016 rather than being silently skipped.
-        pub(super) fn visit(structs: &StructMap, ty: &Type, nodes: &mut usize) -> bool {
+        // the type as unresolvable: `None` is reserved for struct/enum types
+        // missing from the schema map, so oversized expansions still surface at
+        // the call site as T016 rather than being silently skipped.
+        pub(super) fn visit(
+            structs: &StructMap,
+            enums: &EnumMap,
+            ty: &Type,
+            nodes: &mut usize,
+        ) -> bool {
             if *nodes > 64 {
                 return true;
             }
             *nodes += 1;
-            if let Type::Struct(name) = ty {
-                let Some((_, fields)) = structs.get(name) else {
-                    return false;
-                };
-                for (_, field_ty) in fields {
-                    if !visit(structs, field_ty, nodes) {
+            match ty {
+                Type::Struct(name) => {
+                    let Some((_, fields)) = structs.get(name) else {
+                        return false;
+                    };
+                    for (_, field_ty) in fields {
+                        if !visit(structs, enums, field_ty, nodes) {
+                            return false;
+                        }
+                    }
+                }
+                Type::Enum(name) => {
+                    let Some(entry) = enums.get(name) else {
+                        return false;
+                    };
+                    // 1 tag node + merged payload slots (same layout as lowering)
+                    *nodes += 1;
+                    let mut merged: Vec<(Type, usize)> = Vec::new();
+                    for variant in &entry.variants {
+                        let mut counts: Vec<(Type, usize)> = Vec::new();
+                        let field_iter: Vec<&Type> = match &variant.fields {
+                            EnumVariantFieldsSchema::Unit => Vec::new(),
+                            EnumVariantFieldsSchema::Tuple(ts) => ts.iter().collect(),
+                            EnumVariantFieldsSchema::Named(fs) => {
+                                fs.iter().map(|(_, t)| t).collect()
+                            }
+                        };
+                        for field_ty in field_iter {
+                            if let Some((_, c)) = counts.iter_mut().find(|(t, _)| t == field_ty) {
+                                *c += 1;
+                            } else {
+                                counts.push((field_ty.clone(), 1));
+                            }
+                        }
+                        for (t, c) in counts {
+                            if let Some((_, mc)) = merged.iter_mut().find(|(mt, _)| *mt == t) {
+                                *mc = (*mc).max(c);
+                            } else {
+                                merged.push((t, c));
+                            }
+                        }
+                    }
+                    for (slot_ty, count) in merged {
+                        for _ in 0..count {
+                            if !visit(structs, enums, &slot_ty, nodes) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                Type::ExitReason => {
+                    *nodes += 2;
+                }
+                Type::Reply(inner) => {
+                    *nodes += 4;
+                    if !visit(structs, enums, inner, nodes) {
                         return false;
                     }
                 }
+                Type::Optional(inner)
+                    if !matches!(inner.as_ref(), Type::Pid | Type::ActorPid(_)) =>
+                {
+                    // 2-field tagged record: (present: bool, value: T)
+                    *nodes += 1;
+                    if !visit(structs, enums, inner, nodes) {
+                        return false;
+                    }
+                }
+                _ => {}
             }
             true
         }
         let mut nodes = 0;
-        visit(&self.structs, ty, &mut nodes).then_some(nodes)
+        visit(&self.structs, &self.enums, ty, &mut nodes).then_some(nodes)
+    }
+
+    pub(super) fn contains_non_int_list(&self, ty: &Type) -> bool {
+        fn visit(structs: &StructMap, enums: &EnumMap, ty: &Type, depth: usize) -> bool {
+            if depth > 64 {
+                return false;
+            }
+            match ty {
+                Type::List(inner) => !matches!(inner.as_ref(), Type::Int | Type::Unknown),
+                Type::Optional(inner) | Type::Reply(inner) => {
+                    visit(structs, enums, inner, depth + 1)
+                }
+                Type::Struct(name) => structs.get(name).is_some_and(|(_, fields)| {
+                    fields
+                        .iter()
+                        .any(|(_, field_ty)| visit(structs, enums, field_ty, depth + 1))
+                }),
+                Type::Enum(name) => enums.get(name).is_some_and(|entry| {
+                    entry.variants.iter().any(|v| match &v.fields {
+                        EnumVariantFieldsSchema::Unit => false,
+                        EnumVariantFieldsSchema::Tuple(ts) => {
+                            ts.iter().any(|t| visit(structs, enums, t, depth + 1))
+                        }
+                        EnumVariantFieldsSchema::Named(fs) => {
+                            fs.iter().any(|(_, t)| visit(structs, enums, t, depth + 1))
+                        }
+                    })
+                }),
+                _ => false,
+            }
+        }
+        visit(&self.structs, &self.enums, ty, 0)
     }
 
     pub(super) fn resolve_type(&mut self, ty_expr: &TypeExpr) -> Type {
@@ -169,10 +294,16 @@ impl Checker {
             TypeKind::Unit => Type::Unit,
             TypeKind::List(inner) => {
                 let elem = self.resolve_type(inner);
-                if !matches!(elem, Type::Int | Type::Unknown) {
-                    self.error("T002", "only [int] lists are supported", ty_expr.span);
+                if matches!(elem, Type::RequestId | Type::Never) {
+                    self.error(
+                        "T002",
+                        format!("type '{elem}' cannot be stored in a list"),
+                        ty_expr.span,
+                    );
+                    Type::Unknown
+                } else {
+                    Type::List(Box::new(elem))
                 }
-                Type::IntList
             }
             TypeKind::ActorPid(actor_name) => {
                 if actor_name.text.is_empty() {
@@ -206,6 +337,12 @@ impl Checker {
                         symbol: sym,
                     });
                     Type::Struct(name.text.clone())
+                } else if let Some(entry) = self.enums.get(&name.text) {
+                    self.references.push(Reference {
+                        span: name.span,
+                        symbol: entry.symbol,
+                    });
+                    Type::Enum(name.text.clone())
                 } else {
                     self.error(
                         "T002",
@@ -216,6 +353,42 @@ impl Checker {
                         name.span,
                     );
                     Type::Unknown
+                }
+            }
+            TypeKind::Reply(inner_expr) => {
+                let inner = self.resolve_type(inner_expr);
+                if matches!(inner, Type::RequestId | Type::Never) {
+                    self.error(
+                        "T002",
+                        format!("type '{inner}' cannot be inside Reply<T>"),
+                        ty_expr.span,
+                    );
+                    Type::Unknown
+                } else {
+                    Type::Reply(Box::new(inner))
+                }
+            }
+            TypeKind::Optional(inner_expr) => {
+                let inner = self.resolve_type(inner_expr);
+                match inner {
+                    Type::Optional(_) => {
+                        self.error(
+                            "T002",
+                            "nested optional types 'T??' are not supported",
+                            ty_expr.span,
+                        );
+                        Type::Unknown
+                    }
+                    Type::Unit | Type::RequestId | Type::Never => {
+                        self.error(
+                            "T002",
+                            format!("type '{inner}' cannot be optional"),
+                            ty_expr.span,
+                        );
+                        Type::Unknown
+                    }
+                    Type::Unknown => Type::Unknown,
+                    other => Type::Optional(Box::new(other)),
                 }
             }
             TypeKind::Error => Type::Unknown,
@@ -261,20 +434,22 @@ impl Checker {
     }
 
     pub(super) fn types_compatible(&self, actual: &Type, expected: &Type) -> bool {
-        if matches!(actual, Type::Unknown) || matches!(expected, Type::Unknown) {
+        if matches!(actual, Type::Unknown | Type::Never) || matches!(expected, Type::Unknown) {
             return true;
         }
         if actual == expected {
             return true;
         }
-        // Widening only: a typed pid erases into bare `pid`, never the other
-        // way. A bare `pid` carries no actor evidence, so assigning it into a
-        // `pid<Actor>` binding — even the current actor's — would let a
-        // foreign process be messaged with this actor's handler table.
-        matches!(
-            (actual, expected),
-            (Type::NullPid, Type::Pid | Type::ActorPid(_)) | (Type::ActorPid(_), Type::Pid)
-        )
+        match (actual, expected) {
+            (Type::ActorPid(_), Type::Pid) => true,
+            (Type::Null, Type::Optional(_)) => true,
+            (Type::EmptyList, Type::List(_)) => true,
+            (Type::List(a), Type::List(b)) => self.types_compatible(a, b),
+            (Type::Optional(a), Type::Optional(b)) => self.types_compatible(a, b),
+            (Type::Reply(a), Type::Reply(b)) => self.types_compatible(a, b),
+            (a, Type::Optional(inner)) => self.types_compatible(a, inner),
+            _ => false,
+        }
     }
 
     pub(super) fn require(&mut self, actual: &Type, expected: &Type, span: Span) {
@@ -284,18 +459,37 @@ impl Checker {
     }
 
     pub(super) fn join_branch_types(&mut self, first: &Type, second: &Type, span: Span) -> Type {
-        if matches!(first, Type::Unknown) {
+        if matches!(first, Type::Unknown | Type::Never) {
             return second.clone();
         }
-        if matches!(second, Type::Unknown) {
+        if matches!(second, Type::Unknown | Type::Never) {
             return first.clone();
         }
         if first == second {
             return first.clone();
         }
         match (first, second) {
-            (Type::NullPid, Type::Pid | Type::ActorPid(_)) => second.clone(),
-            (Type::Pid | Type::ActorPid(_), Type::NullPid) => first.clone(),
+            (Type::Null, Type::Optional(_)) => second.clone(),
+            (Type::Optional(_), Type::Null) => first.clone(),
+            (Type::EmptyList, Type::List(_)) => second.clone(),
+            (Type::List(_), Type::EmptyList) => first.clone(),
+            (Type::List(a), Type::List(b)) => {
+                Type::List(Box::new(self.join_branch_types(a, b, span)))
+            }
+            (Type::Null, other) if !matches!(other, Type::Unit | Type::RequestId | Type::Null) => {
+                Type::Optional(Box::new(other.clone()))
+            }
+            (other, Type::Null) if !matches!(other, Type::Unit | Type::RequestId | Type::Null) => {
+                Type::Optional(Box::new(other.clone()))
+            }
+            (Type::Optional(a), Type::Optional(b)) => {
+                Type::Optional(Box::new(self.join_branch_types(a, b, span)))
+            }
+            (Type::Reply(a), Type::Reply(b)) => {
+                Type::Reply(Box::new(self.join_branch_types(a, b, span)))
+            }
+            (Type::Optional(a), b) if self.types_compatible(b, a) => first.clone(),
+            (a, Type::Optional(b)) if self.types_compatible(a, b) => second.clone(),
             (Type::Pid, Type::ActorPid(_)) | (Type::ActorPid(_), Type::Pid) => Type::Pid,
             _ => {
                 self.require(second, first, span);

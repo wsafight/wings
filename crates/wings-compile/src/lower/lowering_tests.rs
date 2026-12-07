@@ -1369,7 +1369,7 @@ fn null_match_on_nullable_pid_compares_against_null_pid() {
         actor P {
             state n = 0
             on t -> int {
-                let p: pid = null
+                let p: pid? = null
                 match p {
                     null => 1,
                     _ => 2,
@@ -1449,7 +1449,7 @@ fn null_self_and_spawn_lower_to_pid_operations() {
         actor P {
             state n = 0
             on t -> int {
-                let absent: pid = null
+                let absent: pid? = null
                 let mine = self
                 let child = spawn()
                 let named = spawn(P)
@@ -1570,7 +1570,12 @@ fn ask_lowers_to_request_with_linked_completion_callback() {
         actor P {
             state n = 0
             on compute(v: int) -> int { v * 2 }
-            on reply done(id: req, status: int, value: int) { n = value }
+            on reply done(id: req, res: Reply<int>) {
+                match res {
+                    Reply::Ok(value) => { n = value }
+                    _ => {}
+                }
+            }
             on t {
                 let child = spawn()
                 let pending = child.ask(compute(21), timeout: 1000, then: done)
@@ -1617,7 +1622,12 @@ fn record_typed_completion_is_recorded_in_handler_metadata() {
             struct Outcome { value: int }
             state n = 0
             on compute(v: int) -> Outcome { Outcome { value: v } }
-            on reply done(id: req, status: int, result: Outcome) { n = result.value }
+            on reply done(id: req, res: Reply<Outcome>) {
+                match res {
+                    Reply::Ok(result) => { n = result.value }
+                    _ => {}
+                }
+            }
             on t {
                 let _p = self.ask(compute(1), timeout: 1000, then: done)
             }
@@ -1635,7 +1645,12 @@ fn monitor_lowers_to_monitor_operation_with_handler_index() {
         r#"
         actor P {
             state n = 0
-            on down(dead: pid, reason: int) { n = reason }
+            on down(dead: pid, reason: ExitReason) {
+                n = match reason {
+                    ExitReason::Normal => 0,
+                    _ => 1,
+                }
+            }
             on t {
                 let child = spawn()
                 child.monitor(down)
@@ -2078,9 +2093,9 @@ fn record_reply_type_is_preserved_in_handler_metadata() {
     let program = lower_ok(
         r#"
         actor P {
-            struct Reply { value: int }
+            struct Answer { value: int }
             state n = 0
-            on query -> Reply { Reply { value: n } }
+            on query -> Answer { Answer { value: n } }
         }
         "#,
     );
@@ -2099,7 +2114,12 @@ fn lower_app_produces_one_program_per_actor_with_external_metadata() {
         }
         actor Main {
             state done = 0
-            on reply finished(id: req, status: int, value: int) { done = value }
+            on reply finished(id: req, res: Reply<int>) {
+                match res {
+                    Reply::Ok(value) => { done = value }
+                    _ => {}
+                }
+            }
             on boot {
                 let worker = spawn(Worker)
                 let _pending = worker.ask(compute(21), timeout: 1000, then: finished)
@@ -2281,7 +2301,7 @@ fn mixed_type_state_and_handler_matrix_validates() {
             state raw = b"\x01\x02"
             state items: [int] = []
             state meta = Meta { tag: "m" }
-            state target: pid = null
+            state target: pid? = null
             on touch(v: int) {
                 count += v
                 flag = !flag

@@ -18,19 +18,34 @@ pub enum TypeKind {
     Unit,
     List(Box<TypeExpr>),
     ActorPid(Name),
+    Reply(Box<TypeExpr>),
+    Optional(Box<TypeExpr>),
     Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportDecl {
+    pub path: String,
+    pub path_span: Span,
+    pub items: Vec<Name>,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Program {
+    pub imports: Vec<ImportDecl>,
     pub structs: Vec<StructDecl>,
+    pub enums: Vec<EnumDecl>,
+    pub functions: Vec<Function>,
     pub actors: Vec<Actor>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Actor {
+    pub is_pub: bool,
     pub name: Name,
     pub structs: Vec<StructDecl>,
+    pub enums: Vec<EnumDecl>,
     pub states: Vec<State>,
     pub handlers: Vec<Handler>,
     pub functions: Vec<Function>,
@@ -39,9 +54,32 @@ pub struct Actor {
 
 #[derive(Clone, Debug)]
 pub struct StructDecl {
+    pub is_pub: bool,
     pub name: Name,
     pub fields: Vec<Parameter>,
     pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumDecl {
+    pub is_pub: bool,
+    pub name: Name,
+    pub variants: Vec<EnumVariant>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumVariant {
+    pub name: Name,
+    pub fields: EnumVariantFields,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum EnumVariantFields {
+    Unit,
+    Tuple(Vec<TypeExpr>),
+    Named(Vec<Parameter>),
 }
 
 #[derive(Clone, Debug)]
@@ -69,6 +107,7 @@ pub struct Handler {
 
 #[derive(Clone, Debug)]
 pub struct Function {
+    pub is_pub: bool,
     pub name: Name,
     pub parameters: Vec<Parameter>,
     pub result: Option<TypeExpr>,
@@ -90,7 +129,7 @@ impl Block {
         }
         self.tail
             .as_deref()
-            .filter(|tail| matches!(tail.kind, ExprKind::If { .. }))
+            .filter(|tail| matches!(tail.kind, ExprKind::If { .. } | ExprKind::IfLet { .. }))
     }
 }
 
@@ -141,14 +180,32 @@ pub enum InterpolatedPart {
 }
 
 #[derive(Clone, Debug)]
+pub enum EnumPatternArgs {
+    Unit,
+    Tuple(Vec<MatchPattern>),
+    Named(Vec<(Name, MatchPattern)>),
+}
+
+#[derive(Clone, Debug)]
 pub enum MatchPattern {
     Wildcard(Span),
+    Binding(Name),
     Null(Span),
     Integer(i64, Span),
     Boolean(bool, Span),
     String(String, Span),
     EmptyList(Span),
-    ConsList { head: Name, tail: Name, span: Span },
+    ConsList {
+        head: Name,
+        tail: Name,
+        span: Span,
+    },
+    EnumVariant {
+        enum_name: Name,
+        variant: Name,
+        args: EnumPatternArgs,
+        span: Span,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -194,10 +251,19 @@ pub enum ExprKind {
         method: Name,
         arguments: Vec<Expr>,
     },
+    Path {
+        namespace: Name,
+        member: Name,
+    },
     StaticCall {
         namespace: Name,
         method: Name,
         arguments: Vec<Expr>,
+    },
+    NamedStaticCall {
+        namespace: Name,
+        method: Name,
+        fields: Vec<(Name, Expr)>,
     },
     Call {
         callee: Name,
@@ -230,6 +296,12 @@ pub enum ExprKind {
         then_branch: Block,
         else_branch: Option<Block>,
     },
+    IfLet {
+        binding: Name,
+        value: Box<Expr>,
+        then_branch: Block,
+        else_branch: Option<Block>,
+    },
     Match {
         scrutinee: Box<Expr>,
         arms: Vec<MatchArm>,
@@ -259,4 +331,5 @@ pub enum BinaryOperator {
     GreaterEqual,
     And,
     Or,
+    Coalesce,
 }

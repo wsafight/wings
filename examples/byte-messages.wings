@@ -72,8 +72,15 @@ actor ByteMessages {
 
   on compute(value: bytes) -> int { gc(); saved = value; score(value) }
 
-  on reply completed(id: req, status: int, value: int) {
-    saved = bytes::fill(8, 0).set_i64(0, status * 1000000000 + value + 1)
+  on reply completed(id: req, res: Reply<int>) {
+    let encoded = match res {
+      Reply::Ok(value) => value + 1,
+      Reply::Timeout => 1000000001,
+      Reply::Cancelled => 2000000001,
+      Reply::Failed(_) => 3000000001,
+      Reply::Dead => 4000000001,
+    }
+    saved = bytes::fill(8, 0).set_i64(0, encoded)
     gc()
   }
 

@@ -241,14 +241,16 @@ impl Checker {
                         if is_reply || reply.is_some() || parameters.len() != 2 {
                             self.error(
                                 "T018",
-                                "monitor handler must be a one-way 'on <name>(dead: pid, reason: int)' handler",
+                                "monitor handler must be a one-way 'on <name>(dead: pid, reason: ExitReason)' handler",
                                 handler.span,
                             );
                         } else {
                             if !matches!(target_ty, Type::Unknown) {
                                 self.require(&target_ty, &parameters[0].1, handler.span);
                             }
-                            self.require(&parameters[1].1, &Type::Int, handler.span);
+                            self.require(&parameters[1].1, &Type::ExitReason, handler.span);
+                            self.monitor_handlers
+                                .insert((self.current_actor.clone(), handler.text.clone()));
                         }
                     }
                 } else if !handler.text.is_empty() {
@@ -378,19 +380,22 @@ impl Checker {
                         ..
                     } = self.symbols[then_sym].ty.clone()
                     {
-                        if !is_reply || parameters.len() != 3 {
+                        if !is_reply || parameters.len() != 2 {
                             self.error(
                                 "T018",
                                 "'then:' handler must be declared with 'on reply'",
                                 then.span,
                             );
                         } else if let Some(expected_reply) = &target_reply {
-                            // The reply value must be assignable into the
-                            // declared parameter: passing (declared, reply)
-                            // here inverted that check and accepted narrowing
-                            // assignments such as a bare-pid reply into a
-                            // `pid<Actor>` parameter.
-                            self.require(expected_reply, &parameters[2].1, then.span);
+                            if let Type::Reply(reply_inner) = &parameters[1].1 {
+                                self.require(expected_reply, reply_inner, then.span);
+                            } else {
+                                self.require(
+                                    &Type::Reply(Box::new(expected_reply.clone())),
+                                    &parameters[1].1,
+                                    then.span,
+                                );
+                            }
                         }
                     }
                 } else if !then.text.is_empty() {

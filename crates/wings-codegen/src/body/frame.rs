@@ -38,10 +38,14 @@ pub(super) fn is_heap_op(operation: &Operation) -> bool {
         Operation::RecordNew { .. }
             | Operation::RecordField { .. }
             | Operation::Collect
+            | Operation::Fail(Some(_))
             | Operation::EmptyInts
             | Operation::PrependInt(_, _)
             | Operation::HeadInt(_)
             | Operation::TailInts(_)
+            | Operation::PrependRef(_, _)
+            | Operation::HeadRef(_)
+            | Operation::TailRefs(_)
             | Operation::IsEmptyInts(_)
             | Operation::FillBytes(_, _)
             | Operation::BytesLen(_)

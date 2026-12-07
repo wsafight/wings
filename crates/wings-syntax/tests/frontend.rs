@@ -206,6 +206,7 @@ fn shape(expression: &Expr) -> String {
                 BinaryOperator::GreaterEqual => ">=",
                 BinaryOperator::And => "&&",
                 BinaryOperator::Or => "||",
+                BinaryOperator::Coalesce => "??",
             };
             format!("({} {operator} {})", shape(left), shape(right))
         }

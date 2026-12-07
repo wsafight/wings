@@ -78,7 +78,7 @@ pub(crate) fn fold_constants(function: &mut Function) {
             }
             Operation::IsEmptyInts(value) => match function.instructions[value].operation {
                 Operation::EmptyInts => Some(1),
-                Operation::PrependInt(_, _) => Some(0),
+                Operation::PrependInt(_, _) | Operation::PrependRef(_, _) => Some(0),
                 _ => None,
             },
             Operation::If(_) => {

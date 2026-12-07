@@ -8,14 +8,20 @@ pub enum Type {
     Int,
     Bool,
     Unit,
-    IntList,
+    List(Box<Type>),
+    EmptyList,
     Bytes,
     String,
     Struct(String),
+    Enum(String),
     Pid,
     ActorPid(String),
-    NullPid,
+    Optional(Box<Type>),
+    ExitReason,
+    Reply(Box<Type>),
+    Null,
     RequestId,
+    Never,
     Function {
         parameters: Vec<(String, Type)>,
         result: Box<Type>,
@@ -34,14 +40,19 @@ impl std::fmt::Display for Type {
             Self::Int => formatter.write_str("int"),
             Self::Bool => formatter.write_str("bool"),
             Self::Unit => formatter.write_str("()"),
-            Self::IntList => formatter.write_str("[int]"),
+            Self::List(inner) => write!(formatter, "[{inner}]"),
+            Self::EmptyList => formatter.write_str("[]"),
             Self::Bytes => formatter.write_str("bytes"),
             Self::String => formatter.write_str("str"),
-            Self::Struct(name) => formatter.write_str(name),
+            Self::Struct(name) | Self::Enum(name) => formatter.write_str(name),
             Self::Pid => formatter.write_str("pid"),
             Self::ActorPid(name) => write!(formatter, "pid<{name}>"),
-            Self::NullPid => formatter.write_str("null"),
+            Self::Optional(inner) => write!(formatter, "{inner}?"),
+            Self::ExitReason => formatter.write_str("ExitReason"),
+            Self::Reply(inner) => write!(formatter, "Reply<{inner}>"),
+            Self::Null => formatter.write_str("null"),
             Self::RequestId => formatter.write_str("req"),
+            Self::Never => formatter.write_str("!"),
             Self::Function { parameters, result } => {
                 formatter.write_str("(")?;
                 for (index, (name, ty)) in parameters.iter().enumerate() {
@@ -82,6 +93,8 @@ impl std::fmt::Display for Type {
 pub enum SymbolKind {
     Actor,
     Struct,
+    Enum,
+    EnumVariant,
     Handler,
     Function,
     Parameter,
@@ -112,6 +125,31 @@ pub struct StructSchema {
     pub fields: Vec<(String, Type)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnumVariantFieldsSchema {
+    Unit,
+    Tuple(Vec<Type>),
+    Named(Vec<(String, Type)>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumVariantSchema {
+    pub name: String,
+    pub fields: EnumVariantFieldsSchema,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumSchema {
+    pub name: String,
+    pub variants: Vec<EnumVariantSchema>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeDeclKind {
+    Struct(usize),
+    Enum(usize),
+}
+
 /// A handler's resolved signature: parameter names with types in declaration
 /// order, the reply type when declared, and whether this is an `on reply`
 /// completion handler.
@@ -139,6 +177,8 @@ pub struct FunctionSignature {
 #[derive(Clone, Debug, Default)]
 pub struct ActorTables {
     pub structs: Vec<StructSchema>,
+    pub enums: Vec<EnumSchema>,
+    pub type_order: Vec<TypeDeclKind>,
     pub handlers: Vec<HandlerSignature>,
     pub functions: Vec<FunctionSignature>,
 }
@@ -152,7 +192,11 @@ pub struct Analysis {
     pub shorthand_spans: std::collections::HashSet<(usize, usize)>,
     pub actor_states: Vec<Vec<(String, Type)>>,
     pub actor_tables: Vec<ActorTables>,
+    pub functions: Vec<FunctionSignature>,
     pub target_actors: HashMap<(usize, usize), String>,
+    pub optional_expr_types: HashMap<(usize, usize), Type>,
+    pub list_elem_types: HashMap<(usize, usize), Type>,
+    pub monitor_handlers: std::collections::HashSet<(String, String)>,
 }
 
 impl Analysis {

@@ -474,6 +474,28 @@ unsafe fn heap_call_inner(
             Err(status) => status,
         };
     }
+    if operation == wings_abi::HEAP_FAIL_MESSAGE {
+        let heap = unsafe { heap_mut(pointer) };
+        let Ok(reference) = heap.heap.import_reference(argument) else {
+            return STATUS_INVALID_ROOT;
+        };
+        let Ok((bytes, _)) = heap.heap.string_view(reference) else {
+            return STATUS_INVALID_ROOT;
+        };
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return wings_abi::STATUS_INVALID_STRING;
+        };
+        let mut len = text.len().min(wings_abi::MAX_FAULT_MESSAGE_BYTES);
+        while len > 0 && !text.is_char_boundary(len) {
+            len -= 1;
+        }
+        let message: Box<str> = Box::from(&text[..len]);
+        heap.fault_message = Some(message);
+        unsafe {
+            *output = 0;
+        }
+        return wings_abi::STATUS_FAILED;
+    }
     if operation == HEAP_COLLECT {
         if let Err(status) = unsafe { collect_managed(context) } {
             return status;
@@ -503,16 +525,27 @@ unsafe fn heap_call_inner(
             Err(status) => status,
         };
     }
-    if operation == HEAP_PREPEND_INT {
+    if operation == HEAP_PREPEND_INT || operation == HEAP_PREPEND_REF {
         let (layout, values) = {
             let heap = unsafe { heap_ref(pointer) };
             let Ok(tail) = heap.list_reference(unsafe { *output }) else {
                 return STATUS_INVALID_ROOT;
             };
-            (
-                heap.cons_list,
-                [RecordValue::Int(argument as i64), RecordValue::Ref(tail)],
-            )
+            let (layout, values) = if operation == HEAP_PREPEND_INT {
+                (
+                    heap.cons_list,
+                    [RecordValue::Int(argument as i64), RecordValue::Ref(tail)],
+                )
+            } else {
+                let Ok(head) = heap.heap.import_reference(argument) else {
+                    return STATUS_INVALID_ROOT;
+                };
+                (
+                    heap.cons_ref_list,
+                    [RecordValue::Ref(head), RecordValue::Ref(tail)],
+                )
+            };
+            (layout, values)
         };
         match unsafe { allocate_managed(context, layout, &values) } {
             Ok(value) => {
@@ -526,7 +559,7 @@ unsafe fn heap_call_inner(
     }
     let heap = unsafe { heap_mut(pointer) };
     let value = match operation {
-        HEAP_HEAD_INT | HEAP_TAIL_INTS | HEAP_IS_EMPTY_INTS => {
+        HEAP_HEAD_INT | HEAP_TAIL_INTS | HEAP_HEAD_REF | HEAP_TAIL_REFS | HEAP_IS_EMPTY_INTS => {
             let Ok(reference) = heap.list_reference(argument) else {
                 return STATUS_INVALID_ROOT;
             };
@@ -538,16 +571,21 @@ unsafe fn heap_call_inner(
                 u64::from(empty)
             } else if empty {
                 return STATUS_EMPTY_LIST;
-            } else if operation == HEAP_HEAD_INT {
-                let Ok(RecordValue::Int(value)) = heap.heap.get(reference, 0) else {
-                    return STATUS_INVALID_ROOT;
-                };
-                value as u64
             } else {
-                let Ok(RecordValue::Ref(tail)) = heap.heap.get(reference, 1) else {
-                    return STATUS_INVALID_ROOT;
+                let expected = if matches!(operation, HEAP_HEAD_INT | HEAP_TAIL_INTS) {
+                    heap.cons_list
+                } else {
+                    heap.cons_ref_list
                 };
-                tail.encoded()
+                if !heap.heap.has_layout(reference, expected).unwrap_or(false) {
+                    return STATUS_INVALID_ROOT;
+                }
+                let field = usize::from(matches!(operation, HEAP_TAIL_INTS | HEAP_TAIL_REFS));
+                match heap.heap.get(reference, field) {
+                    Ok(RecordValue::Int(value)) if operation == HEAP_HEAD_INT => value as u64,
+                    Ok(RecordValue::Ref(r)) if operation != HEAP_HEAD_INT => r.encoded(),
+                    _ => return STATUS_INVALID_ROOT,
+                }
             }
         }
         _ => return STATUS_INVALID_CONTROL,

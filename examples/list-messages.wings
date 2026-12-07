@@ -72,8 +72,14 @@ actor ListMessages {
     value.head() + value.tail().head()
   }
 
-  on reply completed(id: req, status: int, value: int) {
-    saved = [status * 100 + value]
+  on reply completed(id: req, res: Reply<int>) {
+    saved = [match res {
+      Reply::Ok(value) => value,
+      Reply::Timeout => 100,
+      Reply::Cancelled => 200,
+      Reply::Failed(_) => 300,
+      Reply::Dead => 400,
+    }]
   }
 
   on read -> int { gc(); if saved.is_empty() { -1 } else { saved.head() } }

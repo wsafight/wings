@@ -152,7 +152,7 @@ fn emit_inline_is_empty_ints(
             builder.ins().icmp_imm(
                 IntCC::UnsignedLessThanOrEqual,
                 slot_layout,
-                i64::from(wings_abi::HEAP_LAYOUT_CONS_LIST),
+                i64::from(wings_abi::HEAP_LAYOUT_CONS_REF_LIST),
             )
         },
     );
@@ -170,6 +170,17 @@ fn emit_inline_is_empty_ints(
 
     builder.switch_to_block(done_block);
     builder.block_params(done_block)[0]
+}
+
+pub(super) fn emit_fail_none(builder: &mut FunctionBuilder<'_>, exit: Block) -> Value {
+    let status = builder
+        .ins()
+        .iconst(types::I32, i64::from(wings_abi::STATUS_FAILED));
+    builder.ins().jump(exit, &[status]);
+    let dead = builder.create_block();
+    builder.switch_to_block(dead);
+    builder.seal_block(dead);
+    builder.ins().iconst(types::I64, 0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -440,63 +451,57 @@ pub(super) fn emit_heap_op(
                 slow(builder)
             }
         }
-        Operation::PrependInt(value, tail) => emit_inline_prepend_int(
-            builder,
-            pointer_type,
-            context,
-            budget,
-            heap_signature,
-            output,
-            value,
-            tail,
-            donor,
-            roots,
-            live,
-            registers,
-            exit,
-        ),
-        Operation::HeadInt(value) => emit_inline_slot_read(
-            builder,
-            pointer_type,
-            context,
-            registers[value],
-            wings_abi::HEAP_LAYOUT_CONS_LIST,
-            0,
-            |builder| {
-                call_heap(
-                    builder,
-                    pointer_type,
-                    context,
-                    budget,
-                    heap_signature,
-                    HEAP_HEAD_INT,
-                    registers[value],
-                    output,
-                    exit,
-                )
-            },
-        ),
-        Operation::TailInts(value) => emit_inline_slot_read(
-            builder,
-            pointer_type,
-            context,
-            registers[value],
-            wings_abi::HEAP_LAYOUT_CONS_LIST,
-            1,
-            |builder| {
-                call_heap(
-                    builder,
-                    pointer_type,
-                    context,
-                    budget,
-                    heap_signature,
-                    HEAP_TAIL_INTS,
-                    registers[value],
-                    output,
-                    exit,
-                )
-            },
-        ),
+        Operation::PrependInt(value, tail) | Operation::PrependRef(value, tail) => {
+            emit_inline_prepend_int(
+                builder,
+                pointer_type,
+                context,
+                budget,
+                heap_signature,
+                output,
+                value,
+                tail,
+                matches!(operation, Operation::PrependRef(_, _)),
+                donor,
+                roots,
+                live,
+                registers,
+                exit,
+            )
+        }
+        Operation::HeadInt(value)
+        | Operation::TailInts(value)
+        | Operation::HeadRef(value)
+        | Operation::TailRefs(value) => {
+            let (layout, field, op) = match *operation {
+                Operation::HeadInt(_) => (wings_abi::HEAP_LAYOUT_CONS_LIST, 0, HEAP_HEAD_INT),
+                Operation::TailInts(_) => (wings_abi::HEAP_LAYOUT_CONS_LIST, 1, HEAP_TAIL_INTS),
+                Operation::HeadRef(_) => (wings_abi::HEAP_LAYOUT_CONS_REF_LIST, 0, HEAP_HEAD_REF),
+                Operation::TailRefs(_) => (wings_abi::HEAP_LAYOUT_CONS_REF_LIST, 1, HEAP_TAIL_REFS),
+                _ => unreachable!(),
+            };
+            emit_inline_slot_read(
+                builder,
+                pointer_type,
+                context,
+                registers[value],
+                layout,
+                field,
+                |builder| {
+                    call_heap(
+                        builder,
+                        pointer_type,
+                        context,
+                        budget,
+                        heap_signature,
+                        op,
+                        registers[value],
+                        output,
+                        exit,
+                    )
+                },
+            )
+        }
         Operation::IsEmptyInts(value) => emit_inline_is_empty_ints(
             builder,
             pointer_type,
@@ -538,6 +543,27 @@ pub(super) fn emit_heap_op(
                 )
             },
         ),
+        Operation::Fail(Some(message)) => {
+            let value = call_heap(
+                builder,
+                pointer_type,
+                context,
+                budget,
+                heap_signature,
+                wings_abi::HEAP_FAIL_MESSAGE,
+                registers[message],
+                output,
+                exit,
+            );
+            let status = builder
+                .ins()
+                .iconst(types::I32, i64::from(wings_abi::STATUS_FAILED));
+            builder.ins().jump(exit, &[status]);
+            let dead = builder.create_block();
+            builder.switch_to_block(dead);
+            builder.seal_block(dead);
+            value
+        }
         Operation::Collect => {
             let argument = builder.ins().iconst(types::I64, 0);
             call_heap(

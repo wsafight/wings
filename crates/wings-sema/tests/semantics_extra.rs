@@ -139,8 +139,8 @@ fn if_branches_unify_null_with_pid() {
     checked(
         r#"
         actor P {
-          state parent: pid = null
-          on pick(flag: bool) -> pid {
+          state parent: pid? = null
+          on pick(flag: bool) -> pid? {
             if flag { null } else { self }
           }
         }
@@ -149,8 +149,8 @@ fn if_branches_unify_null_with_pid() {
     checked(
         r#"
         actor P {
-          state parent: pid = null
-          on pick(flag: bool) -> pid {
+          state parent: pid? = null
+          on pick(flag: bool) -> pid? {
             if flag { self } else { null }
           }
         }
@@ -161,7 +161,7 @@ fn if_branches_unify_null_with_pid() {
         r#"
         actor W { on ping {} }
         actor P {
-          state w: pid<W> = null
+          state w: pid<W>? = null
           on pick(flag: bool) -> int {
             let both = if flag { spawn(W) } else { self }
             0
@@ -238,12 +238,12 @@ fn for_list_loops_require_int_lists_and_bind_int_elements() {
     assert_error(
         &handler("for x in 5 { count += x }; count"),
         "T005",
-        "expected [int]",
+        "expects a list '[T]'",
     );
     assert_error(
         &handler("for x in \"abc\" { count += x }; count"),
         "T005",
-        "expected [int]",
+        "expects a list '[T]'",
     );
     assert_error(
         &handler("for x in [1] { let b: bool = x }; count"),
@@ -322,12 +322,12 @@ fn match_pattern_types_must_match_the_scrutinee() {
     assert_error(
         "actor P { on f(n: int) -> int => match n { [] => 1, _ => 0 } }",
         "T005",
-        "expected int, found [int]",
+        "expected list '[T]', found int",
     );
     assert_error(
         "actor P { on f(n: int) -> int => match n { [h, ..t] => h, _ => 0 } }",
         "T005",
-        "expected int, found [int]",
+        "expected list '[T]', found int",
     );
 }
 
@@ -336,7 +336,7 @@ fn match_null_patterns_require_pid_scrutinees() {
     checked(
         r#"
         actor P {
-          state parent: pid = null
+          state parent: pid? = null
           on probe -> int {
             match parent {
               null => 0,
@@ -349,7 +349,7 @@ fn match_null_patterns_require_pid_scrutinees() {
     assert_error(
         "actor P { on f(n: int) -> int => match n { null => 0, _ => 1 } }",
         "T005",
-        "expected pid for 'null' pattern",
+        "expected optional type 'T?' for 'null' pattern",
     );
 }
 
@@ -440,9 +440,9 @@ fn match_exhaustiveness_and_reachability() {
         "T005",
         "non-exhaustive",
     );
-    // pid requires a wildcard even with a null arm
+    // pid? requires a wildcard or binding arm even with a null arm
     assert_error(
-        "actor P { state p: pid = null; on f -> int => match p { null => 0 } }",
+        "actor P { state p: pid? = null; on f -> int => match p { null => 0 } }",
         "T005",
         "non-exhaustive",
     );
@@ -459,7 +459,7 @@ fn match_rejects_repeated_cases_and_arms_after_full_coverage() {
     for (ty, arms) in [
         ("int", "1_000 => 1, 1s => 2, _ => 0"),
         ("str", r#""hi" => 1, "hi" => 2, _ => 0"#),
-        ("pid", "null => 1, null => 2, _ => 0"),
+        ("pid?", "null => 1, null => 2, _ => 0"),
         ("bool", "true => 1, true => 2, false => 0"),
         ("bool", "false => 0, true => 1, _ => 2"),
         ("[int]", "[] => 0, [] => 1, [_, .._] => 2"),
@@ -488,8 +488,12 @@ fn let_bindings_infer_types_and_enforce_annotations() {
     assert_error(&handler("let x: bool = 1; x"), "T005", "expected bool");
     assert_error(&handler("let x: str = 1; x"), "T005", "expected str");
     // null cannot be inferred without an annotation
-    assert_error(&handler("let x = null; x"), "T002", "cannot infer pid type");
-    checked(&handler("let x: pid = null; value"));
+    assert_error(
+        &handler("let x = null; x"),
+        "T002",
+        "cannot infer optional type",
+    );
+    checked(&handler("let x: pid? = null; value"));
 }
 
 #[test]
@@ -799,28 +803,37 @@ fn list_literals_and_spread_tails_require_ints() {
         "let empty: [int] = []; if empty.is_empty() { 1 } else { 0 }",
     ));
     checked(&handler("let xs = [1]; let ys = [..xs]; ys.head()"));
-    assert_error(&handler("[true]"), "T005", "expected int");
+    checked(&handler(
+        "let bs = [true, false]; if bs.head() { 1 } else { 0 }",
+    ));
     assert_error(&handler("[1, \"x\"]"), "T005", "expected int");
     assert_error(
         &handler("let bad = [..1]; value"),
-        "T005",
-        "expected [int], found int",
+        "T002",
+        "list tail must be a list, found int",
     );
     assert_error(
         &handler("let bad = [1, ..[true]]; value"),
         "T005",
         "expected int, found bool",
     );
-    // list type annotations only support [int]
+    // generic list states are supported, while cross-actor handler boundaries restrict to [int]
+    checked("actor P { state xs: [str] = [] }");
+    checked("actor P { state xs: [bool] = [] }");
     assert_error(
-        "actor P { state xs: [str] = [] }",
-        "T002",
-        "only [int] lists are supported",
+        "actor P { on echo(xs: [str]) {} }",
+        "T011",
+        "only [int] lists can cross actor message boundaries",
     );
     assert_error(
-        "actor P { state xs: [bool] = [] }",
+        "actor P { on items -> [str] => [] }",
+        "T011",
+        "only [int] lists can cross actor message boundaries",
+    );
+    assert_error(
+        "actor P { on f { let xs = [] } }",
         "T002",
-        "only [int] lists are supported",
+        "cannot infer list element type from '[]'",
     );
 }
 
@@ -1062,7 +1075,7 @@ fn builtin_and_contextual_names_only_apply_in_their_own_positions() {
           on request(timeout: int, then: int) {
             self.ask(reply, timeout: timeout + then, then: done);
           }
-          on reply done(_: req, _: int, _: int) {}
+          on reply done(_: req, _: Reply<int>) {}
         }
         "#,
     );
@@ -1269,14 +1282,14 @@ fn on_reply_signatures_are_strictly_validated() {
     );
     // on reply handlers cannot declare a reply type
     assert_error(
-        "actor P { on reply done(id: req, status: int, value: int) -> int => 1 }",
+        "actor P { on reply done(id: req, res: Reply<int>) -> int => 1 }",
         "T018",
         "cannot return a reply value",
     );
     // valid variations of the payload type
     for payload in ["int", "bool", "()", "[int]", "bytes", "str", "pid"] {
         checked(&format!(
-            "actor P {{ on reply done(id: req, status: int, value: {payload}) {{}} }}"
+            "actor P {{ on reply done(id: req, res: Reply<{payload}>) {{}} }}"
         ));
     }
 }
@@ -1341,9 +1354,7 @@ fn message_struct_expansion_is_bounded() {
     );
     // oversized struct completion payloads are rejected
     assert_error(
-        &format!(
-            "{inner} {outer8} actor P {{ on reply done(id: req, status: int, v: Outer8) {{}} }}"
-        ),
+        &format!("{inner} {outer8} actor P {{ on reply done(id: req, v: Reply<Outer8>) {{}} }}"),
         "T011",
         "struct completion expansion exceeds 64 total nodes",
     );
@@ -1388,12 +1399,12 @@ fn spawn_send_ask_monitor_and_send_after_are_handler_only() {
         "only supported in handlers",
     );
     assert_error(
-        "actor P { fn f() { let id = self.ask(read, timeout: 1, then: done) } on read -> int => 1 on reply done(id: req, status: int, value: int) {} on ping {} }",
+        "actor P { fn f() { let id = self.ask(read, timeout: 1, then: done) } on read -> int => 1 on reply done(id: req, res: Reply<int>) {} on ping {} }",
         "T018",
         "only supported in handlers",
     );
     assert_error(
-        "actor P { fn f() { self.monitor(down) } on down(dead: pid, reason: int) {} on ping {} }",
+        "actor P { fn f() { self.monitor(down) } on down(dead: pid, reason: ExitReason) {} on ping {} }",
         "T018",
         "only supported in handlers",
     );
@@ -1410,8 +1421,8 @@ fn spawn_send_ask_monitor_and_send_after_are_handler_only() {
           }
           on ping {}
           on read -> int => 1
-          on down(dead: pid, reason: int) {}
-          on reply done(id: req, status: int, value: int) {}
+          on down(dead: pid, reason: ExitReason) {}
+          on reply done(id: req, res: Reply<int>) {}
         }
         "#,
     );
@@ -1483,7 +1494,7 @@ fn send_after_validates_delay_and_handler_shape() {
     );
     // send_after cannot target reply completion handlers
     assert_error(
-        "actor P { on start { send_after(10, done) } on read -> int => 1 on reply done(id: req, status: int, value: int) {} }",
+        "actor P { on start { send_after(10, done) } on read -> int => 1 on reply done(id: req, res: Reply<int>) {} }",
         "T018",
         "cannot be scheduled",
     );
@@ -1522,13 +1533,13 @@ fn monitor_validates_target_and_handler_shape() {
             let child = spawn()
             child.monitor(on_down)
           }
-          on on_down(dead: pid, reason: int) {}
+          on on_down(dead: pid, reason: ExitReason) {}
         }
         "#,
     );
     // target must be a pid
     assert_error(
-        "actor P { on start { 1.monitor(on_down) } on on_down(dead: pid, reason: int) {} }",
+        "actor P { on start { 1.monitor(on_down) } on on_down(dead: pid, reason: ExitReason) {} }",
         "T005",
         "expected pid",
     );
@@ -1545,19 +1556,19 @@ fn monitor_validates_target_and_handler_shape() {
         "monitor handler must be",
     );
     assert_error(
-        "actor P { on start { self.monitor(on_down) } on on_down(dead: pid, reason: int) -> int => 1 }",
+        "actor P { on start { self.monitor(on_down) } on on_down(dead: pid, reason: ExitReason) -> int => 1 }",
         "T018",
         "monitor handler must be",
     );
-    // reason parameter must be an int
+    // reason parameter must be an ExitReason
     assert_error(
         "actor P { on start { self.monitor(on_down) } on on_down(dead: pid, reason: str) {} }",
         "T005",
-        "expected int",
+        "expected ExitReason",
     );
     // a reply completion handler cannot be a monitor target handler
     assert_error(
-        "actor P { on start { self.monitor(done) } on reply done(id: req, status: int, value: int) {} }",
+        "actor P { on start { self.monitor(done) } on reply done(id: req, res: Reply<int>) {} }",
         "T018",
         "monitor handler must be",
     );
@@ -1574,7 +1585,7 @@ fn monitor_typed_targets_match_handler_first_parameter() {
             let w = spawn(W)
             w.monitor(on_down)
           }
-          on on_down(dead: pid<W>, reason: int) {}
+          on on_down(dead: pid<W>, reason: ExitReason) {}
         }
         "#,
     );
@@ -1588,7 +1599,7 @@ fn monitor_typed_targets_match_handler_first_parameter() {
             let w = spawn(W)
             w.monitor(on_down)
           }
-          on on_down(dead: pid<X>, reason: int) {}
+          on on_down(dead: pid<X>, reason: ExitReason) {}
         }
         "#,
         "T005",
@@ -1600,19 +1611,19 @@ fn monitor_typed_targets_match_handler_first_parameter() {
 fn ask_validates_message_and_completion_shapes() {
     // unknown request message
     assert_error(
-        "actor P { on start { let id = self.ask(missing, timeout: 10, then: done) } on read -> int => 1 on reply done(id: req, status: int, value: int) {} }",
+        "actor P { on start { let id = self.ask(missing, timeout: 10, then: done) } on read -> int => 1 on reply done(id: req, res: Reply<int>) {} }",
         "T018",
         "unknown request message 'missing'",
     );
     // ask argument count and types are checked
     assert_error(
-        "actor P { on start { let id = self.ask(read(1), timeout: 10, then: done) } on read -> int => 1 on reply done(id: req, status: int, value: int) {} }",
+        "actor P { on start { let id = self.ask(read(1), timeout: 10, then: done) } on read -> int => 1 on reply done(id: req, res: Reply<int>) {} }",
         "T013",
         "expects 0 argument(s), found 1",
     );
     // completion payload type must match the request reply type
     assert_error(
-        "actor P { on start { let id = self.ask(read, timeout: 10, then: done) } on read -> int => 1 on reply done(id: req, status: int, value: str) {} }",
+        "actor P { on start { let id = self.ask(read, timeout: 10, then: done) } on read -> int => 1 on reply done(id: req, res: Reply<str>) {} }",
         "T005",
         "expected str, found int",
     );
@@ -1623,7 +1634,7 @@ fn ask_validates_message_and_completion_shapes() {
             let id = self.ask(read, timeout: 10, then: done)
           }
           on read -> int => 1
-          on reply done(id: req, status: int, value: int) {}
+          on reply done(id: req, res: Reply<int>) {}
         }
         "#,
     );
@@ -1633,7 +1644,7 @@ fn ask_validates_message_and_completion_shapes() {
 fn ask_requires_reply_handlers_and_reply_completions() {
     // asking a one-way handler is rejected
     assert_error(
-        "actor P { on start { let id = self.ask(cast_it, timeout: 10, then: done) } on cast_it {} on reply done(id: req, status: int, value: int) {} }",
+        "actor P { on start { let id = self.ask(cast_it, timeout: 10, then: done) } on cast_it {} on reply done(id: req, res: Reply<int>) {} }",
         "T018",
         "requires a handler that returns",
     );
@@ -1659,7 +1670,7 @@ fn ask_requires_reply_handlers_and_reply_completions() {
             id.cancel()
           }
           on read -> int => 1
-          on reply done(id: req, status: int, value: int) {}
+          on reply done(id: req, res: Reply<int>) {}
         }
         "#,
     );
@@ -1676,7 +1687,7 @@ fn pid_type_assignability_follows_actor_relationships() {
         r#"
         actor W { on ping {} }
         actor P {
-          state generic: pid = null
+          state generic: pid? = null
           on start {
             let w = spawn(W)
             generic = w
@@ -1684,11 +1695,11 @@ fn pid_type_assignability_follows_actor_relationships() {
         }
         "#,
     );
-    // self assigns into a pid<ThisActor> binding
+    // self assigns into a pid<ThisActor>? binding
     checked(
         r#"
         actor P {
-          state me: pid<P> = null
+          state me: pid<P>? = null
           on start {
             me = self
           }
@@ -1701,22 +1712,22 @@ fn pid_type_assignability_follows_actor_relationships() {
         actor W { on ping {} }
         actor X { on ping {} }
         actor P {
-          state x: pid<X> = null
+          state x: pid<X>? = null
           on start {
             x = spawn(W)
           }
         }
         "#,
         "T005",
-        "expected pid<X>",
+        "expected pid<X>?",
     );
-    // null assigns into any pid type
+    // null assigns into any optional pid type
     checked(
         r#"
         actor W { on ping {} }
         actor P {
-          state w: pid<W> = null
-          state g: pid = null
+          state w: pid<W>? = null
+          state g: pid? = null
           on start {
             w = null
             g = null
@@ -1732,8 +1743,8 @@ fn pid_comparisons_allow_null_and_matching_types() {
         r#"
         actor W { on ping {} }
         actor P {
-          state w: pid<W> = null
-          state g: pid = null
+          state w: pid<W>? = null
+          state g: pid? = null
           on start -> bool {
             let a = w == null
             let b = null == w
@@ -1746,14 +1757,14 @@ fn pid_comparisons_allow_null_and_matching_types() {
     );
     // comparing pid values with scalars is rejected
     assert_error(
-        "actor P { state g: pid = null; on f -> bool => g == 1 }",
+        "actor P { state g: pid? = null; on f -> bool => g == 1 }",
         "T005",
-        "cannot compare pid with int",
+        "cannot compare pid? with int",
     );
     assert_error(
-        "actor P { state g: pid = null; on f -> bool => 1 == g }",
+        "actor P { state g: pid? = null; on f -> bool => 1 == g }",
         "T005",
-        "cannot compare int with pid",
+        "cannot compare int with pid?",
     );
 }
 
@@ -1763,8 +1774,8 @@ fn is_null_is_available_on_all_pid_types() {
         r#"
         actor W { on ping {} }
         actor P {
-          state w: pid<W> = null
-          state g: pid = null
+          state w: pid<W>? = null
+          state g: pid? = null
           on probe -> bool => w.is_null() || g.is_null()
         }
         "#,
@@ -1857,7 +1868,7 @@ fn wildcard_state_bindings_are_rejected() {
         actor P {
           fn take(_: int, x: int) -> int => x
           on ping(_: int, _: bool) { let _ = take(1, 2) }
-          on reply done(_: req, _: int, value: int) {}
+          on reply done(_: req, value: Reply<int>) {}
         }
         "#,
     );
@@ -1911,7 +1922,7 @@ fn bare_pids_cannot_be_messaged_or_narrowed() {
     checked(
         r#"
         actor P {
-          state me: pid<P> = null
+          state me: pid<P>? = null
           on start {
             me = self
             let child = spawn()
@@ -1928,14 +1939,14 @@ fn bare_pids_cannot_be_messaged_or_narrowed() {
         r#"
         actor W { on ping {} }
         actor P {
-          state mine: pid<P> = null
+          state mine: pid<P>? = null
           on attach(owner: pid) {
             mine = owner
           }
         }
         "#,
         "T005",
-        "expected pid<P>, found pid",
+        "expected pid<P>?, found pid",
     );
     // messaging a bare pid is rejected for send, send_after and ask alike
     assert_error(
@@ -1970,7 +1981,7 @@ fn bare_pids_cannot_be_messaged_or_narrowed() {
             let id = target.ask(read, timeout: 10, then: done)
           }
           on read -> int => 1
-          on reply done(id: req, status: int, value: int) {}
+          on reply done(id: req, res: Reply<int>) {}
         }
         "#,
         "T018",
@@ -1980,13 +1991,13 @@ fn bare_pids_cannot_be_messaged_or_narrowed() {
     checked(
         r#"
         actor P {
-          state saved: pid = null
+          state saved: pid? = null
           on track(target: pid) {
             saved = target
             target.monitor(down)
             if saved == target {}
           }
-          on down(dead: pid, reason: int) {}
+          on down(dead: pid, reason: ExitReason) {}
         }
         "#,
     );
@@ -1999,22 +2010,22 @@ fn pid_equality_is_symmetric_across_directions() {
         r#"
         actor W { on ping {} }
         actor P {
-          state w: pid<W> = null
-          state g: pid = null
+          state w: pid<W>? = null
+          state g: pid? = null
           on probe -> bool => w == g || g == w || w != g || g != w
         }
         "#,
     );
     // mismatched scalar operands error identically in both directions
     assert_error(
-        "actor P { state g: pid = null; on f -> bool => g == 1 }",
+        "actor P { state g: pid? = null; on f -> bool => g == 1 }",
         "T005",
-        "cannot compare pid with int",
+        "cannot compare pid? with int",
     );
     assert_error(
-        "actor P { state g: pid = null; on f -> bool => 1 == g }",
+        "actor P { state g: pid? = null; on f -> bool => 1 == g }",
         "T005",
-        "cannot compare int with pid",
+        "cannot compare int with pid?",
     );
     // pids of different actors never overlap and are rejected either way
     assert_error(
@@ -2022,26 +2033,26 @@ fn pid_equality_is_symmetric_across_directions() {
         actor W { on ping {} }
         actor X { on ping {} }
         actor P {
-          state w: pid<W> = null
-          state x: pid<X> = null
+          state w: pid<W>? = null
+          state x: pid<X>? = null
           on probe -> bool => w == x
         }
         "#,
         "T005",
-        "cannot compare pid<W> with pid<X>",
+        "cannot compare pid<W>? with pid<X>?",
     );
     assert_error(
         r#"
         actor W { on ping {} }
         actor X { on ping {} }
         actor P {
-          state w: pid<W> = null
-          state x: pid<X> = null
+          state w: pid<W>? = null
+          state x: pid<X>? = null
           on probe -> bool => x == w
         }
         "#,
         "T005",
-        "cannot compare pid<X> with pid<W>",
+        "cannot compare pid<X>? with pid<W>?",
     );
 }
 
@@ -2161,7 +2172,7 @@ fn handlers_and_states_share_no_namespace_with_functions() {
         "duplicate name 'ping'",
     );
     assert_error(
-        "actor P { on ping {} on reply ping(id: req, status: int, value: int) {} }",
+        "actor P { on ping {} on reply ping(id: req, res: Reply<int>) {} }",
         "T004",
         "duplicate name 'ping'",
     );
@@ -2214,13 +2225,13 @@ fn pid_type_annotations_resolve_known_actors() {
         r#"
         actor W { on ping {} }
         actor P {
-          state w: pid<W> = null
+          state w: pid<W>? = null
           on start { w = spawn(W) }
         }
         "#,
     );
     assert_error(
-        "actor P { state w: pid<Missing> = null }",
+        "actor P { state w: pid<Missing>? = null }",
         "T002",
         "unknown actor 'Missing'",
     );
@@ -2241,7 +2252,7 @@ fn actor_states_record_resolved_types_in_order() {
           state a = 1
           state b = "text"
           state c: [int] = [a]
-          state d: pid = null
+          state d: pid? = null
           state e = Info { x: a }
           on read -> int => a
         }
@@ -2254,8 +2265,8 @@ fn actor_states_record_resolved_types_in_order() {
         &vec![
             ("a".to_string(), Type::Int),
             ("b".to_string(), Type::String),
-            ("c".to_string(), Type::IntList),
-            ("d".to_string(), Type::Pid),
+            ("c".to_string(), Type::List(Box::new(Type::Int))),
+            ("d".to_string(), Type::Optional(Box::new(Type::Pid))),
             ("e".to_string(), Type::Struct("Info".to_string())),
         ]
     );
@@ -2401,7 +2412,7 @@ fn references_resolve_names_to_their_definitions() {
 fn type_display_covers_remaining_variants() {
     assert_eq!(Type::Struct("Pair".into()).to_string(), "Pair");
     assert_eq!(Type::ActorPid("Worker".into()).to_string(), "pid<Worker>");
-    assert_eq!(Type::NullPid.to_string(), "null");
+    assert_eq!(Type::Null.to_string(), "null");
     assert_eq!(
         Type::Function {
             parameters: vec![("x".into(), Type::Int)],
@@ -2638,14 +2649,14 @@ fn unit_blocks_require_explicit_discard_of_request_results() {
     for source in [
         r#"actor P {
             on read -> int => 1
-            on reply done(id: req, status: int, value: int) {}
+            on reply done(id: req, res: Reply<int>) {}
             on go(a: bool, b: bool) {
                 if a { self.ask(read, timeout: 10, then: done); } else if b { () }
             }
         }"#,
         r#"actor P {
             on read -> int => 1
-            on reply done(id: req, status: int, value: int) {}
+            on reply done(id: req, res: Reply<int>) {}
             on go(a: bool, b: bool) {
                 if a { () } else if b { self.ask(read, timeout: 10, then: done); }
             }
@@ -2662,5 +2673,285 @@ fn unit_blocks_require_explicit_discard_of_request_results() {
         "actor P { on go(a: bool, b: bool) { if a { 1 } else if b { () } } }",
         "T005",
         "expected (), found int",
+    );
+}
+
+#[test]
+fn fail_has_bottom_type_never_in_value_positions() {
+    checked(
+        r#"
+        actor P {
+          state count = 0
+
+          fn checked_div(a: int, b: int) -> int {
+            if b == 0 {
+              fail("divide by zero")
+            } else {
+              a / b
+            }
+          }
+
+          on pick(flag: bool, n: int) -> str {
+            let x: int = if flag { n } else { fail("missing n") }
+            let msg = match x {
+              0 => fail("zero"),
+              1 => "one",
+              _ => fail(),
+            }
+            if n < 0 {
+              fail("negative")
+            }
+            count = if flag { count + x } else { fail("nope") }
+            msg
+          }
+
+          on always_fail -> int {
+            fail("always")
+          }
+        }
+        "#,
+    );
+    assert_error(
+        "actor P { state x = fail(\"bad\") on ping {} }",
+        "T002",
+        "cannot infer state type",
+    );
+    assert_error(
+        "actor P { on ping { fail(123) } }",
+        "T005",
+        "expected str, found int",
+    );
+}
+
+#[test]
+fn enum_declarations_construction_and_exhaustive_match() {
+    checked(
+        r#"
+        enum JobOutcome {
+          Done(str),
+          Retry(after_ms: int, label: str),
+          Idle,
+        }
+
+        struct Envelope {
+          id: int,
+          outcome: JobOutcome,
+        }
+
+        actor Worker {
+          state current: JobOutcome = JobOutcome::Idle
+
+          on set_done(text: str) -> JobOutcome {
+            current = JobOutcome::Done(text)
+            current
+          }
+
+          on set_retry(after_ms: int, label: str) -> str {
+            current = JobOutcome::Retry(after_ms: after_ms, label)
+            match current {
+              JobOutcome::Idle => "idle",
+              JobOutcome::Done(msg) => msg,
+              JobOutcome::Retry(after_ms: ms, label: tag) => f"{tag}:{ms}",
+            }
+          }
+
+          on describe(env: Envelope) -> str {
+            match env.outcome {
+              JobOutcome::Idle => "idle",
+              JobOutcome::Done(_) => "done",
+              JobOutcome::Retry(ms, _) => f"retry:{ms}",
+            }
+          }
+        }
+        "#,
+    );
+
+    // Non-exhaustive enum match is rejected
+    assert_error(
+        r#"
+        enum Color { Red, Green, Blue }
+        actor P {
+          on pick(c: Color) -> int {
+            match c {
+              Color::Red => 1,
+              Color::Green => 2,
+            }
+          }
+        }
+        "#,
+        "T005",
+        "non-exhaustive match",
+    );
+
+    // Unreachable arm after all enum variants covered
+    assert_error(
+        r#"
+        enum Toggle { On, Off }
+        actor P {
+          on pick(t: Toggle) -> int {
+            match t {
+              Toggle::On => 1,
+              Toggle::Off => 0,
+              _ => 2,
+            }
+          }
+        }
+        "#,
+        "T005",
+        "unreachable match arm",
+    );
+
+    // Empty enum rejected
+    assert_error(
+        "enum Empty {} actor P { on ping {} }",
+        "T019",
+        "at least one variant",
+    );
+
+    // Request capability inside enum rejected
+    assert_error(
+        "enum Bad { Hold(req) } actor P { on ping {} }",
+        "T019",
+        "request capabilities (req) cannot be stored in enum variants",
+    );
+}
+
+#[test]
+fn optional_types_if_let_coalesce_and_match_binding() {
+    checked(
+        r#"
+        struct User { name: str, age: int? }
+
+        actor Worker { on ping {} }
+
+        actor OptionalDemo {
+          state worker: pid<Worker>? = null
+          state cached: str? = null
+          state count: int? = null
+
+          on test_all(flag: bool) -> str {
+            let n: int? = if flag { 42 } else { null }
+            let resolved: int = n ?? 0
+            let chained: int = count ?? n ?? fail("missing")
+            if let w = worker {
+              w ! ping
+            }
+            let u = User { name: "ada", age: resolved }
+            let label = match cached {
+              null => u.name,
+              s => s,
+            }
+            if let a = u.age {
+              f"{label}:{a + chained}"
+            } else {
+              label
+            }
+          }
+        }
+        "#,
+    );
+
+    // Non-null pid rejects null
+    assert_error(
+        "actor P { state p: pid = null on ping {} }",
+        "T005",
+        "expected pid, found null",
+    );
+    // Nested optional T?? is rejected
+    assert_error(
+        "actor P { state x: int?? = null on ping {} }",
+        "T002",
+        "nested optional types 'T??' are not supported",
+    );
+    // Coalesce requires optional LHS
+    assert_error(
+        "actor P { on f(x: int) -> int => x ?? 0 }",
+        "T005",
+        "'??' requires an optional type 'T?'",
+    );
+    // if let requires optional value
+    assert_error(
+        "actor P { on f(x: int) -> int { if let y = x { y } else { 0 } } }",
+        "T005",
+        "'if let' requires an optional type 'T?'",
+    );
+}
+
+#[test]
+fn typed_reply_and_exit_reason_exhaustive_matching() {
+    checked(
+        r#"
+        actor Worker {
+          on work(x: int) -> str => f"v={x}"
+        }
+
+        actor Supervisor {
+          state last = "init"
+
+          on go {
+            let w = spawn(Worker)
+            w.monitor(on_down)
+            w.ask(work(7), timeout: 100ms, then: on_done);
+          }
+
+          on reply on_done(id: req, res: Reply<str>) {
+            last = match res {
+              Reply::Ok(text) => text,
+              Reply::Timeout => "timeout",
+              Reply::Dead => "dead",
+              Reply::Cancelled => "cancelled",
+              Reply::Failed(reason) => match reason {
+                ExitReason::Normal => "normal",
+                ExitReason::Fault(msg) => f"fault:{msg}",
+                ExitReason::OutOfMemory => "oom",
+                ExitReason::BudgetExceeded => "budget",
+                ExitReason::Killed => "killed",
+              },
+            }
+          }
+
+          on on_down(dead: pid<Worker>, reason: ExitReason) {
+            match reason {
+              ExitReason::Normal => {}
+              ExitReason::Fault(msg) => { last = msg }
+              ExitReason::OutOfMemory => { last = "oom" }
+              ExitReason::BudgetExceeded => { last = "budget" }
+              ExitReason::Killed => { last = "killed" }
+            }
+          }
+        }
+        "#,
+    );
+
+    // Non-exhaustive Reply<T> match rejected
+    assert_error(
+        r#"
+        actor P {
+          on reply done(id: req, res: Reply<int>) {
+            let _ = match res {
+              Reply::Ok(v) => v,
+              Reply::Timeout => 0,
+            }
+          }
+        }
+        "#,
+        "T005",
+        "non-exhaustive match",
+    );
+
+    // Non-exhaustive ExitReason match rejected
+    assert_error(
+        r#"
+        actor P {
+          on down(dead: pid, reason: ExitReason) {
+            let _ = match reason {
+              ExitReason::Normal => 0,
+              ExitReason::Fault(_) => 1,
+            }
+          }
+        }
+        "#,
+        "T005",
+        "non-exhaustive match",
     );
 }

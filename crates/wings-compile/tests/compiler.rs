@@ -88,7 +88,7 @@ fn build_lowers_explicitly_discarded_requests_in_unit_blocks() {
             }
             on directly { self.ask(work, timeout: 10ms, then: done); }
             on work -> int { 2 }
-            on reply done(_: req, _: int, _: int) {}
+            on reply done(_: req, _: Reply<int>) {}
             on choose(ready: bool, retry: bool) -> int {
                 if ready { 1 } else if retry { 2 } else { 3 }
             }
@@ -607,13 +607,18 @@ fn check_accepts_nullable_pid_state_and_messaging_matrix() {
     let source = r#"
     actor Matrix {
       state count = 0
-      state peer: pid<Matrix> = null
+      state peer: pid<Matrix>? = null
 
       fn twice(v: int) -> int => v + v
       fn is_even(v: int) -> bool => if v == 0 { true } else { !is_even(v - 1) }
 
       on add(v: int) { count += v }
-      on reply done(id: req, status: int, value: int) { count += value }
+      on reply done(id: req, res: Reply<int>) {
+        match res {
+          Reply::Ok(value) => { count += value }
+          _ => {}
+        }
+      }
 
       on boot -> int {
         let child = spawn(Matrix)
@@ -632,7 +637,12 @@ fn check_accepts_nullable_pid_state_and_messaging_matrix() {
       }
 
       on twice_it(v: int) -> int { twice(v) }
-      on on_down(dead: pid, reason: int) { count = reason }
+      on on_down(dead: pid, reason: ExitReason) {
+        count = match reason {
+          ExitReason::Normal => 0,
+          _ => 1,
+        }
+      }
     }
     "#;
     let analysis = check(source);
@@ -720,5 +730,265 @@ fn build_compiles_shrink_wrapped_shadow_frames_across_fast_branches_loops_and_re
     "#;
     let artifact = directory.artifact();
     build(&check(source), &artifact).unwrap();
+    assert!(artifact.join("manifest.json").is_file());
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
+#[test]
+fn fail_never_type_builds_in_value_branches_and_match() {
+    let directory = Directory::new();
+    let source = r#"
+    actor FailDemo {
+      state n = 0
+
+      fn guard(x: int) -> str {
+        if x < 0 {
+          fail("negative")
+        } else {
+          f"ok:{x}"
+        }
+      }
+
+      on step(x: int) -> str {
+        let v = match x {
+          0 => fail("zero"),
+          1 => "one",
+          _ => guard(x),
+        }
+        n += x
+        v
+      }
+
+      on bare_fail -> int {
+        fail()
+      }
+    }
+    "#;
+    let artifact = directory.artifact();
+    build(&check(source), &artifact).unwrap();
+    assert!(artifact.join("manifest.json").is_file());
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
+#[test]
+fn enum_state_messages_and_exhaustive_match_build_cleanly() {
+    let directory = Directory::new();
+    let source = r#"
+    enum WorkerState {
+      Idle,
+      Busy(started_at: int),
+      Failed(reason: str),
+    }
+
+    actor EnumWorker {
+      state status: WorkerState = WorkerState::Idle
+
+      on start(ts: int) -> str {
+        status = WorkerState::Busy(started_at: ts)
+        match status {
+          WorkerState::Idle => "idle",
+          WorkerState::Busy(started_at: t) => f"busy:{t}",
+          WorkerState::Failed(msg) => f"err:{msg}",
+        }
+      }
+
+      on mark_failed(msg: str) -> WorkerState {
+        status = WorkerState::Failed(msg)
+        status
+      }
+
+      on reset {
+        status = WorkerState::Idle
+      }
+    }
+    "#;
+    let artifact = directory.artifact();
+    build(&check(source), &artifact).unwrap();
+    assert!(artifact.join("manifest.json").is_file());
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
+#[test]
+fn optional_types_if_let_and_coalesce_build_cleanly() {
+    let directory = Directory::new();
+    let source = r#"
+    actor OptDemo {
+      state peer: pid<OptDemo>? = null
+      state memo: str? = null
+      state count: int? = null
+
+      on ping {}
+
+      on run(flag: bool) -> str {
+        let v: int? = if flag { 10 } else { null }
+        let n = v ?? count ?? 1
+        if let p = peer {
+          p ! ping
+        }
+        let s = memo ?? f"n={n}"
+        match memo {
+          null => s,
+          prev => f"{prev}/{s}",
+        }
+      }
+    }
+    "#;
+    let artifact = directory.artifact();
+    build(&check(source), &artifact).unwrap();
+    assert!(artifact.join("manifest.json").is_file());
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
+#[test]
+fn session_service_with_typed_reply_and_exit_reason_builds_bundle() {
+    let directory = Directory::new();
+    let app_source = include_str!("../../../examples/session-service.wings");
+    let source = directory.source(app_source);
+    let bundle = directory.artifact();
+    let output = cli(&[
+        OsStr::new("build-app"),
+        source.as_os_str(),
+        OsStr::new("-o"),
+        bundle.as_os_str(),
+    ]);
+    assert_exit(&output, 0);
+    assert!(bundle.join("bundle.json").is_file());
+}
+
+#[test]
+fn nested_enum_and_literal_match_patterns_compile_cleanly() {
+    let directory = Directory::new();
+    let source = r#"
+    enum Inner {
+      Val(int),
+      None,
+    }
+    enum Outer {
+      Wrap(Inner),
+      Pair(code: int, inner: Inner),
+      Empty,
+    }
+    actor Matcher {
+      on eval(x: Outer) -> int {
+        match x {
+          Outer::Wrap(Inner::Val(0)) => 100,
+          Outer::Wrap(Inner::Val(n)) => n + 1,
+          Outer::Wrap(Inner::None) => -1,
+          Outer::Pair(code: 42, inner: Inner::Val(v)) => v * 2,
+          Outer::Pair(code: c, inner: _) => c,
+          Outer::Empty => 0,
+        }
+      }
+      on reply on_done(id: req, res: Reply<Inner>) {
+        let _ = match res {
+          Reply::Ok(Inner::Val(n)) => n,
+          Reply::Ok(Inner::None) => 0,
+          Reply::Failed(ExitReason::Fault(_)) => -2,
+          _ => -1,
+        }
+      }
+    }
+    "#;
+    let analysis = check(source);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        analysis.diagnostics
+    );
+    let artifact = directory.artifact();
+    build(&analysis, &artifact).unwrap();
+    assert!(artifact.join("manifest.json").is_file());
+}
+
+#[test]
+fn generic_immutable_lists_compile_for_scalars_refs_structs_enums_optionals_and_nested() {
+    let directory = Directory::new();
+    let source = r#"
+    struct Item { id: int, label: str }
+    enum Tag { Num(int), Text(str) }
+
+    fn count_strs(xs: [str]) -> int {
+      let n = 0
+      for s in xs {
+        n += s.len()
+      }
+      n
+    }
+
+    fn sum_matrix(rows: [[int]]) -> int {
+      let total = 0
+      for row in rows {
+        for v in row {
+          total += v
+        }
+      }
+      total
+    }
+
+    actor GenericLists {
+      state words: [str] = []
+      state items: [Item] = []
+      state tags: [Tag] = []
+      state flags: [bool] = [true, false]
+      state matrix: [[int]] = [[1, 2], [3, 4]]
+      state opts: [int?] = [null, 10, 20]
+
+      on add_word(w: str) -> int {
+        words = words.push(w)
+        gc()
+        match words {
+          [] => 0,
+          [h, ..t] => h.len() + count_strs(t),
+        }
+      }
+
+      on add_item(id: int, label: str) -> str {
+        items = [Item { id, label }, ..items]
+        tags = tags.push(Tag::Text(label))
+        gc()
+        items.head().label
+      }
+
+      on eval_all -> int {
+        let f_count = 0
+        for b in flags {
+          if b { f_count += 1 }
+        }
+        let opt_sum = 0
+        for o in opts {
+          opt_sum += o ?? 0
+        }
+        let tag_sum = 0
+        for t in tags {
+          tag_sum += match t {
+            Tag::Num(n) => n,
+            Tag::Text(s) => s.len(),
+          }
+        }
+        gc()
+        f_count + opt_sum + tag_sum + sum_matrix(matrix)
+      }
+    }
+    "#;
+    let analysis = check(source);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        analysis.diagnostics
+    );
+    let artifact = directory.artifact();
+    build(&analysis, &artifact).unwrap();
     assert!(artifact.join("manifest.json").is_file());
 }
