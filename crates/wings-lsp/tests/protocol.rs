@@ -331,6 +331,21 @@ fn binary_help_and_bad_arguments_have_distinct_exit_codes() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn binary_non_utf8_argument_reports_usage_without_panicking() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_wings-lsp"))
+        .arg(OsString::from_vec(vec![0xff]))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Usage: wings-lsp"));
+}
+
 fn server() -> Server {
     let mut server = Server::default();
     let responses = server.handle(&request(json!(1), "initialize", json!({})));

@@ -225,6 +225,19 @@ fn cli_reports_missing_and_non_utf8_files_with_exit_code_two() {
     assert_exit(&cli(&[OsStr::new("check"), invalid_utf8.as_os_str()]), 2);
 }
 
+#[cfg(unix)]
+#[test]
+fn cli_accepts_non_utf8_argv_without_panicking() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let path = OsString::from_vec(b"missing-\xff.wings".to_vec());
+    let output = cli(&[OsStr::new("check"), &path]);
+    assert_exit(&output, 2);
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("missing-"));
+}
+
 #[test]
 fn cli_rejects_sources_above_the_frontend_size_limit() {
     let directory = Directory::new();

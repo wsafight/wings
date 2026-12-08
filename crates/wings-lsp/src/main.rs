@@ -2,8 +2,8 @@ use std::io;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-    if arguments == ["--help"] || arguments == ["-h"] {
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if arguments.len() == 1 && (arguments[0] == "--help" || arguments[0] == "-h") {
         println!(
             "Usage: wings-lsp\n\nStarts the language server over stdio (UTF-16 positions, full document sync)."
         );
