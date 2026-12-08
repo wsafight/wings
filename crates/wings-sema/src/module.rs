@@ -13,6 +13,10 @@ use crate::module_support::{normalize_path, read_source_bounded, resolve_import_
 use crate::source_map::ProgramSources;
 use crate::{Analysis, analyze_merged_parsed};
 
+const MAX_MODULE_IMPORT_DEPTH: usize = 64;
+const MAX_MODULE_COUNT: usize = 1024;
+const MAX_TOTAL_SOURCE_BYTES: usize = 32 << 20;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModuleDiagnostic {
     pub path: PathBuf,
@@ -62,13 +66,14 @@ where
     let mut state = LoaderState {
         modules: HashMap::new(),
         order: Vec::new(),
-        visiting: Vec::new(),
+        visiting: HashSet::new(),
         visited: HashSet::new(),
         source_paths: Vec::new(),
+        total_source_bytes: 0,
         diagnostics: Vec::new(),
     };
 
-    state.load_recursive(&entry_path, None, &mut loader);
+    state.load_recursive(&entry_path, None, 0, &mut loader);
 
     let sources: HashMap<PathBuf, String> = state
         .modules
@@ -135,17 +140,35 @@ where
 struct LoaderState {
     modules: HashMap<PathBuf, LoadedModule>,
     order: Vec<PathBuf>,
-    visiting: Vec<PathBuf>,
+    visiting: HashSet<PathBuf>,
     visited: HashSet<PathBuf>,
     source_paths: Vec<PathBuf>,
+    total_source_bytes: usize,
     diagnostics: Vec<ModuleDiagnostic>,
 }
 
 impl LoaderState {
+    fn reject_budget(
+        &mut self,
+        origin: Option<(&Path, &str, Span)>,
+        fallback_path: &Path,
+        message: impl Into<String>,
+    ) {
+        let (path, span) = match origin {
+            Some((from_path, _, span)) => (from_path.to_path_buf(), span),
+            None => (fallback_path.to_path_buf(), Span::new(0, 0)),
+        };
+        self.diagnostics.push(ModuleDiagnostic {
+            path,
+            diagnostic: Diagnostic::error("M009", message, span),
+        });
+    }
+
     fn load_recursive<F>(
         &mut self,
         path: &Path,
         origin: Option<(&Path, &str, Span)>,
+        depth: usize,
         loader: &mut F,
     ) where
         F: FnMut(&Path) -> Result<String, String>,
@@ -165,6 +188,22 @@ impl LoaderState {
             return;
         }
         if self.visited.contains(&normalized) {
+            return;
+        }
+        if depth > MAX_MODULE_IMPORT_DEPTH {
+            self.reject_budget(
+                origin,
+                &normalized,
+                format!("module import depth exceeds {MAX_MODULE_IMPORT_DEPTH}"),
+            );
+            return;
+        }
+        if self.source_paths.len() >= MAX_MODULE_COUNT {
+            self.reject_budget(
+                origin,
+                &normalized,
+                format!("module count exceeds {MAX_MODULE_COUNT}"),
+            );
             return;
         }
 
@@ -190,10 +229,19 @@ impl LoaderState {
                 return;
             }
         };
+        if self.total_source_bytes.saturating_add(text.len()) > MAX_TOTAL_SOURCE_BYTES {
+            self.reject_budget(
+                origin,
+                &normalized,
+                format!("total module source exceeds {MAX_TOTAL_SOURCE_BYTES} bytes"),
+            );
+            return;
+        }
+        self.total_source_bytes = self.total_source_bytes.saturating_add(text.len());
 
         let source = SourceId(self.source_paths.len() as u32);
         self.source_paths.push(normalized.clone());
-        self.visiting.push(normalized.clone());
+        self.visiting.insert(normalized.clone());
         let parsed = parse(&text);
         for diagnostic in &parsed.diagnostics {
             self.diagnostics.push(ModuleDiagnostic {
@@ -220,6 +268,7 @@ impl LoaderState {
             self.load_recursive(
                 &target,
                 Some((&normalized, &import.path, import.path_span)),
+                depth + 1,
                 loader,
             );
             if self.modules.contains_key(&target) {
@@ -230,7 +279,7 @@ impl LoaderState {
         }
 
         let exports = collect_exports(&parsed.program);
-        self.visiting.pop();
+        self.visiting.remove(&normalized);
         self.visited.insert(normalized.clone());
         self.order.push(normalized.clone());
         self.modules.insert(

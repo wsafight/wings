@@ -477,3 +477,49 @@ fn merged_call_depth_diagnostic_points_to_its_own_module_and_span() {
     let span = error.diagnostic.span;
     assert_eq!(&source[span.start..span.end], "f0");
 }
+
+#[test]
+fn deep_import_chain_is_bounded_and_attributed_to_the_import() {
+    const MODULES: usize = 70;
+    let mut files = Vec::new();
+    for index in 0..MODULES {
+        let mut source = String::new();
+        if index + 1 < MODULES {
+            source.push_str(&format!(
+                "import \"./m{}\" {{ Item{} }}\n",
+                index + 1,
+                index + 1
+            ));
+        }
+        source.push_str(&format!("pub struct Item{index} {{ x: int }}\n"));
+        files.push((format!("m{index}.wings"), source));
+    }
+    let map: HashMap<PathBuf, String> = files
+        .iter()
+        .map(|(path, source)| (PathBuf::from(path), source.clone()))
+        .collect();
+
+    let result = analyze_file_with(Path::new("m0.wings"), |path| {
+        map.get(path)
+            .cloned()
+            .ok_or_else(|| format!("file not found: {}", path.display()))
+    });
+    let errors: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.diagnostic.code == "M009")
+        .collect();
+    assert_eq!(errors.len(), 1, "diagnostics: {:?}", result.diagnostics);
+    assert_eq!(errors[0].path, PathBuf::from("m64.wings"));
+    assert!(
+        errors[0]
+            .diagnostic
+            .message
+            .contains("import depth exceeds 64"),
+        "{:?}",
+        errors[0].diagnostic
+    );
+    let source = &result.sources[&errors[0].path];
+    let span = errors[0].diagnostic.span;
+    assert_eq!(&source[span.start..span.end], "\"./m65\"");
+}
