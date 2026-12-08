@@ -823,6 +823,47 @@ fn optional_types_if_let_and_coalesce_build_cleanly() {
     all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
 ))]
 #[test]
+fn optional_coercion_survives_field_assignment_and_positional_structs() {
+    let directory = Directory::new();
+    let source = r#"
+    struct Inner { value: int? }
+    struct Outer { inner: Inner, peer: pid<P>? }
+
+    actor P {
+      state inner: Inner = Inner(null)
+      state outer: Outer = Outer(Inner(null), null)
+      state count: int = 0
+
+      on ping {}
+
+      on set(v: int, peer: pid<P>) {
+        inner.value = v
+        outer.inner.value = v
+        outer.peer = peer
+        count += v
+      }
+
+      on replace(v: int) {
+        inner = Inner(v)
+      }
+
+      on read -> int? { outer.inner.value }
+    }
+    "#;
+    let analysis = check(source);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "{:?}",
+        analysis.diagnostics
+    );
+    build(&analysis, &directory.artifact()).unwrap();
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
+#[test]
 fn session_service_with_typed_reply_and_exit_reason_builds_bundle() {
     let directory = Directory::new();
     let app_source = include_str!("../../../examples/session-service.wings");

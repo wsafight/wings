@@ -333,15 +333,21 @@ impl Lowerer<'_> {
                     .iter()
                     .position(|record| record.name == callee.text)
                 {
-                    let arguments = arguments
-                        .iter()
-                        .map(|value| self.expression(value))
-                        .collect::<Result<Vec<_>, _>>()?;
+                    let schema_fields = self.records[schema].fields.clone();
+                    let mut values = Vec::with_capacity(arguments.len());
+                    for (index, value) in arguments.iter().enumerate() {
+                        let target_ty = schema_fields
+                            .get(index)
+                            .ok_or("too many arguments in positional struct literal")?
+                            .1;
+                        let reg = self.expression(value)?;
+                        values.push(self.coerce_value(reg, target_ty)?);
+                    }
                     return self.push(
                         ValueType::RecordRef(schema as u16),
                         Operation::RecordNew {
                             schema: schema as u16,
-                            arguments,
+                            arguments: values,
                         },
                     );
                 }
