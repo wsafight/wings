@@ -94,6 +94,10 @@ impl LoadedCodeImage {
             if section.size() == 0 {
                 continue;
             }
+            let section_name = section.name().unwrap_or("");
+            if is_unwind_section(section_name, section.kind()) {
+                continue;
+            }
             match section.kind() {
                 SectionKind::Text => text_sections.push(section.index()),
                 SectionKind::ReadOnlyData
@@ -102,13 +106,6 @@ impl LoadedCodeImage {
                 SectionKind::Data | SectionKind::UninitializedData => {
                     rw_sections.push(section.index())
                 }
-                // Unwind metadata (.eh_frame, SHT_X86_64_UNWIND on x86-64 ELF)
-                // carries no value for managed code: Rust panics never cross
-                // the managed C ABI, so the runtime never consumes unwind
-                // tables. LLVM emits them by default where Cranelift did not,
-                // and they only reference text addresses they do not need
-                // patched for the VM to execute correctly.
-                SectionKind::Elf(object::elf::SHT_X86_64_UNWIND) => {}
                 SectionKind::Metadata
                 | SectionKind::Debug
                 | SectionKind::DebugString
@@ -461,6 +458,22 @@ impl LoadedCodeImage {
     }
 }
 
+fn is_unwind_section(name: &str, kind: SectionKind) -> bool {
+    if matches!(kind, SectionKind::Elf(object::elf::SHT_X86_64_UNWIND)) {
+        return true;
+    }
+    let name = name.rsplit(',').next().unwrap_or(name);
+    matches!(
+        name,
+        ".eh_frame"
+            | ".eh_frame_hdr"
+            | ".gcc_except_table"
+            | "__eh_frame"
+            | "__compact_unwind"
+            | "__unwind_info"
+    )
+}
+
 fn validate_object_header(obj: &object::File<'_>) -> Result<(), String> {
     if obj.kind() != ObjectKind::Relocatable {
         return Err("module artifact must be a relocatable object file".into());
@@ -535,5 +548,32 @@ fn flush_icache(base: *mut u8, len: usize) {
     #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_arch = "aarch64"))))]
     {
         let _ = (base, len);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_unwind_section;
+    use object::SectionKind;
+
+    #[test]
+    fn unwind_sections_are_ignored_by_name_and_kind() {
+        for name in [
+            ".eh_frame",
+            ".eh_frame_hdr",
+            ".gcc_except_table",
+            "__eh_frame",
+            "__compact_unwind",
+            "__LD,__compact_unwind",
+            "__unwind_info",
+        ] {
+            assert!(is_unwind_section(name, SectionKind::ReadOnlyData));
+        }
+        assert!(is_unwind_section(
+            ".debug_frame",
+            SectionKind::Elf(object::elf::SHT_X86_64_UNWIND),
+        ));
+        assert!(!is_unwind_section("__const", SectionKind::ReadOnlyData));
+        assert!(!is_unwind_section(".rodata", SectionKind::ReadOnlyData));
     }
 }
