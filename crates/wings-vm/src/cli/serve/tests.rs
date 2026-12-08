@@ -16,9 +16,77 @@ fn read_bounded_line_handles_multiline_eof_and_limit() {
     assert_eq!(line, b"last-no-newline");
     assert!(!read_bounded_line(&mut reader, &mut line, 64).unwrap());
 
-    let mut oversized = BufReader::new(Cursor::new(b"0123456789abcdef\n".as_slice()));
+    let mut oversized = BufReader::new(Cursor::new(b"0123456789abcdef\nnext\n".as_slice()));
     let err = read_bounded_line(&mut oversized, &mut line, 8).unwrap_err();
-    assert_eq!(err, "input line exceeds 64 KiB");
+    assert_eq!(err, LineReadError::TooLong);
+    assert!(read_bounded_line(&mut oversized, &mut line, 64).unwrap());
+    assert_eq!(line, b"next\n");
+}
+
+#[test]
+fn stdio_request_errors_are_isolated_and_processing_continues() {
+    use wings_vm::{Scheduler, SchedulerConfig};
+
+    let limits = Resources {
+        bytes: 32 << 20,
+        processes: 4,
+        messages: 8,
+        requests: 4,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 4,
+            requests: 4,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let cli_account = tenant
+        .process_accounted(Resources {
+            bytes: 8 << 20,
+            ..limits
+        })
+        .unwrap();
+
+    let mut input: &[u8] = b"not-json\n\
+{\"message\":\"Missing\",\"args\":[]}\n\
+{\"message\":\"AlsoMissing\",\"args\":[]}\n";
+    let mut output = Vec::new();
+    serve_stdio_stream(&cli_account, None, &handle, 4096, &mut input, &mut output).unwrap();
+
+    let text = String::from_utf8(output).unwrap();
+    let responses: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        responses.len(),
+        3,
+        "expected one error response per input line: {text}"
+    );
+    assert!(responses[0]["error"].is_string(), "invalid JSON: {text}");
+    assert!(
+        responses[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown handler Missing"),
+        "{text}"
+    );
+    assert!(
+        responses[2]["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown handler AlsoMissing"),
+        "loop terminated before the next request: {text}"
+    );
+
+    drop((handle, scheduler, cli_account, tenant));
+    assert_eq!(vm.used(), Resources::default());
 }
 
 #[test]
