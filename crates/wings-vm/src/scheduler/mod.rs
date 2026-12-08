@@ -344,7 +344,9 @@ impl Scheduler {
             || config.yield_samples > 65536
             || config.slice_samples > 65536
         {
-            return Err("scheduler requires a tenant, 1..=16 workers, 1..=16384 actor slots, 1..=256 request slots, nonzero bounded slices and 0..=65536 yield/slice samples per worker".into());
+            return Err(format!(
+                "scheduler requires a tenant, 1..=16 workers, 1..={MAX_ACTORS} actor slots, 1..={MAX_REQUESTS} request slots, nonzero bounded slices and 0..=65536 yield/slice samples per worker"
+            ));
         }
         let bytes = std::mem::size_of::<Shared>()
             + std::mem::size_of::<slot_pool::SlotPool>()

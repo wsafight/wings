@@ -187,6 +187,9 @@ pub(super) fn scan_http_request_headers<'a>(
             if content_length.is_some() {
                 return Err("duplicate Content-Length header");
             }
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("invalid or oversized Content-Length");
+            }
             match val.parse::<usize>() {
                 Ok(len) if len <= MAX_HTTP_BODY_BYTES => content_length = Some(len),
                 _ => return Err("invalid or oversized Content-Length"),
@@ -324,6 +327,13 @@ mod tests {
             scan(&["Content-Length: abc"]),
             Err("invalid or oversized Content-Length")
         );
+        for invalid in ["", "+5", "-0", "5.0", "５"] {
+            assert_eq!(
+                scan(&[&format!("Content-Length: {invalid}")]),
+                Err("invalid or oversized Content-Length"),
+                "accepted invalid length {invalid:?}"
+            );
+        }
         assert_eq!(
             scan(&["Content-Length: 99999999"]),
             Err("invalid or oversized Content-Length")
