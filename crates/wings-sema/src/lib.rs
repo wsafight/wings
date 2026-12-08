@@ -39,6 +39,12 @@ pub fn is_snake_case(text: &str) -> bool {
 
 type HandlerTriple = (Vec<(String, Type, Span)>, Option<Type>);
 
+pub(crate) struct ModuleVisibility {
+    local_struct_count: usize,
+    local_enum_count: usize,
+    layout_only_names: HashSet<String>,
+}
+
 fn check_static_function_depths(edges: &[Vec<usize>]) -> Vec<usize> {
     let weights = vec![1usize; edges.len()];
     wings_analysis::calls::acyclic_chain_costs(edges, &weights)
@@ -56,6 +62,38 @@ pub(crate) fn analyze_parsed(
     file_len: usize,
     local_actor_count: usize,
     local_function_count: usize,
+) -> Analysis {
+    analyze_parsed_with_visibility(
+        parsed,
+        file_len,
+        local_actor_count,
+        local_function_count,
+        None,
+    )
+}
+
+pub(crate) fn analyze_module_parsed(
+    parsed: wings_syntax::Parse,
+    file_len: usize,
+    local_actor_count: usize,
+    local_function_count: usize,
+    visibility: ModuleVisibility,
+) -> Analysis {
+    analyze_parsed_with_visibility(
+        parsed,
+        file_len,
+        local_actor_count,
+        local_function_count,
+        Some(visibility),
+    )
+}
+
+fn analyze_parsed_with_visibility(
+    parsed: wings_syntax::Parse,
+    file_len: usize,
+    local_actor_count: usize,
+    local_function_count: usize,
+    visibility: Option<ModuleVisibility>,
 ) -> Analysis {
     let file_span = Span::new(0, file_len);
     let mut checker = Checker {
@@ -80,6 +118,8 @@ pub(crate) fn analyze_parsed(
         enums: HashMap::new(),
         shorthand_spans: HashSet::new(),
         expr_depth: 0,
+        visibility,
+        enforce_type_names: false,
     };
     let mut actor_names = HashMap::new();
     for actor in &parsed.program.actors {
@@ -127,6 +167,7 @@ pub(crate) fn analyze_parsed(
     let mut actor_tables: Vec<ActorTables> = Vec::with_capacity(parsed.program.actors.len());
 
     for (actor_index, actor) in parsed.program.actors.iter().enumerate() {
+        checker.set_type_context(actor_index < local_actor_count);
         let diag_checkpoint = checker.diagnostics.len();
         checker.current_actor = actor.name.text.clone();
         let local_order =
@@ -340,6 +381,7 @@ pub(crate) fn analyze_parsed(
             actor_states.push(Vec::new());
             continue;
         }
+        checker.set_type_context(true);
         checker.current_actor = actor.name.text.clone();
         checker.functions = top_fn_map.clone();
         checker.current_call_targets.clear();
@@ -507,4 +549,6 @@ struct Checker {
     enums: EnumMap,
     shorthand_spans: HashSet<(usize, usize)>,
     expr_depth: usize,
+    visibility: Option<ModuleVisibility>,
+    enforce_type_names: bool,
 }

@@ -21,6 +21,18 @@ pub(super) fn builtin_type(name: &str) -> Option<Type> {
 }
 
 impl Checker {
+    pub(super) fn set_type_context(&mut self, local: bool) {
+        self.enforce_type_names = local && self.visibility.is_some();
+    }
+
+    pub(super) fn type_name_visible(&self, name: &str) -> bool {
+        !self.enforce_type_names
+            || !self
+                .visibility
+                .as_ref()
+                .is_some_and(|visibility| visibility.layout_only_names.contains(name))
+    }
+
     pub(super) fn error(&mut self, code: &'static str, message: impl Into<String>, span: Span) {
         if self.diagnostics.len() < MAX_DIAGNOSTICS {
             self.diagnostics
@@ -320,7 +332,11 @@ impl Checker {
             TypeKind::ActorPid(actor_name) => {
                 if actor_name.text.is_empty() {
                     Type::Unknown
-                } else if let Some(&sym) = self.actor_symbols.get(&actor_name.text) {
+                } else if let Some(&sym) = self
+                    .actor_symbols
+                    .get(&actor_name.text)
+                    .filter(|_| self.type_name_visible(&actor_name.text))
+                {
                     self.references.push(Reference {
                         span: actor_name.span,
                         symbol: sym,
@@ -343,13 +359,21 @@ impl Checker {
                     Type::Unknown
                 } else if let Some(ty) = builtin_type(&name.text) {
                     ty
-                } else if let Some(&(sym, _)) = self.structs.get(&name.text) {
+                } else if let Some(&(sym, _)) = self
+                    .structs
+                    .get(&name.text)
+                    .filter(|_| self.type_name_visible(&name.text))
+                {
                     self.references.push(Reference {
                         span: name.span,
                         symbol: sym,
                     });
                     Type::Struct(name.text.clone())
-                } else if let Some(entry) = self.enums.get(&name.text) {
+                } else if let Some(entry) = self
+                    .enums
+                    .get(&name.text)
+                    .filter(|_| self.type_name_visible(&name.text))
+                {
                     self.references.push(Reference {
                         span: name.span,
                         symbol: entry.symbol,

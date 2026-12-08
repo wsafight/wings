@@ -422,7 +422,12 @@ impl Checker {
                 }
                 let expected_enum = Type::Enum(enum_name.text.clone());
                 self.require(&expected_enum, scrutinee_ty, *pat_span);
-                if let Some(entry) = self.enums.get(&enum_name.text).cloned() {
+                if let Some(entry) = self
+                    .enums
+                    .get(&enum_name.text)
+                    .cloned()
+                    .filter(|_| self.type_name_visible(&enum_name.text))
+                {
                     self.references.push(Reference {
                         span: enum_name.span,
                         symbol: entry.symbol,

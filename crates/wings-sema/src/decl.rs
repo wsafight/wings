@@ -28,9 +28,19 @@ impl Checker {
         for (_, kind) in &top_order {
             match *kind {
                 TypeDeclKind::Struct(idx) => {
+                    let local = self
+                        .visibility
+                        .as_ref()
+                        .is_some_and(|visibility| idx < visibility.local_struct_count);
+                    self.set_type_context(local);
                     self.register_struct_decl(&program.structs[idx], file_span);
                 }
                 TypeDeclKind::Enum(idx) => {
+                    let local = self
+                        .visibility
+                        .as_ref()
+                        .is_some_and(|visibility| idx < visibility.local_enum_count);
+                    self.set_type_context(local);
                     self.register_enum_decl(&program.enums[idx], file_span);
                 }
             }
@@ -275,6 +285,7 @@ impl Checker {
     ) -> (Vec<FunctionSignature>, Vec<Vec<usize>>) {
         let mut fn_entries = Vec::new();
         for (idx, function) in functions.iter().enumerate() {
+            self.set_type_context(idx < local_count);
             let diag_checkpoint = self.diagnostics.len();
             if !function.name.text.is_empty() && !is_snake_case(&function.name.text) {
                 self.error(

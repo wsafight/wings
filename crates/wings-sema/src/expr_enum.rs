@@ -5,7 +5,12 @@ impl Checker {
         if let Some(ty) = self.check_builtin_enum_path(namespace, member, span) {
             return ty;
         }
-        if let Some(entry) = self.enums.get(&namespace.text).cloned() {
+        if let Some(entry) = self
+            .enums
+            .get(&namespace.text)
+            .cloned()
+            .filter(|_| self.type_name_visible(&namespace.text))
+        {
             self.references.push(Reference {
                 span: namespace.span,
                 symbol: entry.symbol,
@@ -83,7 +88,12 @@ impl Checker {
         {
             return ty;
         }
-        if let Some(entry) = self.enums.get(&namespace.text).cloned() {
+        if let Some(entry) = self
+            .enums
+            .get(&namespace.text)
+            .cloned()
+            .filter(|_| self.type_name_visible(&namespace.text))
+        {
             self.references.push(Reference {
                 span: namespace.span,
                 symbol: entry.symbol,
@@ -206,7 +216,12 @@ impl Checker {
             }
             evaluated.push((field_name, value.span, self.expression(value, scope)));
         }
-        if let Some(entry) = self.enums.get(&namespace.text).cloned() {
+        if let Some(entry) = self
+            .enums
+            .get(&namespace.text)
+            .cloned()
+            .filter(|_| self.type_name_visible(&namespace.text))
+        {
             self.references.push(Reference {
                 span: namespace.span,
                 symbol: entry.symbol,

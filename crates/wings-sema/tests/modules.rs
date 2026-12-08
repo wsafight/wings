@@ -235,6 +235,60 @@ actor Main {
 }
 
 #[test]
+fn transitive_layout_dependencies_do_not_become_imported_names() {
+    let files = [
+        (
+            "types.wings",
+            "struct Hidden { value: int }\npub struct Visible { hidden: Hidden }\n",
+        ),
+        (
+            "main.wings",
+            r#"
+import "./types" { Visible }
+
+fn leak() -> int {
+    let h = Hidden { value: 1 };
+    h.value
+}
+
+actor P {
+    state visible: Visible = Visible { hidden: Hidden { value: 0 } }
+    on read -> int { leak() }
+}
+"#,
+        ),
+    ];
+    let result = analyze_virtual("main.wings", &files);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.path == Path::new("main.wings")
+                && d.diagnostic.code == "T002"
+                && d.diagnostic.message.contains("Hidden")),
+        "diagnostics: {:?}",
+        result.diagnostics
+    );
+
+    let valid = analyze_virtual(
+        "main.wings",
+        &[
+            files[0],
+            (
+                "main.wings",
+                r#"
+import "./types" { Visible }
+actor P {
+    on read(v: Visible) -> int { v.hidden.value }
+}
+"#,
+            ),
+        ],
+    );
+    assert!(valid.is_ok(), "diagnostics: {:?}", valid.diagnostics);
+}
+
+#[test]
 fn duplicate_import_and_local_conflict_report_m006_and_m007() {
     let dup = analyze_virtual(
         "main.wings",
