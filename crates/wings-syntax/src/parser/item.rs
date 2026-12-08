@@ -1,5 +1,8 @@
 use super::*;
 
+const MAX_TYPE_DEPTH: usize = 64;
+const MAX_LIST_TYPE_DEPTH: usize = 16;
+
 impl<'source, 'tokens> Parser<'source, 'tokens> {
     pub(super) fn import_decl(&mut self) -> ImportDecl {
         let start = self.bump().start; // 'import'
@@ -109,9 +112,16 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
     /// cascade does not re-report every unclosed level as a new statement.
     fn parse_type_at(&mut self, depth: usize) -> TypeExpr {
         let start = self.current().span.start;
+        if depth >= MAX_TYPE_DEPTH {
+            self.error("type nesting exceeds the 64-level frontend limit");
+            return TypeExpr {
+                kind: TypeKind::Error,
+                span: Span::new(start, start),
+            };
+        }
         let mut base = match self.current().kind {
             TokenKind::LeftBracket => {
-                if depth >= 16 {
+                if depth >= MAX_LIST_TYPE_DEPTH {
                     self.error("list type nesting exceeds the 16-level frontend limit");
                     let mut balance = 0usize;
                     while !self.at(TokenKind::Eof) {
@@ -209,10 +219,25 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                 }
             }
         };
+        let mut optional_depth = 0usize;
         while (self.at(TokenKind::Question) || self.at(TokenKind::QuestionQuestion))
             && !self.line_break()
         {
             let is_double = self.at(TokenKind::QuestionQuestion);
+            let added_depth = if is_double { 2 } else { 1 };
+            if depth + optional_depth + added_depth > MAX_TYPE_DEPTH {
+                self.error("type nesting exceeds the 64-level frontend limit");
+                while (self.at(TokenKind::Question) || self.at(TokenKind::QuestionQuestion))
+                    && !self.line_break()
+                {
+                    self.bump();
+                }
+                let end = self.tokens[self.cursor.saturating_sub(1)].span.end;
+                return TypeExpr {
+                    kind: TypeKind::Error,
+                    span: Span::new(start, end),
+                };
+            }
             let q = self.bump();
             let span = Span::new(base.span.start, q.end);
             base = TypeExpr {
@@ -225,6 +250,7 @@ impl<'source, 'tokens> Parser<'source, 'tokens> {
                     span,
                 };
             }
+            optional_depth += added_depth;
         }
         base
     }

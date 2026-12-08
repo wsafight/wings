@@ -26,6 +26,7 @@ pub struct Diagnostic {
     pub code: &'static str,
     pub message: String,
     pub span: Span,
+    pub source: Option<SourceId>,
 }
 
 impl Diagnostic {
@@ -34,6 +35,7 @@ impl Diagnostic {
             code,
             message: message.into(),
             span,
+            source: None,
         }
     }
 }

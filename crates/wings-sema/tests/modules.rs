@@ -235,6 +235,60 @@ actor Main {
 }
 
 #[test]
+fn transitive_layout_dependencies_do_not_become_imported_names() {
+    let files = [
+        (
+            "types.wings",
+            "struct Hidden { value: int }\npub struct Visible { hidden: Hidden }\n",
+        ),
+        (
+            "main.wings",
+            r#"
+import "./types" { Visible }
+
+fn leak() -> int {
+    let h = Hidden { value: 1 };
+    h.value
+}
+
+actor P {
+    state visible: Visible = Visible { hidden: Hidden { value: 0 } }
+    on read -> int { leak() }
+}
+"#,
+        ),
+    ];
+    let result = analyze_virtual("main.wings", &files);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.path == Path::new("main.wings")
+                && d.diagnostic.code == "T002"
+                && d.diagnostic.message.contains("Hidden")),
+        "diagnostics: {:?}",
+        result.diagnostics
+    );
+
+    let valid = analyze_virtual(
+        "main.wings",
+        &[
+            files[0],
+            (
+                "main.wings",
+                r#"
+import "./types" { Visible }
+actor P {
+    on read(v: Visible) -> int { v.hidden.value }
+}
+"#,
+            ),
+        ],
+    );
+    assert!(valid.is_ok(), "diagnostics: {:?}", valid.diagnostics);
+}
+
+#[test]
 fn duplicate_import_and_local_conflict_report_m006_and_m007() {
     let dup = analyze_virtual(
         "main.wings",
@@ -374,4 +428,98 @@ actor Calc {
         "diagnostics: {:?}",
         priv_err.diagnostics
     );
+}
+
+#[test]
+fn merged_call_depth_diagnostic_points_to_its_own_module_and_span() {
+    fn call_chain(prefix: &str, count: usize, terminal: &str) -> String {
+        let mut source = String::new();
+        for index in 0..count {
+            let name = format!("{prefix}{index}");
+            let is_pub = index == 0;
+            let next = if index + 1 == count {
+                terminal.to_string()
+            } else {
+                format!("{prefix}{}(", index + 1)
+            };
+            if index + 1 == count {
+                source.push_str(&format!(
+                    "{}{name}() -> int {{ {next} }}\n",
+                    if is_pub { "pub fn " } else { "fn " }
+                ));
+            } else {
+                source.push_str(&format!(
+                    "{}{name}() -> int {{ {next}) }}\n",
+                    if is_pub { "pub fn " } else { "fn " }
+                ));
+            }
+        }
+        source
+    }
+
+    let b = call_chain("g", 16, "0");
+    let a = format!("import \"./b\" {{ g0 }}\n{}", call_chain("f", 17, "g0()"));
+    let main = "import \"./a\" { f0 }\nactor Main { on run -> int { f0() } }\n";
+    let result = analyze_virtual(
+        "main.wings",
+        &[("b.wings", &b), ("a.wings", &a), ("main.wings", main)],
+    );
+
+    let errors: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.diagnostic.code == "T017")
+        .collect();
+    assert_eq!(errors.len(), 1, "diagnostics: {:?}", result.diagnostics);
+    let error = errors[0];
+    assert_eq!(error.path, PathBuf::from("a.wings"));
+    let source = &result.sources[&error.path];
+    let span = error.diagnostic.span;
+    assert_eq!(&source[span.start..span.end], "f0");
+}
+
+#[test]
+fn deep_import_chain_is_bounded_and_attributed_to_the_import() {
+    const MODULES: usize = 70;
+    let mut files = Vec::new();
+    for index in 0..MODULES {
+        let mut source = String::new();
+        if index + 1 < MODULES {
+            source.push_str(&format!(
+                "import \"./m{}\" {{ Item{} }}\n",
+                index + 1,
+                index + 1
+            ));
+        }
+        source.push_str(&format!("pub struct Item{index} {{ x: int }}\n"));
+        files.push((format!("m{index}.wings"), source));
+    }
+    let map: HashMap<PathBuf, String> = files
+        .iter()
+        .map(|(path, source)| (PathBuf::from(path), source.clone()))
+        .collect();
+
+    let result = analyze_file_with(Path::new("m0.wings"), |path| {
+        map.get(path)
+            .cloned()
+            .ok_or_else(|| format!("file not found: {}", path.display()))
+    });
+    let errors: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.diagnostic.code == "M009")
+        .collect();
+    assert_eq!(errors.len(), 1, "diagnostics: {:?}", result.diagnostics);
+    assert_eq!(errors[0].path, PathBuf::from("m64.wings"));
+    assert!(
+        errors[0]
+            .diagnostic
+            .message
+            .contains("import depth exceeds 64"),
+        "{:?}",
+        errors[0].diagnostic
+    );
+    let source = &result.sources[&errors[0].path];
+    let span = errors[0].diagnostic.span;
+    assert_eq!(&source[span.start..span.end], "\"./m65\"");
 }

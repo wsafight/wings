@@ -748,6 +748,39 @@ fn nested_list_types_stop_at_16_levels_without_consuming_the_file() {
 }
 
 #[test]
+fn optional_and_reply_type_nesting_are_bounded() {
+    let optional = format!(
+        "actor P {{ state value: int{} = null; on next -> int {{ 1 }} }}",
+        "?".repeat(100_000)
+    );
+    let parsed = parse(&optional);
+    assert!(
+        parsed
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("64-level")),
+        "{:?}",
+        parsed.diagnostics
+    );
+    assert_eq!(parsed.program.actors[0].handlers.len(), 1);
+
+    let reply = format!(
+        "actor P {{ on next -> {}int{} {{ 1 }} }}",
+        "Reply<".repeat(128),
+        ">".repeat(128)
+    );
+    let parsed = parse(&reply);
+    assert!(
+        parsed
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("64-level")),
+        "{:?}",
+        parsed.diagnostics
+    );
+}
+
+#[test]
 fn long_else_if_chains_parse_iteratively_and_stay_node_budgeted() {
     // 60 chained `else if` arms would previously recurse ~60 frames deep;
     // now they parse iteratively well within the shared 256-node budget.

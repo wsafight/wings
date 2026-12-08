@@ -43,6 +43,10 @@
 
 `serve` 的 JSON 参数列表遵循 handler 的源码签名。每个 `struct` 参数接收一个 JSON 对象，并按声明中的字段名解码；不接受把结构体字段直接平铺到参数列表。清单格式从 2 升级到 3 后需要重新构建原生产物。
 
+直接 HTTP 服务会校验 `Host`：只接受该连接所在 socket 的本机 IP/端口（另允许 `localhost`）；若请求携带 `Origin`，必须与 `Host` 同源；POST RPC 必须使用 `application/json`（允许 `charset=utf-8` 等参数）。这些检查用于降低浏览器跨站请求与 DNS rebinding 风险，但不等于身份认证：监听地址应位于可信网络边界，或由带认证的反向代理承接访问；代理需保留或改写为直接监听器接受的 `Host`。
+
+`stdio` 是长驻 JSON Lines 会话：畸形 JSON、非法或未知 handler、背压、超时及 handler 失败都会针对当前输入行返回一条 `{"error": ...}`，随后继续处理下一行；stdin/stdout I/O 故障和本地资源初始化失败仍会终止进程。
+
 ## 可观测性、优雅排水与能力型 Hostcall
 
 - **统一指标与结构化故障日志**：`SchedulerHandle::metrics()` 返回只读 `SchedulerMetrics` 快照（worker 数、draining/closed 状态、存活/活跃 Actor、排队/完成/失败/拒绝消息数、故障数、`WingsAllocator` 分配与碎片统计及进程 RSS），支持 `to_prometheus_text()` 导出；可选锁竞争观测支持 2 的幂次采样步长（`SchedulerConfig::lock_statistics_sample_stride`）在非采样路径跳过 `Instant::now()` 开销；Actor 异常退出同时写入有界 64 条环形缓冲 `FaultReport`（`recent_faults()` / `drain_faults()`）。`wings-vm serve --http` 暴露 `GET /healthz`（排水时返回 `503`）、`GET /metrics`、`GET /metrics/prometheus` 与 `GET /faults`。

@@ -70,7 +70,11 @@ impl Checker {
                     Some(actor_name) => {
                         if actor_name.text.is_empty() {
                             Type::Unknown
-                        } else if let Some(&sym) = self.actor_symbols.get(&actor_name.text) {
+                        } else if let Some(&sym) = self
+                            .actor_symbols
+                            .get(&actor_name.text)
+                            .filter(|_| self.type_name_visible(&actor_name.text))
+                        {
                             self.references.push(Reference {
                                 span: actor_name.span,
                                 symbol: sym,
@@ -94,7 +98,12 @@ impl Checker {
                 self.check_list_literal(elements, tail.as_deref(), expression.span, scope)
             }
             ExprKind::StructInit { name, base, fields } => {
-                let Some((sym, schema)) = self.structs.get(&name.text).cloned() else {
+                let Some((sym, schema)) = self
+                    .structs
+                    .get(&name.text)
+                    .cloned()
+                    .filter(|_| self.type_name_visible(&name.text))
+                else {
                     self.error("T002", format!("unknown struct '{}'", name.text), name.span);
                     for (_, val) in fields {
                         self.expression(val, scope);
@@ -277,7 +286,12 @@ impl Checker {
                     .map(|arg| self.expression(arg, scope))
                     .collect();
 
-                if let Some((sym, schema)) = self.structs.get(&callee.text).cloned() {
+                if let Some((sym, schema)) = self
+                    .structs
+                    .get(&callee.text)
+                    .cloned()
+                    .filter(|_| self.type_name_visible(&callee.text))
+                {
                     self.references.push(Reference {
                         span: callee.span,
                         symbol: sym,

@@ -1,5 +1,5 @@
-use super::builtin_enums::{covers_all_cases, pattern_case};
-use super::exhaustiveness::patterns_cover_type;
+use super::builtin_enums::{pattern_case, pattern_key};
+use super::exhaustiveness::{PatternCoverage, patterns_coverage, unreachable_after_prefix};
 use super::*;
 
 impl Checker {
@@ -291,16 +291,21 @@ impl Checker {
         }
         let mut expected_result: Option<Type> = None;
         let mut cases = HashSet::new();
-        let mut seen_patterns = Vec::with_capacity(arms.len());
+        let mut nested_patterns = HashSet::new();
+        let seen_patterns: Vec<_> = arms.iter().map(|arm| &arm.pattern).collect();
+        let coverage = patterns_coverage(&seen_patterns, &scrutinee_ty, &self.enums);
+        let fully_covered_from = if coverage == PatternCoverage::Exhaustive {
+            unreachable_after_prefix(&seen_patterns, &scrutinee_ty, &self.enums)
+        } else {
+            None
+        };
 
-        for arm in arms {
-            let already_exhaustive = covers_all_cases(&cases, &scrutinee_ty, &self.enums)
-                || patterns_cover_type(&seen_patterns, &scrutinee_ty, &self.enums);
+        for (arm_index, arm) in arms.iter().enumerate() {
+            let already_exhaustive = fully_covered_from.is_some_and(|first| arm_index >= first);
             let duplicate = match pattern_case(&arm.pattern, &scrutinee_ty) {
                 Some(case) => !cases.insert(case),
-                None => false,
+                None => !nested_patterns.insert(pattern_key(&arm.pattern)),
             };
-            seen_patterns.push(&arm.pattern);
             if already_exhaustive || duplicate {
                 self.error(
                     "T005",
@@ -326,10 +331,7 @@ impl Checker {
             }
         }
 
-        if scrutinee_ty != Type::Unknown
-            && !covers_all_cases(&cases, &scrutinee_ty, &self.enums)
-            && !patterns_cover_type(&seen_patterns, &scrutinee_ty, &self.enums)
-        {
+        if scrutinee_ty != Type::Unknown && coverage == PatternCoverage::NonExhaustive {
             self.error(
                 "T005",
                 "non-exhaustive match; add missing cases or a '_' fallback arm",
@@ -422,7 +424,12 @@ impl Checker {
                 }
                 let expected_enum = Type::Enum(enum_name.text.clone());
                 self.require(&expected_enum, scrutinee_ty, *pat_span);
-                if let Some(entry) = self.enums.get(&enum_name.text).cloned() {
+                if let Some(entry) = self
+                    .enums
+                    .get(&enum_name.text)
+                    .cloned()
+                    .filter(|_| self.type_name_visible(&enum_name.text))
+                {
                     self.references.push(Reference {
                         span: enum_name.span,
                         symbol: entry.symbol,

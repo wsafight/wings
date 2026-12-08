@@ -21,15 +21,14 @@ impl Nursery {
         })
     }
 
-    pub(super) fn grow(&mut self, new_cap: usize) -> Result<(), String> {
+    pub(super) fn prepare_grow(&self, new_cap: usize) -> Result<FreeBits, String> {
         let mut next = FreeBits::new_zeroed(new_cap)?;
         let src = self.old_bits.as_slice();
         next.as_mut_slice()[..src.len()].copy_from_slice(src);
-        self.old_bits = next;
-        Ok(())
+        Ok(next)
     }
 
-    pub(super) fn shrink(&mut self, target_cap: usize) -> Result<(), String> {
+    pub(super) fn prepare_shrink(&self, target_cap: usize) -> Result<FreeBits, String> {
         let mut next = FreeBits::new_zeroed(target_cap)?;
         let words = target_cap.div_ceil(64);
         let dst = next.as_mut_slice();
@@ -38,8 +37,11 @@ impl Nursery {
         if tail_bits != 0 {
             dst[words - 1] &= (1u64 << tail_bits) - 1;
         }
-        self.old_bits = next;
-        Ok(())
+        Ok(next)
+    }
+
+    pub(super) fn replace_bits(&mut self, bits: FreeBits) {
+        self.old_bits = bits;
     }
 
     #[inline]

@@ -54,35 +54,59 @@ pub(super) fn pattern_case<'pattern>(
     }
 }
 
-pub(super) fn covers_all_cases(
-    cases: &HashSet<PatternCase<'_>>,
-    ty: &Type,
-    enums: &EnumMap,
-) -> bool {
-    use PatternCase::*;
+/// Span- and binding-name-insensitive pattern shape used to detect repeated
+/// nested enum arms that do not have a shallow `PatternCase`.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) enum PatternKey<'pattern> {
+    Wildcard,
+    Null,
+    Integer(i64),
+    Boolean(bool),
+    String(&'pattern str),
+    EmptyList,
+    NonemptyList,
+    EnumVariant(&'pattern str, &'pattern str, EnumArgsKey<'pattern>),
+}
 
-    cases.contains(&Fallback)
-        || match ty {
-            Type::Bool => cases.contains(&Boolean(true)) && cases.contains(&Boolean(false)),
-            Type::List(_) | Type::EmptyList => {
-                cases.contains(&EmptyList) && cases.contains(&NonemptyList)
-            }
-            Type::Optional(_) => cases.contains(&Null) && cases.contains(&NonNull),
-            Type::ExitReason => EXIT_REASON_VARIANTS
-                .iter()
-                .all(|v| cases.contains(&EnumVariant(v))),
-            Type::Reply(_) => REPLY_VARIANTS
-                .iter()
-                .all(|v| cases.contains(&EnumVariant(v))),
-            Type::Enum(name) => enums.get(name).is_some_and(|entry| {
-                !entry.variants.is_empty()
-                    && entry
-                        .variants
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) enum EnumArgsKey<'pattern> {
+    Unit,
+    Tuple(Vec<PatternKey<'pattern>>),
+    Named(Vec<(&'pattern str, PatternKey<'pattern>)>),
+}
+
+pub(super) fn pattern_key(pattern: &MatchPattern) -> PatternKey<'_> {
+    match pattern {
+        MatchPattern::Wildcard(_) | MatchPattern::Binding(_) => PatternKey::Wildcard,
+        MatchPattern::Null(_) => PatternKey::Null,
+        MatchPattern::Integer(value, _) => PatternKey::Integer(*value),
+        MatchPattern::Boolean(value, _) => PatternKey::Boolean(*value),
+        MatchPattern::String(value, _) => PatternKey::String(value),
+        MatchPattern::EmptyList(_) => PatternKey::EmptyList,
+        MatchPattern::ConsList { .. } => PatternKey::NonemptyList,
+        MatchPattern::EnumVariant {
+            enum_name,
+            variant,
+            args,
+            ..
+        } => {
+            let args = match args {
+                EnumPatternArgs::Unit => EnumArgsKey::Unit,
+                EnumPatternArgs::Tuple(patterns) => {
+                    EnumArgsKey::Tuple(patterns.iter().map(pattern_key).collect())
+                }
+                EnumPatternArgs::Named(fields) => {
+                    let mut fields: Vec<_> = fields
                         .iter()
-                        .all(|v| cases.contains(&EnumVariant(&v.name)))
-            }),
-            _ => false,
+                        .map(|(name, pattern)| (name.text.as_str(), pattern_key(pattern)))
+                        .collect();
+                    fields.sort_unstable_by(|left, right| left.0.cmp(right.0));
+                    EnumArgsKey::Named(fields)
+                }
+            };
+            PatternKey::EnumVariant(&enum_name.text, &variant.text, args)
         }
+    }
 }
 
 pub(super) const EXIT_REASON_VARIANTS: &[&str] =

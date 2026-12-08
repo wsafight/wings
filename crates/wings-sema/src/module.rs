@@ -1,15 +1,21 @@
+mod visibility;
+
+use visibility::build_visible_program;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use wings_source::{Diagnostic, Span};
+use wings_source::{Diagnostic, SourceId, Span};
 use wings_syntax::ast::Program;
 use wings_syntax::{Parse, parse};
 
-use crate::module_support::{
-    collect_actor_sig_deps, collect_enum_deps, collect_function_sig_deps, collect_struct_deps,
-    normalize_path, read_source_bounded, resolve_import_path,
-};
-use crate::{Analysis, analyze_parsed};
+use crate::module_support::{normalize_path, read_source_bounded, resolve_import_path};
+use crate::source_map::ProgramSources;
+use crate::{Analysis, analyze_merged_parsed};
+
+const MAX_MODULE_IMPORT_DEPTH: usize = 64;
+const MAX_MODULE_COUNT: usize = 1024;
+const MAX_TOTAL_SOURCE_BYTES: usize = 32 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModuleDiagnostic {
@@ -41,6 +47,7 @@ enum ExportKind {
 
 struct LoadedModule {
     path: PathBuf,
+    source: SourceId,
     text: String,
     parsed: Parse,
     exports: HashMap<String, (ExportKind, bool, Span)>,
@@ -59,12 +66,14 @@ where
     let mut state = LoaderState {
         modules: HashMap::new(),
         order: Vec::new(),
-        visiting: Vec::new(),
+        visiting: HashSet::new(),
         visited: HashSet::new(),
+        source_paths: Vec::new(),
+        total_source_bytes: 0,
         diagnostics: Vec::new(),
     };
 
-    state.load_recursive(&entry_path, None, &mut loader);
+    state.load_recursive(&entry_path, None, 0, &mut loader);
 
     let sources: HashMap<PathBuf, String> = state
         .modules
@@ -80,15 +89,17 @@ where
         if !module.parsed.diagnostics.is_empty() {
             continue;
         }
-        let Some(visible_program) =
+        let Some((visible_program, layout_only_names, sources)) =
             build_visible_program(module, &state.modules, &mut state.diagnostics)
         else {
             continue;
         };
+        let local_struct_count = module.parsed.program.structs.len();
+        let local_enum_count = module.parsed.program.enums.len();
         let local_actor_count = module.parsed.program.actors.len();
         let local_fn_count = module.parsed.program.functions.len();
         let file_len = module.text.len();
-        let analysis = analyze_parsed(
+        let analysis = crate::analyze_module_parsed(
             Parse {
                 program: visible_program,
                 diagnostics: Vec::new(),
@@ -96,17 +107,24 @@ where
             file_len,
             local_actor_count,
             local_fn_count,
+            crate::ModuleVisibility {
+                local_struct_count,
+                local_enum_count,
+                layout_only_names,
+            },
+            sources,
+            module.source,
         );
-        for diagnostic in analysis.diagnostics {
-            state.diagnostics.push(ModuleDiagnostic {
-                path: path.clone(),
-                diagnostic,
-            });
-        }
+        append_analysis_diagnostics(&mut state.diagnostics, analysis, path, &state.source_paths);
     }
 
     let analysis = if state.diagnostics.is_empty() {
-        merge_and_analyze(&state.order, &state.modules, &mut state.diagnostics)
+        merge_and_analyze(
+            &state.order,
+            &state.modules,
+            &state.source_paths,
+            &mut state.diagnostics,
+        )
     } else {
         None
     };
@@ -122,16 +140,35 @@ where
 struct LoaderState {
     modules: HashMap<PathBuf, LoadedModule>,
     order: Vec<PathBuf>,
-    visiting: Vec<PathBuf>,
+    visiting: HashSet<PathBuf>,
     visited: HashSet<PathBuf>,
+    source_paths: Vec<PathBuf>,
+    total_source_bytes: usize,
     diagnostics: Vec<ModuleDiagnostic>,
 }
 
 impl LoaderState {
+    fn reject_budget(
+        &mut self,
+        origin: Option<(&Path, &str, Span)>,
+        fallback_path: &Path,
+        message: impl Into<String>,
+    ) {
+        let (path, span) = match origin {
+            Some((from_path, _, span)) => (from_path.to_path_buf(), span),
+            None => (fallback_path.to_path_buf(), Span::new(0, 0)),
+        };
+        self.diagnostics.push(ModuleDiagnostic {
+            path,
+            diagnostic: Diagnostic::error("M009", message, span),
+        });
+    }
+
     fn load_recursive<F>(
         &mut self,
         path: &Path,
         origin: Option<(&Path, &str, Span)>,
+        depth: usize,
         loader: &mut F,
     ) where
         F: FnMut(&Path) -> Result<String, String>,
@@ -151,6 +188,22 @@ impl LoaderState {
             return;
         }
         if self.visited.contains(&normalized) {
+            return;
+        }
+        if depth > MAX_MODULE_IMPORT_DEPTH {
+            self.reject_budget(
+                origin,
+                &normalized,
+                format!("module import depth exceeds {MAX_MODULE_IMPORT_DEPTH}"),
+            );
+            return;
+        }
+        if self.source_paths.len() >= MAX_MODULE_COUNT {
+            self.reject_budget(
+                origin,
+                &normalized,
+                format!("module count exceeds {MAX_MODULE_COUNT}"),
+            );
             return;
         }
 
@@ -176,8 +229,19 @@ impl LoaderState {
                 return;
             }
         };
+        if self.total_source_bytes.saturating_add(text.len()) > MAX_TOTAL_SOURCE_BYTES {
+            self.reject_budget(
+                origin,
+                &normalized,
+                format!("total module source exceeds {MAX_TOTAL_SOURCE_BYTES} bytes"),
+            );
+            return;
+        }
+        self.total_source_bytes = self.total_source_bytes.saturating_add(text.len());
 
-        self.visiting.push(normalized.clone());
+        let source = SourceId(self.source_paths.len() as u32);
+        self.source_paths.push(normalized.clone());
+        self.visiting.insert(normalized.clone());
         let parsed = parse(&text);
         for diagnostic in &parsed.diagnostics {
             self.diagnostics.push(ModuleDiagnostic {
@@ -204,6 +268,7 @@ impl LoaderState {
             self.load_recursive(
                 &target,
                 Some((&normalized, &import.path, import.path_span)),
+                depth + 1,
                 loader,
             );
             if self.modules.contains_key(&target) {
@@ -214,13 +279,14 @@ impl LoaderState {
         }
 
         let exports = collect_exports(&parsed.program);
-        self.visiting.pop();
+        self.visiting.remove(&normalized);
         self.visited.insert(normalized.clone());
         self.order.push(normalized.clone());
         self.modules.insert(
             normalized.clone(),
             LoadedModule {
                 path: normalized,
+                source,
                 text,
                 parsed,
                 exports,
@@ -263,223 +329,6 @@ fn collect_exports(program: &Program) -> HashMap<String, (ExportKind, bool, Span
     exports
 }
 
-fn build_visible_program(
-    module: &LoadedModule,
-    all_modules: &HashMap<PathBuf, LoadedModule>,
-    diagnostics: &mut Vec<ModuleDiagnostic>,
-) -> Option<Program> {
-    let mut program = Program {
-        imports: module.parsed.program.imports.clone(),
-        structs: module.parsed.program.structs.clone(),
-        enums: module.parsed.program.enums.clone(),
-        functions: module.parsed.program.functions.clone(),
-        actors: module.parsed.program.actors.clone(),
-    };
-
-    let mut seen_imports: HashSet<String> = HashSet::new();
-    let mut imported_struct_names: HashSet<String> = program
-        .structs
-        .iter()
-        .map(|s| s.name.text.clone())
-        .collect();
-    let mut imported_enum_names: HashSet<String> =
-        program.enums.iter().map(|e| e.name.text.clone()).collect();
-    let mut imported_fn_names: HashSet<String> = program
-        .functions
-        .iter()
-        .map(|f| f.name.text.clone())
-        .collect();
-    let mut imported_actor_names: HashSet<String> =
-        program.actors.iter().map(|a| a.name.text.clone()).collect();
-
-    let mut transitive_queue: Vec<(PathBuf, String)> = Vec::new();
-    let mut had_import_error = false;
-
-    for (import, resolved) in module
-        .parsed
-        .program
-        .imports
-        .iter()
-        .zip(&module.resolved_imports)
-    {
-        let Some(target_path) = resolved else {
-            had_import_error = true;
-            continue;
-        };
-        let Some(target) = all_modules.get(target_path) else {
-            had_import_error = true;
-            continue;
-        };
-        for item in &import.items {
-            if item.text.is_empty() {
-                continue;
-            }
-            if !seen_imports.insert(item.text.clone()) {
-                diagnostics.push(ModuleDiagnostic {
-                    path: module.path.clone(),
-                    diagnostic: Diagnostic::error(
-                        "M006",
-                        format!("duplicate imported symbol '{}'", item.text),
-                        item.span,
-                    ),
-                });
-                had_import_error = true;
-                continue;
-            }
-            if module.exports.contains_key(&item.text) {
-                diagnostics.push(ModuleDiagnostic {
-                    path: module.path.clone(),
-                    diagnostic: Diagnostic::error(
-                        "M007",
-                        format!(
-                            "imported symbol '{}' conflicts with a local declaration",
-                            item.text
-                        ),
-                        item.span,
-                    ),
-                });
-                had_import_error = true;
-                continue;
-            }
-            let Some(&(kind, is_pub, _)) = target.exports.get(&item.text) else {
-                diagnostics.push(ModuleDiagnostic {
-                    path: module.path.clone(),
-                    diagnostic: Diagnostic::error(
-                        "M004",
-                        format!(
-                            "module '{}' has no top-level item named '{}'",
-                            import.path, item.text
-                        ),
-                        item.span,
-                    ),
-                });
-                had_import_error = true;
-                continue;
-            };
-            if !is_pub {
-                diagnostics.push(ModuleDiagnostic {
-                    path: module.path.clone(),
-                    diagnostic: Diagnostic::error(
-                        "M005",
-                        format!(
-                            "item '{}' in module '{}' is private (mark it 'pub' to export)",
-                            item.text, import.path
-                        ),
-                        item.span,
-                    ),
-                });
-                had_import_error = true;
-                continue;
-            }
-            match kind {
-                ExportKind::Struct(idx) => {
-                    let decl = &target.parsed.program.structs[idx];
-                    if imported_struct_names.insert(decl.name.text.clone()) {
-                        collect_struct_deps(decl, target_path, &mut transitive_queue);
-                        program.structs.push(decl.clone());
-                    }
-                }
-                ExportKind::Enum(idx) => {
-                    let decl = &target.parsed.program.enums[idx];
-                    if imported_enum_names.insert(decl.name.text.clone()) {
-                        collect_enum_deps(decl, target_path, &mut transitive_queue);
-                        program.enums.push(decl.clone());
-                    }
-                }
-                ExportKind::Function(idx) => {
-                    let func = &target.parsed.program.functions[idx];
-                    if imported_fn_names.insert(func.name.text.clone()) {
-                        collect_function_sig_deps(func, target_path, &mut transitive_queue);
-                        program.functions.push(func.clone());
-                    }
-                }
-                ExportKind::Actor(idx) => {
-                    let actor = &target.parsed.program.actors[idx];
-                    if imported_actor_names.insert(actor.name.text.clone()) {
-                        collect_actor_sig_deps(actor, target_path, &mut transitive_queue);
-                        program.actors.push(actor.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    // Pull in transitive struct/enum schemas referenced by imported item signatures
-    // so field access and handler signature resolution work without foreign spans.
-    while let Some((origin_path, type_name)) = transitive_queue.pop() {
-        if imported_struct_names.contains(&type_name)
-            || imported_enum_names.contains(&type_name)
-            || imported_actor_names.contains(&type_name)
-        {
-            continue;
-        }
-        if let Some((owner_path, kind)) =
-            find_type_in_module_scope(&origin_path, &type_name, all_modules)
-        {
-            let owner = &all_modules[&owner_path];
-            match kind {
-                ExportKind::Struct(idx) => {
-                    let decl = &owner.parsed.program.structs[idx];
-                    if imported_struct_names.insert(decl.name.text.clone()) {
-                        collect_struct_deps(decl, &owner_path, &mut transitive_queue);
-                        program.structs.push(decl.clone());
-                    }
-                }
-                ExportKind::Enum(idx) => {
-                    let decl = &owner.parsed.program.enums[idx];
-                    if imported_enum_names.insert(decl.name.text.clone()) {
-                        collect_enum_deps(decl, &owner_path, &mut transitive_queue);
-                        program.enums.push(decl.clone());
-                    }
-                }
-                ExportKind::Function(_) => {}
-                ExportKind::Actor(idx) => {
-                    let actor = &owner.parsed.program.actors[idx];
-                    if imported_actor_names.insert(actor.name.text.clone()) {
-                        program.actors.push(actor.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    if had_import_error {
-        // Still run semantic analysis? Skip to avoid cascading unknown-type noise
-        // on top of the root import errors.
-        return None;
-    }
-    Some(program)
-}
-
-fn find_type_in_module_scope(
-    module_path: &Path,
-    name: &str,
-    all_modules: &HashMap<PathBuf, LoadedModule>,
-) -> Option<(PathBuf, ExportKind)> {
-    let module = all_modules.get(module_path)?;
-    if let Some(&(kind, _, _)) = module.exports.get(name) {
-        return Some((module_path.to_path_buf(), kind));
-    }
-    for (import, resolved) in module
-        .parsed
-        .program
-        .imports
-        .iter()
-        .zip(&module.resolved_imports)
-    {
-        if import.items.iter().any(|item| item.text == name) {
-            if let Some(target_path) = resolved {
-                if let Some(target) = all_modules.get(target_path) {
-                    if let Some(&(kind, true, _)) = target.exports.get(name) {
-                        return Some((target_path.clone(), kind));
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
 fn record_unique_item(
     name: &str,
     span: Span,
@@ -505,12 +354,30 @@ fn record_unique_item(
     }
 }
 
+fn append_analysis_diagnostics(
+    output: &mut Vec<ModuleDiagnostic>,
+    analysis: Analysis,
+    fallback: &Path,
+    source_paths: &[PathBuf],
+) {
+    for diagnostic in analysis.diagnostics {
+        let path = diagnostic
+            .source
+            .and_then(|source| source_paths.get(source.0 as usize))
+            .cloned()
+            .unwrap_or_else(|| fallback.to_path_buf());
+        output.push(ModuleDiagnostic { path, diagnostic });
+    }
+}
+
 fn merge_and_analyze(
     order: &[PathBuf],
     modules: &HashMap<PathBuf, LoadedModule>,
+    source_paths: &[PathBuf],
     diagnostics: &mut Vec<ModuleDiagnostic>,
 ) -> Option<Analysis> {
     let mut merged = Program::default();
+    let mut sources = ProgramSources::default();
     let mut seen_names: HashMap<String, PathBuf> = HashMap::new();
     let mut has_collision = false;
 
@@ -518,6 +385,7 @@ fn merge_and_analyze(
         let Some(module) = modules.get(path) else {
             continue;
         };
+        let source = module.source;
         for decl in &module.parsed.program.structs {
             if record_unique_item(
                 &decl.name.text,
@@ -527,6 +395,7 @@ fn merge_and_analyze(
                 diagnostics,
             ) {
                 merged.structs.push(decl.clone());
+                sources.structs.push(source);
             } else {
                 has_collision = true;
             }
@@ -540,6 +409,7 @@ fn merge_and_analyze(
                 diagnostics,
             ) {
                 merged.enums.push(decl.clone());
+                sources.enums.push(source);
             } else {
                 has_collision = true;
             }
@@ -553,6 +423,7 @@ fn merge_and_analyze(
                 diagnostics,
             ) {
                 merged.functions.push(func.clone());
+                sources.functions.push(source);
             } else {
                 has_collision = true;
             }
@@ -566,6 +437,10 @@ fn merge_and_analyze(
                 diagnostics,
             ) {
                 merged.actors.push(actor.clone());
+                sources.actors.push(source);
+                sources
+                    .actor_functions
+                    .push(vec![source; actor.functions.len()]);
             } else {
                 has_collision = true;
             }
@@ -576,24 +451,21 @@ fn merge_and_analyze(
         return None;
     }
 
-    let actor_count = merged.actors.len();
-    let fn_count = merged.functions.len();
-    let analysis = analyze_parsed(
+    let fallback_path = order.last().cloned().unwrap_or_default();
+    let fallback_source = modules
+        .get(&fallback_path)
+        .map(|module| module.source)
+        .unwrap_or(SourceId(0));
+    let analysis = analyze_merged_parsed(
         Parse {
             program: merged,
             diagnostics: Vec::new(),
         },
-        0,
-        actor_count,
-        fn_count,
+        sources,
+        fallback_source,
     );
     if !analysis.diagnostics.is_empty() {
-        for diagnostic in analysis.diagnostics {
-            diagnostics.push(ModuleDiagnostic {
-                path: order.last().cloned().unwrap_or_default(),
-                diagnostic,
-            });
-        }
+        append_analysis_diagnostics(diagnostics, analysis, &fallback_path, source_paths);
         return None;
     }
     Some(analysis)

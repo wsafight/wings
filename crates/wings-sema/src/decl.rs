@@ -26,11 +26,22 @@ impl Checker {
         }
         top_order.sort_by_key(|(start, _)| *start);
         for (_, kind) in &top_order {
+            self.set_top_type_source(*kind);
             match *kind {
                 TypeDeclKind::Struct(idx) => {
+                    let local = self
+                        .visibility
+                        .as_ref()
+                        .is_some_and(|visibility| idx < visibility.local_struct_count);
+                    self.set_type_context(local);
                     self.register_struct_decl(&program.structs[idx], file_span);
                 }
                 TypeDeclKind::Enum(idx) => {
+                    let local = self
+                        .visibility
+                        .as_ref()
+                        .is_some_and(|visibility| idx < visibility.local_enum_count);
+                    self.set_type_context(local);
                     self.register_enum_decl(&program.enums[idx], file_span);
                 }
             }
@@ -272,9 +283,12 @@ impl Checker {
         scope_span: Span,
         base_fn_idx: usize,
         base_edges: &[Vec<usize>],
+        source_actor: Option<usize>,
     ) -> (Vec<FunctionSignature>, Vec<Vec<usize>>) {
         let mut fn_entries = Vec::new();
         for (idx, function) in functions.iter().enumerate() {
+            self.set_function_source(source_actor, idx);
+            self.set_type_context(idx < local_count);
             let diag_checkpoint = self.diagnostics.len();
             if !function.name.text.is_empty() && !is_snake_case(&function.name.text) {
                 self.error(
@@ -341,12 +355,12 @@ impl Checker {
             if idx >= local_count {
                 self.diagnostics.truncate(diag_checkpoint);
             }
-            fn_entries.push((idx < local_count, function, parameters, result));
+            fn_entries.push((idx < local_count, idx, function, parameters, result));
         }
 
         let signatures = fn_entries
             .iter()
-            .map(|(_, _, parameters, result)| FunctionSignature {
+            .map(|(_, _, _, parameters, result)| FunctionSignature {
                 parameters: parameters.clone(),
                 result: result.clone(),
             })
@@ -356,10 +370,13 @@ impl Checker {
         call_edges.extend_from_slice(base_edges);
         call_edges.resize(base_edges.len() + fn_entries.len(), Vec::new());
 
-        for (offset, (is_local, function, parameters, result)) in fn_entries.iter().enumerate() {
+        for (offset, (is_local, function_index, function, parameters, result)) in
+            fn_entries.iter().enumerate()
+        {
             if !*is_local {
                 continue;
             }
+            self.set_function_source(source_actor, *function_index);
             let mut scope = HashMap::new();
             for (parameter, (_, ty)) in function.parameters.iter().zip(parameters) {
                 self.bind(
@@ -387,12 +404,13 @@ impl Checker {
             call_edges[base_fn_idx + offset] = targets;
         }
 
-        for (offset, (is_local, function, _, _)) in fn_entries.iter().enumerate() {
+        let function_depths = crate::check_static_function_depths(&call_edges);
+        for (offset, (is_local, function_index, function, _, _)) in fn_entries.iter().enumerate() {
             if !*is_local {
                 continue;
             }
-            let depths = crate::check_static_function_depths(&call_edges);
-            if depths[base_fn_idx + offset] > 32 {
+            self.set_function_source(source_actor, *function_index);
+            if function_depths[base_fn_idx + offset] > 32 {
                 self.error("T017", "function call chain exceeds 32", function.name.span);
             }
         }

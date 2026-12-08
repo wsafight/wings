@@ -21,10 +21,23 @@ pub(super) fn builtin_type(name: &str) -> Option<Type> {
 }
 
 impl Checker {
+    pub(super) fn set_type_context(&mut self, local: bool) {
+        self.enforce_type_names = local && self.visibility.is_some();
+    }
+
+    pub(super) fn type_name_visible(&self, name: &str) -> bool {
+        !self.enforce_type_names
+            || !self
+                .visibility
+                .as_ref()
+                .is_some_and(|visibility| visibility.layout_only_names.contains(name))
+    }
+
     pub(super) fn error(&mut self, code: &'static str, message: impl Into<String>, span: Span) {
         if self.diagnostics.len() < MAX_DIAGNOSTICS {
-            self.diagnostics
-                .push(Diagnostic::error(code, message, span));
+            let mut diagnostic = Diagnostic::error(code, message, span);
+            diagnostic.source = self.current_source;
+            self.diagnostics.push(diagnostic);
         }
     }
 
@@ -290,10 +303,22 @@ impl Checker {
     }
 
     pub(super) fn resolve_type(&mut self, ty_expr: &TypeExpr) -> Type {
+        self.resolve_type_at(ty_expr, 0)
+    }
+
+    fn resolve_type_at(&mut self, ty_expr: &TypeExpr, depth: usize) -> Type {
+        if depth >= 128 {
+            self.error(
+                "T002",
+                "type nesting exceeds the 128-level semantic limit",
+                ty_expr.span,
+            );
+            return Type::Unknown;
+        }
         match &ty_expr.kind {
             TypeKind::Unit => Type::Unit,
             TypeKind::List(inner) => {
-                let elem = self.resolve_type(inner);
+                let elem = self.resolve_type_at(inner, depth + 1);
                 if matches!(elem, Type::RequestId | Type::Never) {
                     self.error(
                         "T002",
@@ -308,7 +333,11 @@ impl Checker {
             TypeKind::ActorPid(actor_name) => {
                 if actor_name.text.is_empty() {
                     Type::Unknown
-                } else if let Some(&sym) = self.actor_symbols.get(&actor_name.text) {
+                } else if let Some(&sym) = self
+                    .actor_symbols
+                    .get(&actor_name.text)
+                    .filter(|_| self.type_name_visible(&actor_name.text))
+                {
                     self.references.push(Reference {
                         span: actor_name.span,
                         symbol: sym,
@@ -331,13 +360,21 @@ impl Checker {
                     Type::Unknown
                 } else if let Some(ty) = builtin_type(&name.text) {
                     ty
-                } else if let Some(&(sym, _)) = self.structs.get(&name.text) {
+                } else if let Some(&(sym, _)) = self
+                    .structs
+                    .get(&name.text)
+                    .filter(|_| self.type_name_visible(&name.text))
+                {
                     self.references.push(Reference {
                         span: name.span,
                         symbol: sym,
                     });
                     Type::Struct(name.text.clone())
-                } else if let Some(entry) = self.enums.get(&name.text) {
+                } else if let Some(entry) = self
+                    .enums
+                    .get(&name.text)
+                    .filter(|_| self.type_name_visible(&name.text))
+                {
                     self.references.push(Reference {
                         span: name.span,
                         symbol: entry.symbol,
@@ -356,7 +393,7 @@ impl Checker {
                 }
             }
             TypeKind::Reply(inner_expr) => {
-                let inner = self.resolve_type(inner_expr);
+                let inner = self.resolve_type_at(inner_expr, depth + 1);
                 if matches!(inner, Type::RequestId | Type::Never) {
                     self.error(
                         "T002",
@@ -369,7 +406,7 @@ impl Checker {
                 }
             }
             TypeKind::Optional(inner_expr) => {
-                let inner = self.resolve_type(inner_expr);
+                let inner = self.resolve_type_at(inner_expr, depth + 1);
                 match inner {
                     Type::Optional(_) => {
                         self.error(

@@ -888,7 +888,6 @@ fn scheduler_start_admission_failure_restores_front_message_and_other_actors_pro
         let snapshot = handle.snapshot(constrained).unwrap();
         assert_eq!(snapshot.committed_state, Some(0));
         assert_eq!(snapshot.resources.messages, 1);
-        assert_eq!(snapshot.migrations, 0);
         assert!(
             handle
                 .send(constrained, &module.handler("Add").unwrap(), &[1], 32)

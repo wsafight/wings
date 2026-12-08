@@ -92,12 +92,13 @@ impl Lowerer<'_> {
         rhs_reg: Register,
     ) -> Result<Register, String> {
         if fields.is_empty() {
+            let target_ty = self.instructions[base_reg].ty;
             return match operator {
-                None => {
-                    let target_ty = self.instructions[base_reg].ty;
-                    self.coerce_value(rhs_reg, target_ty)
+                None => self.coerce_value(rhs_reg, target_ty),
+                Some(op) => {
+                    let result = self.apply_binary_op(op, base_reg, rhs_reg)?;
+                    self.coerce_value(result, target_ty)
                 }
-                Some(op) => self.apply_binary_op(op, base_reg, rhs_reg),
             };
         }
         let ValueType::RecordRef(schema) = self.instructions[base_reg].ty else {
@@ -111,8 +112,21 @@ impl Lowerer<'_> {
             .ok_or("unknown struct field in assignment")?;
         let target_ty = *target_ty;
 
-        let new_child = if fields.len() == 1 && operator.is_none() {
-            rhs_reg
+        let new_child = if fields.len() == 1 {
+            let value = match operator {
+                None => rhs_reg,
+                Some(op) => {
+                    let old_child = self.push(
+                        target_ty,
+                        Operation::RecordField {
+                            value: base_reg,
+                            field: target_idx,
+                        },
+                    )?;
+                    self.apply_binary_op(op, old_child, rhs_reg)?
+                }
+            };
+            self.coerce_value(value, target_ty)?
         } else {
             let old_child = self.push(
                 target_ty,

@@ -46,37 +46,85 @@ pub fn serve_stdio(
     handle: &SchedulerHandle,
     max_steps: u64,
 ) -> Result<(), String> {
-    let adapter = cli::Adapter::new(cli_account)?;
     let mut stdio = cli_io::Stdio::new(cli_account)?;
     let (reader, writer) = stdio.streams();
+    serve_stdio_stream(
+        cli_account,
+        Some((entry_module, entry_pid)),
+        handle,
+        max_steps,
+        reader,
+        writer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_stdio_stream(
+    cli_account: &ResourceAccount,
+    entry: Option<(&ScalarModule, SchedulerPid)>,
+    handle: &SchedulerHandle,
+    max_steps: u64,
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+) -> Result<(), String> {
+    let adapter = cli::Adapter::new(cli_account)?;
     let (mut line, _line_charge) = reserve_vec(cli_account, MAX_LINE_BYTES)?;
     let (mut out, _out_charge) = reserve_vec(cli_account, MAX_RESPONSE_BYTES)?;
     let mut json_scratch = json_arena::JsonScratch::default();
     let mut byte_args = Vec::new();
-    while read_bounded_line(reader, &mut line, MAX_LINE_BYTES)? {
+    loop {
+        match read_bounded_line(reader, &mut line, MAX_LINE_BYTES) {
+            Ok(false) => break,
+            Ok(true) => {}
+            Err(LineReadError::TooLong) => {
+                write_stdio_error(
+                    &mut out,
+                    &RpcError::BadRequest("input line exceeds 64 KiB".into()),
+                );
+                writer.write_all(&out).map_err(|e| e.to_string())?;
+                writer.flush().map_err(|e| e.to_string())?;
+                continue;
+            }
+            Err(LineReadError::Io(message)) => return Err(message),
+        }
         let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
-        let (view, msg_name, args) = json_scratch.parse_envelope(trimmed)?;
         out.clear();
-        execute_rpc(
-            cli_account,
-            &adapter,
-            entry_module,
-            entry_pid,
-            handle,
-            max_steps,
-            view,
-            msg_name,
-            args,
-            &mut byte_args,
-            &mut out,
-        )?;
+        let result = json_scratch
+            .parse_envelope(trimmed)
+            .map_err(RpcError::BadRequest)
+            .and_then(|(view, msg_name, args)| match entry {
+                None => Err(RpcError::UnknownHandler(msg_name.to_string())),
+                Some((entry_module, entry_pid)) => execute_rpc(
+                    cli_account,
+                    &adapter,
+                    entry_module,
+                    entry_pid,
+                    handle,
+                    max_steps,
+                    view,
+                    msg_name,
+                    args,
+                    &mut byte_args,
+                    &mut out,
+                ),
+            });
+        if let Err(err) = result {
+            write_stdio_error(&mut out, &err);
+        }
         writer.write_all(&out).map_err(|e| e.to_string())?;
         writer.flush().map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+fn write_stdio_error(out: &mut Vec<u8>, err: &RpcError) {
+    out.clear();
+    let message = err.message();
+    let _ = serde_json::to_writer(&mut *out, &ErrorResponse { error: &message });
+    out.push(b'\n');
 }
 
 #[derive(Clone, Copy)]
@@ -177,25 +225,43 @@ fn announce_listening(scheme: &str, addr: SocketAddr) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LineReadError {
+    TooLong,
+    Io(String),
+}
+
 fn read_bounded_line(
     reader: &mut impl BufRead,
     line: &mut Vec<u8>,
     limit: usize,
-) -> Result<bool, String> {
+) -> Result<bool, LineReadError> {
     line.clear();
+    let mut too_long = false;
     loop {
-        let buffer = reader.fill_buf().map_err(|e| e.to_string())?;
+        let buffer = reader
+            .fill_buf()
+            .map_err(|e| LineReadError::Io(e.to_string()))?;
         if buffer.is_empty() {
+            if too_long {
+                return Err(LineReadError::TooLong);
+            }
             return Ok(!line.is_empty());
         }
         let length = buffer
             .iter()
             .position(|b| *b == b'\n')
             .map_or(buffer.len(), |idx| idx + 1);
-        if length > limit - line.len() {
-            return Err("input line exceeds 64 KiB".into());
-        }
         let finished = buffer[length - 1] == b'\n';
+        if too_long || length > limit - line.len() {
+            too_long = true;
+            line.clear();
+            reader.consume(length);
+            if finished {
+                return Err(LineReadError::TooLong);
+            }
+            continue;
+        }
         line.extend_from_slice(&buffer[..length]);
         reader.consume(length);
         if finished {

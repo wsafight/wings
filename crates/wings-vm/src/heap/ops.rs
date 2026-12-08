@@ -36,6 +36,9 @@ impl RecordHeap {
                 dst[tail_word] |= new_bits_in_word;
             }
         }
+        // Prepare every fallible side table before touching the live heap.
+        // A failed growth therefore leaves slots, bitmaps, and charging intact.
+        let new_old_bits = self.nursery.prepare_grow(new_cap)?;
 
         let old_slots = std::mem::take(&mut self.slots);
         new_slots.extend(old_slots.into_vec());
@@ -44,7 +47,7 @@ impl RecordHeap {
         self.slots = new_slots.into_boxed_slice();
         self.worklist = None;
         self.free_bits = new_free_bits;
-        self.nursery.grow(new_cap)?;
+        self.nursery.replace_bits(new_old_bits);
         self.table_charged_bytes +=
             u32::try_from(delta_charge.into_raw_bytes()).expect("record heap table delta fits");
         self.free_hint = self.free_hint.min(old_cap);
@@ -83,6 +86,7 @@ impl RecordHeap {
                 dst[new_bitmap_words - 1] &= (1u64 << tail_bits) - 1;
             }
         }
+        let new_old_bits = self.nursery.prepare_shrink(target_cap)?;
 
         let old_slots = std::mem::take(&mut self.slots);
         new_slots.extend(old_slots.into_vec().into_iter().take(target_cap));
@@ -90,7 +94,7 @@ impl RecordHeap {
         self.slots = new_slots.into_boxed_slice();
         self.worklist = None;
         self.free_bits = new_free_bits;
-        self.nursery.shrink(target_cap)?;
+        self.nursery.replace_bits(new_old_bits);
         self.free_hint = self.free_hint.min(target_cap);
         self.drop_spare_buffer();
 
