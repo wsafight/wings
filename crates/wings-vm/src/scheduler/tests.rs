@@ -5,6 +5,17 @@ use crate::module::ModuleData;
 use wings_abi::{ScalarOutput, ValueType};
 use wings_artifact::{Handler, Manifest};
 
+fn wait_for_actor_retirement(handle: &SchedulerHandle, pid: SchedulerPid) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while handle.snapshot(pid).is_ok() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        handle.snapshot(pid).is_err(),
+        "actor was not retired: {pid:?}"
+    );
+}
+
 #[test]
 fn rejected_native_worker_stacks_join_and_restore_all_startup_reservations() {
     fn reject(maximum: usize) -> Result<(), &'static str> {
@@ -1113,8 +1124,16 @@ fn requester_exit_and_completion_delivery_retain_target_ticket_until_publication
                     assert_eq!(&message.arguments()[..3], &[19, 1, 0]);
                     drop(message);
                 }
-                let retired = state.retire(handle.shared.identity, owner).unwrap();
-                drop(retired);
+                drop(state);
+                handle.stop(owner).unwrap();
+                if !self_request {
+                    handle.stop(target).unwrap();
+                }
+                wait_for_actor_retirement(&handle, owner);
+                if !self_request {
+                    wait_for_actor_retirement(&handle, target);
+                }
+                let mut state = handle.shared.lock();
                 assert_eq!(account.used().messages, 0);
                 assert!(state.actor(handle.shared.identity, owner).is_err());
                 assert_eq!(account.used().requests, 0);
@@ -1124,10 +1143,6 @@ fn requester_exit_and_completion_delivery_retain_target_ticket_until_publication
                         .test_with_slot(0, |slot| slot.pending.is_none())
                 );
                 assert_eq!(state.requests.test_with_slot(0, |slot| slot.generation), 2);
-                if !self_request {
-                    let retired = state.retire(handle.shared.identity, target).unwrap();
-                    drop(retired);
-                }
                 state.finish(key, RequestOutcome::Reply(99));
                 assert_eq!(account.used().requests, 0);
                 drop((state, account));
