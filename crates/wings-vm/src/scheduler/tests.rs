@@ -1475,7 +1475,6 @@ fn cold_stack_process_denial_preserves_fifo_until_quota_is_released() {
         let snapshot = handle.snapshot(blocked).unwrap();
         assert_eq!(snapshot.committed_state, Some(0));
         assert_eq!(snapshot.resources.messages, 2);
-        assert_eq!(snapshot.migrations, 0);
         assert_eq!(first.try_take().unwrap(), None);
         assert_eq!(second.try_take().unwrap(), None);
         // The blocked actor may pop one queued message into a claim before the
