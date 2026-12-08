@@ -11,11 +11,11 @@
 //! acyclic chain ending in a tiny self-recursive function escapes the depth
 //! (32) and shadow-root ([`crate::MAX_SHADOW_ROOTS`]) limits entirely.
 //!
-//! The fix is Tarjan condensation: edges *inside* a strongly connected
-//! component are recursion and contribute a single entry, while edges
-//! *between* components form a DAG whose costs accumulate exactly. Because the
-//! condensation is a DAG, every function receives a definite static cost and
-//! cycle contamination cannot skip validation.
+//! The fix is Tarjan condensation: every distinct member of a strongly
+//! connected component is charged once as a conservative internal-prefix
+//! bound, while edges *between* components form a DAG whose costs accumulate
+//! exactly. Because the condensation is a DAG, every function receives a
+//! definite static cost and cycle contamination cannot skip validation.
 
 /// Returns the strongly connected components of a call graph given as
 /// successor lists, each component as its member indices.
@@ -89,15 +89,16 @@ fn strongly_connected_components(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
     components
 }
 
-/// Computes the worst-case static cost of the acyclic call chain starting at
-/// each function: `weight(f)` plus the maximum cost of callees in *other*
-/// components. Edges within a component are recursion, contribute a single
-/// entry, and are bounded dynamically at runtime.
+/// Computes a conservative static call-chain cost starting at each function.
+/// Each SCC contributes the sum of all its member weights once, plus the
+/// maximum cost of callees in *other* components. This may overestimate paths
+/// that cannot visit every SCC member before leaving, but remains linear and
+/// avoids missing a distinct-frame prefix.
 ///
 /// Passing a constant weight of 1 yields static chain depths; passing each
 /// function's shadow-root capacity yields static root consumption. In both
-/// cases a recursive function still counts its own entry, so callers feeding
-/// into recursion never have their acyclic prefix skipped.
+/// cases recursive components still count an internal prefix, so callers
+/// feeding into recursion never have their acyclic prefix skipped.
 pub fn acyclic_chain_costs(edges: &[Vec<usize>], weights: &[usize]) -> Vec<usize> {
     let n = edges.len();
     debug_assert_eq!(weights.len(), n);
@@ -114,7 +115,9 @@ pub fn acyclic_chain_costs(edges: &[Vec<usize>], weights: &[usize]) -> Vec<usize
     let mut cost = vec![0usize; n];
     for (component, members) in components.iter().enumerate() {
         let mut scc_out = 0usize;
+        let mut scc_weight = 0usize;
         for &member in members {
+            scc_weight = scc_weight.saturating_add(weights[member]);
             for &target in &edges[member] {
                 if target < n && component_of[target] != component {
                     scc_out = scc_out.max(cost[target]);
@@ -122,7 +125,7 @@ pub fn acyclic_chain_costs(edges: &[Vec<usize>], weights: &[usize]) -> Vec<usize
             }
         }
         for &member in members {
-            cost[member] = weights[member].saturating_add(scc_out);
+            cost[member] = scc_weight.saturating_add(scc_out);
         }
     }
     cost
@@ -154,17 +157,38 @@ mod tests {
     }
 
     #[test]
-    fn mutual_recursion_costs_one_entry_plus_outgoing() {
+    fn mutual_recursion_counts_all_distinct_members_once() {
         // {0, 1} mutually recursive, 0 also calls the leaf chain 2 -> 3.
         let graph = edges(&[&[1, 2], &[0], &[3], &[]]);
         let unit = vec![1usize; 4];
         let costs = acyclic_chain_costs(&graph, &unit);
-        // 0 counts itself plus the best outgoing chain (2 -> 3).
-        assert_eq!(costs[0], 3);
-        // 1 can reach the same outgoing chain via 0 inside the shared SCC.
-        assert_eq!(costs[1], 3);
+        // The SCC-wide bound is two entries plus the outgoing chain (2 -> 3).
+        assert_eq!(costs[0], 4);
+        assert_eq!(costs[1], 4);
         assert_eq!(costs[2], 2);
         assert_eq!(costs[3], 1);
+    }
+
+    #[test]
+    fn scc_prefix_reaching_an_exit_is_not_skipped() {
+        // 0 -> 1 -> 2 -> 0, and 2 -> 3 is an exit reachable after 0, 1, 2.
+        let graph = edges(&[&[1], &[2], &[0, 3], &[]]);
+        let unit = vec![1usize; 4];
+        assert_eq!(acyclic_chain_costs(&graph, &unit), vec![4, 4, 4, 1]);
+    }
+
+    #[test]
+    fn nonuniform_scc_root_weights_accumulate() {
+        let graph = edges(&[&[1], &[0, 2], &[]]);
+        let costs = acyclic_chain_costs(&graph, &[32, 32, 1]);
+        assert_eq!(costs, vec![65, 65, 1]);
+    }
+
+    #[test]
+    fn scc_weight_addition_saturates() {
+        let graph = edges(&[&[1], &[0]]);
+        let costs = acyclic_chain_costs(&graph, &[usize::MAX, 1]);
+        assert_eq!(costs, vec![usize::MAX, usize::MAX]);
     }
 
     #[test]

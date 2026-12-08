@@ -431,9 +431,8 @@ impl Program {
 }
 
 fn compute_static_call_paths(edges: &[Vec<usize>], own_roots: &[usize]) -> Vec<(usize, usize)> {
-    // Both measures come from the SCC-condensed call DAG: edges inside a
-    // strongly connected component are recursion (bounded dynamically by the
-    // runtime step/stack/root budgets) and contribute a single entry, while
+    // Both measures come from the SCC-condensed call DAG: every distinct SCC
+    // member is charged once as a conservative internal-prefix bound, while
     // edges between components accumulate exactly. Treating any chain that
     // merely reaches recursion as unverifiable instead let an arbitrarily
     // deep acyclic prefix skip both static limits.
