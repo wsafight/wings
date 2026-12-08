@@ -429,3 +429,51 @@ actor Calc {
         priv_err.diagnostics
     );
 }
+
+#[test]
+fn merged_call_depth_diagnostic_points_to_its_own_module_and_span() {
+    fn call_chain(prefix: &str, count: usize, terminal: &str) -> String {
+        let mut source = String::new();
+        for index in 0..count {
+            let name = format!("{prefix}{index}");
+            let is_pub = index == 0;
+            let next = if index + 1 == count {
+                terminal.to_string()
+            } else {
+                format!("{prefix}{}(", index + 1)
+            };
+            if index + 1 == count {
+                source.push_str(&format!(
+                    "{}{name}() -> int {{ {next} }}\n",
+                    if is_pub { "pub fn " } else { "fn " }
+                ));
+            } else {
+                source.push_str(&format!(
+                    "{}{name}() -> int {{ {next}) }}\n",
+                    if is_pub { "pub fn " } else { "fn " }
+                ));
+            }
+        }
+        source
+    }
+
+    let b = call_chain("g", 16, "0");
+    let a = format!("import \"./b\" {{ g0 }}\n{}", call_chain("f", 17, "g0()"));
+    let main = "import \"./a\" { f0 }\nactor Main { on run -> int { f0() } }\n";
+    let result = analyze_virtual(
+        "main.wings",
+        &[("b.wings", &b), ("a.wings", &a), ("main.wings", main)],
+    );
+
+    let errors: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.diagnostic.code == "T017")
+        .collect();
+    assert_eq!(errors.len(), 1, "diagnostics: {:?}", result.diagnostics);
+    let error = errors[0];
+    assert_eq!(error.path, PathBuf::from("a.wings"));
+    let source = &result.sources[&error.path];
+    let span = error.diagnostic.span;
+    assert_eq!(&source[span.start..span.end], "f0");
+}

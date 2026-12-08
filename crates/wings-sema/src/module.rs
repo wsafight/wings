@@ -5,12 +5,13 @@ use visibility::build_visible_program;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use wings_source::{Diagnostic, Span};
+use wings_source::{Diagnostic, SourceId, Span};
 use wings_syntax::ast::Program;
 use wings_syntax::{Parse, parse};
 
 use crate::module_support::{normalize_path, read_source_bounded, resolve_import_path};
-use crate::{Analysis, analyze_parsed};
+use crate::source_map::ProgramSources;
+use crate::{Analysis, analyze_merged_parsed};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModuleDiagnostic {
@@ -42,6 +43,7 @@ enum ExportKind {
 
 struct LoadedModule {
     path: PathBuf,
+    source: SourceId,
     text: String,
     parsed: Parse,
     exports: HashMap<String, (ExportKind, bool, Span)>,
@@ -62,6 +64,7 @@ where
         order: Vec::new(),
         visiting: Vec::new(),
         visited: HashSet::new(),
+        source_paths: Vec::new(),
         diagnostics: Vec::new(),
     };
 
@@ -81,7 +84,7 @@ where
         if !module.parsed.diagnostics.is_empty() {
             continue;
         }
-        let Some((visible_program, layout_only_names)) =
+        let Some((visible_program, layout_only_names, sources)) =
             build_visible_program(module, &state.modules, &mut state.diagnostics)
         else {
             continue;
@@ -104,17 +107,19 @@ where
                 local_enum_count,
                 layout_only_names,
             },
+            sources,
+            module.source,
         );
-        for diagnostic in analysis.diagnostics {
-            state.diagnostics.push(ModuleDiagnostic {
-                path: path.clone(),
-                diagnostic,
-            });
-        }
+        append_analysis_diagnostics(&mut state.diagnostics, analysis, path, &state.source_paths);
     }
 
     let analysis = if state.diagnostics.is_empty() {
-        merge_and_analyze(&state.order, &state.modules, &mut state.diagnostics)
+        merge_and_analyze(
+            &state.order,
+            &state.modules,
+            &state.source_paths,
+            &mut state.diagnostics,
+        )
     } else {
         None
     };
@@ -132,6 +137,7 @@ struct LoaderState {
     order: Vec<PathBuf>,
     visiting: Vec<PathBuf>,
     visited: HashSet<PathBuf>,
+    source_paths: Vec<PathBuf>,
     diagnostics: Vec<ModuleDiagnostic>,
 }
 
@@ -185,6 +191,8 @@ impl LoaderState {
             }
         };
 
+        let source = SourceId(self.source_paths.len() as u32);
+        self.source_paths.push(normalized.clone());
         self.visiting.push(normalized.clone());
         let parsed = parse(&text);
         for diagnostic in &parsed.diagnostics {
@@ -229,6 +237,7 @@ impl LoaderState {
             normalized.clone(),
             LoadedModule {
                 path: normalized,
+                source,
                 text,
                 parsed,
                 exports,
@@ -296,12 +305,30 @@ fn record_unique_item(
     }
 }
 
+fn append_analysis_diagnostics(
+    output: &mut Vec<ModuleDiagnostic>,
+    analysis: Analysis,
+    fallback: &Path,
+    source_paths: &[PathBuf],
+) {
+    for diagnostic in analysis.diagnostics {
+        let path = diagnostic
+            .source
+            .and_then(|source| source_paths.get(source.0 as usize))
+            .cloned()
+            .unwrap_or_else(|| fallback.to_path_buf());
+        output.push(ModuleDiagnostic { path, diagnostic });
+    }
+}
+
 fn merge_and_analyze(
     order: &[PathBuf],
     modules: &HashMap<PathBuf, LoadedModule>,
+    source_paths: &[PathBuf],
     diagnostics: &mut Vec<ModuleDiagnostic>,
 ) -> Option<Analysis> {
     let mut merged = Program::default();
+    let mut sources = ProgramSources::default();
     let mut seen_names: HashMap<String, PathBuf> = HashMap::new();
     let mut has_collision = false;
 
@@ -309,6 +336,7 @@ fn merge_and_analyze(
         let Some(module) = modules.get(path) else {
             continue;
         };
+        let source = module.source;
         for decl in &module.parsed.program.structs {
             if record_unique_item(
                 &decl.name.text,
@@ -318,6 +346,7 @@ fn merge_and_analyze(
                 diagnostics,
             ) {
                 merged.structs.push(decl.clone());
+                sources.structs.push(source);
             } else {
                 has_collision = true;
             }
@@ -331,6 +360,7 @@ fn merge_and_analyze(
                 diagnostics,
             ) {
                 merged.enums.push(decl.clone());
+                sources.enums.push(source);
             } else {
                 has_collision = true;
             }
@@ -344,6 +374,7 @@ fn merge_and_analyze(
                 diagnostics,
             ) {
                 merged.functions.push(func.clone());
+                sources.functions.push(source);
             } else {
                 has_collision = true;
             }
@@ -357,6 +388,10 @@ fn merge_and_analyze(
                 diagnostics,
             ) {
                 merged.actors.push(actor.clone());
+                sources.actors.push(source);
+                sources
+                    .actor_functions
+                    .push(vec![source; actor.functions.len()]);
             } else {
                 has_collision = true;
             }
@@ -367,24 +402,21 @@ fn merge_and_analyze(
         return None;
     }
 
-    let actor_count = merged.actors.len();
-    let fn_count = merged.functions.len();
-    let analysis = analyze_parsed(
+    let fallback_path = order.last().cloned().unwrap_or_default();
+    let fallback_source = modules
+        .get(&fallback_path)
+        .map(|module| module.source)
+        .unwrap_or(SourceId(0));
+    let analysis = analyze_merged_parsed(
         Parse {
             program: merged,
             diagnostics: Vec::new(),
         },
-        0,
-        actor_count,
-        fn_count,
+        sources,
+        fallback_source,
     );
     if !analysis.diagnostics.is_empty() {
-        for diagnostic in analysis.diagnostics {
-            diagnostics.push(ModuleDiagnostic {
-                path: order.last().cloned().unwrap_or_default(),
-                diagnostic,
-            });
-        }
+        append_analysis_diagnostics(diagnostics, analysis, &fallback_path, source_paths);
         return None;
     }
     Some(analysis)

@@ -7,6 +7,7 @@ use wings_syntax::ast::Program;
 use crate::module_support::{
     collect_actor_sig_deps, collect_enum_deps, collect_function_sig_deps, collect_struct_deps,
 };
+use crate::source_map::ProgramSources;
 
 use super::{ExportKind, LoadedModule, ModuleDiagnostic};
 
@@ -14,7 +15,7 @@ pub(super) fn build_visible_program(
     module: &LoadedModule,
     all_modules: &HashMap<PathBuf, LoadedModule>,
     diagnostics: &mut Vec<ModuleDiagnostic>,
-) -> Option<(Program, HashSet<String>)> {
+) -> Option<(Program, HashSet<String>, ProgramSources)> {
     let mut program = Program {
         imports: module.parsed.program.imports.clone(),
         structs: module.parsed.program.structs.clone(),
@@ -22,6 +23,7 @@ pub(super) fn build_visible_program(
         functions: module.parsed.program.functions.clone(),
         actors: module.parsed.program.actors.clone(),
     };
+    let mut sources = ProgramSources::local(&program, module.source);
 
     let mut seen_imports: HashSet<String> = HashSet::new();
     let mut imported_struct_names: HashSet<String> = program
@@ -125,6 +127,7 @@ pub(super) fn build_visible_program(
                     if imported_struct_names.insert(decl.name.text.clone()) {
                         collect_struct_deps(decl, target_path, &mut transitive_queue);
                         program.structs.push(decl.clone());
+                        sources.structs.push(target.source);
                     }
                 }
                 ExportKind::Enum(idx) => {
@@ -132,6 +135,7 @@ pub(super) fn build_visible_program(
                     if imported_enum_names.insert(decl.name.text.clone()) {
                         collect_enum_deps(decl, target_path, &mut transitive_queue);
                         program.enums.push(decl.clone());
+                        sources.enums.push(target.source);
                     }
                 }
                 ExportKind::Function(idx) => {
@@ -139,6 +143,7 @@ pub(super) fn build_visible_program(
                     if imported_fn_names.insert(func.name.text.clone()) {
                         collect_function_sig_deps(func, target_path, &mut transitive_queue);
                         program.functions.push(func.clone());
+                        sources.functions.push(target.source);
                     }
                 }
                 ExportKind::Actor(idx) => {
@@ -146,6 +151,10 @@ pub(super) fn build_visible_program(
                     if imported_actor_names.insert(actor.name.text.clone()) {
                         collect_actor_sig_deps(actor, target_path, &mut transitive_queue);
                         program.actors.push(actor.clone());
+                        sources.actors.push(target.source);
+                        sources
+                            .actor_functions
+                            .push(vec![target.source; actor.functions.len()]);
                     }
                 }
             }
@@ -172,6 +181,7 @@ pub(super) fn build_visible_program(
                         layout_only_names.insert(decl.name.text.clone());
                         collect_struct_deps(decl, &owner_path, &mut transitive_queue);
                         program.structs.push(decl.clone());
+                        sources.structs.push(owner.source);
                     }
                 }
                 ExportKind::Enum(idx) => {
@@ -180,6 +190,7 @@ pub(super) fn build_visible_program(
                         layout_only_names.insert(decl.name.text.clone());
                         collect_enum_deps(decl, &owner_path, &mut transitive_queue);
                         program.enums.push(decl.clone());
+                        sources.enums.push(owner.source);
                     }
                 }
                 ExportKind::Function(_) => {}
@@ -188,6 +199,10 @@ pub(super) fn build_visible_program(
                     if imported_actor_names.insert(actor.name.text.clone()) {
                         layout_only_names.insert(actor.name.text.clone());
                         program.actors.push(actor.clone());
+                        sources.actors.push(owner.source);
+                        sources
+                            .actor_functions
+                            .push(vec![owner.source; actor.functions.len()]);
                     }
                 }
             }
@@ -199,7 +214,7 @@ pub(super) fn build_visible_program(
         // on top of the root import errors.
         return None;
     }
-    Some((program, layout_only_names))
+    Some((program, layout_only_names, sources))
 }
 
 fn find_type_in_module_scope(

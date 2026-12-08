@@ -35,8 +35,9 @@ impl Checker {
 
     pub(super) fn error(&mut self, code: &'static str, message: impl Into<String>, span: Span) {
         if self.diagnostics.len() < MAX_DIAGNOSTICS {
-            self.diagnostics
-                .push(Diagnostic::error(code, message, span));
+            let mut diagnostic = Diagnostic::error(code, message, span);
+            diagnostic.source = self.current_source;
+            self.diagnostics.push(diagnostic);
         }
     }
 

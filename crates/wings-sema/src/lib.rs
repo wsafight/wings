@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use wings_source::{Diagnostic, MAX_DIAGNOSTICS, Span};
+use wings_source::{Diagnostic, MAX_DIAGNOSTICS, SourceId, Span};
 use wings_syntax::ast::{
     AssignTarget, BinaryOperator, Block, EnumPatternArgs, Expr, ExprKind, InterpolatedPart,
     MatchArm, MatchPattern, Name, Statement, TypeExpr, TypeKind,
@@ -16,6 +16,7 @@ mod expr_enum;
 mod expr_list;
 pub mod module;
 mod module_support;
+mod source_map;
 mod stmt;
 mod types;
 
@@ -23,6 +24,8 @@ pub use module::{ModuleAnalysis, ModuleDiagnostic, analyze_file, analyze_file_wi
 pub use types::BUILTIN_TYPES;
 
 mod model;
+
+use source_map::{ProgramSources, SourceContext};
 
 pub use model::{
     ActorTables, Analysis, EnumSchema, EnumVariantFieldsSchema, EnumVariantSchema,
@@ -63,11 +66,12 @@ pub(crate) fn analyze_parsed(
     local_actor_count: usize,
     local_function_count: usize,
 ) -> Analysis {
-    analyze_parsed_with_visibility(
+    analyze_parsed_with_context(
         parsed,
         file_len,
         local_actor_count,
         local_function_count,
+        None,
         None,
     )
 }
@@ -78,24 +82,53 @@ pub(crate) fn analyze_module_parsed(
     local_actor_count: usize,
     local_function_count: usize,
     visibility: ModuleVisibility,
+    sources: ProgramSources,
+    fallback: SourceId,
 ) -> Analysis {
-    analyze_parsed_with_visibility(
+    analyze_parsed_with_context(
         parsed,
         file_len,
         local_actor_count,
         local_function_count,
         Some(visibility),
+        Some(SourceContext {
+            program: sources,
+            fallback,
+        }),
     )
 }
 
-fn analyze_parsed_with_visibility(
+pub(crate) fn analyze_merged_parsed(
+    parsed: wings_syntax::Parse,
+    sources: ProgramSources,
+    fallback: SourceId,
+) -> Analysis {
+    let actor_count = parsed.program.actors.len();
+    let function_count = parsed.program.functions.len();
+    analyze_parsed_with_context(
+        parsed,
+        0,
+        actor_count,
+        function_count,
+        None,
+        Some(SourceContext {
+            program: sources,
+            fallback,
+        }),
+    )
+}
+
+fn analyze_parsed_with_context(
     parsed: wings_syntax::Parse,
     file_len: usize,
     local_actor_count: usize,
     local_function_count: usize,
     visibility: Option<ModuleVisibility>,
+    source_context: Option<SourceContext>,
 ) -> Analysis {
     let file_span = Span::new(0, file_len);
+    let current_source = source_context.as_ref().map(|context| context.fallback);
+    let source_map = source_context.map(|context| context.program);
     let mut checker = Checker {
         diagnostics: parsed.diagnostics.clone(),
         symbols: Vec::new(),
@@ -120,9 +153,12 @@ fn analyze_parsed_with_visibility(
         expr_depth: 0,
         visibility,
         enforce_type_names: false,
+        source_map,
+        current_source,
     };
     let mut actor_names = HashMap::new();
-    for actor in &parsed.program.actors {
+    for (actor_index, actor) in parsed.program.actors.iter().enumerate() {
+        checker.set_actor_source(actor_index);
         if !actor.name.text.is_empty() && !is_pascal_case(&actor.name.text) {
             checker.error("T020", "actor names must use PascalCase", actor.name.span);
         }
@@ -152,6 +188,7 @@ fn analyze_parsed_with_visibility(
         file_span,
         0,
         &[],
+        None,
     );
     let top_fn_map = checker.functions.clone();
 
@@ -167,6 +204,7 @@ fn analyze_parsed_with_visibility(
     let mut actor_tables: Vec<ActorTables> = Vec::with_capacity(parsed.program.actors.len());
 
     for (actor_index, actor) in parsed.program.actors.iter().enumerate() {
+        checker.set_actor_source(actor_index);
         checker.set_type_context(actor_index < local_actor_count);
         let diag_checkpoint = checker.diagnostics.len();
         checker.current_actor = actor.name.text.clone();
@@ -377,6 +415,7 @@ fn analyze_parsed_with_visibility(
             .zip(precomputed_handlers)
             .enumerate()
     {
+        checker.set_actor_source(actor_index);
         if actor_index >= local_actor_count {
             actor_states.push(Vec::new());
             continue;
@@ -396,6 +435,7 @@ fn analyze_parsed_with_visibility(
             actor.span,
             top_fn_edges.len(),
             &top_fn_edges,
+            Some(actor_index),
         );
         actor_tables[actor_index].functions = actor_fns;
 
@@ -551,4 +591,6 @@ struct Checker {
     expr_depth: usize,
     visibility: Option<ModuleVisibility>,
     enforce_type_names: bool,
+    source_map: Option<ProgramSources>,
+    current_source: Option<SourceId>,
 }
