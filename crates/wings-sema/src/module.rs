@@ -9,10 +9,7 @@ use wings_source::{Diagnostic, Span};
 use wings_syntax::ast::Program;
 use wings_syntax::{Parse, parse};
 
-use crate::module_support::{
-    collect_actor_sig_deps, collect_enum_deps, collect_function_sig_deps, collect_struct_deps,
-    normalize_path, read_source_bounded, resolve_import_path,
-};
+use crate::module_support::{normalize_path, read_source_bounded, resolve_import_path};
 use crate::{Analysis, analyze_parsed};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
