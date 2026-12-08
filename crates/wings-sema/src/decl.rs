@@ -404,13 +404,13 @@ impl Checker {
             call_edges[base_fn_idx + offset] = targets;
         }
 
+        let function_depths = crate::check_static_function_depths(&call_edges);
         for (offset, (is_local, function_index, function, _, _)) in fn_entries.iter().enumerate() {
             if !*is_local {
                 continue;
             }
             self.set_function_source(source_actor, *function_index);
-            let depths = crate::check_static_function_depths(&call_edges);
-            if depths[base_fn_idx + offset] > 32 {
+            if function_depths[base_fn_idx + offset] > 32 {
                 self.error("T017", "function call chain exceeds 32", function.name.span);
             }
         }

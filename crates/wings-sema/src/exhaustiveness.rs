@@ -259,6 +259,27 @@ pub(super) fn patterns_coverage(
     matrix_coverage(&rows, std::slice::from_ref(scrutinee_ty), enums, 0)
 }
 
+/// Returns the first exhaustive-prefix length when at least one trailing arm
+/// is unreachable. Coverage is monotonic as rows are added, so binary search
+/// avoids re-running the matrix for every arm in an ordinary exhaustive match.
+pub(super) fn unreachable_after_prefix(
+    patterns: &[&MatchPattern],
+    scrutinee_ty: &Type,
+    enums: &EnumMap,
+) -> Option<usize> {
+    let mut low = 0;
+    let mut high = patterns.len();
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if patterns_coverage(&patterns[..middle], scrutinee_ty, enums) == Exhaustive {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    (low < patterns.len()).then_some(low)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::analyze;
@@ -366,6 +387,44 @@ actor MatchTest {
                 .iter()
                 .any(|d| d.code == "T005" && d.message.contains("non-exhaustive")),
             "expected non-exhaustive diagnostic, got: {:?}",
+            analysis.diagnostics
+        );
+    }
+
+    #[test]
+    fn nested_duplicates_and_trailing_arms_after_full_coverage_are_unreachable() {
+        let src = r#"
+enum E { A(int), B }
+
+fn duplicate(v: E) -> int {
+  match v {
+    E::A(1) => 1,
+    E::A(1) => 2,
+    _ => 0,
+  }
+}
+
+fn trailing(v: E) -> int {
+  match v {
+    E::A(1) => 1,
+    E::A(n) => n,
+    E::B => 0,
+    E::A(2) => 3,
+  }
+}
+"#;
+        let analysis = analyze(src);
+        let unreachable: Vec<_> = analysis
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic.code == "T005" && diagnostic.message.contains("unreachable")
+            })
+            .collect();
+        assert_eq!(
+            unreachable.len(),
+            2,
+            "expected one diagnostic in each match: {:?}",
             analysis.diagnostics
         );
     }
