@@ -290,10 +290,22 @@ impl Checker {
     }
 
     pub(super) fn resolve_type(&mut self, ty_expr: &TypeExpr) -> Type {
+        self.resolve_type_at(ty_expr, 0)
+    }
+
+    fn resolve_type_at(&mut self, ty_expr: &TypeExpr, depth: usize) -> Type {
+        if depth >= 128 {
+            self.error(
+                "T002",
+                "type nesting exceeds the 128-level semantic limit",
+                ty_expr.span,
+            );
+            return Type::Unknown;
+        }
         match &ty_expr.kind {
             TypeKind::Unit => Type::Unit,
             TypeKind::List(inner) => {
-                let elem = self.resolve_type(inner);
+                let elem = self.resolve_type_at(inner, depth + 1);
                 if matches!(elem, Type::RequestId | Type::Never) {
                     self.error(
                         "T002",
@@ -356,7 +368,7 @@ impl Checker {
                 }
             }
             TypeKind::Reply(inner_expr) => {
-                let inner = self.resolve_type(inner_expr);
+                let inner = self.resolve_type_at(inner_expr, depth + 1);
                 if matches!(inner, Type::RequestId | Type::Never) {
                     self.error(
                         "T002",
@@ -369,7 +381,7 @@ impl Checker {
                 }
             }
             TypeKind::Optional(inner_expr) => {
-                let inner = self.resolve_type(inner_expr);
+                let inner = self.resolve_type_at(inner_expr, depth + 1);
                 match inner {
                     Type::Optional(_) => {
                         self.error(
