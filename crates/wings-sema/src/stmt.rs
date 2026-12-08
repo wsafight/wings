@@ -1,5 +1,5 @@
 use super::builtin_enums::{covers_all_cases, pattern_case};
-use super::exhaustiveness::patterns_cover_type;
+use super::exhaustiveness::{PatternCoverage, patterns_coverage};
 use super::*;
 
 impl Checker {
@@ -295,7 +295,8 @@ impl Checker {
 
         for arm in arms {
             let already_exhaustive = covers_all_cases(&cases, &scrutinee_ty, &self.enums)
-                || patterns_cover_type(&seen_patterns, &scrutinee_ty, &self.enums);
+                || patterns_coverage(&seen_patterns, &scrutinee_ty, &self.enums)
+                    == PatternCoverage::Exhaustive;
             let duplicate = match pattern_case(&arm.pattern, &scrutinee_ty) {
                 Some(case) => !cases.insert(case),
                 None => false,
@@ -326,10 +327,12 @@ impl Checker {
             }
         }
 
-        if scrutinee_ty != Type::Unknown
-            && !covers_all_cases(&cases, &scrutinee_ty, &self.enums)
-            && !patterns_cover_type(&seen_patterns, &scrutinee_ty, &self.enums)
-        {
+        let coverage = if covers_all_cases(&cases, &scrutinee_ty, &self.enums) {
+            PatternCoverage::Exhaustive
+        } else {
+            patterns_coverage(&seen_patterns, &scrutinee_ty, &self.enums)
+        };
+        if scrutinee_ty != Type::Unknown && coverage == PatternCoverage::NonExhaustive {
             self.error(
                 "T005",
                 "non-exhaustive match; add missing cases or a '_' fallback arm",

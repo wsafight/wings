@@ -114,35 +114,64 @@ fn specialize_enum_row<'p>(
     Some(next)
 }
 
-fn matrix_is_exhaustive<'p>(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PatternCoverage {
+    Exhaustive,
+    NonExhaustive,
+    /// The analysis budget was exhausted. This must not be reported as a
+    /// proven missing case or as proof that a later arm is unreachable.
+    Unknown,
+}
+
+use PatternCoverage::{Exhaustive, NonExhaustive, Unknown};
+
+fn combine_coverage(acc: PatternCoverage, next: PatternCoverage) -> PatternCoverage {
+    match (acc, next) {
+        (NonExhaustive, _) | (_, NonExhaustive) => NonExhaustive,
+        (Unknown, _) | (_, Unknown) => Unknown,
+        _ => Exhaustive,
+    }
+}
+
+fn matrix_coverage<'p>(
     rows: &[Vec<PatCell<'p>>],
     types: &[Type],
     enums: &EnumMap,
     depth: usize,
-) -> bool {
+) -> PatternCoverage {
     if rows.is_empty() {
-        return false;
+        return NonExhaustive;
     }
     if types.is_empty() {
-        return true;
+        return Exhaustive;
     }
     if depth > 32 {
-        return false;
+        return Unknown;
     }
     let ty = &types[0];
     let rest_types = &types[1..];
     match ty {
-        Type::Bool => [true, false].iter().all(|&b| {
-            let sub: Vec<_> = rows
-                .iter()
-                .filter(|r| {
-                    is_wild_for(r[0], ty)
-                        || matches!(r[0], PatCell::Pat(MatchPattern::Boolean(v, _)) if *v == b)
-                })
-                .map(|r| r[1..].to_vec())
-                .collect();
-            matrix_is_exhaustive(&sub, rest_types, enums, depth + 1)
-        }),
+        Type::Bool => {
+            let mut coverage = Exhaustive;
+            for b in [true, false] {
+                let sub: Vec<_> = rows
+                    .iter()
+                    .filter(|r| {
+                        is_wild_for(r[0], ty)
+                            || matches!(r[0], PatCell::Pat(MatchPattern::Boolean(v, _)) if *v == b)
+                    })
+                    .map(|r| r[1..].to_vec())
+                    .collect();
+                coverage = combine_coverage(
+                    coverage,
+                    matrix_coverage(&sub, rest_types, enums, depth + 1),
+                );
+                if coverage == NonExhaustive {
+                    break;
+                }
+            }
+            coverage
+        }
         Type::List(_) | Type::EmptyList => {
             let empty_sub: Vec<_> = rows
                 .iter()
@@ -160,8 +189,10 @@ fn matrix_is_exhaustive<'p>(
                 })
                 .map(|r| r[1..].to_vec())
                 .collect();
-            matrix_is_exhaustive(&empty_sub, rest_types, enums, depth + 1)
-                && matrix_is_exhaustive(&cons_sub, rest_types, enums, depth + 1)
+            combine_coverage(
+                matrix_coverage(&empty_sub, rest_types, enums, depth + 1),
+                matrix_coverage(&cons_sub, rest_types, enums, depth + 1),
+            )
         }
         Type::Optional(_) => {
             let null_sub: Vec<_> = rows
@@ -178,14 +209,17 @@ fn matrix_is_exhaustive<'p>(
                 })
                 .map(|r| r[1..].to_vec())
                 .collect();
-            matrix_is_exhaustive(&null_sub, rest_types, enums, depth + 1)
-                && matrix_is_exhaustive(&non_null_sub, rest_types, enums, depth + 1)
+            combine_coverage(
+                matrix_coverage(&null_sub, rest_types, enums, depth + 1),
+                matrix_coverage(&non_null_sub, rest_types, enums, depth + 1),
+            )
         }
         Type::Enum(_) | Type::Reply(_) | Type::ExitReason => {
             let Some(variants) = variant_schemas(ty, enums) else {
-                return false;
+                return NonExhaustive;
             };
-            variants.iter().all(|(vname, field_tys, named_fields)| {
+            let mut coverage = Exhaustive;
+            for (vname, field_tys, named_fields) in variants {
                 let sub: Vec<_> = rows
                     .iter()
                     .filter_map(|r| {
@@ -195,8 +229,15 @@ fn matrix_is_exhaustive<'p>(
                 let mut sub_types = Vec::with_capacity(field_tys.len() + rest_types.len());
                 sub_types.extend(field_tys.iter().cloned());
                 sub_types.extend(rest_types.iter().cloned());
-                matrix_is_exhaustive(&sub, &sub_types, enums, depth + 1)
-            })
+                coverage = combine_coverage(
+                    coverage,
+                    matrix_coverage(&sub, &sub_types, enums, depth + 1),
+                );
+                if coverage == NonExhaustive {
+                    break;
+                }
+            }
+            coverage
         }
         _ => {
             let sub: Vec<_> = rows
@@ -204,18 +245,18 @@ fn matrix_is_exhaustive<'p>(
                 .filter(|r| is_wild_for(r[0], ty))
                 .map(|r| r[1..].to_vec())
                 .collect();
-            matrix_is_exhaustive(&sub, rest_types, enums, depth + 1)
+            matrix_coverage(&sub, rest_types, enums, depth + 1)
         }
     }
 }
 
-pub(super) fn patterns_cover_type(
+pub(super) fn patterns_coverage(
     patterns: &[&MatchPattern],
     scrutinee_ty: &Type,
     enums: &EnumMap,
-) -> bool {
+) -> PatternCoverage {
     let rows: Vec<Vec<PatCell<'_>>> = patterns.iter().map(|&p| vec![PatCell::Pat(p)]).collect();
-    matrix_is_exhaustive(&rows, std::slice::from_ref(scrutinee_ty), enums, 0)
+    matrix_coverage(&rows, std::slice::from_ref(scrutinee_ty), enums, 0)
 }
 
 #[cfg(test)]
@@ -256,6 +297,46 @@ actor MatchTest {
             analysis.diagnostics.is_empty(),
             "unexpected diagnostics: {:?}",
             analysis.diagnostics
+        );
+    }
+
+    #[test]
+    fn deep_match_budget_unknown_does_not_hide_a_definitely_empty_variant() {
+        const DEPTH: usize = 32;
+
+        fn deep_source(last_variants: &str) -> String {
+            let mut src = String::new();
+            src.push_str(&format!("enum E{} {{ {last_variants} }}\n", DEPTH - 1));
+            for idx in (0..DEPTH - 1).rev() {
+                src.push_str(&format!("enum E{idx} {{ Wrap(E{}, int) }}\n", idx + 1));
+            }
+            src.push_str("fn check(v: E0) -> int { match v { ");
+            for idx in 0..DEPTH - 1 {
+                src.push_str(&format!("E{idx}::Wrap("));
+            }
+            src.push_str(&format!("E{}::End", DEPTH - 1));
+            for _ in 0..DEPTH - 1 {
+                src.push_str(", _)");
+            }
+            src.push_str(" => 1, } }");
+            src
+        }
+
+        let exhaustive = analyze(&deep_source("End"));
+        assert!(
+            exhaustive.diagnostics.is_empty(),
+            "deep exhaustive match was rejected: {:?}",
+            exhaustive.diagnostics
+        );
+
+        let missing = analyze(&deep_source("End, Missing"));
+        assert!(
+            missing
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "T005" && d.message.contains("non-exhaustive")),
+            "empty deep variant must remain definitely missing: {:?}",
+            missing.diagnostics
         );
     }
 
