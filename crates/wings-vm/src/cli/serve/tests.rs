@@ -519,7 +519,7 @@ fn reactor_rejects_http_smuggling_headers_with_400() {
     // Duplicate Content-Length must be rejected instead of silently
     // overwriting — identical or not, this server does not coalesce.
     let dup = exchange(
-        b"POST /Ping HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+        b"POST /Ping HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
     );
     assert!(dup.starts_with("HTTP/1.1 400 Bad Request"), "got: {dup}");
     assert!(dup.contains("duplicate Content-Length"), "got: {dup}");
@@ -527,7 +527,7 @@ fn reactor_rejects_http_smuggling_headers_with_400() {
     // A whitespace-padded Transfer-Encoding field name must not slip past
     // the exact-name rejection into body framing.
     let padded = exchange(
-        b"POST /Ping HTTP/1.1\r\nHost: x\r\nTransfer-Encoding : chunked\r\nContent-Length: 2\r\n\r\n{}",
+        b"POST /Ping HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding : chunked\r\nContent-Length: 2\r\n\r\n{}",
     );
     assert!(
         padded.starts_with("HTTP/1.1 400 Bad Request"),
@@ -538,14 +538,16 @@ fn reactor_rejects_http_smuggling_headers_with_400() {
         "got: {padded}"
     );
 
-    let chunked =
-        exchange(b"POST /Ping HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    let chunked = exchange(
+        b"POST /Ping HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    );
     assert!(
         chunked.starts_with("HTTP/1.1 400 Bad Request"),
         "got: {chunked}"
     );
 
-    let mut oversized_headers = Vec::from(&b"GET /healthz HTTP/1.1\r\nHost: x\r\nX-Pad: "[..]);
+    let mut oversized_headers =
+        Vec::from(&b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nX-Pad: "[..]);
     oversized_headers.resize(oversized_headers.len() + 9000, b'a');
     oversized_headers.extend_from_slice(b"\r\n\r\n");
     let oversized = exchange(&oversized_headers);
@@ -555,8 +557,31 @@ fn reactor_rejects_http_smuggling_headers_with_400() {
     );
 
     // Well-formed requests still pass through unaffected.
-    let health = exchange(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    let health = exchange(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     assert!(health.starts_with("HTTP/1.1 200 OK"), "got: {health}");
+
+    let dns_rebinding =
+        exchange(b"GET /metrics HTTP/1.1\r\nHost: attacker.example\r\nConnection: close\r\n\r\n");
+    assert!(
+        dns_rebinding.starts_with("HTTP/1.1 403 Forbidden"),
+        "got: {dns_rebinding}"
+    );
+
+    let cross_origin = exchange(
+        b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nOrigin: http://attacker.example\r\nConnection: close\r\n\r\n",
+    );
+    assert!(
+        cross_origin.starts_with("HTTP/1.1 403 Forbidden"),
+        "got: {cross_origin}"
+    );
+
+    let plain_text_post = exchange(
+        b"POST /Ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    );
+    assert!(
+        plain_text_post.starts_with("HTTP/1.1 415 Unsupported Media Type"),
+        "got: {plain_text_post}"
+    );
 
     stop.store(true, Ordering::Release);
     server.join().unwrap();
@@ -586,7 +611,9 @@ fn json_scratch_rejects_oversized_object_fields() {
 fn connection_header_parses_comma_separated_tokens() {
     let lines =
         "Host: localhost\r\nConnection: Upgrade, close\r\nContent-Length: 4\r\n".split("\r\n");
-    let (content_len, close_conn) = scan_http_request_headers(lines, false).unwrap();
+    let headers = scan_http_request_headers(lines, false).unwrap();
+    let content_len = headers.content_length;
+    let close_conn = headers.close_conn;
     assert_eq!(content_len, 4);
     assert!(close_conn);
 }

@@ -78,6 +78,19 @@ pub(super) fn dispatch_tcp_frame(
     true
 }
 
+fn reject_http_header_request(
+    conn: &mut ReactorConn,
+    bufs: &mut ReactorBuffers,
+    status: u16,
+    reason: &str,
+    message: &str,
+) {
+    bufs.out.clear();
+    let _ = serde_json::to_writer(&mut bufs.out, &ErrorResponse { error: message });
+    bufs.out.push(b'\n');
+    conn.queue_http_json(status, reason, &bufs.out, true);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_http_frame(
     shard: u8,
@@ -133,24 +146,46 @@ pub(super) fn dispatch_http_frame(
         );
         return true;
     }
-    let (content_length, close_conn) = match scan_http_request_headers(lines, version == "HTTP/1.0")
-    {
-        Ok(scan) => scan,
+    let headers = match scan_http_request_headers(lines, version == "HTTP/1.0") {
+        Ok(headers) => headers,
         Err(msg) => {
-            bufs.out.clear();
-            let _ = serde_json::to_writer(&mut bufs.out, &ErrorResponse { error: msg });
-            bufs.out.push(b'\n');
-            conn.queue_http_json(400, "Bad Request", &bufs.out, true);
+            reject_http_header_request(conn, bufs, 400, "Bad Request", msg);
             return true;
         }
     };
-    let total_len = header_end + content_length;
-    if unconsumed.len() < total_len {
-        return true;
-    }
+    let close_conn = headers.close_conn;
     let path = raw_target.split('?').next().unwrap_or(raw_target);
     let is_get = method == "GET";
     let is_post = method == "POST";
+    let Ok(local_addr) = conn.stream.local_addr() else {
+        reject_http_header_request(
+            conn,
+            bufs,
+            400,
+            "Bad Request",
+            "missing local socket address",
+        );
+        return true;
+    };
+    if let Err(msg) = headers.validate_host(version, local_addr) {
+        reject_http_header_request(conn, bufs, 403, "Forbidden", msg);
+        return true;
+    }
+    if let Err(msg) = headers.validate_origin() {
+        reject_http_header_request(conn, bufs, 403, "Forbidden", msg);
+        return true;
+    }
+    if is_post {
+        if let Err(msg) = headers.validate_rpc_content_type() {
+            reject_http_header_request(conn, bufs, 415, "Unsupported Media Type", msg);
+            return true;
+        }
+    }
+
+    let total_len = header_end + headers.content_length;
+    if unconsumed.len() < total_len {
+        return true;
+    }
 
     if is_get && path == "/healthz" {
         conn.advance_read(total_len);
