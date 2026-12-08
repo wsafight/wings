@@ -57,7 +57,19 @@ struct QueueState {
     jobs: VecDeque<PendingJob>,
     inflight: usize,
     closed: bool,
-    started: bool,
+}
+
+struct JobInflightGuard(Arc<DriverInner>);
+
+impl Drop for JobInflightGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.inflight = state.inflight.saturating_sub(1);
+    }
 }
 
 struct DriverInner {
@@ -68,6 +80,8 @@ struct DriverInner {
     threads: Mutex<Vec<JoinHandle<()>>>,
     next_id: AtomicU64,
     closed: AtomicBool,
+    #[cfg(test)]
+    fail_spawns: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Clone)]
@@ -90,12 +104,13 @@ impl AsyncDriver {
                     jobs: VecDeque::new(),
                     inflight: 0,
                     closed: false,
-                    started: false,
                 }),
                 wake: Condvar::new(),
                 threads: crate::native_sync::mutex(Vec::new()),
                 next_id: AtomicU64::new(1),
                 closed: AtomicBool::new(false),
+                #[cfg(test)]
+                fail_spawns: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
     }
@@ -150,7 +165,6 @@ impl AsyncDriver {
         owned_payload.extend_from_slice(payload);
 
         let request_id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
-        let should_spawn;
         {
             let mut state = self
                 .inner
@@ -177,28 +191,38 @@ impl AsyncDriver {
                 _payload_charge: payload_charge,
                 on_complete,
             });
-            should_spawn = !state.started;
-            if should_spawn {
-                state.started = true;
-            }
             self.inner.wake.notify_one();
         }
-        if should_spawn {
-            self.spawn_workers();
+        if self.spawn_workers() == 0 {
+            self.fail_pending_jobs();
         }
         Ok(request_id)
     }
 
-    fn spawn_workers(&self) {
+    fn spawn_workers(&self) -> usize {
         let mut threads = self
             .inner
             .threads
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !threads.is_empty() || self.inner.closed.load(Ordering::Acquire) {
-            return;
+        if self.inner.closed.load(Ordering::Acquire) {
+            return 0;
         }
-        for idx in 0..self.inner.config.workers {
+        let mut index = 0;
+        while index < threads.len() {
+            if threads[index].is_finished() {
+                let handle = threads.swap_remove(index);
+                let _ = handle.join();
+            } else {
+                index += 1;
+            }
+        }
+        for idx in threads.len()..self.inner.config.workers {
+            #[cfg(test)]
+            if self.inner.fail_spawns.load(Ordering::Acquire) > 0 {
+                self.inner.fail_spawns.fetch_sub(1, Ordering::AcqRel);
+                continue;
+            }
             let inner = Arc::clone(&self.inner);
             if let Ok(handle) = std::thread::Builder::new()
                 .name(format!("wings-io-driver-{idx}"))
@@ -206,6 +230,25 @@ impl AsyncDriver {
             {
                 threads.push(handle);
             }
+        }
+        threads.len()
+    }
+
+    fn fail_pending_jobs(&self) {
+        let jobs = {
+            let mut state = self
+                .inner
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let jobs: Vec<_> = state.jobs.drain(..).collect();
+            state.inflight = state.inflight.saturating_sub(jobs.len());
+            jobs
+        };
+        for job in jobs {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (job.on_complete)(job.request_id, wings_abi::STATUS_HOSTCALL_REJECTED, None);
+            }));
         }
     }
 
@@ -263,6 +306,7 @@ fn driver_worker_loop(inner: Arc<DriverInner>) {
         let Some(job) = job else {
             return;
         };
+        let inflight = JobInflightGuard(Arc::clone(&inner));
         let PendingJob {
             request_id,
             handler,
@@ -281,10 +325,16 @@ fn driver_worker_loop(inner: Arc<DriverInner>) {
             deadline,
             max_response_bytes,
         };
-        let outcome = match ctx.check_control() {
-            Ok(()) => handler.execute(&ctx, &payload),
-            Err(err) => Err(err),
-        };
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match ctx.check_control() {
+                Ok(()) => handler.execute(&ctx, &payload),
+                Err(err) => Err(err),
+            }))
+            .unwrap_or_else(|_| {
+                Err(HostcallError::ExecutionFailed(
+                    "async host capability panicked".into(),
+                ))
+            });
         drop(_payload_charge);
         drop(payload);
 
@@ -297,13 +347,10 @@ fn driver_worker_loop(inner: Arc<DriverInner>) {
             Err(HostcallError::ResourceExhausted(_)) => (wings_abi::STATUS_HEAP_EXHAUSTED, None),
             Err(_) => (wings_abi::STATUS_HOSTCALL_REJECTED, None),
         };
-        on_complete(request_id, status, response);
-
-        let mut state = inner
-            .queue
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.inflight = state.inflight.saturating_sub(1);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            on_complete(request_id, status, response);
+        }));
+        drop(inflight);
     }
 }
 
@@ -332,6 +379,106 @@ mod tests {
             out.reverse();
             context.respond(&out)
         }
+    }
+
+    struct PanicCapability;
+
+    impl AsyncHostCapability for PanicCapability {
+        fn name(&self) -> &str {
+            "io.panic"
+        }
+
+        fn execute(
+            &self,
+            _context: &HostcallContext<'_>,
+            _payload: &[u8],
+        ) -> Result<HostcallResponse, HostcallError> {
+            panic!("injected async capability panic");
+        }
+    }
+
+    fn submit_for_test(
+        driver: &AsyncDriver,
+        account: &ResourceAccount,
+        capability: &str,
+        tx: &mpsc::Sender<(u64, u32, Vec<u8>)>,
+    ) -> u64 {
+        let grant = CapabilityGrant::new(["io.reverse", "io.panic"]);
+        driver
+            .submit(
+                &grant,
+                account,
+                &CancellationToken::default(),
+                Duration::from_secs(2),
+                capability,
+                b"abc",
+                Box::new({
+                    let tx = tx.clone();
+                    move |id, status, response| {
+                        let body = response.map(|r| r.as_slice().to_vec()).unwrap_or_default();
+                        let _ = tx.send((id, status, body));
+                    }
+                }),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn async_driver_recovers_from_spawn_failure_and_capability_panic() {
+        let limits = Resources {
+            bytes: 2 << 20,
+            processes: 4,
+            ..Resources::default()
+        };
+        let vm = ResourceAccount::vm(limits);
+        let tenant = vm.tenant_accounted(limits).unwrap();
+        let process = tenant.process_accounted(limits).unwrap();
+        let baseline = vm.used();
+        let driver = AsyncDriver::new(AsyncDriverConfig {
+            workers: 1,
+            max_inflight: 4,
+        });
+        driver.register(Arc::new(SlowReverseCapability {
+            delay: Duration::ZERO,
+        }));
+        driver.register(Arc::new(PanicCapability));
+        driver.inner.fail_spawns.store(1, Ordering::Release);
+
+        let (tx, rx) = mpsc::channel();
+        let spawn_failed = submit_for_test(&driver, &process, "io.reverse", &tx);
+        let (id, status, body) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(id, spawn_failed);
+        assert_eq!(status, wings_abi::STATUS_HOSTCALL_REJECTED);
+        assert!(body.is_empty());
+        assert_eq!(
+            driver.inner.queue.lock().unwrap().inflight,
+            0,
+            "failed spawn must refund inflight"
+        );
+
+        let panicked = submit_for_test(&driver, &process, "io.panic", &tx);
+        let (id, status, body) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(id, panicked);
+        assert_eq!(status, wings_abi::STATUS_HOSTCALL_REJECTED);
+        assert!(body.is_empty());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while driver.inner.queue.lock().unwrap().inflight != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            driver.inner.queue.lock().unwrap().inflight,
+            0,
+            "panic must refund inflight"
+        );
+
+        let completed = submit_for_test(&driver, &process, "io.reverse", &tx);
+        let (id, status, body) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(id, completed);
+        assert_eq!(status, wings_abi::STATUS_OK);
+        assert_eq!(body, b"cba");
+
+        driver.shutdown();
+        assert_eq!(vm.used(), baseline);
     }
 
     #[test]
