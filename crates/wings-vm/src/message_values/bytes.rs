@@ -125,6 +125,28 @@ impl BytePayload {
         inline_length: usize,
         segments: Box<[SharedSegment]>,
     ) -> Result<Self, String> {
+        Self::try_from_mixed_segments(
+            account,
+            mask,
+            string_mask,
+            shared_mask,
+            inline_length,
+            segments,
+        )
+        .map_err(|(error, _)| error)
+    }
+
+    /// Like `from_mixed_segments`, but hands `segments` back on failure so a
+    /// caller can retry (e.g. after releasing spare buffers) without cloning
+    /// the segment list up front.
+    pub(crate) fn try_from_mixed_segments(
+        account: &ResourceAccount,
+        mask: u64,
+        string_mask: u64,
+        shared_mask: u64,
+        inline_length: usize,
+        segments: Box<[SharedSegment]>,
+    ) -> Result<Self, (String, Box<[SharedSegment]>)> {
         // Bill each backing allocation once: several message fields may
         // reference the same source buffer, and promotion hands out clones of
         // one shared `Arc`, so summing segment lengths naively would charge
@@ -147,23 +169,31 @@ impl BytePayload {
         let total = inline_length
             .checked_add(shared_bytes)
             .filter(|&n| n <= MAX_MESSAGE_BYTES)
-            .ok_or_else(|| "invalid mixed byte message capacity".to_string())?;
+            .ok_or_else(|| "invalid mixed byte message capacity".to_string());
+        let total = match total {
+            Ok(total) => total,
+            Err(error) => return Err((error, segments)),
+        };
         if mask == 0
             || (shared_mask & !mask) != 0
             || segments.len() != shared_mask.count_ones() as usize
         {
-            return Err("invalid mixed byte message mask".into());
+            return Err(("invalid mixed byte message mask".into(), segments));
         }
-        let charge = account.reserve(Resources {
+        let charge = match account.reserve(Resources {
             bytes: total as u64,
             ..Resources::default()
-        })?;
+        }) {
+            Ok(charge) => charge,
+            Err(error) => return Err((error, segments)),
+        };
         let mut data = Vec::new();
         if inline_length > 0 {
-            data.try_reserve_exact(inline_length)
-                .map_err(|error| error.to_string())?;
+            if let Err(error) = data.try_reserve_exact(inline_length) {
+                return Err((error.to_string(), segments));
+            }
             if data.capacity() != inline_length {
-                return Err("allocator changed byte message capacity".into());
+                return Err(("allocator changed byte message capacity".into(), segments));
             }
         }
         Ok(Self {
