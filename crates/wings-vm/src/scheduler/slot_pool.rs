@@ -10,6 +10,11 @@ pub(super) struct SlotPool {
     live_bits: Box<[AtomicU64]>,
     generations: Box<[AtomicU32]>,
     live_count: AtomicUsize,
+    /// Lowest bitmap word that may still hold a free slot. Claims start here
+    /// so live actors stay packed at low indices (keeping `LazyTable`
+    /// segments dense) and filling the table costs O(1) amortized per claim
+    /// instead of rescanning every full word from zero.
+    low_water: AtomicUsize,
     capacity: usize,
     words: usize,
 }
@@ -51,6 +56,7 @@ impl SlotPool {
             live_bits: live_vec.into_boxed_slice(),
             generations: gen_vec.into_boxed_slice(),
             live_count: AtomicUsize::new(0),
+            low_water: AtomicUsize::new(0),
             capacity,
             words,
         })
@@ -63,13 +69,22 @@ impl SlotPool {
         2 * words * std::mem::size_of::<AtomicU64>() + capacity * std::mem::size_of::<AtomicU32>()
     }
 
-    /// Atomically claims a free `(slot_index, generation)` starting at word `hint`.
-    pub(super) fn claim_slot(&self, hint: usize) -> Result<(usize, u32), String> {
-        let start_word = hint % self.words;
+    /// Atomically claims the lowest free `(slot_index, generation)`.
+    pub(super) fn claim_slot(&self) -> Result<(usize, u32), String> {
+        let start_word = self.low_water.load(Ordering::Acquire).min(self.words - 1);
         for offset in 0..self.words {
             let w = (start_word + offset) % self.words;
             let word = &self.free_bits[w];
             let mut cur = word.load(Ordering::Acquire);
+            if cur == 0 {
+                // Advance the mark past a word observed full (only when it
+                // still points here); a concurrent free lowers it again
+                // through `note_free`.
+                let _ =
+                    self.low_water
+                        .compare_exchange(w, w + 1, Ordering::AcqRel, Ordering::Relaxed);
+                continue;
+            }
             while cur != 0 {
                 let bit = cur.trailing_zeros() as usize;
                 let clear_mask = !(1u64 << bit);
@@ -103,11 +118,17 @@ impl SlotPool {
     }
 
     #[inline]
+    fn note_free(&self, word: usize) {
+        self.low_water.fetch_min(word, Ordering::AcqRel);
+    }
+
+    #[inline]
     pub(super) fn release_uninstalled(&self, index: usize, generation: u32) {
         if generation != 0 {
             let w = index >> 6;
             let mask = 1u64 << (index & 63);
             self.free_bits[w].fetch_or(mask, Ordering::Release);
+            self.note_free(w);
         }
     }
 
@@ -122,6 +143,7 @@ impl SlotPool {
         self.generations[index].store(next_generation, Ordering::Release);
         if next_generation != 0 {
             self.free_bits[w].fetch_or(mask, Ordering::Release);
+            self.note_free(w);
         }
     }
 

@@ -21,6 +21,7 @@ mod persistent_state;
 mod preemption;
 mod primitives;
 mod scheduler;
+mod scheduler_scale;
 mod stack_boundary;
 mod string_replies;
 mod string_values;

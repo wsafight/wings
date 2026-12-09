@@ -44,7 +44,7 @@ impl Shared {
                 };
                 m
             };
-            return match self.spawn_actor(&target_mod, limits, capacity, heap, None, None, 0) {
+            return match self.spawn_actor(&target_mod, limits, capacity, heap, None, None) {
                 Ok((_, capability)) => (wings_abi::STATUS_OK, capability),
                 Err(_) => (wings_abi::STATUS_SPAWN_REJECTED, 0),
             };

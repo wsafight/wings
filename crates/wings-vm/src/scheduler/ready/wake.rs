@@ -227,7 +227,8 @@ impl State {
 
     #[cfg(test)]
     pub(in crate::scheduler) fn reserve_slot(&mut self) -> Result<usize, String> {
-        let (index, generation) = self.slot_pool.claim_slot(0)?;
+        let (index, generation) = self.slot_pool.claim_slot()?;
+        self.slots.ensure(index)?;
         let slot = &mut self.slots[index];
         assert!(!slot.creating && slot.actor.is_none() && generation != 0);
         slot.generation = generation;

@@ -293,15 +293,17 @@ impl Shared {
         state.closed = true;
         self.run_queues.closed.store(true, Ordering::Release);
         let mut detached = Vec::new();
-        for index in 0..self.fast_slots.len() {
-            if let Some(slot) = self.fast_slots[index].detach() {
+        self.fast_slots.for_each(|_, slot| {
+            if let Some(slot) = slot.detach() {
                 detached.push(slot);
             }
-        }
-        for actor in state.slots.iter().filter_map(|slot| slot.actor.as_ref()) {
-            actor.mailbox.mark_stopping();
-            actor.mailbox.inner.cancellation.cancel();
-        }
+        });
+        state.slots.for_each(|_, slot| {
+            if let Some(actor) = slot.actor.as_ref() {
+                actor.mailbox.mark_stopping();
+                actor.mailbox.inner.cancellation.cancel();
+            }
+        });
         let wake = state.wake_all_parked();
         self.publish_signal(&mut state);
         drop(state);
@@ -409,22 +411,14 @@ impl EffectSendTarget {
                         heap_records,
                         None,
                         None,
-                        self.worker_index,
                     )
                 } else {
                     let Some(target_mod) = self.shared.registered_module(request.handler as usize)
                     else {
                         return Some(wings_abi::STATUS_SPAWN_REJECTED);
                     };
-                    self.shared.spawn_actor(
-                        &target_mod,
-                        limits,
-                        capacity,
-                        heap_records,
-                        None,
-                        None,
-                        self.worker_index,
-                    )
+                    self.shared
+                        .spawn_actor(&target_mod, limits, capacity, heap_records, None, None)
                 };
                 match spawned {
                     Ok((_, child_capability)) => {

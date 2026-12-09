@@ -938,11 +938,11 @@ fn scheduler_configuration_and_startup_admission_roll_back() {
             ..SchedulerConfig::default()
         },
         SchedulerConfig {
-            capacity: 16385,
+            capacity: wings_abi::MAX_ACTOR_SLOTS as usize + 1,
             ..SchedulerConfig::default()
         },
         SchedulerConfig {
-            requests: wings_abi::MAX_CAPABILITY_SLOTS as usize + 1,
+            requests: wings_abi::MAX_REQUEST_SLOTS as usize + 1,
             ..SchedulerConfig::default()
         },
         SchedulerConfig {

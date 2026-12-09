@@ -192,7 +192,7 @@ impl SchedulerHandle {
         termination: Option<supervisor::ExitPublisher>,
     ) -> Result<SchedulerPid, String> {
         self.shared
-            .spawn_actor(module, limits, mailbox, heap_records, pool, termination, 0)
+            .spawn_actor(module, limits, mailbox, heap_records, pool, termination)
             .map(|(pid, _)| pid)
     }
 }
@@ -207,7 +207,6 @@ impl Shared {
         heap_records: Option<usize>,
         pool: Option<&StackPool>,
         termination: Option<supervisor::ExitPublisher>,
-        slot_hint: usize,
     ) -> Result<(SchedulerPid, i64), String> {
         if !(1..=MAX_MAILBOX).contains(&mailbox) {
             return Err("scheduler mailbox requires 1..=256 slots".into());
@@ -216,7 +215,7 @@ impl Shared {
             return Err(crate::VmError::SchedulerClosed.into());
         }
         module.validate_vm(&self.tenant)?;
-        let (index, generation) = self.slot_pool.claim_slot(slot_hint)?;
+        let (index, generation) = self.slot_pool.claim_slot()?;
         let pid = SchedulerPid {
             scheduler: self.identity,
             slot: index as u32,
@@ -307,7 +306,23 @@ impl Shared {
             }
         };
         let mut state = self.lock();
-        if !state.closed {
+        let segment = if state.closed {
+            Err(crate::VmError::SchedulerClosed.into())
+        } else {
+            state
+                .slots
+                .ensure(index)
+                .and_then(|_| self.fast_slots.ensure(index))
+                .map(|_| ())
+        };
+        if let Err(error) = segment {
+            drop(state);
+            actor.mailbox.retire_clear();
+            self.slot_pool.release_uninstalled(index, generation);
+            drop(actor);
+            return Err(error);
+        }
+        {
             state.slots[index].generation = generation;
             state.slots[index].creating = false;
             let displaced = self.fast_slots[index].set(generation, &actor.mailbox);
@@ -318,12 +333,6 @@ impl Shared {
                 prev.reclaim(self.fast_slot_contention());
             }
             Ok((pid, capability))
-        } else {
-            drop(state);
-            actor.mailbox.retire_clear();
-            self.slot_pool.release_uninstalled(index, generation);
-            drop(actor);
-            Err(crate::VmError::SchedulerClosed.into())
         }
     }
 }

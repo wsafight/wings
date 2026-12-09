@@ -105,7 +105,13 @@ impl State {
         if was_queued {
             self.run_queues.remove_ready_slot(pid.slot as usize);
         }
-        let next_gen = slot.generation.checked_add(1).unwrap_or(0);
+        // Retire the slot permanently once its generation would leave the
+        // capability field, so no stale capability can ever match again.
+        let next_gen = slot
+            .generation
+            .checked_add(1)
+            .filter(|&next| next <= wings_abi::MAX_ACTOR_GENERATION)
+            .unwrap_or(0);
         slot.generation = next_gen;
         slot.creating = false;
         self.slot_pool.retire_slot(pid.slot as usize, next_gen);

@@ -8,6 +8,8 @@ use crate::{Reservation, ResourceAccount, ResourceLevel, Resources};
 pub const EXECUTION_STACK_BYTES: usize = 256 * 1024;
 pub(crate) const SLOW_PATH_STACK_BYTES: usize = 64 * 1024;
 const MAX_POOL_SLOTS: usize = 2048;
+/// Upper bound for an on-demand pool (one per scheduler worker).
+pub(crate) const MAX_STACK_POOL_SLOTS: usize = 16384;
 
 mod demand;
 use demand::{DemandState, lock_unpoisoned};

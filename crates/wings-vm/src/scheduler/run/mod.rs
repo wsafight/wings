@@ -114,7 +114,7 @@ pub(super) fn worker(
         shared.run_queues.changed.register(index);
         let pool = StackPool::new_on_demand(
             &shared.tenant,
-            shared.config.capacity,
+            shared.config.capacity.min(MAX_SUSPENDED_PER_WORKER),
             2.min(shared.config.capacity),
         )?;
         let initial_local_cap = shared.config.capacity.min(64);

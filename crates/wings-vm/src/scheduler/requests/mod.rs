@@ -501,14 +501,13 @@ pub(super) fn retire_request(slot: &mut RequestSlot) {
         !pending.publisher && pending.completion.is_none() && !pending.delivering
     }) {
         slot.pending.take();
-        // Capabilities fold the 64-bit generation into 32 bits while internal
-        // validation compares the full value, so a generation of 2^32 or
-        // higher would mint dead-on-arrival capabilities whose requests could
-        // never complete. Retiring the slot at the fold boundary keeps every
-        // issued capability resolvable, converting an otherwise unbounded
-        // stall into honest capacity exhaustion after ~2^32 uses of one slot.
+        // Request capabilities carry 36 generation bits. A generation beyond
+        // that field could never be encoded, so retire the slot at the
+        // boundary instead, keeping every issued capability resolvable and
+        // turning an otherwise unbounded stall into honest capacity
+        // exhaustion after ~2^36 uses of one slot.
         match slot.generation.checked_add(1) {
-            Some(next) if next < (1u64 << 32) => slot.generation = next,
+            Some(next) if next <= wings_abi::MAX_REQUEST_GENERATION => slot.generation = next,
             _ => slot.generation = 0,
         }
     }
@@ -557,9 +556,12 @@ mod tests {
         let account = ResourceAccount::vm(limit);
         for (start, expected) in [
             (1u64, 2u64),
-            ((1u64 << 32) - 2, (1u64 << 32) - 1),
-            ((1u64 << 32) - 1, 0),
-            (1u64 << 32, 0),
+            (
+                wings_abi::MAX_REQUEST_GENERATION - 1,
+                wings_abi::MAX_REQUEST_GENERATION,
+            ),
+            (wings_abi::MAX_REQUEST_GENERATION, 0),
+            (wings_abi::MAX_REQUEST_GENERATION + 1, 0),
             (u64::MAX, 0),
         ] {
             let mut slot = RequestSlot {
