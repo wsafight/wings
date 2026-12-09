@@ -17,7 +17,8 @@ thread_local! {
     static DEFAULT_STACK_POOL: std::cell::RefCell<Option<StackPool>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) const INVOCATION_OVERHEAD: u64 = 4352;
+#[doc(hidden)]
+pub const INVOCATION_OVERHEAD: u64 = 4352;
 
 type InvocationResult = (
     u32,

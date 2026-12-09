@@ -24,10 +24,10 @@ main(Arguments) ->
         beam_failure_counter:load_gate(),
         run(Config, Soak, Trace), halt(0)
     catch
-        throw:invalid -> emit(#{version => 10, status => <<"invalid">>}), halt(2);
+        throw:invalid -> emit(#{version => 11, status => <<"invalid">>}), halt(2);
         Class:Reason ->
             io:format(standard_error, "~P:~P~n", [Class, 3, Reason, 8]),
-            emit(#{version => 10, status => <<"oracle_error">>}), halt(3)
+            emit(#{version => 11, status => <<"oracle_error">>}), halt(3)
     end.
 
 need(true) -> ok;
@@ -58,12 +58,13 @@ run(Config, Soak, Path) ->
     {ok, File} = file:open(Path, [write, exclusive, binary, raw, {delayed_write, 65536, 1000}]),
     Count = case Soak of true -> 900; false -> 3 end,
     Mode = case Soak of true -> <<"soak">>; false -> <<"verify">> end,
-    emit(#{version => 10, event => <<"start">>, mode => Mode, epochs => Count,
+    emit(#{version => 11, event => <<"start">>, mode => Mode, epochs => Count,
         warmup_seconds => case Soak of true -> 30; false -> 0 end,
         sample_seconds => case Soak of true -> 60; false -> 0 end,
         period_ns => case Soak of true -> 100000000; false -> 0 end,
         round_deadline_ns => 3000000000, trace_limit_bytes => 67108864,
-        cold_bytes => null, stack_slot_bytes => null, max_cached_stacks => null,
+        cold_bytes => null, stack_slot_bytes => null, stack_invocation_bytes => null,
+        max_cached_stacks => null,
         environment => #{runtime => <<"beam">>, otp => <<"29">>, schedulers => 2,
                          senders => 2, window_per_sender => 16}}),
     Start = erlang:monotonic_time(nanosecond),
@@ -73,7 +74,7 @@ run(Config, Soak, Path) ->
         Elapsed = now(Start),
         ok = file:sync(File), ok = file:close(File),
         now(Start),
-        emit(#{version => 10, event => <<"complete">>, status => <<"ok">>, mode => Mode,
+        emit(#{version => 11, event => <<"complete">>, status => <<"ok">>, mode => Mode,
                epochs => Count, stale_identities_checked => Checks, measurement_elapsed_ns => Elapsed,
                trace_bytes => Bytes, actors_and_senders_terminated => true})
     after file:close(File) end.
@@ -85,7 +86,7 @@ epochs(Sequence, Count, Soak, Start, Config, File, Previous, Bytes, Checks, Samp
     wait(Start, Planned),
     Started = now(Start),
     NextSampling = case Soak andalso not Sampling andalso Started >= 30000000000 of
-        true -> emit(#{version => 10, event => <<"sampling">>, elapsed_ns => Started}), true;
+        true -> emit(#{version => 11, event => <<"sampling">>, elapsed_ns => Started}), true;
         false -> Sampling
     end,
     Deadline = (Start + Started + 3000000000) div 1000000,
@@ -93,7 +94,7 @@ epochs(Sequence, Count, Soak, Start, Config, File, Previous, Bytes, Checks, Samp
     Stale = length(Actors) + length(Previous),
     Ended = now(Start),
     beam_failure_counter:remaining(Deadline),
-    Record = #{version => 10, epoch => Sequence, planned_ns => Planned, started_ns => Started,
+    Record = #{version => 11, epoch => Sequence, planned_ns => Planned, started_ns => Started,
         completed_ns => Ended, stale_identities_checked => Stale,
         retained_bytes => null, retained_processes => null, retained_messages => null,
         retained_requests => null, cached_stacks => null, result => Result,

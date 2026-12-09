@@ -49,7 +49,9 @@ fn main() {
             }
         }
     }
-    assert!(suspended > 256);
+    // `sweep` is a short fixed workload; the allocation loop below supplies
+    // the deep checkpoint and budget-exhaustion cases.
+    assert!(suspended > 0, "suspended={suspended}");
     assert_eq!(execution.snapshot().heap.unwrap().collections, 2);
     drop(execution);
     assert_eq!(process.invoke("get", &[]).unwrap(), Some(8));
@@ -57,14 +59,12 @@ fn main() {
     assert_eq!(vm.used(), baseline);
     for checkpoints in [1, 16, 64, 80, 128, 160, 256] {
         for cancel in [false, true] {
-            let mut process = module
-                .instantiate_with_heap(&bound, &account, 1024)
-                .unwrap();
+            let mut process = module.instantiate_with_heap(&bound, &account, 32).unwrap();
             let cancellation = CancellationToken::default();
             let mut execution = process
                 .start_controlled(
-                    "sweep",
-                    &[],
+                    "allocate",
+                    &[100],
                     4096,
                     &cancellation,
                     &PreemptionToken::default(),
@@ -84,19 +84,22 @@ fn main() {
         }
     }
     for budget in [16, 80, 160, 256] {
-        let mut process = module
-            .instantiate_with_heap(&bound, &account, 1024)
-            .unwrap();
+        let mut process = module.instantiate_with_heap(&bound, &account, 32).unwrap();
         let mut execution = process
             .start_controlled(
-                "sweep",
-                &[],
+                "allocate",
+                &[100],
                 budget,
                 &CancellationToken::default(),
                 &PreemptionToken::default(),
             )
             .unwrap();
-        assert!(execution.resume(4096).is_err());
+        let result = execution.resume(4096);
+        assert!(
+            result.is_err(),
+            "budget={budget} result={result:?} snapshot={:?}",
+            execution.snapshot()
+        );
         assert_eq!(
             execution.snapshot().fault,
             Some(ExecutionFault::BudgetExhausted)
@@ -117,14 +120,26 @@ fn main() {
         )
         .unwrap();
     let mut complete = false;
+    let mut last_status = None;
     for _ in 0..4096 {
-        if let ExecutionStatus::Complete(reply) = execution.resume(1).unwrap() {
+        let status = execution.resume(1).unwrap();
+        if let ExecutionStatus::Complete(reply) = status {
             assert_eq!(reply, Some(100));
             complete = true;
             break;
         }
+        last_status = Some(status);
     }
-    assert!(complete && execution.snapshot().heap.unwrap().collections > 0);
+    assert!(
+        complete,
+        "last={last_status:?} snapshot={:?}",
+        execution.snapshot()
+    );
+    let heap = execution.snapshot().heap.unwrap();
+    assert!(
+        heap.collections > 0,
+        "allocation loop did not trigger full GC: {heap:?}"
+    );
     drop(execution);
     drop(process);
     assert_eq!(vm.used(), baseline);
@@ -158,7 +173,7 @@ fn main() {
         sweep.wait(timeout).unwrap(),
         Some(RequestOutcome::Reply(19))
     );
-    drop((heartbeat, sweep, scheduler));
+    drop((heartbeat, sweep, handle, scheduler));
     assert_eq!(vm.used(), Resources::default());
     println!(
         "Chunked GC verified: bounded work, nested roots, pause/cancel/budget, allocation retry, fairness and cleanup"

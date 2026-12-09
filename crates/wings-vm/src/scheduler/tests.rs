@@ -17,6 +17,142 @@ fn wait_for_actor_retirement(handle: &SchedulerHandle, pid: SchedulerPid) {
 }
 
 #[test]
+fn all_admitted_requests_fail_with_terminating_actor() {
+    static ENTERED: AtomicBool = AtomicBool::new(false);
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+
+    struct ReleaseOnDrop;
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            RELEASE.store(true, Ordering::Release);
+        }
+    }
+
+    unsafe extern "C" fn gated_failure(
+        _state: i64,
+        _a0: i64,
+        _a1: i64,
+        _a2: i64,
+        _arguments: *const i64,
+        context: *mut wings_abi::ScalarContext,
+    ) -> u32 {
+        ENTERED.store(true, Ordering::Release);
+        while !RELEASE.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        unsafe {
+            (*context).output = ScalarOutput {
+                state: 99,
+                reply: 99,
+            };
+        }
+        wings_abi::STATUS_DIVISION_BY_ZERO
+    }
+
+    const COUNT: usize = 8;
+    let limits = Resources {
+        bytes: 32 << 20,
+        processes: 2,
+        messages: COUNT as u64,
+        requests: COUNT as u64,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: COUNT,
+            requests: COUNT,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let mut module = crate::tests::module();
+    let failure_index = module
+        .manifest()
+        .handlers
+        .iter()
+        .position(|handler| handler.name == "FailRequest")
+        .unwrap();
+    Arc::get_mut(&mut module.inner).unwrap().entries[failure_index] = gated_failure;
+    let pid = handle.spawn(&module, limits, COUNT).unwrap();
+    let failure = module.handler("FailRequest").unwrap();
+    let get = module.handler("Get").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = handle.snapshot(pid).unwrap();
+        if snapshot.owner.is_none() && snapshot.queued == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "actor did not become idle");
+        std::thread::yield_now();
+    }
+
+    ENTERED.store(false, Ordering::Release);
+    RELEASE.store(false, Ordering::Release);
+    // If an admission assertion unwinds, release the native worker before
+    // scheduler shutdown joins its thread.
+    let release_on_drop = ReleaseOnDrop;
+    let mut tickets = Vec::with_capacity(COUNT);
+    tickets.push(
+        handle
+            .request(pid, &failure, &[], 32, Duration::from_secs(5))
+            .unwrap(),
+    );
+    let entered_deadline = Instant::now() + Duration::from_secs(5);
+    while !ENTERED.load(Ordering::Acquire) {
+        assert!(Instant::now() < entered_deadline, "failure did not start");
+        std::thread::yield_now();
+    }
+
+    // The sole worker is stopped inside the first handler. Admit seven more
+    // requests while that FIFO head is in flight, then release the failure.
+    for _ in 1..COUNT {
+        tickets.push(
+            handle
+                .request(pid, &get, &[], 32, Duration::from_secs(5))
+                .unwrap(),
+        );
+    }
+    let state = handle.shared.lock();
+    assert_eq!(
+        state
+            .actor(handle.shared.identity, pid)
+            .unwrap()
+            .mailbox
+            .count(),
+        COUNT - 1
+    );
+    drop(state);
+    RELEASE.store(true, Ordering::Release);
+
+    for (index, mut ticket) in tickets.into_iter().enumerate() {
+        assert_eq!(
+            ticket.wait(Duration::from_secs(5)).unwrap(),
+            Some(RequestOutcome::Failed),
+            "admitted request {index}"
+        );
+    }
+    wait_for_actor_retirement(&handle, pid);
+    let exit = handle.last_exit().expect("failure exit snapshot");
+    assert_eq!(exit.pid, pid);
+    assert_eq!(exit.handler(), "FailRequest");
+    drop((
+        release_on_drop,
+        failure,
+        get,
+        handle,
+        scheduler,
+        tenant,
+        module,
+    ));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
 fn rejected_native_worker_stacks_join_and_restore_all_startup_reservations() {
     fn reject(maximum: usize) -> Result<(), &'static str> {
         assert_eq!(maximum, THREAD_STACK + 65536);
@@ -93,7 +229,7 @@ fn one_rejected_native_worker_joins_siblings_and_releases_timer_and_pool_startup
 }
 
 #[test]
-fn actor_cancellation_charge_survives_stop_until_last_control_owner_exits() {
+fn actor_control_charge_survives_stop_until_token_and_parked_fiber_release() {
     for workers in [1, 2] {
         let limits = Resources {
             bytes: 32 << 20,
@@ -116,6 +252,18 @@ fn actor_cancellation_charge_survives_stop_until_last_control_owner_exits() {
         let handle = scheduler.handle();
         let module = module();
         let pid = handle.spawn(&module, limits, 1).unwrap();
+        let mut request = handle
+            .request(
+                pid,
+                &module.handler("Read").unwrap(),
+                &[],
+                64,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        let outcome = request.wait(Duration::from_secs(5)).unwrap();
+        assert!(matches!(outcome, Some(RequestOutcome::Reply(0))));
+        drop(request);
         let (account, token) = {
             let state = handle.shared.lock();
             let actor = state.actor(handle.shared.identity, pid).unwrap();
@@ -132,6 +280,10 @@ fn actor_cancellation_charge_survives_stop_until_last_control_owner_exits() {
         assert_eq!(account.used().processes, 0);
         token.cancel();
         drop(token);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while account.used() != Resources::default() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert_eq!(account.used(), Resources::default());
         drop((account, handle, scheduler, tenant, module));
         assert_eq!(vm.used(), Resources::default());

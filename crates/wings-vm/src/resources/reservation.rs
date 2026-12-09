@@ -299,9 +299,7 @@ impl ResourceAccount {
             0
         };
         let charge = self.reserve(Resources {
-            bytes: (std::mem::size_of::<AccountNode>()
-                + shard_bytes
-                + 2 * std::mem::size_of::<usize>()) as u64,
+            bytes: arc_inner_bytes::<AccountNode>() + shard_bytes as u64,
             ..Resources::default()
         })?;
         Ok(Self::create(level, limit, Some(charge), 0))

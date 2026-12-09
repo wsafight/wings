@@ -86,8 +86,8 @@ fn direct(module: &ScalarModule, tenant: &ResourceAccount) {
         let token = CancellationToken::new_accounted(&account).unwrap();
         let mut execution = process
             .start_controlled(
-                "self_msg",
-                &[],
+                "equal",
+                &[65536],
                 if cancel { 32768 } else { 128 },
                 &token,
                 &PreemptionToken::default(),

@@ -34,7 +34,6 @@ fn main() {
     )
     .expect("scheduler");
     let handle = scheduler.handle();
-    let baseline = vm.used();
     let first = handle
         .spawn_with_heap(&module, limits(), 2, 2)
         .expect("first heap actor");
@@ -96,11 +95,21 @@ fn main() {
     ));
     drop(pending);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while handle.metrics().live_actors != 0 {
+    while handle.metrics().live_actors != 0
+        || vm.used().processes != 0
+        || vm.used().messages != 0
+        || vm.used().requests != 0
+    {
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
-    assert_eq!(vm.used(), baseline);
+    // Workers retain charged fiber stacks for reuse until shutdown, so byte
+    // usage may exceed the pre-spawn baseline after every actor has exited.
+    let remaining = vm.used();
+    assert_eq!(remaining.processes, 0);
+    assert_eq!(remaining.messages, 0);
+    assert_eq!(remaining.requests, 0);
+    drop(handle);
     drop(scheduler);
     assert_eq!(vm.used(), Resources::default());
     println!(

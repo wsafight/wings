@@ -21,10 +21,17 @@ class TcpStartupVerification(unittest.TestCase):
         )
 
         def close():
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            # tcp_ready/communicate may already have reaped the child. Never
+            # signal a PID/PGID after reaping because the OS can reuse it.
+            if child.returncode is None:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    # As above, macOS uses EPERM for an exited zombie group.
+                    if child.poll() is None:
+                        raise
             child.wait(timeout=5)
             child.stdout.close()
             child.stderr.close()

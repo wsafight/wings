@@ -274,6 +274,11 @@ def tcp_ready(child, timeout=5):
             os.killpg(child.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except PermissionError:
+            # macOS reports EPERM for an exited zombie process group.
+            before_cleanup = child.poll()
+            if before_cleanup is None:
+                raise
         child.wait(timeout=5)
         captured = []
         for stream in (child.stdout, child.stderr):
@@ -575,12 +580,16 @@ def verify_control_abi(directory):
         context = control(budget)
         assert invoke_entry(entry, 4, [3], context) == 0
         assert (context.output.state, context.output.reply, context.remaining_steps) == (7, 7, budget - 4)
-    for control_flag, slice_steps, budget in [(0, 0, 4), (2, 4, 8)]:
+    for control_flag, slice_steps, budget, expected_remaining in [
+        (0, 0, 4, 4),
+        (2, 4, 8, 8),
+    ]:
         flag.value = control_flag
         context = control(budget, slice_steps)
         status = invoke_entry(entry, 4, [3], context)
         assert status == 5, (control_flag, slice_steps, status, context.remaining_steps)
-        expected_remaining = budget if control_flag == 0 else budget - 4
+        # An exhausted slice stops before consuming the next poll. A yield
+        # already pending at entry likewise preserves the whole current batch.
         assert (context.output.state, context.output.reply, context.remaining_steps) == (71, 91, expected_remaining)
     flag.value = 0
     observations = []
@@ -611,11 +620,13 @@ def verify_control_abi(directory):
 
     @callback_type
     def fail_slow_path(context_pointer):
+        context_pointer.contents.remaining_steps = 17
+        context_pointer.contents.slice_remaining = 17
         return 3
 
     context = control(4, 1, ctypes.cast(fail_slow_path, ctypes.c_void_p).value)
     assert invoke_entry(entry, 4, [3], context) == 3
-    assert (context.output.state, context.output.reply, context.remaining_steps) == (71, 91, 3)
+    assert (context.output.state, context.output.reply, context.remaining_steps) == (71, 91, 17)
 
     @callback_type
     def exhaust_on_resume(context_pointer):
@@ -664,6 +675,8 @@ def verify_persistent_roots(directory, branches=False, loops=False, record_branc
     observations = []
     frame_depths = []
     cancel_depth = None
+    fail_next_heap_call = False
+    heap_failure_depths = []
 
     def collect(current):
         roots = set()
@@ -697,7 +710,19 @@ def verify_persistent_roots(directory, branches=False, loops=False, record_branc
 
     @heap_type
     def heap_call(pointer, operation, argument, result):
-        nonlocal sequence
+        nonlocal sequence, fail_next_heap_call
+        if fail_next_heap_call:
+            depth = 0
+            frame = pointer.contents.roots
+            while frame:
+                depth += 1
+                frame = frame.contents.previous
+            if depth >= 2:
+                fail_next_heap_call = False
+                heap_failure_depths.append(depth)
+                pointer.contents.remaining_steps = 19
+                pointer.contents.slice_remaining = 19
+                return 2
         try:
             # Read-only heap operations neither allocate nor checkpoint. The
             # backend intentionally leaves their buffer unpublished in a GC
@@ -847,9 +872,14 @@ def verify_persistent_roots(directory, branches=False, loops=False, record_branc
             else:
                 assert current.operation == 0 and current.target == 0
                 effects.append((current.handler, list(current.arguments[:current.count])))
-            pointer.contents.slice_remaining = 1
+            failed = effect_status if reject_operation is None or current.operation == reject_operation else 0
+            if failed:
+                pointer.contents.remaining_steps = 23
+                pointer.contents.slice_remaining = 23
+            else:
+                pointer.contents.slice_remaining = 1
             output[0] = 42 if current.operation == 2 else (43 if current.operation == 4 else 0)
-            return effect_status if reject_operation is None or current.operation == reject_operation else 0
+            return failed
         except Exception as error:
             errors.append(repr(error))
             return 8
@@ -969,6 +999,7 @@ def verify_persistent_roots(directory, branches=False, loops=False, record_branc
                 status = invoke_entry(handler, committed, values, context)
                 assert status == effect_status, (status, errors)
                 assert (context.output.state, context.output.reply) == (71, 91)
+                assert context.remaining_steps == 23 and context.slice_remaining == 23
                 assert not errors and not context.roots
             print("Compiler roots verified: request/cancel, result capabilities, candidate roots and failure unlinking")
             return
@@ -983,6 +1014,7 @@ def verify_persistent_roots(directory, branches=False, loops=False, record_branc
                 status = invoke_entry(handler, committed, values, context)
                 assert status == effect_status, (status, errors)
                 assert (context.output.state, context.output.reply) == (71, 91)
+                assert context.remaining_steps == 23 and context.slice_remaining == 23
                 assert not errors and not context.roots
             print("Compiler roots verified: spawn/send result, candidate, outer record and rejection unlinking")
             return
@@ -997,6 +1029,7 @@ def verify_persistent_roots(directory, branches=False, loops=False, record_branc
                 status = invoke_entry(handler, committed, arguments, context)
                 assert status == effect_status, (status, errors)
                 assert (context.output.state, context.output.reply) == (71, 91)
+                assert context.remaining_steps == 23 and context.slice_remaining == 23
                 assert not errors and not context.roots
             assert effects == [(add, [3])] * 3
             print("Compiler roots verified: self-send callback, candidate and outer live record")
@@ -1053,6 +1086,19 @@ def verify_persistent_roots(directory, branches=False, loops=False, record_branc
                     status = invoke_entry(entry, committed, arguments, context)
                     assert status in [expected_status, 4] and not errors and ctypes.addressof(context.roots.contents) == ctypes.addressof(sentinel), (name, status, errors)
                     assert (context.output.state, context.output.reply) == (71, 91) and records[committed] == previous
+            index = next(index for index, schema in enumerate(manifest["handlers"]) if schema["name"] == "managed_failure")
+            entry = getattr(library, f"wings_scalar_handler_{index}")
+            prepare(entry)
+            entry.restype = ctypes.c_uint32
+            arguments = (ctypes.c_int64 * 1)(0)
+            fail_next_heap_call = True
+            context = make_context(flag, budget=128, slow_path=ctypes.cast(slow_path, ctypes.c_void_p).value, heap_call=ctypes.cast(heap_call, ctypes.c_void_p).value)
+            status = invoke_entry(entry, committed, arguments, context)
+            assert status == 2 and not fail_next_heap_call, (status, errors)
+            assert heap_failure_depths == [2], heap_failure_depths
+            assert context.remaining_steps == 19 and context.slice_remaining == 19
+            assert (context.output.state, context.output.reply) == (71, 91)
+            assert records[committed] == previous
             print("Compiler roots verified: nested managed frames, arguments, returns, collections and failure unlinking")
             return
         if record_loops:
@@ -1443,7 +1489,16 @@ def main():
         for options in [["--heap-records", 2, "--heap-records", 2], ["--max-steps", 4, "--max-steps", 8], ["--unknown", 1]]:
             assert "option" in command([VM, "run", "--trusted", language_records, *options], expected=2).stderr
         initializer_source = parent / "record-initializer.wings"
-        initializer_source.write_text("actor P { struct Boxed { value: int } state n = Boxed(7).value; on get -> int => n }")
+        initializer_source.write_text("""actor P {
+  struct Boxed { value: int }
+  fn init_value(value: Boxed) -> int {
+    while value.value < 0 { gc() }
+    value.value
+  }
+  state n = init_value(Boxed(7))
+  on get -> int => n
+}
+""")
         initializer_artifact = parent / "record-initializer"
         command([COMPILER, "build", initializer_source, "-o", initializer_artifact])
         assert "callback" in invoke(initializer_artifact, [], expected=1).stderr
@@ -1547,6 +1602,46 @@ def main():
         command([COMPILER, "build", ROOT / "examples/functions.wings", "-o", functions])
         example("inline_functions", functions)
         command([sys.executable, Path(__file__), "--check-function-roots", functions])
+        arity_source = parent / "different-arity-recursion.wings"
+        arity_source.write_text("""actor DifferentArity {
+  state count = 0
+  fn even(n: int, offset: int) -> int {
+    if n == 0 { offset } else { odd(n - 1) }
+  }
+  fn odd(n: int) -> int {
+    if n == 0 { 0 } else { even(n - 1, 100) }
+  }
+  fn gathering_even(n: int, offset: int) -> int {
+    if n == 0 { offset } else { gathering_odd(n - 1) + offset }
+  }
+  fn gathering_odd(n: int) -> int {
+    if n == 0 { 0 } else { gathering_even(n - 1, 1) + 1 }
+  }
+  on calc(n: int) -> int { count = even(n, 100); count }
+  on deep(n: int) -> int { count = gathering_even(n, 0); count }
+}
+""")
+        arity_artifact = parent / "different-arity-recursion"
+        command([COMPILER, "build", arity_source, "-o", arity_artifact])
+        arity_result = invoke(arity_artifact, [message("calc", n) for n in range(8)])
+        assert [json.loads(line) for line in arity_result.stdout.splitlines()] == [
+            {"reply": 100 if n % 2 == 0 else 0} for n in range(8)
+        ]
+        arity_budget = command(
+            [VM, "run", "--trusted", arity_artifact, "--max-steps", "100"],
+            json.dumps(message("calc", 10000)) + "\n",
+            expected=1,
+        )
+        assert "step budget exhausted" in arity_budget.stderr
+        # Unlike the direct-return calls above, the post-call additions force
+        # ordinary managed calls and real frames. A large bounded input must
+        # hit the checked stack limit rather than corrupt the native stack.
+        arity_stack = command(
+            [VM, "run", "--trusted", arity_artifact, "--max-steps", "100000000"],
+            json.dumps(message("deep", 100000)) + "\n",
+            expected=1,
+        )
+        assert "stack exhausted" in arity_stack.stderr
         managed_stack_source = parent / "managed-stack.wings"
         managed_bindings = "\n".join(f"let value_{index} = seed + {index}" for index in range(32))
         managed_total = " + ".join(f"value_{index}" for index in range(32))
@@ -1680,7 +1775,8 @@ def main():
         command([sys.executable, Path(__file__), "--check-request-roots", request_roots])
         command([sys.executable, Path(__file__), "--check-loop-roots", loops])
         command([sys.executable, Path(__file__), "--check-nested-loop-roots", loops])
-        for limit, budget in [(0, 6), (1, 12), (10, 66)]:
+        # Exact entry/exit cost for count(limit) is 5 + 6 * limit steps.
+        for limit, budget in [(0, 5), (1, 11), (10, 65)]:
             for exact in [True, False]:
                 result = command([VM, "run", "--trusted", loops, "--max-steps", budget if exact else budget - 1], json.dumps(message("count", limit)) + "\n", expected=0 if exact else 1)
                 assert (json.loads(result.stdout)["reply"] == limit) if exact else (not result.stdout and "step budget exhausted" in result.stderr)

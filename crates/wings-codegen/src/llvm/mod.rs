@@ -68,20 +68,23 @@ pub enum CallConv {
 
 #[derive(Clone, Copy, Debug)]
 pub struct MemFlags {
-    readonly: bool,
+    invariant: bool,
 }
 
 impl MemFlags {
     pub fn new() -> Self {
-        Self { readonly: false }
+        Self { invariant: false }
     }
 
-    pub fn with_readonly(self) -> Self {
-        Self { readonly: true }
+    /// Marks a field that is never mutated for the entire lifetime of its
+    /// allocation. Do not use this for reused `ScalarContext` fields that the
+    /// host rewrites between invocations.
+    pub fn with_invariant(self) -> Self {
+        Self { invariant: true }
     }
 
-    pub(crate) fn is_readonly(self) -> bool {
-        self.readonly
+    pub(crate) fn is_invariant(self) -> bool {
+        self.invariant
     }
 }
 

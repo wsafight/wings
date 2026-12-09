@@ -1,5 +1,100 @@
 use object::RelocationFlags;
 
+/// Number of bytes written by `apply_relocation` for a supported relocation.
+///
+/// `object` reports the immediate width for some types (for example 26 for a
+/// branch instruction) and zero for others. Neither describes the containing
+/// instruction or data word that the loader actually writes.
+pub(super) fn patch_width(flags: RelocationFlags) -> Result<usize, String> {
+    match flags {
+        RelocationFlags::MachO {
+            r_type, r_length, ..
+        } => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                use object::macho::*;
+                match r_type {
+                    ARM64_RELOC_BRANCH26
+                    | ARM64_RELOC_PAGE21
+                    | ARM64_RELOC_PAGEOFF12
+                    | ARM64_RELOC_GOT_LOAD_PAGE21
+                    | ARM64_RELOC_GOT_LOAD_PAGEOFF12
+                    | ARM64_RELOC_POINTER_TO_GOT => Ok(4),
+                    ARM64_RELOC_UNSIGNED if r_length == 3 => Ok(8),
+                    ARM64_RELOC_UNSIGNED => Err(format!(
+                        "unsupported ARM64_RELOC_UNSIGNED length {r_length}"
+                    )),
+                    other => Err(format!("unsupported Mach-O ARM64 relocation type {other}")),
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                use object::macho::*;
+                match r_type {
+                    X86_64_RELOC_UNSIGNED if r_length == 3 => Ok(8),
+                    X86_64_RELOC_UNSIGNED => Err(format!(
+                        "unsupported X86_64_RELOC_UNSIGNED length {r_length}"
+                    )),
+                    X86_64_RELOC_BRANCH
+                    | X86_64_RELOC_SIGNED
+                    | X86_64_RELOC_SIGNED_1
+                    | X86_64_RELOC_SIGNED_2
+                    | X86_64_RELOC_SIGNED_4
+                    | X86_64_RELOC_GOT_LOAD
+                    | X86_64_RELOC_GOT => Ok(4),
+                    other => Err(format!("unsupported Mach-O x86_64 relocation type {other}")),
+                }
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            {
+                let _ = (r_type, r_length);
+                Err("unsupported Mach-O architecture".into())
+            }
+        }
+        RelocationFlags::Elf { r_type } => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                use object::elf::*;
+                match r_type {
+                    R_AARCH64_CALL26
+                    | R_AARCH64_JUMP26
+                    | R_AARCH64_ADR_PREL_PG_HI21
+                    | R_AARCH64_ADD_ABS_LO12_NC
+                    | R_AARCH64_LDST8_ABS_LO12_NC
+                    | R_AARCH64_LDST16_ABS_LO12_NC
+                    | R_AARCH64_LDST32_ABS_LO12_NC
+                    | R_AARCH64_LDST64_ABS_LO12_NC
+                    | R_AARCH64_LDST128_ABS_LO12_NC
+                    | R_AARCH64_ADR_GOT_PAGE
+                    | R_AARCH64_LD64_GOT_LO12_NC
+                    | R_AARCH64_PREL32 => Ok(4),
+                    R_AARCH64_ABS64 | R_AARCH64_PREL64 => Ok(8),
+                    other => Err(format!("unsupported ELF AArch64 relocation type {other}")),
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                use object::elf::*;
+                match r_type {
+                    R_X86_64_64 => Ok(8),
+                    R_X86_64_PC32
+                    | R_X86_64_PLT32
+                    | R_X86_64_GOTPCREL
+                    | R_X86_64_GOTPCRELX
+                    | R_X86_64_REX_GOTPCRELX => Ok(4),
+                    other => Err(format!("unsupported ELF x86_64 relocation type {other}")),
+                }
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            {
+                let _ = r_type;
+                Err("unsupported ELF architecture".into())
+            }
+        }
+        other => Err(format!("unsupported relocation flags: {other:?}")),
+    }
+}
+
 pub(super) fn is_got_relocation(flags: RelocationFlags) -> bool {
     match flags {
         RelocationFlags::MachO { r_type, .. } => {
@@ -465,5 +560,68 @@ fn apply_x86_64_macho(
             Ok(())
         }
         other => Err(format!("unsupported Mach-O x86_64 relocation type {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::patch_width;
+    use object::RelocationFlags;
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn aarch64_elf_relocation_widths_follow_the_patched_word() {
+        use object::elf::*;
+
+        for r_type in [
+            R_AARCH64_CALL26,
+            R_AARCH64_JUMP26,
+            R_AARCH64_ADR_PREL_PG_HI21,
+            R_AARCH64_ADD_ABS_LO12_NC,
+            R_AARCH64_LDST64_ABS_LO12_NC,
+            R_AARCH64_ADR_GOT_PAGE,
+            R_AARCH64_LD64_GOT_LO12_NC,
+            R_AARCH64_PREL32,
+        ] {
+            assert_eq!(
+                patch_width(RelocationFlags::Elf { r_type }).unwrap(),
+                4,
+                "relocation type {r_type}"
+            );
+        }
+        for r_type in [R_AARCH64_ABS64, R_AARCH64_PREL64] {
+            assert_eq!(
+                patch_width(RelocationFlags::Elf { r_type }).unwrap(),
+                8,
+                "relocation type {r_type}"
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_64_elf_relocation_widths_follow_the_patched_word() {
+        use object::elf::*;
+
+        for r_type in [
+            R_X86_64_PC32,
+            R_X86_64_PLT32,
+            R_X86_64_GOTPCREL,
+            R_X86_64_GOTPCRELX,
+            R_X86_64_REX_GOTPCRELX,
+        ] {
+            assert_eq!(
+                patch_width(RelocationFlags::Elf { r_type }).unwrap(),
+                4,
+                "relocation type {r_type}"
+            );
+        }
+        assert_eq!(
+            patch_width(RelocationFlags::Elf {
+                r_type: R_X86_64_64
+            })
+            .unwrap(),
+            8
+        );
     }
 }

@@ -137,6 +137,7 @@ fn main() {
         exit.execution.unwrap().fault,
         Some(ExecutionFault::EmptyList)
     );
+    drop(handle);
     drop(scheduler);
     assert_eq!(vm.used(), Resources::default());
     println!(

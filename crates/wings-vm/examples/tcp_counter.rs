@@ -495,7 +495,6 @@ fn run(
     .and_then(|()| std::io::stdout().flush())
     .map_err(|error| error.to_string())?;
     let report = adapter.join()?;
-    let _ = handle.drain(Duration::from_secs(3));
     let mut full_state_verified = false;
     let committed = if let Some(length) = state_bytes {
         let snapshot = handle
@@ -536,6 +535,9 @@ fn run(
                     .and_then(|snapshot| snapshot.committed_state)
             })
     };
+    // Drain permanently rejects new ingress, so finish the optional full-state
+    // read above before asking the scheduler to quiesce admitted work.
+    let _ = handle.drain(Duration::from_secs(3));
     drop((adapter, handle, scheduler, module, tenant));
     if vm.used() != bootstrap {
         return Err("TCP service leaked resource reservations".into());

@@ -100,14 +100,31 @@ fn state(snapshot: Option<ByteStateSnapshot>, length: usize) -> Result<i64, Stri
     ))
 }
 
+fn first_expected_failure(workload: &Workload) -> Option<usize> {
+    let mut committed = workload.initial;
+    for (index, request) in workload.requests[..workload.count].iter().enumerate() {
+        let Some(next) = committed.checked_add(request.delta) else {
+            return Some(index);
+        };
+        if request.operation == 2 {
+            return Some(index);
+        }
+        committed = next;
+    }
+    None
+}
+
 fn wait_idle(handle: &SchedulerHandle, pid: SchedulerPid, deadline: Instant) -> Result<(), String> {
-    while handle.snapshot(pid)?.owner.is_some() {
+    loop {
+        let snapshot = handle.snapshot(pid)?;
+        if snapshot.owner.is_none() && snapshot.queued == 0 {
+            return Ok(());
+        }
         if Instant::now() >= deadline {
             return Err("actor deadline".into());
         }
         std::thread::yield_now();
     }
-    Ok(())
 }
 
 fn execute(directory: &Path, workload: &Workload) -> Result<(i32, Value), String> {
@@ -169,24 +186,47 @@ fn execute(directory: &Path, workload: &Workload) -> Result<(i32, Value), String
     let mut reason = None;
     let mut failed_seq = None;
     let mut committed = workload.initial;
-    for batch in workload.requests[..workload.count].chunks(WINDOW) {
+    // The reference stops at the first terminal request, and the actor cannot
+    // execute any suffix after that failure. Submit through that request only:
+    // no later producer can race retirement and turn a missing ticket into an
+    // accepted stale capability. Deterministic queued-suffix cleanup is tested
+    // separately by `all_admitted_requests_fail_with_terminating_actor`.
+    let admitted_count =
+        first_expected_failure(workload).map_or(workload.count, |failure_index| failure_index + 1);
+    for batch in workload.requests[..admitted_count].chunks(WINDOW) {
         let mut pending: [Option<IngressRequest>; WINDOW] = std::array::from_fn(|_| None);
         for (index, request) in batch.iter().enumerate() {
-            pending[index] = Some(handle.request(
-                pid,
-                &apply,
-                &[
-                    request.sequence,
-                    request.operation,
-                    request.delta,
-                    request.reserved,
-                ],
-                MAX_STEPS,
-                deadline.saturating_duration_since(Instant::now()),
-            )?);
+            pending[index] = loop {
+                match handle.request(
+                    pid,
+                    &apply,
+                    &[
+                        request.sequence,
+                        request.operation,
+                        request.delta,
+                        request.reserved,
+                    ],
+                    MAX_STEPS,
+                    deadline.saturating_duration_since(Instant::now()),
+                ) {
+                    Ok(ticket) => break Some(ticket),
+                    // Capacity one intentionally exercises explicit backpressure.
+                    // Retrying this same request preserves per-sender FIFO; a full
+                    // queue is not a terminal workload result.
+                    Err(error) if error == "mailbox_full" => {
+                        if Instant::now() >= deadline {
+                            return Err("request admission deadline".into());
+                        }
+                        std::thread::yield_now();
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
         }
         for (index, request) in batch.iter().enumerate() {
-            let mut ticket = pending[index].take().expect("pending request");
+            let Some(mut ticket) = pending[index].take() else {
+                return Err("admitted request ticket is missing".into());
+            };
             match ticket.wait(deadline.saturating_duration_since(Instant::now()))? {
                 Some(RequestOutcome::Reply(value)) => {
                     committed = value;
@@ -216,7 +256,9 @@ fn execute(directory: &Path, workload: &Workload) -> Result<(i32, Value), String
                     });
                     failed_seq = Some(request.sequence);
                     for remaining in pending[index + 1..batch.len()].iter_mut() {
-                        let mut ticket = remaining.take().expect("pending failure");
+                        let Some(mut ticket) = remaining.take() else {
+                            return Err("failed queue request ticket is missing".into());
+                        };
                         if ticket.wait(deadline.saturating_duration_since(Instant::now()))?
                             != Some(RequestOutcome::Failed)
                         {
@@ -289,8 +331,12 @@ fn main() {
         }
     }
     let (code, output) = match decode(&input[..count]) {
-        Ok(workload) => execute(Path::new(&arguments[1]), &workload)
-            .unwrap_or_else(|_| (3, json!({"version": 1, "status": "oracle_error"}))),
+        Ok(workload) => execute(Path::new(&arguments[1]), &workload).unwrap_or_else(|error| {
+            (
+                3,
+                json!({"version": 1, "status": "oracle_error", "detail": error}),
+            )
+        }),
         Err(reason) => (
             2,
             json!({"version": 1, "status": "invalid", "reason": reason}),

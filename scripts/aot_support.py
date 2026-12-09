@@ -55,7 +55,7 @@ def sampled_command(arguments, text="", expected=0, timeout=30):
     try:
         stdout, stderr = child.communicate(input=text, timeout=timeout)
     except subprocess.TimeoutExpired as error:
-        before_cleanup = child.poll()
+        before_cleanup = child.returncode
         try:
             sampling = sample_timeout_stacks(child, Path(arguments[0]).name)
         except Exception as sampling_error:
@@ -64,6 +64,10 @@ def sampled_command(arguments, text="", expected=0, timeout=30):
             os.killpg(child.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except PermissionError:
+            before_cleanup = child.poll()
+            if before_cleanup is None:
+                raise
         stdout, stderr = child.communicate()
         raise AssertionError(
             f"{arguments}: command timed out after {timeout} seconds; "
@@ -170,11 +174,21 @@ def tcp_ready(child, timeout=5):
         return ready
     except (OSError, ValueError) as error:
         sampler = sample_timeout_stacks(child) if TIMEOUT_SAMPLE else None
-        before_cleanup = child.poll()
+        # Do not poll() here: it reaps an exited child, after which its PID or
+        # process-group ID can be reused before killpg(). The final exit status
+        # is still captured by wait() below.
+        before_cleanup = child.returncode
         try:
             os.killpg(child.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except PermissionError:
+            # macOS returns EPERM for a process group containing only an
+            # exited zombie. Reap it before deciding whether this was a real
+            # failure to signal a live child.
+            before_cleanup = child.poll()
+            if before_cleanup is None:
+                raise
         child.wait(timeout=5)
         captured = []
         for stream in (child.stdout, child.stderr):

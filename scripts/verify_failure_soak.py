@@ -38,17 +38,17 @@ def model(parent):
                            {"sender": 2, "actor": 2, "seq": 1, "status": "reply", "value": 3}],
               "failures": [{"actor": 1, "reason": "injected_failure"}],
               "environment": {"runtime": "wings", "workers": 2, "senders": 2, "window_per_sender": 16}}
-    start = {"version": 10, "event": "start", "mode": "verify", "epochs": 3,
+    start = {"version": 11, "event": "start", "mode": "verify", "epochs": 3,
              "warmup_seconds": 0, "sample_seconds": 0, "period_ns": 0,
              "round_deadline_ns": 3_000_000_000, "trace_limit_bytes": soak.TRACE_BYTES,
-             "cold_bytes": 10000, "stack_slot_bytes": 4096, "max_cached_stacks": 4,
-             "environment": result["environment"]}
-    records = [{"version": 10, "epoch": index, "planned_ns": 0, "started_ns": index * 1000,
+             "cold_bytes": 10000, "stack_slot_bytes": 4096, "stack_invocation_bytes": 4352,
+             "max_cached_stacks": 4, "environment": result["environment"]}
+    records = [{"version": 11, "epoch": index, "planned_ns": 0, "started_ns": index * 1000,
                 "completed_ns": index * 1000 + 500, "stale_identities_checked": 2 if index == 1 else 4,
-                "retained_bytes": 18192, "retained_processes": 0, "retained_messages": 0,
+                "retained_bytes": 26896, "retained_processes": 0, "retained_messages": 0,
                 "retained_requests": 0, "cached_stacks": 2, "result": copy.deepcopy(result)}
                for index in range(1, 4)]
-    final = {"version": 10, "event": "complete", "status": "ok", "mode": "verify", "epochs": 3,
+    final = {"version": 11, "event": "complete", "status": "ok", "mode": "verify", "epochs": 3,
              "stale_identities_checked": 10, "measurement_elapsed_ns": 4000,
              "resources_released": True, "bootstrap_bytes": 232, "remaining_bytes": 232}
     path = parent / "model.jsonl"
@@ -58,14 +58,14 @@ def model(parent):
         end = {**end, "trace_bytes": path.stat().st_size}
         controls = [beginning, end]
         if long:
-            controls.insert(1, {"version": 10, "event": "sampling", "elapsed_ns": 30_000_000_000})
+            controls.insert(1, {"version": 11, "event": "sampling", "elapsed_ns": 30_000_000_000})
         return soak.replay(path, config, controls, runtime, soak=long)
 
     require(invoke()["epochs"] == 3, "short model")
     changes = []
-    for key, value in (("version", 10.0), ("epoch", 2), ("planned_ns", 1), ("started_ns", False),
+    for key, value in (("version", 11.0), ("epoch", 2), ("planned_ns", 1), ("started_ns", False),
                        ("completed_ns", 4_000_000_000), ("stale_identities_checked", 1),
-                       ("retained_bytes", 18193), ("retained_processes", 1), ("retained_messages", 1),
+                       ("retained_bytes", 26897), ("retained_processes", 1), ("retained_messages", 1),
                        ("retained_requests", 1), ("cached_stacks", 5)):
         rows = copy.deepcopy(records)
         rows[0][key] = value
@@ -75,7 +75,8 @@ def model(parent):
         rows[0]["result"][key] = value
         changes.append((rows, start, final))
     for key, value in (("version", True), ("epochs", 900), ("mode", "soak"), ("period_ns", 1),
-                       ("round_deadline_ns", 4_000_000_000), ("max_cached_stacks", 5), ("cold_bytes", 0)):
+                       ("round_deadline_ns", 4_000_000_000), ("max_cached_stacks", 5), ("cold_bytes", 0),
+                       ("stack_invocation_bytes", 4351)):
         changes.append((records, {**start, key: value}, final))
     for key, value in (("status", "failure"), ("epochs", 2), ("measurement_elapsed_ns", 2999),
                        ("stale_identities_checked", 9), ("resources_released", False), ("remaining_bytes", 233)):
@@ -106,7 +107,8 @@ def model(parent):
         raise AssertionError("accepted short long-mode measurement")
     beam_start = copy.deepcopy(start)
     beam_environment = {"runtime": "beam", "otp": "29", "schedulers": 2, "senders": 2, "window_per_sender": 16}
-    beam_start.update({"cold_bytes": None, "stack_slot_bytes": None, "max_cached_stacks": None, "environment": beam_environment})
+    beam_start.update({"cold_bytes": None, "stack_slot_bytes": None, "stack_invocation_bytes": None,
+                       "max_cached_stacks": None, "environment": beam_environment})
     beam_rows = copy.deepcopy(records)
     for row in beam_rows:
         for key in ("retained_bytes", "retained_processes", "retained_messages", "retained_requests", "cached_stacks"):
@@ -158,7 +160,7 @@ def verify(artifact, compare_beam, parent):
             payload = failure.bridge(config) if runtime == "wings" else json.dumps(config).encode()
             child = subprocess.run([str(item) for item in [*command, "--verify-soak", path]], input=payload,
                                    capture_output=True, timeout=10, preexec_fn=soak.limits(False))
-            require(child.returncode == 2 and json.loads(child.stdout) == {"version": 10, "status": "invalid"}
+            require(child.returncode == 2 and json.loads(child.stdout) == {"version": 11, "status": "invalid"}
                     and not child.stderr and not path.exists(), "invalid failure-soak workload accepted or touched trace")
     broken = parent / "failed-driver"
     try:
@@ -171,7 +173,7 @@ def verify(artifact, compare_beam, parent):
                 and b"retained diagnostic" in (broken / "stderr.txt").read_bytes(), "failed trial lost raw evidence")
     else:
         raise AssertionError("accepted failed subprocess")
-    print(f"Failure soak v10 {'Wings/BEAM/Python' if compare_beam else 'Wings/Python (BEAM not executed)'}: three-state persistent reuse, 3 epochs each, {forged} forged histories, four workload rejections, exclusive trace and retained driver failure; no long run or complete fault/performance acceptance")
+    print(f"Failure soak v11 {'Wings/BEAM/Python' if compare_beam else 'Wings/Python (BEAM not executed)'}: three-state persistent reuse, 3 epochs each, {forged} forged histories, four workload rejections, exclusive trace and retained driver failure; no long run or complete fault/performance acceptance")
 
 
 def main():

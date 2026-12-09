@@ -23,17 +23,18 @@ def model(parent):
                             "reason": "division_by_zero", "state_bytes": 4096, "committed": 0,
                             "restart": "restarted" if attempt == 1 else "intensity_exceeded",
                             "next_initial": 0 if attempt == 1 else None} for attempt in (1, 2)]}
-    start = {"version": 11, "event": "start", "mode": "verify", "epochs": 3,
+    start = {"version": 12, "event": "start", "mode": "verify", "epochs": 3,
              "warmup_seconds": 0, "sample_seconds": 0, "period_ns": 0,
              "round_deadline_ns": 3_000_000_000, "trace_limit_bytes": driver.TRACE_BYTES,
-             "cold_bytes": 10000, "stack_slot_bytes": 4096, "max_cached_stacks": 2,
+             "cold_bytes": 10000, "stack_slot_bytes": 4096, "stack_invocation_bytes": 4352,
+             "max_cached_stacks": 2,
              "environment": {"runtime": "wings", "workers": 1, "senders": 2,
                              "mailbox": 16, "result_slots": 17, "state_bytes": 4096}}
-    rows = [{"version": 11, "epoch": index, "planned_ns": 0, "started_ns": index * 1000,
+    rows = [{"version": 12, "epoch": index, "planned_ns": 0, "started_ns": index * 1000,
              "completed_ns": index * 1000 + 500, "stale_identities_checked": 4 if index == 1 else 8,
-             "retained": {"bytes": 18192, "processes": 0, "messages": 0, "requests": 0},
+             "retained": {"bytes": 26896, "processes": 0, "messages": 0, "requests": 0},
              "cached_stacks": 2, "result": copy.deepcopy(result)} for index in range(1, 4)]
-    final = {"version": 11, "event": "complete", "status": "ok", "mode": "verify", "epochs": 3,
+    final = {"version": 12, "event": "complete", "status": "ok", "mode": "verify", "epochs": 3,
              "measurement_elapsed_ns": 10000, "stale_identities_checked": 20,
              "resources_released": True, "bootstrap_bytes": 232, "remaining_bytes": 232}
     path = parent / "model.jsonl"
@@ -42,7 +43,7 @@ def model(parent):
         path.write_text("".join(json.dumps(record) + "\n" for record in records))
         events = [initial]
         if soak:
-            events.append({"version": 11, "event": "sampling", "elapsed_ns": 30_000_000_000})
+            events.append({"version": 12, "event": "sampling", "elapsed_ns": 30_000_000_000})
         events.append({**complete, "trace_bytes": path.stat().st_size})
         return recovery.replay(path, {"workers": workers}, events, "wings", soak=soak)
 
@@ -75,7 +76,7 @@ def model(parent):
     for key, value in [("version", True), ("epoch", 2), ("planned_ns", 1), ("started_ns", -1),
                        ("completed_ns", 3_000_001_001), ("stale_identities_checked", 0), ("cached_stacks", 3)]:
         change([key], value)
-    for key, value in [("bytes", 18193), ("processes", 1), ("messages", 1), ("requests", 1)]:
+    for key, value in [("bytes", 26897), ("processes", 1), ("messages", 1), ("requests", 1)]:
         change(["retained", key], value)
     for key, value in [("state_bytes", 32), ("queued", 15), ("retained_request_slots", 8),
                        ("mailbox_full", 1), ("healthy_committed", 0), ("stop_restarted", True)]:
@@ -116,6 +117,7 @@ def model(parent):
         else:
             raise AssertionError("accepted forged recovery final")
     for initial in [{**start, "version": True}, {**start, "max_cached_stacks": True},
+                    {**start, "stack_invocation_bytes": 4351},
                     {**start, "environment": {**start["environment"], "workers": True}}]:
         try:
             invoke(rows, initial)
@@ -149,16 +151,17 @@ def beam_model(parent):
               "failures": [{"attempt": attempt, "status": "failed", "handler": "fail", "reason": "division_by_zero",
                             "state_bytes": 4096, "committed": 0, "restart": "restarted" if attempt == 1 else "intensity_exceeded",
                             "next_initial": 0 if attempt == 1 else None} for attempt in (1, 2)]}
-    start = {"version": 11, "event": "start", "mode": "verify", "epochs": 3,
+    start = {"version": 12, "event": "start", "mode": "verify", "epochs": 3,
              "warmup_seconds": 0, "sample_seconds": 0, "period_ns": 0, "round_deadline_ns": 3_000_000_000,
              "trace_limit_bytes": driver.TRACE_BYTES, "cold_bytes": None, "stack_slot_bytes": None,
-             "max_cached_stacks": None, "environment": {"runtime": "beam", "otp": "29", "schedulers": 1,
+             "stack_invocation_bytes": None, "max_cached_stacks": None,
+             "environment": {"runtime": "beam", "otp": "29", "schedulers": 1,
              "senders": 2, "mailbox": 16, "result_slots": 17, "state_bytes": 4096}}
-    rows = [{"version": 11, "epoch": index, "planned_ns": 0, "started_ns": index * 1000, "completed_ns": index * 1000 + 500,
+    rows = [{"version": 12, "epoch": index, "planned_ns": 0, "started_ns": index * 1000, "completed_ns": index * 1000 + 500,
              "stale_identities_checked": 4 if index == 1 else 8, "retained": None, "cached_stacks": None,
              "live_protocol_slots": 0, "beam_process_count": 40, "beam_port_count": 3, "result": copy.deepcopy(result)}
             for index in range(1, 4)]
-    final = {"version": 11, "event": "complete", "status": "ok", "mode": "verify", "epochs": 3,
+    final = {"version": 12, "event": "complete", "status": "ok", "mode": "verify", "epochs": 3,
              "measurement_elapsed_ns": 10000, "stale_identities_checked": 20,
              "actors_and_senders_terminated": True, "protocol_slots_released": True}
     path = parent / "beam-model.jsonl"
@@ -167,7 +170,7 @@ def beam_model(parent):
         path.write_text("".join(json.dumps(row) + "\n" for row in records))
         events = [initial]
         if soak:
-            events.append({"version": 11, "event": "sampling", "elapsed_ns": 30_000_000_000})
+            events.append({"version": 12, "event": "sampling", "elapsed_ns": 30_000_000_000})
         events.append({**complete, "trace_bytes": path.stat().st_size})
         return recovery.replay(path, {"workers": workers}, events, "beam", soak=soak)
 

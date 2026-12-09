@@ -108,6 +108,7 @@ fn main() {
                     std::thread::yield_now();
                 }
             }
+            drop(handle);
             drop(scheduler);
             assert_eq!(vm.used(), Resources::default());
         }
@@ -150,6 +151,7 @@ fn main() {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
+        drop(handle);
         drop(scheduler);
         assert_eq!(vm.used(), Resources::default());
 
@@ -190,6 +192,7 @@ fn main() {
             exit.execution.unwrap().fault,
             Some(ExecutionFault::SpawnRejected)
         );
+        drop(handle);
         drop(scheduler);
         assert_eq!(vm.used(), Resources::default());
     }
@@ -240,6 +243,7 @@ fn main() {
         ));
     }
     assert_eq!(read(&handle, &module, pid), 13);
+    drop(handle);
     drop(scheduler);
     assert_eq!(vm.used(), Resources::default());
     println!(

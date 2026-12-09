@@ -83,10 +83,12 @@ cargo test --workspace --locked
 # 2. OS 限额下的全测试目标运行器
 python3 scripts/verify_workspace.py --output target/workspace-validation/debug
 
-# 3. 完整端到端原生 AOT 回归（覆盖 Debug / Release）
+# 3. 有界冒烟与完整端到端原生 AOT 回归（覆盖 Debug / Release）
 cargo build --locked -p wings-compile -p wings-vm --bins --examples
-python3 scripts/verify_scalar_aot.py
+python3 scripts/verify_smoke.py --target-dir "$PWD/target"
+WINGS_PREBUILT_EXAMPLES=1 python3 scripts/verify_scalar_aot.py
 
 cargo build --release --locked -p wings-compile -p wings-vm --bins --examples
-WINGS_PROFILE=release python3 scripts/verify_scalar_aot.py
+python3 scripts/verify_smoke.py --target-dir "$PWD/target" --profile release
+WINGS_PROFILE=release WINGS_PREBUILT_EXAMPLES=1 python3 scripts/verify_scalar_aot.py
 ```

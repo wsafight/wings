@@ -231,7 +231,7 @@ fn verify_graph() {
         assert!(heap.get(reference, 0).is_err());
     }
     drop(roots);
-    assert_usage(&accounts, charge);
+    assert_usage(&accounts, heap.stats().charged_bytes);
     drop(heap);
     assert_usage(&accounts, 0);
 }

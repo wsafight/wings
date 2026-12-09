@@ -130,7 +130,7 @@ fn independent_vm_admission_does_not_share_a_gate() {
 }
 
 fn node_bytes() -> u64 {
-    (std::mem::size_of::<AccountNode>() + 2 * std::mem::size_of::<usize>()) as u64
+    arc_inner_bytes::<AccountNode>()
 }
 
 fn tenant_node_bytes() -> u64 {
@@ -150,11 +150,10 @@ fn accounted_root_requires_its_bootstrap_budget_and_keeps_it_without_self_reserv
     let bootstrap = probe.used();
     assert_eq!(
         bootstrap.bytes,
-        (std::mem::size_of::<AccountNode>()
-            + SHARD_TABLE_BYTES
-            + std::mem::size_of::<Mutex<()>>()
-            + 4 * std::mem::size_of::<usize>()
-            + crate::native_sync::MUTEX_BYTES) as u64
+        arc_inner_bytes::<AccountNode>()
+            + SHARD_TABLE_BYTES as u64
+            + arc_inner_bytes::<Mutex<()>>()
+            + crate::native_sync::MUTEX_BYTES as u64
     );
     assert!(bootstrap.bytes > node_bytes());
     assert_eq!(bootstrap, bytes(bootstrap.bytes));

@@ -79,7 +79,7 @@ def replay(path, config, events, runtime, *, soak):
     mode = "soak" if soak else "verify"
     require(type(events) is list and len(events) == (3 if soak else 2), "recovery control count")
     start, final = events[0], events[-1]
-    for key, expected in {"version": 11, "event": "start", "mode": mode, "epochs": count,
+    for key, expected in {"version": 12, "event": "start", "mode": mode, "epochs": count,
                           "warmup_seconds": 30 if soak else 0, "sample_seconds": 60 if soak else 0,
                           "period_ns": driver.PERIOD_NS if soak else 0, "round_deadline_ns": 3_000_000_000,
                           "trace_limit_bytes": driver.TRACE_BYTES,
@@ -90,16 +90,18 @@ def replay(path, config, events, runtime, *, soak):
         environment["workers"] = workers
         cold = driver.number(start.get("cold_bytes"), 1, 128 << 20)
         slot = driver.number(start.get("stack_slot_bytes"), 4096)
+        invocation = driver.number(start.get("stack_invocation_bytes"), 4352, 4352)
     else:
         environment.update({"schedulers": workers, "otp": "29"})
         exact(start.get("cold_bytes"), None, "BEAM cold accounting")
         exact(start.get("stack_slot_bytes"), None, "BEAM stack accounting")
+        exact(start.get("stack_invocation_bytes"), None, "BEAM invocation accounting")
     exact(start.get("environment"), environment, "recovery environment")
-    for key, expected in {"version": 11, "event": "complete", "status": "ok", "mode": mode, "epochs": count}.items():
+    for key, expected in {"version": 12, "event": "complete", "status": "ok", "mode": mode, "epochs": count}.items():
         exact(final.get(key), expected, f"recovery final {key}")
     duration = driver.number(final.get("measurement_elapsed_ns"), 90_000_000_000 if soak else 0, 119_999_999_999)
     if soak:
-        exact(events[1].get("version"), 11, "recovery sampling version")
+        exact(events[1].get("version"), 12, "recovery sampling version")
         exact(events[1].get("event"), "sampling", "recovery sampling event")
         driver.number(events[1].get("elapsed_ns"), 30_000_000_000, duration)
     if runtime == "wings":
@@ -128,7 +130,7 @@ def replay(path, config, events, runtime, *, soak):
             row = driver.decode_json(line)
             epochs += 1
             require(epochs <= count and type(row) is dict and set(row) == keys, "recovery epoch fields")
-            driver.number(row["version"], 11, 11)
+            driver.number(row["version"], 12, 12)
             driver.number(row["epoch"], epochs, epochs)
             planned = (epochs - 1) * driver.PERIOD_NS if soak else 0
             driver.number(row["planned_ns"], planned, planned)
@@ -141,7 +143,8 @@ def replay(path, config, events, runtime, *, soak):
             if runtime == "wings":
                 resources(row["retained"])
                 cached = driver.number(row["cached_stacks"], 0, workers * 2)
-                driver.number(row["retained"]["bytes"], cold + cached * slot, cold + cached * slot)
+                cached_bytes = cold + cached * (slot + invocation)
+                driver.number(row["retained"]["bytes"], cached_bytes, cached_bytes)
                 for key in ("processes", "messages", "requests"):
                     driver.number(row["retained"][key], 0, 0)
             else:

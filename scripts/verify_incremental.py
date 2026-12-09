@@ -8,6 +8,8 @@ from pathlib import Path
 import platform
 import re
 import resource
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -165,10 +167,33 @@ def source_snapshot(root):
     return fingerprint(root, {"inputs": tracked_inputs(root)}, {})
 
 
+def llvm_config_path():
+    prefix = os.environ.get("LLVM_SYS_231_PREFIX")
+    if prefix:
+        candidate = Path(prefix) / "bin/llvm-config"
+        if candidate.is_file():
+            return candidate
+    for executable in ("llvm-config", "llvm-config-23", "llvm-config-23.1"):
+        resolved = shutil.which(executable)
+        if resolved:
+            return Path(resolved)
+    return None
+
+
 def execution_context(plan):
-    tools = [["rustc", "-vV"], ["cargo", "--version"]] if plan["packages"] or any(
-        task["name"] == "aot-smoke" for task in plan["tasks"]
-    ) else []
+    aot_smoke = any(task["name"] == "aot-smoke" for task in plan["tasks"])
+    tools = [["rustc", "-vV"], ["cargo", "--version"]] if plan["packages"] or aot_smoke else []
+    if "wings-codegen" in plan["packages"] or "wings-compile" in plan["packages"] or aot_smoke:
+        config = llvm_config_path()
+        if config is None:
+            raise ValueError("LLVM 23.1 is required for codegen verification; set LLVM_SYS_231_PREFIX")
+        tools.extend([
+            [str(config), "--version"],
+            [str(config), "--prefix"],
+            [str(config), "--build-mode"],
+            [str(config), "--cxxflags"],
+        ])
+        tools.append([*shlex.split(os.environ.get("CXX", "c++")), "--version"])
     if any(task["name"] == "site" for task in plan["tasks"]):
         tools.extend([["node", "--version"], ["npm", "--version"]])
     configuration = []

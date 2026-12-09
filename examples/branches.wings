@@ -1,6 +1,15 @@
 actor Branches {
   struct Boxed { value: int }
   state count = if true { 7 } else { 1 / 0 }
+  fn optional_value(value: Boxed) -> int {
+    while value.value < 0 { gc() }
+    value.value
+  }
+  fn heap_value(saved: Boxed, selected: int) -> int {
+    gc()
+    while saved.value < 0 { gc() }
+    saved.value + selected
+  }
   on select(flag: bool, value: int) -> int {
     count = if flag { value } else { count }
     count
@@ -13,12 +22,11 @@ actor Branches {
   }
   on heap(flag: bool) -> int {
     let saved = Boxed(count)
-    let selected = if flag { Boxed(11).value } else { Boxed(22).value }
-    gc()
-    saved.value + selected
+    let selected = if flag { 11 } else { 22 }
+    heap_value(saved, selected)
   }
   on optional_heap(flag: bool) -> int {
-    if flag { 9 } else { Boxed(4).value }
+    if flag { 9 } else { optional_value(Boxed(4)) }
   }
   on unit(flag: bool) -> () {
     if flag { () } else { gc() }

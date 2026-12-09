@@ -14,7 +14,9 @@ actor ChunkedGc {
   }
   on allocate(limit: int) -> int {
     while value.value < limit {
+      let previous = value
       value = Boxed(value.value + 1)
+      previous.value;
     }
     value.value
   }

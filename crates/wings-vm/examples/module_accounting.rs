@@ -275,7 +275,7 @@ fn main() {
             .is_err()
     );
     assert_eq!(process.invoke("get", &[]).unwrap(), Some(0));
-    drop((foreign_pool, foreign_scheduler));
+    drop((foreign_handle, foreign_pool, foreign_scheduler));
     assert_eq!(foreign_vm.used(), Resources::default());
     drop((process, pool));
     let scheduler = Scheduler::new(
@@ -303,7 +303,7 @@ fn main() {
     drop(module);
     assert!(vm.used().bytes > bytes);
     let _ = request.wait(Duration::from_secs(60)).unwrap();
-    drop((request, scheduler));
+    drop((request, handle, scheduler));
     assert_eq!(vm.used(), Resources::default());
     let module = unsafe { ScalarModule::load_accounted(directory, &vm) }.unwrap();
     let pool = StackPool::new_accounted(&tenant, 1, 0)
