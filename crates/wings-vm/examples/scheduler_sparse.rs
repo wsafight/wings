@@ -4,13 +4,18 @@ use std::time::Duration;
 use serde_json::json;
 use wings_vm::{
     IngressRequest, RequestOutcome, ResourceAccount, Resources, ScalarModule, Scheduler,
-    SchedulerConfig,
+    SchedulerConfig, WingsAllocator, global_allocator_stats,
 };
 
-fn limits() -> Resources {
+#[global_allocator]
+static GLOBAL_ALLOCATOR: WingsAllocator = WingsAllocator::new();
+
+const COUNTS: [usize; 4] = [1000, 10000, 100_000, 1_000_000];
+
+fn limits(count: usize) -> Resources {
     Resources {
-        bytes: 1 << 30,
-        processes: 16384,
+        bytes: 1 << 40,
+        processes: count as u64 + 1,
         messages: 256,
         requests: 256,
     }
@@ -24,9 +29,10 @@ fn reply(mut request: IngressRequest, expected: i64) -> Result<(), String> {
 }
 
 fn run(directory: &Path, count: usize) -> Result<(), String> {
-    if ![1000, 10000].contains(&count) {
-        return Err("sparse probe requires 1000/10000 actors".into());
+    if !COUNTS.contains(&count) {
+        return Err("sparse probe requires 1000/10000/100000/1000000 actors".into());
     }
+    let limits = || limits(count);
     let vm = ResourceAccount::vm(limits());
     let module = unsafe { ScalarModule::load_accounted(directory, &vm) }?;
     let tenant = vm.tenant_accounted(limits())?;
@@ -43,6 +49,8 @@ fn run(directory: &Path, count: usize) -> Result<(), String> {
     let handle = scheduler.handle();
     let empty_bytes = vm.used().bytes;
     let mut pids = Vec::with_capacity(count);
+    let heap_empty = global_allocator_stats().usable_bytes;
+    let spawn_started = std::time::Instant::now();
     for _ in 0..count {
         pids.push(handle.spawn(
             &module,
@@ -53,7 +61,14 @@ fn run(directory: &Path, count: usize) -> Result<(), String> {
             2,
         )?);
     }
+    let spawn_ns = spawn_started.elapsed().as_nanos() as u64;
     let populated_bytes = vm.used().bytes;
+    // Exclude the caller-side `pids` vector, which is not runtime state.
+    let pids_bytes = (pids.capacity() * std::mem::size_of_val(&pids[0])) as u64;
+    let heap_actor_bytes = global_allocator_stats()
+        .usable_bytes
+        .saturating_sub(heap_empty)
+        .saturating_sub(pids_bytes);
     let baseline = vm.used();
     if handle.spawn(&module, limits(), 2).is_ok() || vm.used() != baseline {
         return Err("sparse scheduler full table admission mismatch".into());
@@ -125,7 +140,10 @@ fn run(directory: &Path, count: usize) -> Result<(), String> {
         "{}",
         json!({"actors": count, "active": 100, "workers": 2, "replies": 600,
         "empty_bytes": empty_bytes, "populated_bytes": populated_bytes,
-        "metric": "logical_reservation_not_rss", "resources_released": true})
+        "metric": "logical_reservation_not_rss", "resources_released": true,
+        "heap_bytes_per_actor": heap_actor_bytes / count as u64,
+        "spawn_ns_per_actor": spawn_ns / count as u64,
+        "peak_heap_bytes": global_allocator_stats().peak_usable_bytes})
     );
     Ok(())
 }
@@ -133,7 +151,7 @@ fn run(directory: &Path, count: usize) -> Result<(), String> {
 fn main() {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
     if arguments.len() != 3 || arguments[0] != "--trusted" {
-        eprintln!("usage: scheduler_sparse --trusted ARTIFACT 1000|10000");
+        eprintln!("usage: scheduler_sparse --trusted ARTIFACT 1000|10000|100000|1000000");
         std::process::exit(2);
     }
     if let Err(error) = run(Path::new(&arguments[1]), arguments[2].parse().unwrap_or(0)) {
