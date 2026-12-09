@@ -303,7 +303,7 @@ pub(super) fn try_compile_direct_scalar(
     let args_ptr = if needs_args_ptr {
         builder.ins().load(
             pointer_type,
-            MemFlags::new().with_readonly(),
+            MemFlags::new().with_invariant(),
             io_ptr,
             args_ptr_offset,
         )

@@ -129,7 +129,7 @@ pub(super) fn emit_effect_op(
     }
     let callback = builder.ins().load(
         pointer_type,
-        MemFlags::new().with_readonly(),
+        MemFlags::new(),
         context_ptr,
         std::mem::offset_of!(ScalarContext, effect_call) as i32,
     );
@@ -211,10 +211,11 @@ pub(super) fn emit_effect_op(
             .ins()
             .call_indirect(effect_signature, callback, &[context_ptr, request, output]);
     let status = builder.inst_results(call)[0];
+    // Preserve effect-runtime charges on both continued and terminal paths.
+    reload_budget(builder, context_ptr, budget);
     let failed = builder.ins().icmp_imm(IntCC::NotEqual, status, 0);
     let continued = builder.create_block();
     builder.ins().brif(failed, exit, &[status], continued, &[]);
     builder.switch_to_block(continued);
-    reload_budget(builder, context_ptr, budget);
     Ok(builder.ins().load(types::I64, MemFlags::new(), output, 0))
 }

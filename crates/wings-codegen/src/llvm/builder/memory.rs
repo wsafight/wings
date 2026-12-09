@@ -11,10 +11,19 @@ impl FunctionBuilder<'_> {
         let load =
             unsafe { LLVMBuildLoad2(self.builder, ty.llvm(self.context), pointer, c"".as_ptr()) };
         unsafe { LLVMSetAlignment(load, ty.byte_width().min(8)) };
-        if flags.is_readonly() {
-            // Runtime callback pointers are immutable after context construction.
-            // The explicit load remains ordered relative to calls; LLVM's alias
-            // analysis can still fold repeated immutable-field loads locally.
+        if flags.is_invariant() {
+            // LLVM's invariant contract applies for the whole allocation
+            // lifetime, not just until the current call returns.
+            let kind = unsafe {
+                LLVMGetMDKindIDInContext(
+                    self.context,
+                    c"invariant.load".as_ptr(),
+                    c"invariant.load".count_bytes() as u32,
+                )
+            };
+            let metadata = unsafe { LLVMMDNodeInContext2(self.context, std::ptr::null_mut(), 0) };
+            let node = unsafe { LLVMMetadataAsValue(self.context, metadata) };
+            unsafe { LLVMSetMetadata(load, kind, node) };
         }
         Value::new(load, ty)
     }

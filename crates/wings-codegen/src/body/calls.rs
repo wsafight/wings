@@ -102,6 +102,9 @@ pub(super) fn emit_managed_call(
     let results = builder.inst_results(call);
     let status = results[0];
     let value = results[1];
+    // Both success and terminal failure must preserve budget updates made by
+    // the callee before the common exit epilogue flushes this frame's cache.
+    reload_budget(builder, context_ptr, budget);
     let success = builder.ins().icmp_imm(IntCC::Equal, status, 0);
     let continuation = builder.create_block();
     let failure = builder.create_block();
@@ -110,7 +113,6 @@ pub(super) fn emit_managed_call(
     builder.switch_to_block(failure);
     builder.ins().jump(exit, &[status]);
     builder.switch_to_block(continuation);
-    reload_budget(builder, context_ptr, budget);
     value
 }
 

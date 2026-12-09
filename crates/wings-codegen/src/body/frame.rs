@@ -1,6 +1,6 @@
 use super::*;
 use crate::emit::{BudgetVars, ShadowRoots, flush_budget};
-use crate::llvm::{CallConv, Context, FramePolicy, Variable};
+use crate::llvm::{CallConv, Context, FramePolicy};
 
 pub(super) fn import_runtime_signatures(
     module: &ObjectModule,
@@ -85,10 +85,8 @@ pub(super) fn setup_shadow_roots(
             slot,
             std::mem::size_of::<ShadowFrame>() as i32,
         );
-        let previous = Variable::from_u32(2);
-        let linked = Variable::from_u32(3);
-        builder.declare_var(previous, pointer_type);
-        builder.declare_var(linked, types::I8);
+        let previous = builder.declare_var(pointer_type);
+        let linked = builder.declare_var(types::I8);
         let zero_ptr = builder.ins().iconst(pointer_type, 0);
         let zero_i8 = builder.ins().iconst(types::I8, 0);
         builder.def_var(previous, zero_ptr);

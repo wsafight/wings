@@ -136,10 +136,9 @@ pub(super) fn try_compile_inline_body(
         );
         fail_if(&mut builder, insufficient, STATUS_STACK_EXHAUSTED);
     }
-    let readonly = MemFlags::new().with_readonly();
     let control_ptr = builder.ins().load(
         pointer_type,
-        readonly,
+        MemFlags::new(),
         context_ptr,
         std::mem::offset_of!(ScalarContext, control) as i32,
     );

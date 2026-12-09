@@ -10,12 +10,6 @@ use super::{Block, IntCC, SigRef, StackSlot, StackSlotData, Type, Value};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Variable(pub(crate) u32);
 
-impl Variable {
-    pub fn from_u32(index: u32) -> Self {
-        Self(index)
-    }
-}
-
 mod memory;
 mod ops;
 
@@ -48,6 +42,7 @@ pub struct FunctionBuilder<'a> {
     current_block: Option<Block>,
     blocks: HashMap<Block, BlockState>,
     variables: Vec<Option<VariableState>>,
+    next_variable: u32,
     pub(crate) slots: Vec<LLVMValueRef>,
     results: HashMap<LLVMValueRef, Vec<Value>>,
     declaration: &'a mut FunctionDecl,
@@ -69,6 +64,7 @@ impl<'a> FunctionBuilder<'a> {
             current_block: None,
             blocks: HashMap::new(),
             variables: Vec::new(),
+            next_variable: 0,
             slots: Vec::new(),
             results: HashMap::new(),
             declaration,
@@ -138,13 +134,16 @@ impl<'a> FunctionBuilder<'a> {
 
     pub fn set_cold_block(&mut self, _block: Block) {}
 
-    pub fn declare_var(&mut self, variable: Variable, ty: Type) {
+    pub fn declare_var(&mut self, ty: Type) -> Variable {
+        let variable = Variable(self.next_variable);
+        self.next_variable += 1;
         let index = variable.0 as usize;
         if self.variables.len() <= index {
             self.variables.resize(index + 1, None);
         }
         let address = self.build_alloca(ty, ty.byte_width().clamp(1, 8));
         self.variables[index] = Some(VariableState { address, ty });
+        variable
     }
 
     pub fn def_var(&mut self, variable: Variable, value: Value) {
@@ -269,9 +268,24 @@ impl<'a> FunctionBuilder<'a> {
     }
 
     pub fn return_call(&mut self, callee: FuncId, args: &[Value]) {
-        let call = self.build_call_raw(callee.signature, callee.function, args, true);
+        // LLVM's `musttail` contract requires identical caller/callee ABI
+        // signatures, including the explicit context argument. Mutually
+        // recursive Wings procedures may have different arities; those calls
+        // stay ordinary calls and return the callee's result directly.
+        let identical_signature = self.signature.parameter_count
+            == callee.signature.parameter_count
+            && self.signature.return_count == callee.signature.return_count
+            && (0..self.signature.parameter_count).all(|index| {
+                self.signature.parameter_type(index) == callee.signature.parameter_type(index)
+            })
+            && (0..self.signature.return_count)
+                .all(|index| self.signature.returns[index] == callee.signature.returns[index]);
+        let call =
+            self.build_call_raw(callee.signature, callee.function, args, identical_signature);
         unsafe {
-            LLVMSetTailCallKind(call.value, LLVMTailCallKind::LLVMTailCallKindMustTail);
+            if identical_signature {
+                LLVMSetTailCallKind(call.value, LLVMTailCallKind::LLVMTailCallKindMustTail);
+            }
             LLVMBuildRet(self.builder, call.value);
         }
     }

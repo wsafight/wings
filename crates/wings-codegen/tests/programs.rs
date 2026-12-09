@@ -655,6 +655,41 @@ fn builds_mutually_recursive_managed_procedures() {
 }
 
 #[test]
+fn builds_mutually_recursive_procedures_with_different_arities() {
+    let directory = Directory::new();
+    let mut program = program();
+    program.functions = even_odd_procedures();
+    program.functions[1]
+        .parameters
+        .push(("extra".into(), ValueType::Int));
+    let Operation::Call { arguments, .. } =
+        &mut program.functions[0].function.instructions[9].operation
+    else {
+        panic!("expected recursive call");
+    };
+    arguments.push(8);
+    program.handlers.push(handler(
+        "IsEven",
+        vec![("n", ValueType::Int)],
+        Some(ValueType::Int),
+        Function {
+            instructions: vec![
+                instruction(ValueType::Int, Operation::State),
+                int(Operation::Argument(0)),
+                int(Operation::Call {
+                    function: 0,
+                    arguments: vec![1],
+                }),
+            ],
+            state: 2,
+            reply: 2,
+        },
+    ));
+    program.validate().unwrap();
+    build_and_read(&program, &directory);
+}
+
+#[test]
 fn builds_procedure_with_loop_and_heap_operations() {
     // sum_first(n) loops prepending into a list; exercises loops inside
     // managed procedures plus managed list allocations across call frames.

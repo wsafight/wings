@@ -234,17 +234,12 @@ impl ObjectModule {
         if unsafe { LLVMGetTargetFromTriple(triple_c.as_ptr(), &mut target, &mut error) } != 0 {
             return Err(take_message(error));
         }
-        let (cpu, features) = unsafe {
-            let cpu_ptr = LLVMGetHostCPUName();
-            let cpu = CStr::from_ptr(cpu_ptr).to_bytes().to_vec();
-            LLVMDisposeMessage(cpu_ptr);
-            let features_ptr = LLVMGetHostCPUFeatures();
-            let features = CStr::from_ptr(features_ptr).to_bytes().to_vec();
-            LLVMDisposeMessage(features_ptr);
-            (cpu, features)
-        };
-        let cpu = CString::new(cpu).map_err(|error| error.to_string())?;
-        let features = CString::new(features).map_err(|error| error.to_string())?;
+        // Manifest validation records only the OS/architecture triple. Do not
+        // specialize objects to the build machine's CPU: an artifact must load
+        // on any host covered by that triple. Explicit feature levels require
+        // a corresponding artifact capability record and loader validation.
+        let cpu = c"generic";
+        let features = c"";
         let target_machine = unsafe {
             LLVMCreateTargetMachine(
                 target,
