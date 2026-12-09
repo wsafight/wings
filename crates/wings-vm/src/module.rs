@@ -1,7 +1,10 @@
+mod entries;
+
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::module_image::LoadedCodeImage;
+use entries::{DirectHandlerMeta, optional_entry_symbol, required_entry_symbol};
 use wings_abi::{DirectScalarEntry, ScalarEntry};
 use wings_artifact::{
     DIRECT_META_SYMBOL, Handler, INITIALIZER_SYMBOL, MAX_LIBRARY_BYTES, Manifest,
@@ -12,50 +15,11 @@ use wings_artifact::{
 use crate::{Reservation, ResourceAccount, ResourceLevel, Resources, ScalarProcess, check_status};
 
 const MODULE_CONTROL_BYTES: u64 = 2 << 20;
+const DIRECT_META_ENTRY_BYTES: usize = 16;
 
 #[derive(Clone)]
 pub struct ScalarModule {
     pub(crate) inner: Arc<ModuleData>,
-}
-
-#[derive(Clone, Copy, Default)]
-pub(crate) struct DirectHandlerMeta {
-    pub base_steps: u64,
-    pub flags: u64,
-}
-
-impl DirectHandlerMeta {
-    #[inline]
-    pub(crate) fn uses_inline_effects(self) -> bool {
-        (self.flags & (1u64 << 33)) != 0
-    }
-
-    pub(crate) fn max_steps(self, heap: Option<&crate::aot_heap::AotHeap>) -> Option<u64> {
-        if self.base_steps == 0 {
-            return None;
-        }
-        let uses_heap = (self.flags & 1) != 0;
-        if !uses_heap {
-            return Some(self.base_steps);
-        }
-        let heap = heap?;
-        let stats = heap.stats();
-        let chunk_scan = (stats.capacity.div_ceil(16) as u64).max(1);
-        let gc_steps = 3 * chunk_scan + (stats.capacity as u64) + 2;
-        let state_byte_copies = (self.flags >> 1) & 0xFFFF;
-        let record_allocs = (self.flags >> 17) & 0xFFFF;
-        let copy_steps = if state_byte_copies != 0 {
-            let state_len = heap.committed_bytes_len()?;
-            let per_copy = (state_len.div_ceil(256) as u64).max(1) + 2 * chunk_scan + gc_steps;
-            state_byte_copies.checked_mul(per_copy)?
-        } else {
-            0
-        };
-        let alloc_steps = record_allocs.checked_mul(2 * chunk_scan + gc_steps)?;
-        self.base_steps
-            .checked_add(copy_steps)?
-            .checked_add(alloc_steps)
-    }
 }
 
 const HANDLER_FLAG_COMPLETION: u8 = 1 << 0;
@@ -302,9 +266,7 @@ impl ScalarModule {
             Some(a) => bundle_direct_meta_symbol(a),
             None => DIRECT_META_SYMBOL.to_string(),
         };
-        let init_ptr = image
-            .symbol(&init_sym)
-            .ok_or_else(|| format!("missing initializer symbol: {init_sym}"))?;
+        let init_ptr = required_entry_symbol(&image, &init_sym, "initializer")?;
         let initializer: ScalarEntry = unsafe { std::mem::transmute(init_ptr) };
         let mut entries = Vec::new();
         entries
@@ -319,41 +281,48 @@ impl ScalarModule {
                 Some(a) => bundle_handler_symbol(a, index),
                 None => handler_symbol(index),
             };
-            let h_ptr = image
-                .symbol(&h_sym)
-                .ok_or_else(|| format!("missing handler symbol: {h_sym}"))?;
+            let h_ptr = required_entry_symbol(&image, &h_sym, "handler")?;
             entries.push(unsafe { std::mem::transmute::<*const u8, ScalarEntry>(h_ptr) });
             let d_sym = match actor_index {
                 Some(a) => bundle_direct_handler_symbol(a, index),
                 None => direct_handler_symbol(index),
             };
-            let direct = image
-                .symbol(&d_sym)
+            let direct = optional_entry_symbol(&image, &d_sym)?
                 .map(|ptr| unsafe { std::mem::transmute::<*const u8, DirectScalarEntry>(ptr) });
             direct_entries.push(direct);
         }
         let mut direct_meta = Vec::new();
         if let Some(meta_ptr) = image.symbol(&meta_sym) {
+            let metadata_bytes = manifest
+                .handlers
+                .len()
+                .checked_mul(DIRECT_META_ENTRY_BYTES)
+                .ok_or("direct metadata size overflow")?;
+            let available = image
+                .symbol_available(&meta_sym)
+                .ok_or_else(|| format!("direct metadata has no mapped section: {meta_sym}"))?;
+            if available < metadata_bytes {
+                return Err(format!(
+                    "direct metadata symbol is shorter than the manifest: {meta_sym}"
+                ));
+            }
+            direct_meta
+                .try_reserve_exact(manifest.handlers.len())
+                .map_err(|error| error.to_string())?;
             let base_ptr = meta_ptr.cast::<u64>();
-            if !base_ptr.is_null()
-                && direct_meta
-                    .try_reserve_exact(manifest.handlers.len())
-                    .is_ok()
-            {
-                for (index, handler) in manifest.handlers.iter().enumerate() {
-                    let has_ref_boundary = handler
-                        .reply
-                        .is_some_and(wings_abi::ValueType::is_reference)
-                        || handler.parameters.iter().any(|(_, ty)| ty.is_reference());
-                    direct_meta.push(if has_ref_boundary {
-                        DirectHandlerMeta::default()
-                    } else {
-                        DirectHandlerMeta {
-                            base_steps: unsafe { base_ptr.add(index * 2).read_unaligned() },
-                            flags: unsafe { base_ptr.add(index * 2 + 1).read_unaligned() },
-                        }
-                    });
-                }
+            for (index, handler) in manifest.handlers.iter().enumerate() {
+                let has_ref_boundary = handler
+                    .reply
+                    .is_some_and(wings_abi::ValueType::is_reference)
+                    || handler.parameters.iter().any(|(_, ty)| ty.is_reference());
+                direct_meta.push(if has_ref_boundary {
+                    DirectHandlerMeta::default()
+                } else {
+                    DirectHandlerMeta {
+                        base_steps: unsafe { base_ptr.add(index * 2).read_unaligned() },
+                        flags: unsafe { base_ptr.add(index * 2 + 1).read_unaligned() },
+                    }
+                });
             }
         }
         Ok(Self {

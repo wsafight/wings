@@ -1,3 +1,4 @@
+mod header;
 mod reloc;
 
 use std::collections::HashMap;
@@ -7,12 +8,12 @@ use std::path::Path;
 use std::ptr::NonNull;
 
 use object::{
-    Architecture, BinaryFormat, Object, ObjectKind, ObjectSection, ObjectSymbol, RelocationTarget,
-    SectionIndex, SectionKind, SymbolKind,
+    Object, ObjectSection, ObjectSymbol, RelocationTarget, SectionIndex, SectionKind, SymbolKind,
 };
 use wings_artifact::MAX_LIBRARY_BYTES;
 
-use self::reloc::{apply_relocation, emit_veneer, is_got_relocation};
+use self::header::validate_object_header;
+use self::reloc::{apply_relocation, emit_veneer, is_got_relocation, patch_width};
 use crate::{Reservation, ResourceAccount, Resources};
 
 #[cfg(target_os = "macos")]
@@ -29,6 +30,7 @@ pub(crate) struct LoadedCodeImage {
     base: NonNull<u8>,
     mapped_bytes: usize,
     symbols: HashMap<String, usize>,
+    symbol_available: HashMap<String, usize>,
     _charge: Option<Reservation>,
 }
 
@@ -166,6 +168,7 @@ impl LoadedCodeImage {
         }
 
         let mut section_offsets: HashMap<SectionIndex, usize> = HashMap::new();
+        let mut section_sizes: HashMap<SectionIndex, usize> = HashMap::new();
         let mut cursor = 0usize;
 
         for &sec_idx in &text_sections {
@@ -175,6 +178,7 @@ impl LoadedCodeImage {
             cursor = align_up(cursor, section_align(section.align())?)?;
             section_offsets.insert(sec_idx, cursor);
             let size = usize::try_from(section.size()).map_err(|_| "section size overflow")?;
+            section_sizes.insert(sec_idx, size);
             cursor = cursor.checked_add(size).ok_or("code layout overflow")?;
         }
 
@@ -198,6 +202,7 @@ impl LoadedCodeImage {
             cursor = align_up(cursor, section_align(section.align())?)?;
             section_offsets.insert(sec_idx, cursor);
             let size = usize::try_from(section.size()).map_err(|_| "section size overflow")?;
+            section_sizes.insert(sec_idx, size);
             cursor = cursor.checked_add(size).ok_or("rodata layout overflow")?;
         }
         let got_base = align_up(cursor, 8)?;
@@ -224,6 +229,7 @@ impl LoadedCodeImage {
             cursor = align_up(cursor, section_align(section.align())?)?;
             section_offsets.insert(sec_idx, cursor);
             let size = usize::try_from(section.size()).map_err(|_| "section size overflow")?;
+            section_sizes.insert(sec_idx, size);
             cursor = cursor.checked_add(size).ok_or("rwdata layout overflow")?;
         }
         let total_len = if cursor > ro_end {
@@ -261,13 +267,19 @@ impl LoadedCodeImage {
                 std::io::Error::last_os_error()
             ));
         }
-        let base = NonNull::new(raw.cast::<u8>())
-            .ok_or_else(|| "mmap returned null pointer".to_string())?;
+        let base = match NonNull::new(raw.cast::<u8>()) {
+            Some(base) => base,
+            None => {
+                unsafe { libc::munmap(raw, total_len) };
+                return Err("mmap returned null pointer".into());
+            }
+        };
 
         let mut image = Self {
             base,
             mapped_bytes: total_len,
             symbols: HashMap::new(),
+            symbol_available: HashMap::new(),
             _charge: charge,
         };
         let base_addr = base.as_ptr() as usize;
@@ -309,6 +321,12 @@ impl LoadedCodeImage {
                         .ok_or("symbol address precedes section base")?;
                     let sym_off =
                         usize::try_from(rel_sym_addr).map_err(|_| "symbol offset overflow")?;
+                    let section_size = *section_sizes
+                        .get(&sec_idx)
+                        .ok_or("symbol refers to an unmapped section")?;
+                    let available = section_size
+                        .checked_sub(sym_off)
+                        .ok_or("symbol offset exceeds section bounds")?;
                     let addr = base_addr
                         .checked_add(sec_off)
                         .and_then(|a| a.checked_add(sym_off))
@@ -323,7 +341,11 @@ impl LoadedCodeImage {
                         if let Ok(raw_name) = sym.name() {
                             let name = strip_symbol_prefix(raw_name);
                             if !name.is_empty() {
+                                if image.symbols.contains_key(name) {
+                                    return Err(format!("duplicate global module symbol: {name}"));
+                                }
                                 image.symbols.insert(name.to_string(), addr);
+                                image.symbol_available.insert(name.to_string(), available);
                             }
                         }
                     }
@@ -355,14 +377,24 @@ impl LoadedCodeImage {
                 .map_err(|error| error.to_string())?;
             for (rel_off, reloc) in section.relocations() {
                 let rel_off = usize::try_from(rel_off).map_err(|_| "relocation offset overflow")?;
+                let section_size = *section_sizes
+                    .get(&sec_idx)
+                    .ok_or("relocation refers to an unmapped section")?;
+                let width = patch_width(reloc.flags())?;
+                let width = checked_relocation_range(section_size, rel_off, width)?;
                 let patch_off = sec_off
                     .checked_add(rel_off)
                     .ok_or("relocation patch offset overflow")?;
-                if patch_off >= total_len {
-                    return Err("relocation offset out of mapped bounds".into());
+                let patch_end = patch_off
+                    .checked_add(width)
+                    .ok_or("relocation mapped range overflow")?;
+                if patch_end > total_len {
+                    return Err("relocation range exceeds mapped bounds".into());
                 }
                 let patch_ptr = unsafe { base.as_ptr().add(patch_off) };
-                let patch_addr = base_addr + patch_off;
+                let patch_addr = base_addr
+                    .checked_add(patch_off)
+                    .ok_or("relocation patch address overflow")?;
 
                 let (target_addr, is_external) = match reloc.target() {
                     RelocationTarget::Symbol(sym_idx) => {
@@ -452,6 +484,10 @@ impl LoadedCodeImage {
         self.symbols.get(name).map(|&addr| addr as *const u8)
     }
 
+    pub(crate) fn symbol_available(&self, name: &str) -> Option<usize> {
+        self.symbol_available.get(name).copied()
+    }
+
     #[allow(dead_code)]
     pub(crate) fn mapped_bytes(&self) -> u64 {
         self.mapped_bytes as u64
@@ -474,33 +510,6 @@ fn is_unwind_section(name: &str, kind: SectionKind) -> bool {
     )
 }
 
-fn validate_object_header(obj: &object::File<'_>) -> Result<(), String> {
-    if obj.kind() != ObjectKind::Relocatable {
-        return Err("module artifact must be a relocatable object file".into());
-    }
-    let expected_format = if cfg!(target_os = "macos") {
-        BinaryFormat::MachO
-    } else if cfg!(target_os = "linux") {
-        BinaryFormat::Elf
-    } else {
-        return Err("unsupported host OS for in-memory code loader".into());
-    };
-    if obj.format() != expected_format {
-        return Err("module object format does not match host OS".into());
-    }
-    let expected_arch = if cfg!(target_arch = "aarch64") {
-        Architecture::Aarch64
-    } else if cfg!(target_arch = "x86_64") {
-        Architecture::X86_64
-    } else {
-        return Err("unsupported host architecture for in-memory code loader".into());
-    };
-    if obj.architecture() != expected_arch {
-        return Err("module object architecture does not match host CPU".into());
-    }
-    Ok(())
-}
-
 fn strip_symbol_prefix(name: &str) -> &str {
     if cfg!(target_os = "macos") {
         name.strip_prefix('_').unwrap_or(name)
@@ -519,6 +528,23 @@ fn resolve_builtin_external(name: &str) -> Result<usize, String> {
             "module object references unsupported external symbol: {other}"
         )),
     }
+}
+
+fn checked_relocation_range(
+    section_size: usize,
+    rel_off: usize,
+    width: usize,
+) -> Result<usize, String> {
+    if !matches!(width, 4 | 8) {
+        return Err(format!("unsupported relocation patch width: {width} bytes"));
+    }
+    let end = rel_off
+        .checked_add(width)
+        .ok_or("relocation range overflow")?;
+    if end > section_size {
+        return Err("relocation patch range exceeds its section".into());
+    }
+    Ok(width)
 }
 
 fn section_align(align: u64) -> Result<usize, String> {
@@ -553,7 +579,7 @@ fn flush_icache(base: *mut u8, len: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::is_unwind_section;
+    use super::{checked_relocation_range, is_unwind_section};
     use object::SectionKind;
 
     #[test]
@@ -575,5 +601,17 @@ mod tests {
         ));
         assert!(!is_unwind_section("__const", SectionKind::ReadOnlyData));
         assert!(!is_unwind_section(".rodata", SectionKind::ReadOnlyData));
+    }
+
+    #[test]
+    fn relocation_ranges_must_fit_the_containing_section() {
+        assert_eq!(checked_relocation_range(16, 12, 4).unwrap(), 4);
+        assert_eq!(checked_relocation_range(16, 8, 8).unwrap(), 8);
+        assert!(checked_relocation_range(16, 13, 4).is_err());
+        assert!(checked_relocation_range(16, 9, 8).is_err());
+        assert!(checked_relocation_range(16, usize::MAX, 4).is_err());
+        assert!(checked_relocation_range(16, 0, 0).is_err());
+        assert!(checked_relocation_range(16, 0, 2).is_err());
+        assert!(checked_relocation_range(16, 0, 16).is_err());
     }
 }
