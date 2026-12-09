@@ -7,6 +7,7 @@ import re
 import resource
 import signal
 import subprocess
+import sys
 import time
 
 
@@ -70,6 +71,23 @@ def stop_group(child):
     child.wait()
 
 
+def log_tail(path, lines=80):
+    """Prints the tail of a failed harness log to stderr so CI consoles show
+    the panic/assertion without downloading artifacts."""
+    try:
+        content = path.read_text(errors="replace")
+    except OSError:
+        return
+    tail = content.splitlines()[-lines:]
+    if not tail:
+        print(f"--- {path.name}: log is empty (harness produced no output) ---", file=sys.stderr, flush=True)
+        return
+    print(f"--- {path.name}: last {len(tail)} lines ---", file=sys.stderr, flush=True)
+    for line in tail:
+        print(line, file=sys.stderr, flush=True)
+    print(f"--- end of {path.name} ---", file=sys.stderr, flush=True)
+
+
 def execute(path, checksum, output):
     started = time.monotonic()
     record = {"executable": str(path), "sha256": checksum, "status": "failed", "tests": None}
@@ -98,6 +116,7 @@ def execute(path, checksum, output):
         record["status"] = "passed"
     except (OSError, ValueError) as error:
         record["error"] = str(error)
+        log_tail(output)
     finally:
         if child is not None:
             record["exit_code"] = child.returncode
