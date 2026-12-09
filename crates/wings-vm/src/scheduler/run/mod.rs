@@ -396,11 +396,15 @@ pub(super) fn worker(
             }
         }
         shared.run_queues.changed.mark_parked(bit);
-        let (should_break, sleep_duration) = if !attempted
-            && (!shared.run_queues.is_empty_seqcst(index)
-                || (shared.run_queues.ready_mask.load(Ordering::SeqCst) & watch) != 0
-                || shared.run_queues.has_stealable(index)
-                || shared.has_stealable_suspended())
+        // The park/unpark protocol is a Dekker pair: producers only unpark a
+        // worker they observe as parked, so after marking this worker parked
+        // the queues must be re-checked unconditionally. A failed start leaves
+        // `attempted` set even though no progress was made, and gating this
+        // recheck on it could strand a ready message behind the idle timeout.
+        let (should_break, sleep_duration) = if !shared.run_queues.is_empty_seqcst(index)
+            || (shared.run_queues.ready_mask.load(Ordering::SeqCst) & watch) != 0
+            || shared.run_queues.has_stealable(index)
+            || shared.has_stealable_suspended()
         {
             (false, None)
         } else if !shared.run_queues.closed.load(Ordering::SeqCst) {
