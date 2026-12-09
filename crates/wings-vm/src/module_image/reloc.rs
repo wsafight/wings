@@ -554,7 +554,18 @@ fn apply_x86_64_macho(
         }
         X86_64_RELOC_GOT_LOAD | X86_64_RELOC_GOT => {
             let slot = got_slot_addr.ok_or("missing GOT slot for Mach-O x86_64 GOT")?;
-            let delta = (slot as i64).wrapping_sub((patch_addr as i64) + 4);
+            // These are PC32-relative references into the GOT: like the SIGNED
+            // family, the implicit addend in the displacement field is part of
+            // the relocation result and must not be silently dropped.
+            let implicit = if has_implicit {
+                i64::from(unsafe { patch_ptr.cast::<i32>().read_unaligned() })
+            } else {
+                0
+            };
+            let delta = (slot as i64)
+                .wrapping_add(implicit)
+                .wrapping_add(addend)
+                .wrapping_sub((patch_addr as i64) + 4);
             let value = i32::try_from(delta).map_err(|_| "Mach-O x86_64 GOT out of range")?;
             unsafe { patch_ptr.cast::<i32>().write_unaligned(value) };
             Ok(())
