@@ -66,7 +66,7 @@ def replay(path, workload, events, runtime, *, soak):
     start, final = events[0], events[-1]
     count = 900 if soak else 3
     mode = "soak" if soak else "verify"
-    for key, expected in {"version": 10, "event": "start", "mode": mode, "epochs": count,
+    for key, expected in {"version": 11, "event": "start", "mode": mode, "epochs": count,
                           "warmup_seconds": 30 if soak else 0, "sample_seconds": 60 if soak else 0,
                           "period_ns": PERIOD_NS if soak else 0, "round_deadline_ns": 3_000_000_000,
                           "trace_limit_bytes": TRACE_BYTES}.items():
@@ -75,15 +75,16 @@ def replay(path, workload, events, runtime, *, soak):
     if runtime == "wings":
         cold = number(start.get("cold_bytes"), 1)
         slot = number(start.get("stack_slot_bytes"), 4096)
+        invocation = number(start.get("stack_invocation_bytes"), 4352, 4352)
         number(start.get("max_cached_stacks"), 4, 4)
     else:
-        require(all(start.get(key) is None for key in ("cold_bytes", "stack_slot_bytes", "max_cached_stacks")), "BEAM logical accounting must remain null")
-    for key, expected in {"version": 10, "event": "complete", "status": "ok", "mode": mode, "epochs": count}.items():
+        require(all(start.get(key) is None for key in ("cold_bytes", "stack_slot_bytes", "stack_invocation_bytes", "max_cached_stacks")), "BEAM logical accounting must remain null")
+    for key, expected in {"version": 11, "event": "complete", "status": "ok", "mode": mode, "epochs": count}.items():
         require(type(final.get(key)) is type(expected) and final[key] == expected, f"final {key}")
     duration = number(final.get("measurement_elapsed_ns"), 90_000_000_000 if soak else 0, 119_999_999_999)
     if soak:
         sample = events[1]
-        require(sample.get("version") == 10 and type(sample["version"]) is int and sample.get("event") == "sampling", "sampling event")
+        require(sample.get("version") == 11 and type(sample["version"]) is int and sample.get("event") == "sampling", "sampling event")
         number(sample.get("elapsed_ns"), 30_000_000_000, duration)
     if runtime == "wings":
         receipts.validate(final)
@@ -108,7 +109,7 @@ def replay(path, workload, events, runtime, *, soak):
             record = decode_json(line)
             epochs += 1
             require(epochs <= count and type(record) is dict and set(record) == keys, "failure soak epoch fields")
-            number(record["version"], 10, 10)
+            number(record["version"], 11, 11)
             number(record["epoch"], epochs, epochs)
             planned = (epochs - 1) * PERIOD_NS if soak else 0
             number(record["planned_ns"], planned, planned)
@@ -119,7 +120,8 @@ def replay(path, workload, events, runtime, *, soak):
             stale_total += number(record["stale_identities_checked"], checked, checked)
             if runtime == "wings":
                 cached = number(record["cached_stacks"], 0, 4)
-                number(record["retained_bytes"], cold + cached * slot, cold + cached * slot)
+                cached_bytes = cold + cached * (slot + invocation)
+                number(record["retained_bytes"], cached_bytes, cached_bytes)
                 for field in ("retained_processes", "retained_messages", "retained_requests"):
                     number(record[field], 0, 0)
             else:

@@ -38,29 +38,34 @@ fn direct(module: &ScalarModule, tenant: &ResourceAccount) {
         assert_eq!(process.invoke("copy", &[]).unwrap(), Some(length));
         assert_eq!(process.invoke("byte_length", &[]).unwrap(), Some(length));
     }
-    let mut execution = process
-        .start_controlled(
-            "copy",
-            &[],
-            32768,
-            &CancellationToken::default(),
-            &PreemptionToken::default(),
-        )
-        .unwrap();
     let mut suspensions = 0;
-    loop {
-        assert!(Instant::now() < deadline);
-        match execution.resume(1).unwrap() {
-            ExecutionStatus::Suspended => suspensions += 1,
-            ExecutionStatus::Complete(value) => {
-                assert_eq!(value, Some(65536));
-                break;
+    // A 64 KiB copy checkpoints each 256-byte chunk in both directions. Run
+    // two complete copies so this bounded preemption check retains its
+    // original >=1024-suspension strength without raising MAX_BYTES.
+    for pass in 0..2 {
+        let mut execution = process
+            .start_controlled(
+                "copy",
+                &[],
+                32768,
+                &CancellationToken::default(),
+                &PreemptionToken::default(),
+            )
+            .unwrap();
+        loop {
+            assert!(Instant::now() < deadline);
+            match execution.resume(1).unwrap() {
+                ExecutionStatus::Suspended => suspensions += 1,
+                ExecutionStatus::Complete(value) => {
+                    assert_eq!(value, Some(65536), "copy pass {pass}");
+                    break;
+                }
+                other => panic!("unexpected string result: {other:?}"),
             }
-            other => panic!("unexpected string result: {other:?}"),
         }
+        drop(execution);
     }
-    assert!(suspensions >= 1024);
-    drop(execution);
+    assert!(suspensions >= 1024, "suspensions={suspensions}");
     process.invoke("clear", &[]).unwrap();
     process.invoke("sweep", &[]).unwrap();
     assert_eq!(process.heap_stats().unwrap().allocated, 1);

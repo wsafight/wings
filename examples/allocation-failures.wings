@@ -19,7 +19,7 @@ actor AllocationFailures {
   }
 
   on reply_candidate -> bytes {
-    data = bytes::fill(4096, 9)
+    data = data.set_i64(0, 7)
     data
   }
 }

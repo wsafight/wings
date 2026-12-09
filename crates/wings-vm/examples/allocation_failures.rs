@@ -115,10 +115,12 @@ fn limits() -> Resources {
 
 fn fixed_heap(accounts: [&ResourceAccount; 3]) {
     let before = accounts.map(ResourceAccount::used);
+    // Capacity > 64 keeps both allocation bitmaps out of line, so this loop
+    // exercises slots, free bits, schemas and nursery bits separately.
     for index in 1..=4 {
         let live = LIVE.load(Ordering::SeqCst);
         arm(index, 0, 1);
-        let result = RecordHeap::new(accounts[2], 8, 4);
+        let result = RecordHeap::new(accounts[2], 128, 4);
         disarm(1);
         let error = result.err().expect("injected heap allocation must fail");
         assert!(!error.is_empty());
@@ -147,8 +149,7 @@ fn fixed_heap(accounts: [&ResourceAccount; 3]) {
 fn aot_heap(module: &ScalarModule, accounts: [&ResourceAccount; 3], pool: &StackPool) {
     assert_eq!(module.manifest().records.len(), 1);
     let before = accounts.map(ResourceAccount::used);
-    let stack = pool.stats();
-    for index in 1..=7 {
+    let expect_failure = |index: usize, stack| {
         let live = LIVE.load(Ordering::SeqCst);
         arm(index, 0, 1);
         let result = module.instantiate_with_heap(pool, accounts[2], 8);
@@ -161,7 +162,22 @@ fn aot_heap(module: &ScalarModule, accounts: [&ResourceAccount; 3], pool: &Stack
         assert_eq!(accounts.map(ResourceAccount::used), before);
         assert_eq!(pool.stats(), stack);
         assert_eq!(LIVE.load(Ordering::SeqCst), live);
-    }
+    };
+
+    // The first two fallible allocations build the module-shared schema and
+    // named-layout tables. Arc's final slice/control-block allocation is
+    // infallible initialization, so do not inject it as a recoverable error.
+    expect_failure(1, pool.stats());
+    expect_failure(2, pool.stats());
+
+    let warm = module.instantiate_with_heap(pool, accounts[2], 8).unwrap();
+    drop(warm);
+    assert_eq!(accounts.map(ResourceAccount::used), before);
+
+    // Capacity 8 keeps both GC bitmaps inline. Once shared layouts are warm,
+    // the remaining fallible allocations are slots and the AOT control block.
+    expect_failure(1, pool.stats());
+    expect_failure(2, pool.stats());
 }
 
 fn invocation(module: &ScalarModule, accounts: [&ResourceAccount; 3], pool: &StackPool) {
@@ -281,6 +297,7 @@ fn managed_buffer(module: &ScalarModule, tenant: &ResourceAccount, failures: usi
         handle.byte_state_snapshot(healthy).unwrap().unwrap().length,
         256
     );
+    drop(handle);
     drop(scheduler);
     assert_eq!(tenant.used(), before);
 }
@@ -355,15 +372,28 @@ fn reply_payload(module: &ScalarModule, tenant: &ResourceAccount) {
     .unwrap();
     let handle = scheduler.handle();
     let pid = handle.spawn_with_heap(module, limits(), 1, 8).unwrap();
-    let old = handle.byte_state_snapshot(pid).unwrap();
-    let reply_candidate = module.handler("reply_candidate").unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
-    arm(2, 4096, 1);
+    let replace = module.handler("replace").unwrap();
+    let mut grow = handle
+        .request(pid, &replace, &[4096], 4096, Duration::from_secs(3))
+        .unwrap();
+    assert_eq!(
+        grow.wait(Duration::from_secs(3)).unwrap(),
+        Some(RequestOutcome::Reply(4096))
+    );
+    drop(grow);
+    wait_idle(&handle, pid, deadline);
+    let old = handle.byte_state_snapshot(pid).unwrap();
+    assert_eq!(old.as_ref().unwrap().length, 4096);
+    let reply_candidate = module.handler("reply_candidate").unwrap();
+    // The in-place update records byte undo and forbids zero-copy reply
+    // sharing. Fail both the copy allocation and its spare-eviction retry.
+    arm(1, 4096, 2);
     let mut request = handle
         .request(pid, &reply_candidate, &[], 4096, Duration::from_secs(3))
         .unwrap();
     let outcome = request.wait(Duration::from_secs(3)).unwrap();
-    disarm(1);
+    disarm(2);
     drop(request);
     assert_eq!(outcome, Some(RequestOutcome::Failed));
     let exit = loop {
@@ -378,6 +408,7 @@ fn reply_payload(module: &ScalarModule, tenant: &ResourceAccount) {
         Some(ExecutionFault::HeapExhausted)
     );
     assert_eq!(exit.byte_state, old);
+    drop(handle);
     drop(scheduler);
     assert_eq!(tenant.used(), before);
 }
@@ -419,22 +450,23 @@ fn main() {
     aot_heap(&module, accounts, &bound);
     invocation(&module, accounts, &bound);
     managed_buffer(&module, &tenant, 1);
-    managed_buffer(&module, &tenant, 2);
+    // Initial acquisition, spare-buffer eviction retry, and post-GC retry.
+    managed_buffer(&module, &tenant, 3);
     host_payload(&module, accounts);
     reply_payload(&module, &tenant);
     drop((bound, pool, module));
     assert_eq!(accounts.map(ResourceAccount::used), account_baselines);
     drop((account, tenant));
     assert_eq!(vm.used(), bootstrap);
-    assert_eq!(TOTAL_INJECTED.load(Ordering::SeqCst), 19);
+    assert_eq!(TOTAL_INJECTED.load(Ordering::SeqCst), 18);
     println!(
         "{}",
         json!({
             "status": "ok", "fixed_heap_failures": 4, "root_failures": 1,
             "module_path_failures": 1,
-            "aot_heap_failures": 7, "invocation_failures": 1, "managed_recovered_failures": 1,
-            "managed_terminal_failures": 2, "healthy_replies": 2, "invocation_retry_value": 8,
-            "host_payload_failures": 1, "reply_payload_failures": 1,
+            "aot_heap_failures": 4, "invocation_failures": 1, "managed_recovered_failures": 1,
+            "managed_terminal_failures": 3, "healthy_replies": 2, "invocation_retry_value": 8,
+            "host_payload_failures": 1, "reply_payload_failures": 2,
             "total_injected_failures": TOTAL_INJECTED.load(Ordering::SeqCst),
             "resources_released": true, "bootstrap_bytes": bootstrap.bytes,
             "remaining_bytes": vm.used().bytes, "metric": "rust_requested_storage_not_rss_or_complete_resource_acceptance"

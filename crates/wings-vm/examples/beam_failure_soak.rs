@@ -85,17 +85,25 @@ fn validate(workload: &Workload) -> Result<(), String> {
 
 fn quiescent(
     vm: &ResourceAccount,
+    tenant: &ResourceAccount,
     cold: Resources,
+    tenant_cold: Resources,
     slot_bytes: u64,
     deadline: Instant,
 ) -> Result<(Resources, u64), String> {
     loop {
-        failure_counter::remaining(deadline)?;
         let used = vm.used();
+        if let Err(error) = failure_counter::remaining(deadline) {
+            let tenant_used = tenant.used();
+            return Err(format!(
+                "{error}: quiescent used={used:?} tenant={tenant_used:?} cold={cold:?} tenant_cold={tenant_cold:?} slot_bytes={slot_bytes}"
+            ));
+        }
         if used.processes == 0 && used.messages == 0 && used.requests == 0 {
             if let Some(retained) = used.bytes.checked_sub(cold.bytes) {
-                if retained % slot_bytes == 0 && retained / slot_bytes <= 4 {
-                    return Ok((used, retained / slot_bytes));
+                let cached_stack_bytes = slot_bytes + wings_vm::INVOCATION_OVERHEAD;
+                if retained % cached_stack_bytes == 0 && retained / cached_stack_bytes <= 4 {
+                    return Ok((used, retained / cached_stack_bytes));
                 }
             }
         }
@@ -123,14 +131,15 @@ fn run(directory: &Path, path: &Path, workload: &Workload, soak: bool) -> Result
     let slot_bytes = (stats.usable_bytes_per_stack + stats.guard_bytes_per_stack) as u64;
     drop(pool);
     let cold = vm.used();
+    let tenant_cold = tenant.used();
     let count = if soak { 900 } else { 3 };
     let mode = if soak { "soak" } else { "verify" };
     emit(
-        &json!({"version": 10, "event": "start", "mode": mode, "epochs": count,
+        &json!({"version": 11, "event": "start", "mode": mode, "epochs": count,
         "warmup_seconds": if soak {30} else {0}, "sample_seconds": if soak {60} else {0},
         "period_ns": if soak {PERIOD_NS} else {0}, "round_deadline_ns": 3_000_000_000u64,
         "trace_limit_bytes": TRACE_BYTES, "cold_bytes": cold.bytes, "stack_slot_bytes": slot_bytes,
-        "max_cached_stacks": 4,
+        "stack_invocation_bytes": wings_vm::INVOCATION_OVERHEAD, "max_cached_stacks": 4,
         "environment": {"runtime": "wings", "workers": 2, "senders": 2, "window_per_sender": 16}}),
     )?;
     let start = Instant::now();
@@ -142,7 +151,7 @@ fn run(directory: &Path, path: &Path, workload: &Workload, soak: bool) -> Result
         wait_until(start, planned)?;
         let started = elapsed(start)?;
         if soak && !sampling && started >= 30_000_000_000 {
-            emit(&json!({"version": 10, "event": "sampling", "elapsed_ns": started}))?;
+            emit(&json!({"version": 11, "event": "sampling", "elapsed_ns": started}))?;
             sampling = true;
         }
         let mut completed = failure_counter::epoch(
@@ -155,11 +164,18 @@ fn run(directory: &Path, path: &Path, workload: &Workload, soak: bool) -> Result
         )?;
         let stale = completed.reject_stale(&module, &supervisor)?
             + previous.as_ref().map_or(0, |epoch| epoch.pids.len());
-        let (used, cached) = quiescent(&vm, cold, slot_bytes, completed.deadline)?;
+        let (used, cached) = quiescent(
+            &vm,
+            &tenant,
+            cold,
+            tenant_cold,
+            slot_bytes,
+            completed.deadline,
+        )?;
         let ended = elapsed(start)?;
         stale_total += stale;
         let result = std::mem::take(&mut completed.result);
-        let record = json!({"version": 10, "epoch": sequence, "planned_ns": planned,
+        let record = json!({"version": 11, "epoch": sequence, "planned_ns": planned,
             "started_ns": started, "completed_ns": ended, "stale_identities_checked": stale,
             "retained_bytes": used.bytes, "retained_processes": used.processes,
             "retained_messages": used.messages, "retained_requests": used.requests,
@@ -187,7 +203,7 @@ fn run(directory: &Path, path: &Path, workload: &Workload, soak: bool) -> Result
         .sync_all()
         .map_err(|error| error.to_string())?;
     emit(
-        &json!({"version": 10, "event": "complete", "status": "ok", "mode": mode,
+        &json!({"version": 11, "event": "complete", "status": "ok", "mode": mode,
         "epochs": count, "stale_identities_checked": stale_total,
         "measurement_elapsed_ns": measured, "trace_bytes": TRACE_BYTES - trace.remaining,
         "resources_released": true, "bootstrap_bytes": bootstrap.bytes,
@@ -201,7 +217,7 @@ fn main() {
         || arguments[0] != "--trusted"
         || !(arguments[2] == "--soak" || arguments[2] == "--verify-soak")
     {
-        let _ = emit(&json!({"version": 10, "status": "invalid"}));
+        let _ = emit(&json!({"version": 11, "status": "invalid"}));
         std::process::exit(2);
     }
     let mut input = [0; MAX_INPUT + 1];
@@ -223,7 +239,7 @@ fn main() {
     let workload = match result {
         Ok(workload) => workload,
         Err(_) => {
-            let _ = emit(&json!({"version": 10, "status": "invalid"}));
+            let _ = emit(&json!({"version": 11, "status": "invalid"}));
             std::process::exit(2);
         }
     };
@@ -234,7 +250,7 @@ fn main() {
         arguments[2] == "--soak",
     ) {
         eprintln!("{error}");
-        let _ = emit(&json!({"version": 10, "status": "oracle_error"}));
+        let _ = emit(&json!({"version": 11, "status": "oracle_error"}));
         std::process::exit(3);
     }
 }

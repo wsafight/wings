@@ -151,6 +151,7 @@ fn main() {
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
+    drop(handle);
     drop(scheduler);
     assert_eq!(vm.used(), Resources::default());
     let scheduler = Scheduler::new(
@@ -235,6 +236,7 @@ fn main() {
     drop(timed);
     assert_eq!(handle.last_exit(), Some(exit));
     assert!(vm.used().bytes >= baseline.bytes);
+    drop(handle);
     drop(scheduler);
     assert_eq!(vm.used(), Resources::default());
     println!(

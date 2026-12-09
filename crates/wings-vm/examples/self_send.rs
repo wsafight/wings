@@ -35,16 +35,20 @@ fn request(
         .unwrap()
 }
 
-fn wait_idle_state(handle: &SchedulerHandle, pid: SchedulerPid) -> i64 {
+fn wait_idle(handle: &SchedulerHandle, pid: SchedulerPid) -> Option<i64> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let snapshot = handle.snapshot(pid).unwrap();
         if snapshot.owner.is_none() && snapshot.queued == 0 {
-            return snapshot.committed_state.unwrap();
+            return snapshot.committed_state;
         }
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
+}
+
+fn wait_idle_state(handle: &SchedulerHandle, pid: SchedulerPid) -> i64 {
+    wait_idle(handle, pid).unwrap()
 }
 
 fn wait_exit(handle: &SchedulerHandle, pid: SchedulerPid) -> wings_vm::SchedulerExitSnapshot {
@@ -88,7 +92,8 @@ fn main() {
         Some(RequestOutcome::Reply(9))
     );
     drop(reply);
-    assert!(handle.drain(Duration::from_secs(5)).drained);
+    // `drain` permanently closes ingress, while this scheduler is reused for
+    // subsequent scenarios. Wait for this actor's self-send without closing it.
     let after_start = wait_idle_state(&handle, pid);
     assert!(
         matches!(after_start, 921 | 912),
@@ -100,19 +105,17 @@ fn main() {
         Some(RequestOutcome::Reply(after_start))
     );
     drop(reply);
-    assert!(handle.drain(Duration::from_secs(5)).drained);
     assert_eq!(wait_idle_state(&handle, pid), 7);
     handle
         .send(pid, &module.handler("ping").unwrap(), &[], 128)
         .unwrap();
-    assert!(handle.drain(Duration::from_secs(5)).drained);
+    assert_eq!(wait_idle_state(&handle, pid), 7);
     let mut reply = request(&handle, &module, pid, "wide_start", &[], 512);
     assert_eq!(
         reply.wait(Duration::from_secs(60)).unwrap(),
         Some(RequestOutcome::Reply(7))
     );
     drop(reply);
-    assert!(handle.drain(Duration::from_secs(5)).drained);
     assert_eq!(wait_idle_state(&handle, pid), 2080);
     handle.stop(pid).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -163,7 +166,7 @@ fn main() {
         Some(RequestOutcome::Reply(9))
     );
     drop(reply);
-    assert!(handle.drain(Duration::from_secs(5)).drained);
+    wait_idle(&handle, pid);
     let mut reply = request(&handle, &roots, pid, "read", &[], 128);
     assert_eq!(
         reply.wait(Duration::from_secs(60)).unwrap(),
@@ -171,6 +174,7 @@ fn main() {
     );
     drop(reply);
     handle.stop(pid).unwrap();
+    drop(handle);
     drop(scheduler);
     assert_eq!(vm.used(), Resources::default());
 
@@ -208,6 +212,7 @@ fn main() {
             exit.execution.unwrap().fault,
             Some(ExecutionFault::SendRejected)
         );
+        drop(handle);
         drop(scheduler);
         assert_eq!(vm.used(), Resources::default());
     }
@@ -228,6 +233,7 @@ fn main() {
     let pid = handle.spawn(&module, limits(), 1).unwrap();
     let _reply = request(&handle, &module, pid, "start", &[1], 128);
     drop(_reply);
+    drop(handle);
     drop(scheduler);
     assert_eq!(vm.used(), Resources::default());
     let mut process = module.instantiate().unwrap();

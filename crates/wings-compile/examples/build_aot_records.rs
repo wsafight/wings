@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use wings_abi::{RecordSchema, ValueType};
-use wings_ir::{Function, Handler, Instruction, Operation, Operator, Program};
+use wings_ir::{Function, Handler, Instruction, Operation, Operator, Procedure, Program};
 
 fn push(instructions: &mut Vec<Instruction>, ty: ValueType, operation: Operation) -> usize {
     let register = instructions.len();
@@ -50,6 +50,59 @@ fn main() {
         },
         handlers: Vec::new(),
     };
+    // This procedure is intentionally too large for bounded leaf inlining.
+    // Passing records through its ABI keeps all three Full allocations live
+    // across GC instead of letting SRA forward and eliminate them.
+    let mut consume_instructions = Vec::new();
+    push(
+        &mut consume_instructions,
+        ValueType::Unit,
+        Operation::Constant(0),
+    );
+    let mut consume_reply = push(
+        &mut consume_instructions,
+        ValueType::Int,
+        Operation::Constant(0),
+    );
+    for parameter in 0..3 {
+        let reference = push(
+            &mut consume_instructions,
+            ValueType::RecordRef(0),
+            Operation::Argument(parameter),
+        );
+        let value = read_box(&mut consume_instructions, reference);
+        consume_reply = push(
+            &mut consume_instructions,
+            ValueType::Int,
+            Operation::Binary(Operator::Add, consume_reply, value),
+        );
+    }
+    for _ in 0..16 {
+        let one = push(
+            &mut consume_instructions,
+            ValueType::Int,
+            Operation::Constant(1),
+        );
+        consume_reply = push(
+            &mut consume_instructions,
+            ValueType::Int,
+            Operation::Binary(Operator::Add, consume_reply, one),
+        );
+    }
+    program.functions.push(Procedure {
+        name: "consume_boxes".into(),
+        parameters: vec![
+            ("first".into(), ValueType::RecordRef(0)),
+            ("second".into(), ValueType::RecordRef(0)),
+            ("third".into(), ValueType::RecordRef(0)),
+        ],
+        result: ValueType::Int,
+        function: Function {
+            instructions: consume_instructions,
+            state: 0,
+            reply: consume_reply,
+        },
+    });
     for name in ["Live", "Full", "Fail", "Reuse", "Many", "Integer", "Get"] {
         let mut instructions = Vec::new();
         let seed = push(&mut instructions, ValueType::Int, Operation::Constant(11));
@@ -78,12 +131,27 @@ fn main() {
                 }
             }
             push(&mut instructions, ValueType::Unit, Operation::Collect);
-            for reference in references {
+            for &reference in &references {
                 let value = read_box(&mut instructions, reference);
                 reply = push(
                     &mut instructions,
                     ValueType::Int,
                     Operation::Binary(Operator::Add, reply, value),
+                );
+            }
+            if name == "Full" {
+                let consumed = push(
+                    &mut instructions,
+                    ValueType::Int,
+                    Operation::Call {
+                        function: 0,
+                        arguments: references,
+                    },
+                );
+                reply = push(
+                    &mut instructions,
+                    ValueType::Int,
+                    Operation::Binary(Operator::Add, reply, consumed),
                 );
             }
         } else if name == "Fail" {

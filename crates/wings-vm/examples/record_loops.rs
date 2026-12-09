@@ -202,6 +202,7 @@ fn main() {
         assert_eq!(exit.execution.unwrap().heap.unwrap().capacity, capacity);
         assert_eq!(exit.committed_state, None);
     }
+    drop(handle);
     drop(scheduler);
     assert_eq!(vm.used(), Resources::default());
     println!(

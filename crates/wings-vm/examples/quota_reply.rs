@@ -58,6 +58,28 @@ fn main() {
     let bootstrap = vm.used();
     let module = unsafe { ScalarModule::load_accounted(Path::new(&arguments[1]), &vm) }.unwrap();
     let tenant = vm.tenant_accounted(limits(12 << 20)).unwrap();
+
+    // Record export initializes the module-wide schema cache on first use.
+    // Warm that process-independent cache outside the per-failure allocation
+    // count; every rejection below must still construct exactly one String.
+    let warm_account = tenant.process_accounted(limits(8 << 20)).unwrap();
+    let warm_pool = StackPool::new_accounted(&tenant, 1, 0).unwrap();
+    let warm_bound = warm_pool.for_process(&warm_account).unwrap();
+    let mut warm_process = module
+        .instantiate_with_heap(&warm_bound, &warm_account, 4)
+        .unwrap();
+    let warm_reply = warm_process
+        .invoke_record("value", &[], 4096, &CancellationToken::default())
+        .unwrap();
+    assert_eq!(warm_reply.schema().name, "Empty");
+    drop((
+        warm_reply,
+        warm_process,
+        warm_bound,
+        warm_pool,
+        warm_account,
+    ));
+
     let baseline = vm.used();
     for restricted in 0..3 {
         let account = tenant.process_accounted(limits(8 << 20)).unwrap();

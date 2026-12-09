@@ -257,9 +257,12 @@ fn verify_overflow() {
     let tenant = vm.tenant(unlimited).expect("overflow tenant");
     let process = tenant.process(unlimited).expect("overflow process");
     let accounts = [&vm, &tenant, &process];
+    // bytes/messages/requests share one packed counter word (36/17/11 bits);
+    // only the process dimension is a standalone u64 counter.
+    let field_max = [(1 << 36) - 1, u64::MAX, (1 << 17) - 1, (1 << 11) - 1];
     for dimension in 0..4 {
         let mut maximum = [0; 4];
-        maximum[dimension] = u64::MAX;
+        maximum[dimension] = field_max[dimension];
         let mut increment = [0; 4];
         increment[dimension] = 1;
         for account in accounts {

@@ -113,6 +113,7 @@ fn main() {
         );
         assert_eq!(vm.used().messages, 0);
         assert_eq!(vm.used().requests, 0);
+        drop(handle);
         drop(scheduler);
         drop(tenant);
         assert_eq!(vm.used(), Resources::default());
@@ -154,6 +155,7 @@ fn main() {
             SchedulerExitReason::Managed(ExecutionFault::SendRejected)
         );
         assert_eq!(handle.metrics().live_actors, 1);
+        drop(handle);
         drop(scheduler);
         drop(tenant);
         assert_eq!(vm.used(), Resources::default());
@@ -188,7 +190,7 @@ fn main() {
                 let _ = handle.stop(pid);
             }
             let _ = request.wait(Duration::from_secs(5));
-            drop((request, scheduler, tenant));
+            drop((request, handle, scheduler, tenant));
             assert_eq!(vm.used(), Resources::default());
         }
     }
@@ -242,7 +244,7 @@ fn main() {
             assert_eq!(handle.metrics().live_actors, 2);
             assert_eq!(handle.metrics().failed_messages, 0);
         }
-        drop((request, scheduler, tenant));
+        drop((request, handle, scheduler, tenant));
         assert_eq!(vm.used(), Resources::default());
     }
     let vm = ResourceAccount::vm(limits());
@@ -293,6 +295,7 @@ fn main() {
         exit.reason,
         SchedulerExitReason::Managed(ExecutionFault::HeapExhausted)
     );
+    drop(handle);
     drop(scheduler);
     drop(tenant);
     assert_eq!(vm.used(), Resources::default());

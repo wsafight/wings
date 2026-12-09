@@ -188,11 +188,23 @@ fn main() {
         .unwrap();
     handle.stop(second).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while handle.metrics().live_actors != 0 {
+    while handle.metrics().live_actors != 0
+        || vm.used().processes != 0
+        || vm.used().messages != 0
+        || vm.used().requests != 0
+    {
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
-    assert_eq!(vm.used(), baseline);
+    // Live actors are gone, but workers retain charged fiber stacks for reuse
+    // until scheduler shutdown, so the pre-spawn byte baseline is not a valid
+    // post-actor equality. Require all actor dimensions to be drained now and
+    // exact VM-wide refund after the handle, cache and scheduler are gone.
+    let remaining = vm.used();
+    assert_eq!(remaining.processes, 0);
+    assert_eq!(remaining.messages, 0);
+    assert_eq!(remaining.requests, 0);
+    drop(handle);
     drop(scheduler);
     assert_eq!(vm.used(), Resources::default());
     println!(

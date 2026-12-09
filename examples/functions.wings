@@ -18,6 +18,10 @@ actor Functions {
     gc()
     value.value / 0
   }
+  fn failure_frame(value: Boxed) -> int {
+    while value.value < 0 { gc() }
+    value.value / 0
+  }
   state value = fresh(twice(0))
   on get -> int { value.value }
   on count(limit: int) -> int {
@@ -42,4 +46,5 @@ actor Functions {
     value = next(value)
     divide_by_zero(value)
   }
+  on managed_failure -> int { failure_frame(value) }
 }

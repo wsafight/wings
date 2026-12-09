@@ -386,11 +386,12 @@ fn run(
     let mode = if soak { "soak" } else { "verify" };
     if trace.is_some() {
         emit(
-            json!({"version": 11, "event": "start", "mode": mode, "epochs": count,
+            json!({"version": 12, "event": "start", "mode": mode, "epochs": count,
             "warmup_seconds": if soak {30} else {0}, "sample_seconds": if soak {60} else {0},
             "period_ns": if soak {PERIOD_NS} else {0}, "round_deadline_ns": 3_000_000_000u64,
             "trace_limit_bytes": TRACE_BYTES, "cold_bytes": cold.bytes,
-            "stack_slot_bytes": slot_bytes, "max_cached_stacks": workers * 2,
+            "stack_slot_bytes": slot_bytes, "stack_invocation_bytes": wings_vm::INVOCATION_OVERHEAD,
+            "max_cached_stacks": workers * 2,
             "environment": {"runtime": "wings", "workers": workers, "senders": 2,
                 "mailbox": 16, "result_slots": 17, "state_bytes": 4096}}),
         );
@@ -404,7 +405,7 @@ fn run(
         wait(start, planned);
         let started = elapsed(start);
         if soak && !sampling && started >= 30_000_000_000 {
-            emit(json!({"version": 11, "event": "sampling", "elapsed_ns": started}));
+            emit(json!({"version": 12, "event": "sampling", "elapsed_ns": started}));
             sampling = true;
         }
         let deadline = if count == 1 {
@@ -416,12 +417,22 @@ fn run(
         let stale = completed.reject_stale(module, &supervisor)
             + previous.as_ref().map_or(0, |epoch| epoch.pids.len());
         let (used, cached) = loop {
-            remaining(deadline);
+            if Instant::now() >= deadline {
+                panic!(
+                    "recovery quiescence deadline: used={:?} cold={} slot_bytes={slot_bytes} invocation_bytes={}",
+                    vm.used(),
+                    cold.bytes,
+                    wings_vm::INVOCATION_OVERHEAD
+                );
+            }
             let used = vm.used();
             if used.processes == 0 && used.messages == 0 && used.requests == 0 {
                 if let Some(extra) = used.bytes.checked_sub(cold.bytes) {
-                    if extra % slot_bytes == 0 && extra / slot_bytes <= workers as u64 * 2 {
-                        break (used, extra / slot_bytes);
+                    let cached_stack_bytes = slot_bytes + wings_vm::INVOCATION_OVERHEAD;
+                    if extra % cached_stack_bytes == 0
+                        && extra / cached_stack_bytes <= workers as u64 * 2
+                    {
+                        break (used, extra / cached_stack_bytes);
                     }
                 }
             }
@@ -429,7 +440,7 @@ fn run(
         };
         checks += stale;
         if let Some(trace) = trace.as_deref_mut() {
-            let record = json!({"version": 11, "epoch": sequence, "planned_ns": planned,
+            let record = json!({"version": 12, "epoch": sequence, "planned_ns": planned,
                 "started_ns": started, "completed_ns": elapsed(start),
                 "stale_identities_checked": stale, "retained": resources(used),
                 "cached_stacks": cached, "result": std::mem::take(&mut completed.result)});
@@ -448,7 +459,7 @@ fn run(
         remaining(setup_started + Duration::from_secs(3));
     }
     elapsed(start);
-    json!({"version": 11, "event": "complete", "status": "ok", "mode": mode,
+    json!({"version": 12, "event": "complete", "status": "ok", "mode": mode,
         "epochs": count, "measurement_elapsed_ns": measured, "stale_identities_checked": checks})
 }
 

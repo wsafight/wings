@@ -46,12 +46,13 @@ run(Soak, Workers, Path) ->
     {ok, Broker} = gen_server:start_link(beam_recovery_counter, broker, []),
     Count = case Soak of true -> 900; false -> 3 end,
     Mode = case Soak of true -> <<"soak">>; false -> <<"verify">> end,
-    emit(#{version => 11, event => <<"start">>, mode => Mode, epochs => Count,
+    emit(#{version => 12, event => <<"start">>, mode => Mode, epochs => Count,
         warmup_seconds => case Soak of true -> 30; false -> 0 end,
         sample_seconds => case Soak of true -> 60; false -> 0 end,
         period_ns => case Soak of true -> 100000000; false -> 0 end,
         round_deadline_ns => 3000000000, trace_limit_bytes => 67108864,
-        cold_bytes => null, stack_slot_bytes => null, max_cached_stacks => null,
+        cold_bytes => null, stack_slot_bytes => null, stack_invocation_bytes => null,
+        max_cached_stacks => null,
         environment => #{runtime => <<"beam">>, otp => <<"29">>, schedulers => Workers,
                          senders => 2, mailbox => 16, result_slots => 17, state_bytes => 4096}}),
     Start = erlang:monotonic_time(nanosecond),
@@ -64,7 +65,7 @@ run(Soak, Workers, Path) ->
         Elapsed = now(Start),
         ok = file:sync(File), ok = file:close(File),
         now(Start),
-        emit(#{version => 11, event => <<"complete">>, status => <<"ok">>, mode => Mode, epochs => Count,
+        emit(#{version => 12, event => <<"complete">>, status => <<"ok">>, mode => Mode, epochs => Count,
             measurement_elapsed_ns => Elapsed, stale_identities_checked => Checks, trace_bytes => Bytes,
             actors_and_senders_terminated => true, protocol_slots_released => true})
     after file:close(File) end.
@@ -75,13 +76,13 @@ epochs(Sequence, Count, Soak, Start, Root, Broker, File, Previous, Bytes, Checks
     Planned = case Soak of true -> (Sequence - 1) * 100000000; false -> 0 end,
     wait(Start, Planned), Started = now(Start),
     NextSampling = case Soak andalso not Sampling andalso Started >= 30000000000 of
-        true -> emit(#{version => 11, event => <<"sampling">>, elapsed_ns => Started}), true;
+        true -> emit(#{version => 12, event => <<"sampling">>, elapsed_ns => Started}), true;
         false -> Sampling
     end,
     Deadline = (Start + Started + 3000000000) div 1000000,
     {Result, Actors, Stale} = beam_recovery_counter:epoch(Root, Broker, Previous, Deadline),
     Ended = now(Start), beam_recovery_counter:remaining(Deadline),
-    Record = #{version => 11, epoch => Sequence, planned_ns => Planned, started_ns => Started,
+    Record = #{version => 12, epoch => Sequence, planned_ns => Planned, started_ns => Started,
         completed_ns => Ended, stale_identities_checked => Stale, retained => null, cached_stacks => null,
         result => Result, live_protocol_slots => 0, beam_process_count => erlang:system_info(process_count),
         beam_port_count => erlang:system_info(port_count)},
