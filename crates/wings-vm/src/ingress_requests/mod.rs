@@ -13,7 +13,7 @@ use wings_abi::ValueType;
 
 use crate::{RequestOutcome, Reservation, ResourceAccount, Resources};
 
-const MAX_BITMAP_SLOTS: usize = wings_abi::MAX_CAPABILITY_SLOTS as usize;
+const MAX_BITMAP_SLOTS: usize = wings_abi::MAX_REQUEST_SLOTS as usize;
 
 const PHASE_PENDING: u8 = 0;
 const PHASE_SCALAR_WRITING: u8 = 1;

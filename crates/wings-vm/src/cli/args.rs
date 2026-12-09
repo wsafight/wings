@@ -9,8 +9,8 @@ pub const USAGE: &str = "Usage: wings-vm run --trusted <artifact-directory> [--m
 const MAX_ARGUMENTS: usize = 17;
 /// Scheduler mailbox hard cap (`MAX_MAILBOX`).
 pub const MAX_ENTRY_MAILBOX: usize = 256;
-/// Ingress reply table hard cap (`wings_abi::MAX_CAPABILITY_SLOTS`).
-pub const MAX_INGRESS_REQUESTS: usize = wings_abi::MAX_CAPABILITY_SLOTS as usize;
+/// Ingress reply table hard cap (`wings_abi::MAX_REQUEST_SLOTS`).
+pub const MAX_INGRESS_REQUESTS: usize = wings_abi::MAX_REQUEST_SLOTS as usize;
 pub const MAX_ENTRY_INSTANCES: usize = 16;
 pub const DEFAULT_ENTRY_MAILBOX: usize = 256;
 pub const DEFAULT_INGRESS_REQUESTS: usize = 1024;

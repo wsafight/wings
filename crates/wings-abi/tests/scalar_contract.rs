@@ -35,17 +35,43 @@ fn named_record_schema_limits_and_nominal_indices_are_explicit() {
     );
     assert!(wings_abi::encode_actor_handler(usize::from(u16::MAX) + 1, 0).is_err());
     assert!(wings_abi::encode_actor_handler(0, usize::from(u16::MAX) + 1).is_err());
-    let cap = wings_abi::encode_capability(7, 16383, u32::MAX).unwrap();
+    let max_slot = wings_abi::MAX_ACTOR_SLOTS - 1;
+    let max_gen = wings_abi::MAX_ACTOR_GENERATION;
+    assert_eq!(wings_abi::MAX_ACTOR_SLOTS, 1 << 21);
+    let cap = wings_abi::encode_capability(7, max_slot, max_gen).unwrap();
     assert!(cap > 0);
     assert_eq!(
         wings_abi::decode_capability(7, cap),
-        Some((16383, u32::MAX))
+        Some((max_slot as usize, max_gen))
     );
     assert_eq!(wings_abi::decode_capability(8, cap), None);
+    assert_eq!(wings_abi::decode_request_capability(7, cap), None);
     assert_eq!(wings_abi::decode_capability(7, 0), None);
     assert_eq!(wings_abi::decode_capability(7, -1), None);
-    assert_eq!(wings_abi::encode_capability(7, 16384, 1), None);
+    assert_eq!(wings_abi::encode_capability(7, max_slot + 1, 1), None);
+    assert_eq!(wings_abi::encode_capability(7, 0, max_gen + 1), None);
     assert_eq!(wings_abi::encode_capability(7, 0, 0), None);
+    let max_req_slot = wings_abi::MAX_REQUEST_SLOTS - 1;
+    let max_req_gen = wings_abi::MAX_REQUEST_GENERATION;
+    assert!(
+        max_req_gen > u64::from(u32::MAX),
+        "request generations outgrow 32 bits"
+    );
+    let request = wings_abi::encode_request_capability(7, max_req_slot, max_req_gen).unwrap();
+    assert!(request > 0);
+    assert_eq!(
+        wings_abi::decode_request_capability(7, request),
+        Some((max_req_slot as usize, max_req_gen))
+    );
+    assert_eq!(wings_abi::decode_capability(7, request), None);
+    assert_eq!(
+        wings_abi::encode_request_capability(7, max_req_slot + 1, 1),
+        None
+    );
+    assert_eq!(
+        wings_abi::encode_request_capability(7, 0, max_req_gen + 1),
+        None
+    );
     for invalid in [
         ValueType::RecordRef(1),
         ValueType::RecordRef(u16::MAX),
