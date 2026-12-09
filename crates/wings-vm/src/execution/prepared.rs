@@ -417,6 +417,7 @@ pub(super) fn new_reusable_coroutine(
                 None => match yielder.suspend(FiberEvent::Primed) {
                     FiberCommand::Run(steps) => steps,
                     _ => {
+                        drop(start.inline.take());
                         let checkpoint = Checkpoint {
                             remaining_steps: start.max_steps,
                             heap: start.heap.as_deref().map(AotHeap::stats),
@@ -485,6 +486,10 @@ pub(super) fn new_reusable_coroutine(
             };
             output = context.output;
             unsafe { AotHeap::sync_from_context_ptr(&mut context) };
+            // The parked coroutine keeps this frame alive until its next
+            // `Start`; release actor-specific effect routes before publishing
+            // completion so a cached stack cannot retain a retired mailbox.
+            drop(start.inline.take());
             let status = if context.roots.is_null() {
                 raw_status
             } else {

@@ -47,7 +47,8 @@ pub use async_driver::{AsyncDriverConfig, AsyncHostCapability};
 pub use detached::DetachedProcess;
 pub use error::VmError;
 pub use execution::{
-    ExecutionFault, ExecutionPhase, ExecutionSnapshot, ExecutionStatus, ScalarExecution, ScalarTask,
+    ExecutionFault, ExecutionPhase, ExecutionSnapshot, ExecutionStatus, INVOCATION_OVERHEAD,
+    ScalarExecution, ScalarTask,
 };
 pub use heap::{
     ByteStateSnapshot, CollectionStats, FieldType, HeapRef, HeapStats, RecordHeap, RecordLayout,

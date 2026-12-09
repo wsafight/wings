@@ -114,6 +114,19 @@ const CREDIT_MAX_BYTES: u64 = CREDIT_BATCH_BYTES * 2;
 const CREDIT_MAX_MESSAGES: u64 = CREDIT_BATCH_MESSAGES * 2;
 const CREDIT_MAX_REQUESTS: u64 = CREDIT_BATCH_REQUESTS * 2;
 
+const fn arc_inner_bytes<T>() -> u64 {
+    let header = 2 * std::mem::size_of::<usize>();
+    let align = std::mem::align_of::<T>();
+    let align = if align < std::mem::align_of::<usize>() {
+        std::mem::align_of::<usize>()
+    } else {
+        align
+    };
+    let data_offset = (header + align - 1) & !(align - 1);
+    let unrounded = data_offset + std::mem::size_of::<T>();
+    ((unrounded + align - 1) & !(align - 1)) as u64
+}
+
 static NEXT_CREDIT_SHARD: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
@@ -225,11 +238,10 @@ impl ResourceAccount {
     }
 
     pub fn vm_accounted(limit: Resources) -> Result<Self, String> {
-        let bootstrap = (std::mem::size_of::<AccountNode>()
-            + SHARD_TABLE_BYTES
-            + std::mem::size_of::<Mutex<()>>()
-            + 4 * std::mem::size_of::<usize>()
-            + crate::native_sync::MUTEX_BYTES) as u64;
+        let bootstrap = arc_inner_bytes::<AccountNode>()
+            + SHARD_TABLE_BYTES as u64
+            + arc_inner_bytes::<Mutex<()>>()
+            + crate::native_sync::MUTEX_BYTES as u64;
         if limit.bytes < bootstrap {
             return Err("resource_exhausted at Vm account during bootstrap".into());
         }
