@@ -392,7 +392,7 @@ mod tests {
             context.check_control()?;
             let mut out = payload.to_vec();
             out.reverse();
-            context.respond(&out)
+            context.respond_owned(out)
         }
     }
 
