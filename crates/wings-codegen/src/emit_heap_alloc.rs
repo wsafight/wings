@@ -383,7 +383,7 @@ pub(super) fn emit_inline_bytes_read(
             .ins()
             .uload8(types::I64, MemFlags::new(), elem_ptr, 0)
     } else {
-        let raw = builder.ins().load(types::I64, MemFlags::new(), elem_ptr, 0);
+        let raw = builder.ins().load_unaligned(types::I64, elem_ptr, 0);
         builder.ins().bswap(raw)
     };
     builder.ins().jump(done_block, &[result]);

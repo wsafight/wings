@@ -42,6 +42,18 @@ impl FunctionBuilder<'_> {
         Value::new(load, ty)
     }
 
+    /// Loads at a byte-granular address with no alignment guarantee. Required
+    /// for `data_ptr + index` reads into `bytes` payloads, where the index is
+    /// arbitrary: claiming natural alignment would be undefined behavior and
+    /// lets the optimizer select aligned-only instructions.
+    pub fn load_unaligned(&mut self, ty: Type, address: Value, offset: i32) -> Value {
+        let pointer = self.address_pointer(address, offset);
+        let load =
+            unsafe { LLVMBuildLoad2(self.builder, ty.llvm(self.context), pointer, c"".as_ptr()) };
+        unsafe { LLVMSetAlignment(load, 1) };
+        Value::new(load, ty)
+    }
+
     pub fn uload32(&mut self, flags: MemFlags, address: Value, offset: i32) -> Value {
         let loaded = self.load(Type::I32, flags, address, offset);
         self.uextend(Type::I64, loaded)
