@@ -3,6 +3,7 @@ mod nursery;
 mod ops;
 mod roots;
 mod storage;
+mod string_in_place;
 #[cfg(test)]
 mod tests;
 
