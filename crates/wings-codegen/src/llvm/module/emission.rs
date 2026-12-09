@@ -55,18 +55,10 @@ pub(super) fn emit_object(
     frame_requirements: &[FrameRequirement],
     frame_hints: &FrameHints,
 ) -> ObjectProduct {
-    let options = unsafe { LLVMCreatePassBuilderOptions() };
-    let passes = c"default<O3>";
-    let pass_error = unsafe { LLVMRunPasses(module, passes.as_ptr(), target_machine, options) };
-    unsafe { LLVMDisposePassBuilderOptions(options) };
-    if !pass_error.is_null() {
-        let error_message = unsafe { LLVMGetErrorMessage(pass_error) };
-        let message = unsafe { CStr::from_ptr(error_message) }
-            .to_string_lossy()
-            .into_owned();
-        unsafe { LLVMDisposeErrorMessage(error_message) };
-        return Err(format!("LLVM optimization failed: {message}")).into();
-    }
+    // Verify before optimizing: the custom IR builder performs no structural
+    // validation of its own, so invalid IR must be rejected here with a
+    // readable diagnostic instead of reaching the pass pipeline, where it can
+    // crash LLVM or miscompile silently.
     let mut error = std::ptr::null_mut();
     let verified = unsafe {
         LLVMVerifyModule(
@@ -78,6 +70,18 @@ pub(super) fn emit_object(
     if verified != 0 {
         let message = take_message(error);
         return Err(format!("LLVM module verification failed: {message}")).into();
+    }
+    let options = unsafe { LLVMCreatePassBuilderOptions() };
+    let passes = c"default<O3>";
+    let pass_error = unsafe { LLVMRunPasses(module, passes.as_ptr(), target_machine, options) };
+    unsafe { LLVMDisposePassBuilderOptions(options) };
+    if !pass_error.is_null() {
+        let error_message = unsafe { LLVMGetErrorMessage(pass_error) };
+        let message = unsafe { CStr::from_ptr(error_message) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { LLVMDisposeErrorMessage(error_message) };
+        return Err(format!("LLVM optimization failed: {message}")).into();
     }
     let name_ptrs: Vec<*const std::ffi::c_char> = functions
         .iter()
