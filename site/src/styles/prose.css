@@ -359,9 +359,6 @@ html[data-theme="light"] .prose .code-block-wrap {
 }
 
 @media (max-width: 960px) {
-  .nav-hide-mobile {
-    display: none;
-  }
   .footer-grid {
     grid-template-columns: 1fr 1fr;
     gap: 2rem;
@@ -372,10 +369,31 @@ html[data-theme="light"] .prose .code-block-wrap {
   }
 }
 
-@media (max-width: 640px) {
+@media (max-width: 900px) {
   .header-inner {
-    padding: 0 1rem;
+    grid-template-columns: auto 1fr;
+    height: auto;
+    row-gap: 0.15rem;
+    padding-top: 0.5rem;
+    padding-bottom: 0.5rem;
   }
+  .header-left {
+    grid-column: 1;
+    grid-row: 1;
+    gap: 0.5rem;
+    min-width: 0;
+  }
+  .nav-cluster {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .nav-links {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+}
+
+@media (max-width: 640px) {
   .version-pill,
   .nav-hide-xs,
   .search-trigger-label,
