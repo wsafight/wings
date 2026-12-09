@@ -6,6 +6,15 @@ impl SchedulerHandle {
         self.shared.async_driver.register(capability);
     }
 
+    /// Queues `capability` on the async I/O driver; the result arrives as a
+    /// `(request_id, status, bytes)` message to `callback`. Every accepted
+    /// submission completes exactly once, including jobs still queued at
+    /// scheduler shutdown (`STATUS_CANCELLED`).
+    ///
+    /// `timeout` is checked when a driver worker starts the job and by the
+    /// capability's own cooperative checks. A job queued behind slow jobs is
+    /// not expired while it waits, so its completion can arrive later than
+    /// `timeout`; it then completes as rejected without running.
     pub fn submit_async_io(
         &self,
         pid: SchedulerPid,

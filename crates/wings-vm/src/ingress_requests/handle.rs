@@ -220,6 +220,11 @@ impl IngressRequest {
         }
     }
 
+    /// Marks the request `Cancelled` (or `TimedOut` past its deadline) and
+    /// wakes any waiter. This does not release the request: its quota charge
+    /// and reply slot stay held until the caller consumes the outcome with
+    /// `try_take` or drops the handle. Callers holding many cancelled
+    /// requests should take or drop them promptly.
     pub fn cancel(&self) -> Result<(), String> {
         if !self.active {
             return Err(crate::VmError::RequestAlreadyConsumed.into());
