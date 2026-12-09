@@ -280,6 +280,9 @@ impl BufferStorage {
                 pool.entries
                     .try_reserve(2)
                     .map_err(|error| error.to_string())?;
+                pool.free
+                    .try_reserve(2)
+                    .map_err(|error| error.to_string())?;
                 let Self::One(first) = std::mem::replace(self, Self::Empty) else {
                     unreachable!()
                 };
@@ -364,9 +367,11 @@ impl BufferPool {
         self.live == 0
     }
 
+    /// Free-list capacity is a required reserve (it must cover every entry so
+    /// `remove` never allocates), so only surplus entry capacity counts.
     #[inline]
     pub(super) fn has_spare(&self) -> bool {
-        self.entries.capacity() > self.live || self.free.capacity() > 0
+        self.entries.capacity() > self.live
     }
 
     /// Compacts live buffer entries down to exact capacity `live`, remapping
@@ -381,7 +386,9 @@ impl BufferPool {
             return false;
         }
         let mut new_entries = Vec::new();
-        if new_entries.try_reserve_exact(live).is_err() {
+        let mut new_free = Vec::new();
+        if new_entries.try_reserve_exact(live).is_err() || new_free.try_reserve_exact(live).is_err()
+        {
             return false;
         }
         for slot in slots.iter_mut() {
@@ -396,8 +403,7 @@ impl BufferPool {
             }
         }
         self.entries = new_entries;
-        self.free.clear();
-        self.free.shrink_to_fit();
+        self.free = new_free;
         false
     }
 
@@ -425,6 +431,11 @@ impl BufferPool {
         self.entries
             .try_reserve(1)
             .map_err(|error| error.to_string())?;
+        // Keep free-list capacity >= entry count so `remove` never allocates
+        // and a vacated slot can always be recycled.
+        self.free
+            .try_reserve(self.entries.len() + 1 - self.free.len())
+            .map_err(|error| error.to_string())?;
         self.entries.push(Some(buffer.into_stored()));
         self.live += 1;
         Ok((index, charged))
@@ -434,9 +445,8 @@ impl BufferPool {
     pub(super) fn remove(&mut self, index: u32) -> Option<StoredBuffer> {
         let removed = self.entries.get_mut(index as usize)?.take()?;
         self.live -= 1;
-        if self.free.try_reserve(1).is_ok() {
-            self.free.push(index);
-        }
+        debug_assert!(self.free.len() < self.free.capacity());
+        self.free.push(index);
         Some(removed)
     }
 }
