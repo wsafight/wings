@@ -19,7 +19,9 @@ import verify_workspace as workspace
 
 
 ROOT = Path(__file__).resolve().parent.parent
-GLOBAL_INPUTS = ("Cargo.toml", "Cargo.lock", ".cargo/", "rust-toolchain", "rust-toolchain.toml", "scripts/", ".github/", "AGENTS.md")
+GLOBAL_INPUTS = ("Cargo.toml", "Cargo.lock", ".cargo/", "rust-toolchain", "rust-toolchain.toml",
+                 "rustfmt.toml", ".rustfmt.toml", "clippy.toml", ".clippy.toml",
+                 "scripts/", ".github/", "AGENTS.md")
 SMOKE_PACKAGES = {"wings-abi", "wings-ir", "wings-codegen", "wings-artifact", "wings-compile", "wings-vm"}
 LANGUAGE_DOCS = ("docs/language.md", "docs/zh/language.md")
 
@@ -55,7 +57,35 @@ def package_graph(root):
              for name, package in packages.items()}
     directories = {name: str(Path(package["manifest_path"]).parent.relative_to(root)) + "/"
                    for name, package in packages.items()}
-    return graph, directories
+    examples = {name: sorted(
+        target["name"] for target in package["targets"] if "example" in target["kind"]
+    ) for name, package in packages.items()}
+    return graph, directories, examples
+
+
+def example_targets(changes, directories, examples):
+    """Maps changed example sources to Cargo example targets. Files at the
+    package's `examples/` root are auto-discovered targets and select only
+    themselves; nested files (e.g. `examples/support/*.rs` pulled in through
+    `#[path]` modules) are not targets, so the owning package's full example
+    set is selected instead of a stem that does not exist."""
+    selected = set()
+    for filename in changes:
+        if not (ROOT / filename).is_file():
+            continue
+        for package, directory in directories.items():
+            prefix = directory + "examples/"
+            if not (filename.startswith(prefix) and filename.endswith(".rs")):
+                continue
+            rest = filename[len(prefix):]
+            names = examples.get(package, [])
+            if "/" not in rest:
+                stem = Path(rest).stem
+                if stem in names:
+                    selected.add(stem)
+            else:
+                selected.update(names)
+    return sorted(selected)
 
 
 def closure(seeds, graph, reverse=False):
@@ -69,7 +99,7 @@ def closure(seeds, graph, reverse=False):
         selected.update(added)
 
 
-def make_plan(changes, graph, directories, all_tasks=False):
+def make_plan(changes, graph, directories, all_tasks=False, examples=None):
     seeds = set(graph) if all_tasks else set()
     python = site = all_tasks
     file_sizes = all_tasks
@@ -122,12 +152,10 @@ def make_plan(changes, graph, directories, all_tasks=False):
         add("lint", "command", [*sources, "examples/"],
             [["cargo", "clippy", "--all-targets", "--locked", "--no-deps", *options, "--", "-D", "warnings"]], ["format"])
         add("rust-tests", "rust-tests", [*sources, "examples/"], dependencies=["lint", "isolation"])
-        examples = sorted({Path(filename).stem for filename in changes if any(
-            filename.startswith(directory + "examples/") and filename.endswith(".rs")
-            for directory in directories.values()
-        ) and (ROOT / filename).is_file()})
+        examples = examples if examples is not None else {}
+        targets = example_targets(changes, directories, examples)
         tasks[-1]["targets"] = ["--lib", "--bins", "--tests", *[
-            option for example in examples for option in ("--example", example)
+            option for example in targets for option in ("--example", example)
         ]]
     if smoke:
         add("aot-smoke", "command", [*directories.values(), "examples/"], [
@@ -339,8 +367,8 @@ def main():
     parser.add_argument("--no-cache", action="store_true", help="execute selected checks without reusing or writing successful evidence")
     arguments = parser.parse_args()
     try:
-        graph, directories = package_graph(ROOT)
-        plan = make_plan(changed_files(ROOT, arguments.base), graph, directories, arguments.all)
+        graph, directories, examples = package_graph(ROOT)
+        plan = make_plan(changed_files(ROOT, arguments.base), graph, directories, arguments.all, examples)
         if arguments.plan:
             print(json.dumps(plan, indent=2))
             return 0
