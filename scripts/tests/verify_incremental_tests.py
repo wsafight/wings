@@ -28,7 +28,8 @@ DIRECTORIES = {name: f"crates/{name}/" for name in GRAPH}
 
 class IncrementalPlanning(unittest.TestCase):
     def plan(self, changes, **options):
-        return incremental.make_plan(changes, GRAPH, DIRECTORIES, **options)
+        examples = {"wings-vm": ["beam_failure_counter", "beam_failure_soak", "beam_open_loop"]}
+        return incremental.make_plan(changes, GRAPH, DIRECTORIES, examples=examples, **options)
 
     def tasks(self, changes):
         return {task["name"] for task in self.plan(changes)["tasks"]}
@@ -100,6 +101,26 @@ class IncrementalPlanning(unittest.TestCase):
         self.assertEqual(tests["targets"], ["--lib", "--bins", "--tests"])
         tests = next(task for task in self.plan(["crates/wings-vm/examples/beam_open_loop.rs"])["tasks"] if task["name"] == "rust-tests")
         self.assertEqual(tests["targets"][-2:], ["--example", "beam_open_loop"])
+
+    def test_nested_example_support_files_never_select_a_nonexistent_target(self):
+        # `examples/support/failure_counter.rs` is a #[path] module shared by
+        # beam_failure_counter.rs and beam_failure_soak.rs, not a Cargo target.
+        # Nested files select the owning package's real targets instead of a
+        # stem-derived name that cargo would reject.
+        names = incremental.example_targets(
+            ["crates/wings-vm/examples/support/failure_counter.rs"], DIRECTORIES,
+            {"wings-vm": ["beam_failure_counter", "beam_failure_soak"]})
+        self.assertEqual(names, ["beam_failure_counter", "beam_failure_soak"])
+        tests = next(task for task in self.plan(["crates/wings-vm/examples/support/failure_counter.rs"])["tasks"] if task["name"] == "rust-tests")
+        self.assertNotIn("failure_counter", tests["targets"])
+
+    def test_root_lint_and_format_configs_are_global_cache_inputs(self):
+        for config in ("rustfmt.toml", ".rustfmt.toml", "clippy.toml", ".clippy.toml"):
+            self.assertIn(config, incremental.GLOBAL_INPUTS)
+        plan = self.plan(["crates/wings-vm/src/lib.rs"])
+        for task in plan["tasks"]:
+            self.assertIn("rustfmt.toml", task["inputs"])
+            self.assertIn("clippy.toml", task["inputs"])
 
     def test_environment_excludes_call_ids_but_keeps_build_and_runtime_settings(self):
         plan = {"packages": [], "tasks": []}

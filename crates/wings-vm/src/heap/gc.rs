@@ -57,11 +57,11 @@ impl RecordHeap {
                             *recycled = Some(spare.into_byte_buffer(self.identity, &self.account));
                         }
                     }
-                    let mut spare_bytes = 0u64;
-                    for spare in self.spare_buffers.drain(..) {
-                        spare_bytes += u64::from(spare.charged_bytes);
-                    }
-                    self.account.refund_bytes(spare_bytes);
+                    // Secure the worklist before draining spare buffers: the
+                    // worklist is a native allocation unaffected by account
+                    // refunds, so draining first cannot help it succeed, and
+                    // an abort would otherwise throw away the recycled buffers
+                    // for a collection that never ran.
                     let cap = self.slots.len();
                     if roots.count > 0 && self.worklist.as_ref().is_none_or(|w| w.len() < cap) {
                         match allocate_array(cap, 0u16) {
@@ -75,6 +75,11 @@ impl RecordHeap {
                             }
                         }
                     }
+                    let mut spare_bytes = 0u64;
+                    for spare in self.spare_buffers.drain(..) {
+                        spare_bytes += u64::from(spare.charged_bytes);
+                    }
+                    self.account.refund_bytes(spare_bytes);
                 }
                 let end = (collection.cursor + WORK_CHUNK).min(roots.count);
                 for &encoded in &roots.slots[collection.cursor..end] {
@@ -408,17 +413,20 @@ impl RecordHeap {
         let ByteStorage::Owned(vec) = &mut buffer.storage else {
             return None;
         };
+        if width == 0 || width > 8 {
+            return None;
+        }
         let end = offset.checked_add(width)?;
         if end > vec.len() {
             return None;
         }
         let mut saved = [0u8; 8];
         saved[..width].copy_from_slice(&vec[offset..end]);
-        if width == 8 {
-            vec[offset..end].copy_from_slice(&value.to_be_bytes());
-        } else {
-            vec[offset] = value as u8;
-        }
+        // Writes follow the big-endian contract of i64_at/set_i64: the value's
+        // low `width` bytes, most significant first. Widths 2–7 previously
+        // wrote only the single lowest byte while the restore path copied all
+        // `width` bytes back.
+        vec[offset..end].copy_from_slice(&value.to_be_bytes()[8 - width..]);
         Some(saved)
     }
 

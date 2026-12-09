@@ -60,12 +60,6 @@ impl AbiParam {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CallConv {
-    SystemV,
-    Tail,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct MemFlags {
     invariant: bool,

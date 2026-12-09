@@ -2,9 +2,9 @@ use std::fs;
 use std::path::Path;
 
 use crate::llvm::{
-    AbiParam, Block, CallConv, DataDescription, DataId, FrameFeedback, FramePolicy, FuncId,
-    FunctionBuilder, FunctionBuilderContext, IntCC, Linkage, MemFlags, Module, ObjectModule,
-    SigRef, StackSlotData, Value, types,
+    AbiParam, Block, DataDescription, DataId, FrameFeedback, FramePolicy, FuncId, FunctionBuilder,
+    FunctionBuilderContext, IntCC, Linkage, MemFlags, Module, ObjectModule, SigRef, StackSlotData,
+    Value, types,
 };
 use wings_abi::{
     HEAP_COLLECT, HEAP_EMPTY_INTS, HEAP_HEAD_INT, HEAP_HEAD_REF, HEAP_IS_EMPTY_INTS,
@@ -204,7 +204,6 @@ fn compile_actor_into_module(
     let mut procedures = Vec::with_capacity(program.functions.len());
     for (index, procedure) in program.functions.iter().enumerate() {
         let mut proc_sig = module.make_signature();
-        proc_sig.call_conv = CallConv::Tail;
         proc_sig.managed_context = true;
         proc_sig.params = vec![AbiParam::new(types::I64); procedure.parameters.len()];
         proc_sig.returns = vec![AbiParam::new(types::I32), AbiParam::new(types::I64)];
@@ -370,7 +369,6 @@ fn compile_procedure(
     )?;
     let mut context = module.make_context();
     let pointer_type = module.target_config().pointer_type();
-    context.func.signature.call_conv = CallConv::Tail;
     context.func.signature.managed_context = true;
     context.func.signature.params = vec![AbiParam::new(types::I64); arity];
     context.func.signature.returns = vec![AbiParam::new(types::I32), AbiParam::new(types::I64)];

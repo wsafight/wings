@@ -8,7 +8,7 @@ use llvm_sys::target::*;
 use llvm_sys::target_machine::*;
 use llvm_sys::{LLVMAttributeFunctionIndex, LLVMLinkage};
 
-use super::{AbiParam, CallConv, Type};
+use super::{AbiParam, Type};
 
 mod data;
 mod emission;
@@ -22,7 +22,6 @@ const MAX_PARAMETERS: usize = 80;
 pub struct Signature {
     pub params: Vec<AbiParam>,
     pub returns: Vec<AbiParam>,
-    pub call_conv: CallConv,
     pub managed_context: bool,
 }
 
@@ -31,7 +30,6 @@ impl Signature {
         Self {
             params: Vec::new(),
             returns: Vec::new(),
-            call_conv: CallConv::SystemV,
             managed_context: false,
         }
     }

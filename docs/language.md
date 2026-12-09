@@ -151,7 +151,7 @@ actor SessionManager {
 | `T?` | Nullable optional value | Wraps any value type (including `pid<Actor>?`, `int?`, `str?`, structs, enums); accepts `null` and narrows via `if let x = opt`, `match`, or short-circuit `opt ?? fallback` |
 | `pid` / `pid<Actor>` | Non-null untyped / statically typed process handle | Non-null by default (use `pid<Actor>?` for nullable handles); supports `==` / `!=`; a bare `pid` can be stored, compared and monitored but never messaged |
 | `req` | Request capability | Returned by `.ask`, passed to `on reply` handlers, and supports `.cancel()`. Cannot be sent, compared, or stored in actor state or record fields |
-| `Reply<T>` / `ExitReason` | Built-in completion & monitor enums | `Reply::Ok(T) \| Timeout \| Dead \| Failed` for `on reply`; `ExitReason::Normal \| Failed \| Cancelled \| Killed` for `monitor` callbacks |
+| `Reply<T>` / `ExitReason` | Built-in completion & monitor enums | `Reply::Ok(T) \| Timeout \| Dead \| Failed \| Cancelled` for `on reply`; `ExitReason::Normal \| Failed \| Cancelled \| Killed` for `monitor` callbacks |
 
 ## Reserved Words and Names
 
@@ -206,7 +206,7 @@ actor SessionManager {
 
 #### Phase 1: Ergonomic Foundation (Frontend / IR / LSP)
 
-Field shorthand, duration literals, and list `for` are implemented. The remaining work is to give `fail` a never type (`!`) so it can appear in value-producing branches, and attach a bounded diagnostic to its managed fault.
+Completed: field shorthand, duration literals, list `for`, and the diverging never type (`!`) for `fail()` / `fail("message")`, which can appear in value-producing branches.
 
 #### Phase 2: Type-Safety Leap (ADTs, Exhaustive Matching & No Magic Numbers)
 

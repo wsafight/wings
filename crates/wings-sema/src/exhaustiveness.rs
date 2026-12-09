@@ -239,6 +239,18 @@ fn matrix_coverage<'p>(
             }
             coverage
         }
+        Type::Null => {
+            // The null type has exactly one inhabitant, so an explicit `null`
+            // pattern covers it completely, just like a wildcard or binding.
+            let sub: Vec<_> = rows
+                .iter()
+                .filter(|r| {
+                    is_wild_for(r[0], ty) || matches!(r[0], PatCell::Pat(MatchPattern::Null(_)))
+                })
+                .map(|r| r[1..].to_vec())
+                .collect();
+            matrix_coverage(&sub, rest_types, enums, depth + 1)
+        }
         _ => {
             let sub: Vec<_> = rows
                 .iter()
@@ -283,6 +295,43 @@ pub(super) fn unreachable_after_prefix(
 #[cfg(test)]
 mod tests {
     use crate::analyze;
+
+    #[test]
+    fn explicit_null_arm_exhausts_null_scrutinee() {
+        let src = r#"
+actor NullTest {
+  on f -> int {
+    match null {
+      null => 0,
+    }
+  }
+}
+"#;
+        let analysis = analyze(src);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "explicit null arm must exhaust a null scrutinee: {:?}",
+            analysis.diagnostics
+        );
+
+        let trailing = r#"
+fn g -> int {
+  match null {
+    null => 0,
+    null => 1,
+  }
+}
+"#;
+        let analysis = analyze(trailing);
+        assert!(
+            analysis
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "T005" && d.message.contains("unreachable")),
+            "duplicate null arm must be unreachable: {:?}",
+            analysis.diagnostics
+        );
+    }
 
     #[test]
     fn deeply_nested_and_multi_payload_exhaustive_matches_are_accepted() {

@@ -151,7 +151,7 @@ actor SessionManager {
 | `T?` | 通用可空类型 | 可包装任意值类型（含 `pid<Actor>?`、`int?`、`str?`、结构体、枚举）；接受 `null`，支持 `if let x = opt`、`match` 与短路 `opt ?? fallback` |
 | `pid` / `pid<Actor>` | 非空无类型 / 静态类型化进程引用 | 默认非空（可空句柄显式写 `pid<Actor>?`）；支持 `==` / `!=`；裸 `pid` 可存储、比较与监控，但不可作为消息目标 |
 | `req` | 请求能力句柄 | 由 `.ask` 返回，也作为 `on reply` 回调参数，支持 `.cancel()`。不可发送、比较或存入 Actor 状态和记录字段 |
-| `Reply<T>` / `ExitReason` | 内置请求回复与监控退出枚举 | `on reply` 接收 `Reply::Ok(T) \| Timeout \| Dead \| Failed`；`monitor` 回调接收 `ExitReason::Normal \| Failed \| Cancelled \| Killed` |
+| `Reply<T>` / `ExitReason` | 内置请求回复与监控退出枚举 | `on reply` 接收 `Reply::Ok(T) \| Timeout \| Dead \| Failed \| Cancelled`；`monitor` 回调接收 `ExitReason::Normal \| Failed \| Cancelled \| Killed` |
 
 ## 保留字与内置名称
 
@@ -206,7 +206,7 @@ actor SessionManager {
 
 #### Phase 1：表达力底座（前端 / IR / LSP）
 
-同名字段简写、时间字面量、列表 `for` 均已实现。剩余工作是为 `fail` 引入底类型 `!`，使它能出现在产生值的分支中，并为受管失败附加有界诊断信息。
+已完成：同名字段简写、时间字面量、列表 `for`，以及 `fail()` / `fail("消息")` 的发散 never 类型（`!`），可出现在产生值的分支中。
 
 #### Phase 2：类型安全跃升（ADT、穷尽匹配与去魔数）
 

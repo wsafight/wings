@@ -179,16 +179,16 @@ pub(super) unsafe fn export_heap_buffers(
 
     let mut payload = if shared_mask != 0 {
         let boxed = shared_segs.into_boxed_slice();
-        match BytePayload::from_mixed_segments(
+        match BytePayload::try_from_mixed_segments(
             &account,
             mask,
             string_mask,
             shared_mask,
             inline_length,
-            boxed.clone(),
+            boxed,
         ) {
             Ok(p) => p,
-            Err(_) => {
+            Err((_, boxed)) => {
                 unsafe { &mut *pointer }.heap.drop_spare_buffer();
                 BytePayload::from_mixed_segments(
                     &account,

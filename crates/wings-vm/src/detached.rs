@@ -57,6 +57,12 @@ impl DetachedProcess {
         self.image.as_ref().map_or(0, |image| image.state)
     }
 
+    /// A process image marked failed can never start again: every fiber
+    /// preparation path rejects it. Callers must not retry such actors.
+    pub(crate) fn is_failed(&self) -> bool {
+        self.image.as_ref().is_some_and(|image| image.failed)
+    }
+
     #[inline]
     pub(crate) fn hibernate_if_expanded(&mut self) {
         if let Some(heap) = self

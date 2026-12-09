@@ -142,6 +142,10 @@ pub(super) fn rollback_failed_start(shared: &Shared, index: usize, claim: Claim)
         wake.fire(&shared.run_queues.changed);
         return;
     };
+    // A permanently failed process image can never start again — every fiber
+    // preparation path rejects it — so retrying the claim would loop forever.
+    // Retire the actor like any other failed execution instead of re-enqueue.
+    let image_failed = claim.image.is_failed();
     {
         let mut exec = actor.mailbox.exec_lock();
         exec.owner = None;
@@ -153,7 +157,7 @@ pub(super) fn rollback_failed_start(shared: &Shared, index: usize, claim: Claim)
     } else {
         None
     };
-    let failed = actor.stopping || closed;
+    let failed = actor.stopping || closed || image_failed;
     let detached = failed
         .then(|| shared.fast_slots[pid.slot as usize].detach())
         .flatten();

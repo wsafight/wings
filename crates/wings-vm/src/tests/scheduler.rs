@@ -346,7 +346,18 @@ fn scheduler_timer_yields_have_worker_and_pid_identity_without_losing_cleanup() 
             .unwrap();
     }
     for worker in 0..2 {
-        wait_until(|| handle.yield_statistics(worker).unwrap().unwrap().dropped > 0);
+        wait_until_or_report(
+            || handle.yield_statistics(worker).unwrap().unwrap().dropped > 0,
+            || {
+                let per_worker: Vec<_> = (0..2)
+                    .map(|w| handle.yield_statistics(w).unwrap().unwrap())
+                    .collect();
+                format!(
+                    "waiting for worker {worker} to drop a yield sample; per-worker yield statistics: {per_worker:#?}; contention: {:#?}",
+                    handle.contention_statistics()
+                )
+            },
+        );
     }
     for pid in &actors {
         handle.stop(*pid).unwrap();
@@ -385,10 +396,18 @@ fn reply(mut request: IngressRequest) -> RequestOutcome {
     request.wait(Duration::from_secs(5)).unwrap().unwrap()
 }
 
-fn wait_until(mut condition: impl FnMut() -> bool) {
+fn wait_until(condition: impl FnMut() -> bool) {
+    wait_until_or_report(condition, String::new);
+}
+
+/// Like `wait_until`, but on deadline panics with `report()` so CI failures
+/// carry scheduler state instead of a bare assertion.
+fn wait_until_or_report(mut condition: impl FnMut() -> bool, report: impl FnOnce() -> String) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !condition() {
-        assert!(Instant::now() < deadline, "scheduler progress deadline");
+        if Instant::now() >= deadline {
+            panic!("scheduler progress deadline: {}", report());
+        }
         std::thread::sleep(Duration::from_millis(1));
     }
 }

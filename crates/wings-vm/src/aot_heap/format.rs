@@ -50,7 +50,10 @@ pub(super) unsafe fn try_concat_in_place(
         {
             return Err(wings_abi::STATUS_INVALID_STRING);
         }
-        if left == right || heap.committed == Some(left) {
+        if left == right
+            || heap.committed == Some(left)
+            || !heap.heap.can_append_string_in_place(left)
+        {
             return Ok(None);
         }
         (left, right, right_bytes.len(), right_chars)

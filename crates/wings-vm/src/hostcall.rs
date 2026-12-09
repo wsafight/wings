@@ -102,6 +102,29 @@ impl HostcallResponse {
         })
     }
 
+    /// Takes ownership of an already-built response buffer instead of
+    /// copying it. The charge covers the buffer's full capacity, since that
+    /// is what stays allocated until the response is dropped.
+    pub fn from_vec(
+        account: &ResourceAccount,
+        max_bytes: usize,
+        data: Vec<u8>,
+    ) -> Result<Self, HostcallError> {
+        if data.len() > max_bytes || data.len() > MAX_HOSTCALL_PAYLOAD_BYTES {
+            return Err(HostcallError::PayloadTooLarge);
+        }
+        let charge = account
+            .reserve(Resources {
+                bytes: data.capacity() as u64,
+                ..Resources::default()
+            })
+            .map_err(HostcallError::ResourceExhausted)?;
+        Ok(Self {
+            data,
+            _charge: charge,
+        })
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         &self.data
     }
@@ -132,6 +155,12 @@ impl<'a> HostcallContext<'a> {
     pub fn respond(&self, bytes: &[u8]) -> Result<HostcallResponse, HostcallError> {
         self.check_control()?;
         HostcallResponse::from_bytes(self.account, self.max_response_bytes, bytes)
+    }
+
+    /// Like `respond`, but moves `bytes` into the response without copying.
+    pub fn respond_owned(&self, bytes: Vec<u8>) -> Result<HostcallResponse, HostcallError> {
+        self.check_control()?;
+        HostcallResponse::from_vec(self.account, self.max_response_bytes, bytes)
     }
 }
 
@@ -265,6 +294,36 @@ mod tests {
         let tenant = vm.tenant(limit).unwrap();
         let process = tenant.process(limit).unwrap();
         (vm, tenant, process)
+    }
+
+    #[test]
+    fn owned_response_charges_capacity_without_copying_and_enforces_limits() {
+        let (vm, _, process) = test_accounts(256);
+        let mut data = Vec::with_capacity(64);
+        data.extend_from_slice(b"abc");
+        let ptr = data.as_ptr();
+        let capacity = data.capacity() as u64;
+        let response = HostcallResponse::from_vec(&process, 16, data).unwrap();
+        assert_eq!(response.as_slice(), b"abc");
+        assert_eq!(
+            response.as_slice().as_ptr(),
+            ptr,
+            "owned response must not copy"
+        );
+        assert_eq!(response.charged_bytes(), capacity);
+        assert_eq!(vm.used().bytes, capacity);
+        drop(response);
+        assert_eq!(vm.used(), Resources::default());
+
+        assert_eq!(
+            HostcallResponse::from_vec(&process, 2, b"abc".to_vec()).err(),
+            Some(HostcallError::PayloadTooLarge)
+        );
+        assert!(matches!(
+            HostcallResponse::from_vec(&process, 16, Vec::with_capacity(512)),
+            Err(HostcallError::ResourceExhausted(_))
+        ));
+        assert_eq!(vm.used(), Resources::default());
     }
 
     #[test]

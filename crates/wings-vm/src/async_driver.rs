@@ -194,7 +194,7 @@ impl AsyncDriver {
             self.inner.wake.notify_one();
         }
         if self.spawn_workers() == 0 {
-            self.fail_pending_jobs();
+            self.fail_pending_jobs(wings_abi::STATUS_HOSTCALL_REJECTED);
         }
         Ok(request_id)
     }
@@ -234,7 +234,7 @@ impl AsyncDriver {
         threads.len()
     }
 
-    fn fail_pending_jobs(&self) {
+    fn fail_pending_jobs(&self, status: u32) {
         let jobs = {
             let mut state = self
                 .inner
@@ -245,11 +245,7 @@ impl AsyncDriver {
             state.inflight = state.inflight.saturating_sub(jobs.len());
             jobs
         };
-        for job in jobs {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                (job.on_complete)(job.request_id, wings_abi::STATUS_HOSTCALL_REJECTED, None);
-            }));
-        }
+        complete_without_running(jobs, status);
     }
 
     pub(crate) fn shutdown(&self) {
@@ -268,7 +264,9 @@ impl AsyncDriver {
             self.inner.wake.notify_all();
             jobs
         };
-        drop(dropped_jobs);
+        // Queued jobs never started: complete them as cancelled so every
+        // accepted submission still observes exactly one completion.
+        complete_without_running(dropped_jobs, wings_abi::STATUS_CANCELLED);
         let handles: Vec<_> = {
             let mut threads = self
                 .inner
@@ -280,6 +278,23 @@ impl AsyncDriver {
         for handle in handles {
             let _ = handle.join();
         }
+    }
+}
+
+fn complete_without_running(jobs: Vec<PendingJob>, status: u32) {
+    for job in jobs {
+        let PendingJob {
+            request_id,
+            payload,
+            _payload_charge,
+            on_complete,
+            ..
+        } = job;
+        drop(_payload_charge);
+        drop(payload);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            on_complete(request_id, status, None);
+        }));
     }
 }
 
@@ -377,7 +392,7 @@ mod tests {
             context.check_control()?;
             let mut out = payload.to_vec();
             out.reverse();
-            context.respond(&out)
+            context.respond_owned(out)
         }
     }
 
@@ -478,6 +493,46 @@ mod tests {
         assert_eq!(body, b"cba");
 
         driver.shutdown();
+        assert_eq!(vm.used(), baseline);
+    }
+
+    #[test]
+    fn async_driver_shutdown_completes_queued_jobs_as_cancelled() {
+        let limits = Resources {
+            bytes: 2 << 20,
+            processes: 4,
+            ..Resources::default()
+        };
+        let vm = ResourceAccount::vm(limits);
+        let tenant = vm.tenant_accounted(limits).unwrap();
+        let process = tenant.process_accounted(limits).unwrap();
+        let baseline = vm.used();
+        let driver = AsyncDriver::new(AsyncDriverConfig {
+            workers: 1,
+            max_inflight: 4,
+        });
+        driver.register(Arc::new(SlowReverseCapability {
+            delay: Duration::from_millis(100),
+        }));
+
+        let (tx, rx) = mpsc::channel();
+        let running = submit_for_test(&driver, &process, "io.reverse", &tx);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !driver.inner.queue.lock().unwrap().jobs.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let queued = submit_for_test(&driver, &process, "io.reverse", &tx);
+        driver.shutdown();
+
+        let mut results: Vec<_> = rx.try_iter().collect();
+        results.sort_by_key(|(id, _, _)| *id);
+        assert_eq!(results.len(), 2, "every accepted job must complete once");
+        assert_eq!(results[0].0, running);
+        assert_eq!(results[0].1, wings_abi::STATUS_OK);
+        assert_eq!(results[1].0, queued);
+        assert_eq!(results[1].1, wings_abi::STATUS_CANCELLED);
+        assert!(results[1].2.is_empty());
+        assert_eq!(driver.inner.queue.lock().unwrap().inflight, 0);
         assert_eq!(vm.used(), baseline);
     }
 
