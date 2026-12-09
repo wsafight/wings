@@ -76,6 +76,7 @@ impl Startup {
         } else if ((values.first() == Some(&b"run".as_slice())
             && matches!(values.len(), 3 | 5 | 7))
             || (values.first() == Some(&b"serve".as_slice())
+                && values.len() >= 3
                 && values.len() % 2 == 1
                 && values.len() <= MAX_ARGUMENTS))
             && values[1] == b"--trusted"
@@ -433,6 +434,8 @@ mod tests {
         for values in [
             vec![],
             vec![b"run".as_slice()],
+            vec![b"serve".as_slice()],
+            vec![b"serve", b"--trusted"],
             vec![b"--help", b"extra"],
             vec![b"run", b"--untrusted", b"artifact"],
             vec![b"run", b"--trusted", b"artifact", b"--max-steps"],
