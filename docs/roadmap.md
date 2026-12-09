@@ -31,6 +31,6 @@ Deferred beyond MVP: hot code swapping, transparent hibernation compaction, mult
 ## Post-MVP Milestones (M1–M5)
 
 - **M1–M2**: Multi-file `pub`/`import` modules, top-level `fn`/`pub fn`, algebraic `enum`, nested `match` patterns, nullable `T?`, typed `Reply<T>`/`ExitReason`, and actor-local generic `[T]` lists are implemented; next up are language-level declarative supervision specs, parameterized `spawn`, cross-actor non-`[int]` list serialization, and extended 30s/60s bare-metal soak campaigns.
-- **M3**: Evaluate adaptive cold/warm actor hibernation compaction and lower-overhead stack-root tables on million-session sparse workloads.
+- **M3**: Million-actor scale. Done: 21-bit actor capability slots (up to `2,097,152` actors per scheduler) and a segmented, on-demand process table, with `1,000,000` idle actors measured locally. Next: shrink per-actor control blocks (`SharedMailboxInner`, `FastSlot`, `AotHeap`, process accounts), charge lazily allocated mailbox segments as they grow and reclaim them from long-idle actors, per-actor-type mailbox and quota defaults for language `spawn`, scaling timer/monitor limits with capacity, deadline-indexed in-flight request maintenance, and a paired `million-idle` BEAM benchmark.
 - **M4**: Pilot production observability metrics and diagnostic tooling on real AI agent orchestration or session-gateway workloads.
 - **M5+**: Independently evaluate idle-boundary static code reload, bounded external I/O pools, Linux AArch64 support, and isolated out-of-process extension pools.
