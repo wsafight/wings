@@ -81,7 +81,9 @@ class WorkspaceVerification(unittest.TestCase):
 
     def test_timeout_keeps_original_limit_and_kills_process_group(self):
         path = self.executable("print('unused')")
-        with patch.object(workspace.subprocess, "Popen") as start:
+        with patch.object(workspace, "prime", return_value=0.0), \
+                patch.object(workspace, "process_group_snapshot", return_value=["123 123 R 0:30 0:30 harness"]), \
+                patch.object(workspace.subprocess, "Popen") as start:
             child = start.return_value
             child.pid = 123
             child.returncode = -signal.SIGKILL
@@ -92,8 +94,26 @@ class WorkspaceVerification(unittest.TestCase):
             kill.assert_called_once_with(123, signal.SIGKILL)
             self.assertTrue(start.call_args.kwargs["start_new_session"])
         self.assertEqual(record["status"], "timed_out")
+        self.assertEqual(record["process_group"], ["123 123 R 0:30 0:30 harness"])
         self.assertEqual(record["exit_code"], -signal.SIGKILL)
         self.assertIsNone(record["tests"])
+
+    def test_prime_runs_list_before_timed_run_and_bounds_startup(self):
+        path = self.executable(
+            "import sys\n"
+            "if sys.argv[1:] == ['--list']:\n"
+            f"    open({str(self.parent / 'primed')!r}, 'w').close()\n"
+            "    raise SystemExit(0)\n"
+            f"assert __import__('os').path.exists({str(self.parent / 'primed')!r})\n"
+            f"print({SUMMARY!r})"
+        )
+        record = workspace.execute(path, workspace.digest(path), self.parent / "primed.log")
+        self.assertEqual(record["status"], "passed")
+        self.assertGreaterEqual(record["prime_seconds"], 0)
+        with patch.object(workspace.subprocess, "run", side_effect=subprocess.TimeoutExpired("x", 120)):
+            record = workspace.execute(path, workspace.digest(path), self.parent / "stuck.log")
+        self.assertEqual(record["status"], "failed")
+        self.assertIn("did not start", record["error"])
 
     def test_reports_keep_inventory_failures_and_refuse_overwrite(self):
         path = self.executable("print('unused')")
