@@ -413,17 +413,20 @@ impl RecordHeap {
         let ByteStorage::Owned(vec) = &mut buffer.storage else {
             return None;
         };
+        if width == 0 || width > 8 {
+            return None;
+        }
         let end = offset.checked_add(width)?;
         if end > vec.len() {
             return None;
         }
         let mut saved = [0u8; 8];
         saved[..width].copy_from_slice(&vec[offset..end]);
-        if width == 8 {
-            vec[offset..end].copy_from_slice(&value.to_be_bytes());
-        } else {
-            vec[offset] = value as u8;
-        }
+        // Writes follow the big-endian contract of i64_at/set_i64: the value's
+        // low `width` bytes, most significant first. Widths 2–7 previously
+        // wrote only the single lowest byte while the restore path copied all
+        // `width` bytes back.
+        vec[offset..end].copy_from_slice(&value.to_be_bytes()[8 - width..]);
         Some(saved)
     }
 
