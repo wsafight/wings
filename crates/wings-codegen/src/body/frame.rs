@@ -1,6 +1,6 @@
 use super::*;
 use crate::emit::{BudgetVars, ShadowRoots, flush_budget};
-use crate::llvm::{CallConv, Context, FramePolicy};
+use crate::llvm::{Context, FramePolicy};
 
 pub(super) fn import_runtime_signatures(
     module: &ObjectModule,
@@ -285,7 +285,6 @@ pub(super) fn configure_body_signature(
             signature.returns = vec![AbiParam::new(types::I32)];
         }
         BodyKind::Procedure { arity, .. } => {
-            signature.call_conv = CallConv::Tail;
             signature.params = vec![AbiParam::new(types::I64); arity];
             signature.returns = vec![AbiParam::new(types::I32), AbiParam::new(types::I64)];
         }
