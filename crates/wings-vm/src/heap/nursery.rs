@@ -146,11 +146,11 @@ impl RecordHeap {
                 *recycled = Some(spare.into_byte_buffer(self.identity, &self.account));
             }
         }
-        let mut spare_bytes = 0u64;
-        for spare in self.spare_buffers.drain(..) {
-            spare_bytes += u64::from(spare.charged_bytes);
-        }
-        self.account.refund_bytes(spare_bytes);
+        // Secure the worklist before draining spare buffers, for the same
+        // reason as the major collection: the worklist is a native allocation
+        // unaffected by account refunds, and an early exit (no young slots or
+        // allocation failure) must not throw away recycled spare buffers for
+        // a collection that never ran.
         if !self.has_young() {
             self.nursery.record_minor();
             return Ok(CollectionStats {
@@ -172,6 +172,12 @@ impl RecordHeap {
                 });
             }
         }
+
+        let mut spare_bytes = 0u64;
+        for spare in self.spare_buffers.drain(..) {
+            spare_bytes += u64::from(spare.charged_bytes);
+        }
+        self.account.refund_bytes(spare_bytes);
 
         let mut mark_bits = [0u64; MARK_BITMAP_WORDS];
         let mut pending = 0usize;

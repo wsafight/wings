@@ -57,11 +57,11 @@ impl RecordHeap {
                             *recycled = Some(spare.into_byte_buffer(self.identity, &self.account));
                         }
                     }
-                    let mut spare_bytes = 0u64;
-                    for spare in self.spare_buffers.drain(..) {
-                        spare_bytes += u64::from(spare.charged_bytes);
-                    }
-                    self.account.refund_bytes(spare_bytes);
+                    // Secure the worklist before draining spare buffers: the
+                    // worklist is a native allocation unaffected by account
+                    // refunds, so draining first cannot help it succeed, and
+                    // an abort would otherwise throw away the recycled buffers
+                    // for a collection that never ran.
                     let cap = self.slots.len();
                     if roots.count > 0 && self.worklist.as_ref().is_none_or(|w| w.len() < cap) {
                         match allocate_array(cap, 0u16) {
@@ -75,6 +75,11 @@ impl RecordHeap {
                             }
                         }
                     }
+                    let mut spare_bytes = 0u64;
+                    for spare in self.spare_buffers.drain(..) {
+                        spare_bytes += u64::from(spare.charged_bytes);
+                    }
+                    self.account.refund_bytes(spare_bytes);
                 }
                 let end = (collection.cursor + WORK_CHUNK).min(roots.count);
                 for &encoded in &roots.slots[collection.cursor..end] {
