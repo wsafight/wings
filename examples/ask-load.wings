@@ -1,0 +1,31 @@
+actor AskLoad {
+  state replied = 0
+  state timed_out = 0
+  state other = 0
+  state spun = 0
+
+  on fire(count: int, timeout: int, work: int) -> int {
+    let child = spawn();
+    let sent = 0;
+    while sent < count {
+      child.ask(slow(work), timeout: timeout, then: completed);
+      sent = sent + 1
+    };
+    sent
+  }
+  on slow(work: int) -> int {
+    spun = 0;
+    while spun < work { spun = spun + 1 };
+    spun
+  }
+  on reply completed(id: req, res: Reply<int>) {
+    match res {
+      Reply::Ok(value) => { replied = replied + 1 },
+      Reply::Timeout => { timed_out = timed_out + 1 },
+      _ => { other = other + 1 }
+    }
+  }
+  on done -> int { replied + timed_out + other }
+  on replies -> int { replied }
+  on timeouts -> int { timed_out }
+}

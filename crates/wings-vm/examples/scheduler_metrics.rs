@@ -1,5 +1,5 @@
 //! Metrics scrape cost at scale: how long `SchedulerHandle::metrics()` takes
-//! with 1k..1M live actors, and how a 1 kHz scraper changes the service
+//! with 1,000 to 1,000,000 live actors, and how a 1 kHz scraper changes the service
 //! latency of a closed-loop request stream. Reuses the `scheduler-sparse`
 //! artifact (`inc` / `get` handlers).
 
@@ -79,7 +79,7 @@ fn run(directory: &Path, count: usize, window: Duration) -> Result<(), String> {
     let target = pids[0];
 
     // One closed-loop request stream keeps a message billed to the tenant, so
-    // an uncached `metrics()` scan has to walk every live actor.
+    // a `metrics()` call without a cached scan has to walk every live actor.
     let stream = |window: Duration, scrape: bool| -> Result<(Vec<u64>, Vec<u64>), String> {
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| {
