@@ -350,7 +350,8 @@ fn scheduler_timer_yields_have_worker_and_pid_identity_without_losing_cleanup() 
             .unwrap();
     }
     for worker in 0..2 {
-        wait_until_or_report(
+        wait_until_deadline_or_report(
+            Duration::from_secs(30),
             || handle.yield_statistics(worker).unwrap().unwrap().dropped > 0,
             || {
                 let per_worker: Vec<_> = (0..2)
@@ -407,7 +408,20 @@ fn wait_until(condition: impl FnMut() -> bool) {
 /// Like `wait_until`, but on deadline panics with `report()` so CI failures
 /// carry scheduler state instead of a bare assertion.
 fn wait_until_or_report(mut condition: impl FnMut() -> bool, report: impl FnOnce() -> String) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    wait_until_deadline_or_report(Duration::from_secs(5), condition, report)
+}
+
+/// Shared CI runners are heavily oversubscribed: a preempted spinner can
+/// need far longer than five seconds to accumulate a second yield behind
+/// sibling test load, even though nothing is stuck. Tests whose semantics
+/// are identity/cleanup rather than a five-second timing contract use this
+/// longer deadline.
+fn wait_until_deadline_or_report(
+    timeout: Duration,
+    mut condition: impl FnMut() -> bool,
+    report: impl FnOnce() -> String,
+) {
+    let deadline = Instant::now() + timeout;
     while !condition() {
         if Instant::now() >= deadline {
             panic!("scheduler progress deadline: {}", report());
