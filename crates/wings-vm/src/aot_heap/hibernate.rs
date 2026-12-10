@@ -53,7 +53,7 @@ impl AotHeap {
     pub(super) fn valid_cached_empty_list(&self) -> Option<HeapRef> {
         self.cached_empty_list.filter(|&reference| {
             self.heap
-                .has_layout(reference, self.empty_list)
+                .has_layout(reference, self.heap.layout_for_index(0))
                 .unwrap_or(false)
         })
     }

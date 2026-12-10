@@ -242,6 +242,33 @@ pub struct Program {
     pub handlers: Vec<Handler>,
 }
 
+impl Program {
+    /// Conservative heap requirement: any reference-typed state, handler
+    /// signature, function signature or instruction value means the actor
+    /// may allocate on, or import into, its managed heap.
+    pub fn uses_heap(&self) -> bool {
+        let function_uses_heap = |function: &Function| {
+            function
+                .instructions
+                .iter()
+                .any(|instruction| instruction.ty.is_reference())
+        };
+        self.state.is_reference()
+            || function_uses_heap(&self.initializer)
+            || self.handlers.iter().any(|handler| {
+                handler.parameters.iter().any(|(_, ty)| ty.is_reference())
+                    || handler.reply.is_some_and(ValueType::is_reference)
+                    || handler.completion.is_some_and(ValueType::is_reference)
+                    || function_uses_heap(&handler.function)
+            })
+            || self.functions.iter().any(|procedure| {
+                procedure.result.is_reference()
+                    || procedure.parameters.iter().any(|(_, ty)| ty.is_reference())
+                    || function_uses_heap(&procedure.function)
+            })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Procedure {
     pub name: String,

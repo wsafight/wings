@@ -1879,6 +1879,13 @@ def main():
         )
         assert "stack" in deep_str_fail.stderr or "heap" in deep_str_fail.stderr, deep_str_fail.stderr
 
+        spawn_policy = parent / "spawn-policy"
+        command([COMPILER, "build-app", ROOT / "examples/spawn-policy.wings", "-o", spawn_policy])
+        policy = json.loads(example("spawn_policy", spawn_policy).stdout)
+        assert policy["record_child_spawned"] is True and policy["resources_released"] is True
+        assert policy["scalar_child_bytes_under_wide_parent"] <= policy["scalar_child_bytes"] + 1024
+        print("Spawn policy verified: heap-free parent spawns record-state child; scalar child skips parent heap and wide mailbox; cleanup")
+
         multi_bundle = parent / "multi-app"
         command([COMPILER, "build-app", ROOT / "examples/multi-actor-app.wings", "-o", multi_bundle])
         serve_proc = subprocess.Popen(

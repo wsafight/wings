@@ -139,7 +139,7 @@ impl RequestHub {
                 }
             }
         }
-        inner.retire_local(local_idx);
+        inner.retire_local(self, local_idx);
         self.sync_shard_counts(shard, &inner);
         item
     }
@@ -153,7 +153,7 @@ impl RequestHub {
                 pending.delivering = false;
                 pending.publisher = false;
             }
-            inner.retire_local(local_idx);
+            inner.retire_local(self, local_idx);
             self.sync_shard_counts(shard, &inner);
         }
         self.completions_pending.fetch_sub(1, Ordering::AcqRel);
@@ -169,7 +169,7 @@ impl RequestHub {
                 pending.owner_retired = true;
                 pending.publisher = false;
             }
-            inner.retire_local(local_idx);
+            inner.retire_local(self, local_idx);
             self.sync_shard_counts(shard, &inner);
         }
         self.completions_pending.fetch_sub(1, Ordering::AcqRel);
@@ -200,7 +200,7 @@ impl RequestHub {
             } else {
                 retired_drop = Some(completion);
             }
-            inner.retire_local(local_idx);
+            inner.retire_local(self, local_idx);
             self.sync_shard_counts(shard, &inner);
         } else {
             retired_drop = Some(completion);
@@ -262,7 +262,7 @@ impl RequestHub {
         } else {
             None
         };
-        inner.refresh_slot_bits(local_idx);
+        inner.refresh_slot_bits_indexed(self, local_idx);
         self.sync_shard_counts(shard, &inner);
         Ok(item)
     }
@@ -296,7 +296,7 @@ impl RequestHub {
                 RequestOutcome::Cancelled
             });
         }
-        inner.refresh_slot_bits(local_idx);
+        inner.refresh_slot_bits_indexed(self, local_idx);
         self.sync_shard_counts(shard, &inner);
         Ok(())
     }
@@ -323,7 +323,7 @@ impl RequestHub {
             }
             pending.publisher = false;
         }
-        inner.retire_local(local_idx);
+        inner.retire_local(self, local_idx);
         self.sync_shard_counts(shard, &inner);
     }
 
@@ -341,43 +341,37 @@ impl RequestHub {
                 continue;
             }
             let mut inner = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
-            for w in 0..inner.words {
-                let mut waiting = inner.maybe_active[w] & !inner.ready_bits[w];
-                while waiting != 0 {
-                    let bit = waiting.trailing_zeros() as usize;
-                    waiting &= waiting - 1;
-                    let local_idx = (w << 6) + bit;
-                    if local_idx >= inner.slots.len() {
-                        continue;
-                    }
-                    let slot_generation = inner.slots[local_idx].generation;
-                    let mut changed = false;
-                    if let Some(pending) = &mut inner.slots[local_idx].pending {
-                        if pending.outcome.is_none()
-                            && pending.completion.is_some()
-                            && !pending.delivering
-                            && !pending.owner_retired
-                            && now >= pending.deadline
-                        {
-                            pending.outcome = Some(RequestOutcome::TimedOut);
-                            let completion = pending.completion.take().expect("armed completion");
-                            pending.delivering = true;
-                            out.push(ReadyDelivery {
-                                global_index: self.join_index(shard_idx, local_idx),
-                                generation: slot_generation,
-                                owner: pending.owner,
-                                capability: pending.capability,
-                                outcome: RequestOutcome::TimedOut,
-                                completion,
-                            });
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        inner.refresh_slot_bits(local_idx);
+            let mut expired = Vec::new();
+            inner.pop_due_deadlines(now_ns, &mut expired);
+            for local_idx in expired {
+                if local_idx >= inner.slots.len() {
+                    continue;
+                }
+                let slot_generation = inner.slots[local_idx].generation;
+                if let Some(pending) = &mut inner.slots[local_idx].pending {
+                    if pending.outcome.is_none()
+                        && pending.completion.is_some()
+                        && !pending.delivering
+                        && !pending.owner_retired
+                        && now >= pending.deadline
+                    {
+                        pending.outcome = Some(RequestOutcome::TimedOut);
+                        let completion = pending.completion.take().expect("armed completion");
+                        pending.delivering = true;
+                        out.push(ReadyDelivery {
+                            global_index: self.join_index(shard_idx, local_idx),
+                            generation: slot_generation,
+                            owner: pending.owner,
+                            capability: pending.capability,
+                            outcome: RequestOutcome::TimedOut,
+                            completion,
+                        });
+                        inner.refresh_slot_bits_indexed(self, local_idx);
                     }
                 }
             }
+            // Stale entries may have been lazily dropped even when nothing
+            // expired, so republish the shard summary unconditionally.
             self.sync_shard_counts(shard, &inner);
         }
     }

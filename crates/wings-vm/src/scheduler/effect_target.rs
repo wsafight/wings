@@ -396,29 +396,15 @@ impl EffectSendTarget {
                 {
                     return Some(wings_abi::STATUS_SPAWN_REJECTED);
                 }
-                let limits = self.mailbox.inner.account.limit();
-                let capacity = self.mailbox.capacity();
-                let heap_records = self
-                    .mailbox
-                    .inner
-                    .heap_records
-                    .map(|n| usize::from(n.get()));
                 let spawned = if request.operation == wings_abi::EFFECT_SPAWN_SELF {
-                    self.shared.spawn_actor(
-                        &self.mailbox.inner.module,
-                        limits,
-                        capacity,
-                        heap_records,
-                        None,
-                        None,
-                    )
+                    self.shared
+                        .spawn_child(&self.mailbox.inner.module, &self.mailbox)
                 } else {
                     let Some(target_mod) = self.shared.registered_module(request.handler as usize)
                     else {
                         return Some(wings_abi::STATUS_SPAWN_REJECTED);
                     };
-                    self.shared
-                        .spawn_actor(&target_mod, limits, capacity, heap_records, None, None)
+                    self.shared.spawn_child(&target_mod, &self.mailbox)
                 };
                 match spawned {
                     Ok((_, child_capability)) => {

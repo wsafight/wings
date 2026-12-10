@@ -25,6 +25,8 @@ fn fixture(workers: usize, capacity: usize) -> (ResourceAccount, ResourceAccount
             slice_samples: 0,
             lock_statistics: false,
             lock_statistics_sample_stride: 1,
+            max_timers: 1024,
+            max_monitors: 1024,
         },
     )
     .unwrap();
@@ -332,6 +334,8 @@ fn scheduler_timer_yields_have_worker_and_pid_identity_without_losing_cleanup() 
             lock_statistics_sample_stride: 1,
             slice_steps: u64::MAX,
             quantum: Duration::from_millis(1),
+            max_timers: 1024,
+            max_monitors: 1024,
         },
     )
     .unwrap();

@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use super::super::{SchedulerPid, TimerEntry};
+use super::super::SchedulerPid;
+use super::TimerEntry;
 
 const WHEEL_SLOTS: usize = 64;
 const WHEEL_MASK: u64 = (WHEEL_SLOTS - 1) as u64;

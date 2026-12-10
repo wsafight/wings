@@ -673,6 +673,7 @@ mod tests {
                 source_parameters: None,
                 completion: None,
             }],
+            uses_heap: true,
         };
         let module = ScalarModule {
             inner: Arc::new(ModuleData {
@@ -779,6 +780,7 @@ mod tests {
                 source_parameters: None,
                 completion: None,
             }],
+            uses_heap: true,
         };
         let module = ScalarModule {
             inner: Arc::new(ModuleData {
@@ -895,6 +897,7 @@ mod tests {
                     records: Vec::new(),
                     state: wings_abi::ValueType::Int,
                     handlers: vec![],
+                    uses_heap: true,
                 },
                 initializer: entry,
                 entries: Box::new([]),

@@ -116,3 +116,38 @@ fn scheduler_spawns_and_addresses_actors_past_sixteen_thousand_slots() {
     drop((scheduler, handle, module, tenant));
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn large_mailboxes_charge_segments_as_they_fill_and_refund_on_exit() {
+    let limits = tenant_limits(1 << 30, 8);
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 4,
+            requests: 4,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let module = module();
+    let before = vm.used().bytes;
+    let small = handle.spawn(&module, actor_limits(), 1).unwrap();
+    let small_cost = vm.used().bytes - before;
+    let large = handle.spawn(&module, actor_limits(), 256).unwrap();
+    let large_cost = vm.used().bytes - before - small_cost;
+    // The difference is the claim stash (8 envelopes) and the segment
+    // directory; the 256-slot ring itself (about 18 KiB) is not precharged.
+    assert!(
+        large_cost < small_cost + 2048,
+        "a 256-slot mailbox must not precharge its full ring ({large_cost} vs {small_cost})"
+    );
+    for pid in [small, large] {
+        handle.stop(pid).unwrap();
+    }
+    drop((scheduler, handle, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}

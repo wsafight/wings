@@ -471,7 +471,7 @@ impl Invocation {
         if process
             .heap
             .as_ref()
-            .is_some_and(|heap| !pool.is_for_process(&heap.account))
+            .is_some_and(|heap| !pool.is_for_process(heap.account()))
         {
             return Err("AOT heap execution requires its process-accounted stack pool".into());
         }

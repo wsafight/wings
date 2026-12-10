@@ -160,6 +160,16 @@ pub struct Manifest {
     pub handlers: Vec<Handler>,
     #[serde(default)]
     pub records: Vec<wings_abi::RecordSchema>,
+    /// Whether any state, handler signature or instruction of this actor
+    /// touches the managed heap. Language `spawn` gives a child a heap only
+    /// when its own actor type needs one, instead of copying the parent's.
+    /// Missing in hand-written manifests means `true` (always safe).
+    #[serde(default = "manifest_uses_heap_default")]
+    pub uses_heap: bool,
+}
+
+fn manifest_uses_heap_default() -> bool {
+    true
 }
 
 pub fn handler_symbol(index: usize) -> String {
@@ -409,6 +419,7 @@ mod tests {
             state: ValueType::Int,
             handlers: vec![],
             records: vec![],
+            uses_heap: true,
         };
         for hostile_actor in ["../evil", "a/b", "a\\b", ".hidden", "A.B"] {
             let bundle = BundleManifest {

@@ -113,12 +113,8 @@ impl ByteUndo {
 }
 
 pub(crate) struct AotHeap {
-    pub(crate) account: ResourceAccount,
     heap: RecordHeap,
     roots: ShadowRoots,
-    empty_list: RecordLayout,
-    cons_list: RecordLayout,
-    cons_ref_list: RecordLayout,
     cached_empty_list: Option<HeapRef>,
     committed: Option<HeapRef>,
     incoming_mask: u64,
@@ -132,7 +128,9 @@ pub(crate) struct AotHeap {
 
 impl Drop for AotHeap {
     fn drop(&mut self) {
-        self.account.refund_bytes(u64::from(self.metadata_bytes));
+        self.heap
+            .account
+            .refund_bytes(u64::from(self.metadata_bytes));
     }
 }
 
@@ -166,6 +164,11 @@ enum ShadowRootError {
 }
 
 impl AotHeap {
+    #[inline]
+    pub(crate) fn account(&self) -> &ResourceAccount {
+        &self.heap.account
+    }
+
     pub(crate) fn byte_state_snapshot(&self) -> Option<crate::ByteStateSnapshot> {
         let bytes = self.heap.bytes(self.committed?).ok()?;
         let mut prefix = [0; 32];
@@ -210,9 +213,6 @@ impl AotHeap {
                 - std::mem::size_of::<ShadowRoots>()) as u64,
             ..Resources::default()
         })?;
-        let empty_list = heap.layout_for_index(0);
-        let cons_list = heap.layout_for_index(1);
-        let cons_ref_list = heap.layout_for_index(2);
         let roots = ShadowRoots::with_state_root(&heap)?;
         let pointer = unsafe { alloc(Layout::new::<Self>()) }.cast::<Self>();
         if pointer.is_null() {
@@ -222,12 +222,8 @@ impl AotHeap {
             u32::try_from(metadata.into_raw_bytes()).expect("AOT heap metadata bytes fits in u32");
         unsafe {
             pointer.write(Self {
-                account: account.clone(),
                 heap,
                 roots,
-                empty_list,
-                cons_list,
-                cons_ref_list,
                 cached_empty_list: None,
                 committed: None,
                 incoming_mask: 0,
@@ -388,9 +384,15 @@ impl AotHeap {
 
     fn list_reference(&self, encoded: u64) -> Result<HeapRef, String> {
         let reference = self.heap.import_reference(encoded)?;
-        if !self.heap.has_layout(reference, self.empty_list)?
-            && !self.heap.has_layout(reference, self.cons_list)?
-            && !self.heap.has_layout(reference, self.cons_ref_list)?
+        if !self
+            .heap
+            .has_layout(reference, self.heap.layout_for_index(0))?
+            && !self
+                .heap
+                .has_layout(reference, self.heap.layout_for_index(1))?
+            && !self
+                .heap
+                .has_layout(reference, self.heap.layout_for_index(2))?
         {
             return Err("expected a list node".into());
         }
@@ -508,7 +510,7 @@ impl AotHeap {
             .map_err(|_| STATUS_INVALID_ROOT)?;
         if self
             .heap
-            .has_layout(reference, self.empty_list)
+            .has_layout(reference, self.heap.layout_for_index(0))
             .map_err(|_| STATUS_INVALID_ROOT)?
         {
             return Ok(None);

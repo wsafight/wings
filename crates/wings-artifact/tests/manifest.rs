@@ -178,6 +178,7 @@ fn manifest() -> Manifest {
             source_parameters: None,
             completion: None,
         }],
+        uses_heap: true,
     }
 }
 

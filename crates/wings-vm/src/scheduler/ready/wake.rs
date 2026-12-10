@@ -93,7 +93,7 @@ impl RunQueues {
             if exec.retired {
                 continue;
             }
-            if exec.owner.is_none() {
+            if exec.owner().is_none() {
                 mailbox.set_active_or_queued(false);
             }
             let slot = mailbox.inner.pid.slot as usize;
@@ -113,7 +113,7 @@ impl RunQueues {
             if let Some(mailbox) = removed {
                 let mut exec = mailbox.exec_lock();
                 exec.queued = false;
-                if exec.owner.is_none() {
+                if exec.owner().is_none() {
                     mailbox.set_active_or_queued(false);
                 }
                 return;

@@ -122,7 +122,7 @@ pub(super) fn new_coroutine(
                         .as_ref()
                         .ok_or(wings_abi::STATUS_INVALID_ROOT)
                         .and_then(|heap| {
-                            IntListReply::copy(&heap.account, payload.values.as_slice())
+                            IntListReply::copy(heap.account(), payload.values.as_slice())
                                 .map_err(|_| wings_abi::STATUS_HEAP_EXHAUSTED)
                         });
                     match copied {
@@ -186,7 +186,7 @@ pub(super) fn new_coroutine(
                 )
             } {
                 Ok(payload) => {
-                    let account = heap.as_ref().map(|heap| heap.account.clone());
+                    let account = heap.as_ref().map(|heap| heap.account().clone());
                     let result =
                         account
                             .ok_or(wings_abi::STATUS_INVALID_ROOT)

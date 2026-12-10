@@ -46,6 +46,14 @@ struct RequestShardInner {
     ready_bits: Box<[u64]>,
     words: usize,
     free_hint: usize,
+    /// Deadline-ordered index of armed waiting requests, keyed by
+    /// `(deadline_ns, insertion_seq)` so maintenance and expiry pops only
+    /// visit the due prefix instead of scanning every active slot. Entries
+    /// are validated against `(slot generation, still armed)` when visited;
+    /// completions delivered or retired early leave stale entries that are
+    /// dropped lazily at or after their deadline.
+    deadline_index: std::collections::BTreeMap<(u64, u32), (u32, u64)>,
+    deadline_seq: u32,
 }
 
 impl RequestShardInner {
@@ -85,7 +93,85 @@ impl RequestShardInner {
             ready_bits,
             words,
             free_hint: 0,
+            deadline_index: std::collections::BTreeMap::new(),
+            deadline_seq: 0,
         })
+    }
+
+    /// Refreshes the slot's bitmaps and keeps the deadline index coherent:
+    /// a newly armed slot is (re-)inserted, a de-armed slot has its own
+    /// entry removed. A duplicate entry can only arise for the identical
+    /// deadline (staging fields never change afterwards), so a repeated
+    /// deadline pop visits an already-outcomed slot and harmlessly skips —
+    /// never a premature timeout.
+    #[inline]
+    fn refresh_slot_bits_indexed(&mut self, hub: &RequestHub, local_idx: usize) {
+        self.remove_deadline_entry(hub, local_idx);
+        self.refresh_slot_bits(local_idx);
+        if self.slots[local_idx]
+            .pending
+            .as_ref()
+            .is_some_and(Self::is_armed)
+        {
+            self.index_deadline(hub, local_idx);
+        }
+    }
+
+    /// An armed waiting request: no outcome yet, an owner-side completion
+    /// staged, and not mid-delivery. Exactly these requests can time out.
+    #[inline]
+    fn is_armed(pending: &crate::scheduler::envelope::Pending) -> bool {
+        pending.outcome.is_none() && pending.completion.is_some() && !pending.delivering
+    }
+
+    /// Inserts or refreshes the deadline index entry for an armed request.
+    #[inline]
+    fn index_deadline(&mut self, hub: &RequestHub, local_idx: usize) {
+        let slot = &self.slots[local_idx];
+        if let Some(pending) = slot.pending.as_ref().filter(|p| Self::is_armed(p)) {
+            let key = (hub.deadline_ns(pending.deadline), self.deadline_seq);
+            self.deadline_seq = self.deadline_seq.wrapping_add(1);
+            self.deadline_index
+                .insert(key, (local_idx as u32, slot.generation));
+        }
+    }
+
+    /// Removes the leading entry for `local_idx` if it names this slot.
+    /// Stale entries for already-retired generations are dropped lazily.
+    #[inline]
+    fn remove_deadline_entry(&mut self, hub: &RequestHub, local_idx: usize) {
+        if let Some(pending) = self.slots[local_idx].pending.as_ref() {
+            let ns = hub.deadline_ns(pending.deadline);
+            if let Some((&key, _)) = self
+                .deadline_index
+                .range((ns, 0)..=(ns, u32::MAX))
+                .find(|(_, v)| v.0 as usize == local_idx)
+            {
+                self.deadline_index.remove(&key);
+            }
+        }
+    }
+
+    /// Drains the deadline-index prefix up to `now_ns`, keeping only entries
+    /// whose slot is still armed at the same generation.
+    fn pop_due_deadlines(&mut self, now_ns: u64, out: &mut Vec<usize>) {
+        while let Some((&(key_ns, _), &(idx, generation))) = self.deadline_index.first_key_value() {
+            if key_ns > now_ns {
+                break;
+            }
+            self.deadline_index.pop_first();
+            let local_idx = idx as usize;
+            if local_idx >= self.slots.len() {
+                continue;
+            }
+            let slot = &self.slots[local_idx];
+            if slot.generation != generation {
+                continue;
+            }
+            if slot.pending.as_ref().is_some_and(Self::is_armed) {
+                out.push(local_idx);
+            }
+        }
     }
 
     #[inline]
@@ -115,33 +201,23 @@ impl RequestShardInner {
         }
     }
 
-    fn summary(&self, hub: &RequestHub) -> (usize, usize, u64) {
+    fn summary(&self, _hub: &RequestHub) -> (usize, usize, u64) {
         let mut active = 0usize;
         let mut ready = 0usize;
-        let mut earliest = u64::MAX;
         for w in 0..self.words {
-            let act = self.maybe_active[w];
-            let rdy = self.ready_bits[w];
-            active += act.count_ones() as usize;
-            ready += rdy.count_ones() as usize;
-            let mut armed_waiting = act & !rdy;
-            while armed_waiting != 0 {
-                let bit = armed_waiting.trailing_zeros() as usize;
-                armed_waiting &= armed_waiting - 1;
-                let idx = (w << 6) + bit;
-                if let Some(p) = self.slots[idx].pending.as_ref() {
-                    if p.outcome.is_none() && p.completion.is_some() && !p.delivering {
-                        earliest = earliest.min(hub.deadline_ns(p.deadline));
-                    }
-                }
-            }
+            active += self.maybe_active[w].count_ones() as usize;
+            ready += self.ready_bits[w].count_ones() as usize;
         }
+        let earliest = self
+            .deadline_index
+            .first_key_value()
+            .map_or(u64::MAX, |((ns, _), _)| *ns);
         (active, ready, earliest)
     }
 
-    fn retire_local(&mut self, local_idx: usize) {
+    fn retire_local(&mut self, hub: &RequestHub, local_idx: usize) {
         retire_request(&mut self.slots[local_idx]);
-        self.refresh_slot_bits(local_idx);
+        self.refresh_slot_bits_indexed(hub, local_idx);
     }
 }
 
@@ -315,7 +391,7 @@ impl RequestHub {
         let (shard_idx, local_idx) = self.split_index(global_index);
         let shard = &self.shards[shard_idx];
         let mut inner = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.refresh_slot_bits(local_idx);
+        inner.refresh_slot_bits_indexed(self, local_idx);
         self.sync_shard_counts(shard, &inner);
     }
 
@@ -331,7 +407,7 @@ impl RequestHub {
             self.completions_pending.fetch_add(1, Ordering::AcqRel);
         }
         inner.slots[local_idx].pending = Some(pending);
-        inner.refresh_slot_bits(local_idx);
+        inner.refresh_slot_bits_indexed(self, local_idx);
         self.sync_shard_counts(shard, &inner);
     }
 
@@ -360,7 +436,7 @@ impl RequestHub {
                 }
             }
         }
-        inner.retire_local(local_idx);
+        inner.retire_local(self, local_idx);
         self.sync_shard_counts(shard, &inner);
         ready
     }
@@ -375,7 +451,7 @@ impl RequestHub {
                 self.completions_pending.fetch_sub(1, Ordering::AcqRel);
             }
         }
-        inner.refresh_slot_bits(local_idx);
+        inner.refresh_slot_bits_indexed(self, local_idx);
         self.sync_shard_counts(shard, &inner);
         taken
     }
@@ -387,6 +463,7 @@ impl RequestHub {
                 inner.slots[idx].pending = None;
                 inner.refresh_slot_bits(idx);
             }
+            inner.deadline_index.clear();
             inner.free_hint = 0;
             self.sync_shard_counts(shard, &inner);
         }
@@ -431,7 +508,7 @@ impl RequestHub {
                             }
                         }
                     }
-                    inner.retire_local(idx);
+                    inner.retire_local(self, idx);
                 }
             }
             self.sync_shard_counts(shard, &inner);
@@ -461,7 +538,7 @@ impl RequestHub {
         } else if had_comp && !has_comp {
             self.completions_pending.fetch_sub(1, Ordering::AcqRel);
         }
-        inner.refresh_slot_bits(local_idx);
+        inner.refresh_slot_bits_indexed(self, local_idx);
         self.sync_shard_counts(shard, &inner);
         res
     }
