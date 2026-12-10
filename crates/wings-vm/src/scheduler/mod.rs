@@ -207,6 +207,8 @@ pub(crate) struct Shared {
     lock_observations: Box<[locks::WorkerLockObservation]>,
     contention_observation: Option<Arc<locks::LockContentionObservation>>,
     fault_log: crate::telemetry::FaultLog,
+    /// Last full mailbox scan used by `metrics()` at large actor counts.
+    queued_scan_cache: std::sync::Mutex<Option<(Instant, usize)>>,
     host_capabilities: crate::HostCapabilityRegistry,
     async_driver: crate::async_driver::AsyncDriver,
     suspended_steal: Mutex<std::collections::VecDeque<run::Running>>,
@@ -466,6 +468,7 @@ impl Scheduler {
             )?,
             contention_observation,
             fault_log: crate::telemetry::FaultLog::default(),
+            queued_scan_cache: std::sync::Mutex::new(None),
             host_capabilities: crate::HostCapabilityRegistry::with_builtins(),
             async_driver: crate::async_driver::AsyncDriver::new(crate::AsyncDriverConfig::default()),
             suspended_steal: crate::native_sync::mutex(std::collections::VecDeque::new()),
