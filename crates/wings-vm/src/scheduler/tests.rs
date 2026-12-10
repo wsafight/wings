@@ -3526,3 +3526,72 @@ fn push_admitted_returns_envelope_when_mailbox_is_full() {
     drop((handle, scheduler, module, tenant));
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn spawn_child_clamps_defaults_and_honors_actor_spawn_policy() {
+    let limits = Resources {
+        bytes: 64 << 20,
+        processes: 32,
+        messages: 512,
+        requests: 256,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 16,
+            requests: 64,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let module = module();
+    let parent_pid = handle.spawn(&module, limits, 128).unwrap();
+
+    // Default child: mailbox clamped to CHILD_MAILBOX, limits clamped to bounded defaults.
+    let parent_mailbox = {
+        let state = handle.shared.lock();
+        state.actor(handle.shared.identity, parent_pid).unwrap().mailbox.clone()
+    };
+    let (default_child, _) = handle.shared.spawn_child(&module, &parent_mailbox).unwrap();
+    {
+        let state = handle.shared.lock();
+        let child = state.actor(handle.shared.identity, default_child).unwrap();
+        assert_eq!(child.mailbox.capacity(), CHILD_MAILBOX);
+        assert_eq!(child.account().limit().bytes, CHILD_DEFAULT_BYTES);
+        assert_eq!(child.account().limit().messages, CHILD_MAILBOX as u64);
+        assert_eq!(child.account().limit().requests, CHILD_DEFAULT_REQUESTS);
+        assert_eq!(child.account().limit().processes, 1);
+    }
+
+    // Custom per-actor policy overrides mailbox and limits.
+    let custom_limits = Resources {
+        bytes: 2 << 20,
+        processes: 1,
+        messages: 32,
+        requests: 12,
+    };
+    handle
+        .set_actor_policy(
+            &module,
+            ActorSpawnPolicy {
+                mailbox: Some(24),
+                heap_records: None,
+                limits: Some(custom_limits),
+            },
+        )
+        .unwrap();
+    let (policy_child, _) = handle.shared.spawn_child(&module, &parent_mailbox).unwrap();
+    {
+        let state = handle.shared.lock();
+        let child = state.actor(handle.shared.identity, policy_child).unwrap();
+        assert_eq!(child.mailbox.capacity(), 24);
+        assert_eq!(child.account().limit(), custom_limits);
+    }
+
+    drop((parent_mailbox, handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}

@@ -1,31 +1,60 @@
 use super::*;
 
 impl Shared {
-    /// Language-level `spawn`: derives the child's configuration from its own
-    /// actor type rather than copying the parent's.
+    /// Looks up an explicit per-actor spawn policy for `target`, if registered.
+    fn actor_policy(&self, target: &ScalarModule) -> Option<ActorSpawnPolicy> {
+        self.actor_policies
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(module, _)| Arc::ptr_eq(&module.inner, &target.inner))
+            .map(|(_, policy)| *policy)
+    }
+
+    /// Language-level `spawn`: derives the child's configuration from an
+    /// explicit per-actor [`ActorSpawnPolicy`] when registered, or otherwise
+    /// from bounded child defaults rather than inheriting wide parent ceilings.
     ///
-    /// - heap: none when `target` never touches the heap; otherwise the
-    ///   parent's record capacity, or `CHILD_HEAP_RECORDS` when the parent
-    ///   has no heap (a heap-free parent may spawn a record-state child);
-    /// - mailbox: the parent's size clamped to `CHILD_MAILBOX`;
-    /// - limits: the parent's byte/message/request ceilings, with `processes`
-    ///   set to 1 since a process account only ever holds itself.
+    /// - heap: none when `target` never touches the heap; otherwise the policy's
+    ///   `heap_records`, or the parent's capacity clamped to `CHILD_HEAP_RECORDS`
+    ///   (falling back to `CHILD_HEAP_RECORDS` when the parent has no heap);
+    /// - mailbox: the policy's `mailbox`, or the parent's size clamped to
+    ///   `CHILD_MAILBOX`;
+    /// - limits: the policy's `limits` (with `processes = 1`), or the parent's
+    ///   ceilings clamped to bounded child defaults.
     pub(super) fn spawn_child(
         &self,
         target: &ScalarModule,
         parent: &SharedMailbox,
     ) -> Result<(SchedulerPid, i64), String> {
+        let policy = self.actor_policy(target);
+        let mailbox = policy
+            .and_then(|p| p.mailbox)
+            .unwrap_or_else(|| parent.capacity().min(CHILD_MAILBOX));
         let heap_records = target.manifest().uses_heap.then(|| {
-            parent
-                .inner
-                .heap_records
-                .map_or(CHILD_HEAP_RECORDS, |records| usize::from(records.get()))
+            policy.and_then(|p| p.heap_records).unwrap_or_else(|| {
+                parent
+                    .inner
+                    .heap_records
+                    .map_or(CHILD_HEAP_RECORDS, |records| {
+                        usize::from(records.get()).min(CHILD_HEAP_RECORDS)
+                    })
+            })
         });
-        let limits = Resources {
-            processes: 1,
-            ..parent.inner.account.limit()
+        let parent_limits = parent.inner.account.limit();
+        let limits = if let Some(custom) = policy.and_then(|p| p.limits) {
+            Resources {
+                processes: 1,
+                ..custom
+            }
+        } else {
+            Resources {
+                bytes: parent_limits.bytes.min(CHILD_DEFAULT_BYTES),
+                processes: 1,
+                messages: parent_limits.messages.min(mailbox as u64),
+                requests: parent_limits.requests.min(CHILD_DEFAULT_REQUESTS),
+            }
         };
-        let mailbox = parent.capacity().min(CHILD_MAILBOX);
         self.spawn_actor(target, limits, mailbox, heap_records, None, None)
     }
 

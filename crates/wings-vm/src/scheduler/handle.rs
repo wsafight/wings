@@ -81,6 +81,43 @@ impl SchedulerHandle {
         Ok(())
     }
 
+    /// Configures per-actor-type mailbox, heap, and resource ceilings used by
+    /// language-level `spawn` for `module`.
+    pub fn set_actor_policy(
+        &self,
+        module: &ScalarModule,
+        policy: ActorSpawnPolicy,
+    ) -> Result<(), String> {
+        module.validate_vm(&self.shared.tenant)?;
+        if let Some(mailbox) = policy.mailbox {
+            if !(1..=MAX_MAILBOX).contains(&mailbox) {
+                return Err(format!("actor policy mailbox requires 1..={MAX_MAILBOX} slots"));
+            }
+        }
+        if let Some(records) = policy.heap_records {
+            if !(1..=crate::heap::MAX_RECORDS).contains(&records) {
+                return Err(format!(
+                    "actor policy heap_records requires 1..={}",
+                    crate::heap::MAX_RECORDS
+                ));
+            }
+        }
+        let mut policies = self
+            .shared
+            .actor_policies
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, slot)) = policies
+            .iter_mut()
+            .find(|(existing, _)| Arc::ptr_eq(&existing.inner, &module.inner))
+        {
+            *slot = policy;
+        } else {
+            policies.push((module.clone(), policy));
+        }
+        Ok(())
+    }
+
     pub fn take_slice_sample(&self, worker: usize) -> Result<Option<SchedulerSliceSample>, String> {
         if worker >= self.shared.config.workers {
             return Err(crate::VmError::WorkerIndexOutOfRange.into());
