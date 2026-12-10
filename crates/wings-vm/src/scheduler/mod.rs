@@ -53,6 +53,21 @@ pub use yields::{SchedulerYieldSample, SchedulerYieldStatistics};
 #[cfg(test)]
 mod tests;
 
+/// Per-actor-type configuration applied by language-level `spawn`.
+///
+/// Any `None` field falls back to the scheduler's bounded child defaults.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActorSpawnPolicy {
+    pub mailbox: Option<usize>,
+    pub heap_records: Option<usize>,
+    pub limits: Option<Resources>,
+}
+
+/// Default child byte ceiling when no per-actor policy overrides `limits`.
+const CHILD_DEFAULT_BYTES: u64 = 4 << 20;
+/// Default child request ceiling when no per-actor policy overrides `limits`.
+const CHILD_DEFAULT_REQUESTS: u64 = 64;
+
 const MAX_ACTORS: usize = wings_abi::MAX_ACTOR_SLOTS as usize;
 /// Suspended tasks a worker can hold at once; each pins a coroutine stack
 /// from the worker's `StackPool`, whose capacity is capped at this value.
@@ -181,6 +196,7 @@ pub(crate) struct Shared {
     timers: timing_wheel::TimerHub,
     requests: Arc<requests::RequestHub>,
     registered_modules: std::sync::RwLock<Option<Arc<[ScalarModule]>>>,
+    actor_policies: std::sync::RwLock<Vec<(ScalarModule, ActorSpawnPolicy)>>,
     fast_slots: lazy_table::LazyTable<FastSlot>,
     tenant: ResourceAccount,
     replies: Arc<ReplyTable>,
@@ -402,7 +418,7 @@ impl Scheduler {
         let run_queues = ready::RunQueues::new(config.workers)?;
         let timers = timing_wheel::TimerHub::new(config.workers)?;
         let requests = requests::RequestHub::new(config.requests, config.workers)?;
-        let slot_pool = Arc::new(slot_pool::SlotPool::new(config.capacity)?);
+        let slot_pool = Arc::new(slot_pool::SlotPool::new(tenant, config.capacity)?);
         let shared = Arc::new(Shared {
             state: crate::native_sync::mutex(State {
                 closed: false,
@@ -428,6 +444,7 @@ impl Scheduler {
             timers,
             requests,
             registered_modules: std::sync::RwLock::new(None),
+            actor_policies: std::sync::RwLock::new(Vec::new()),
             fast_slots: lazy_table::LazyTable::new(tenant, config.capacity, FastSlot::default)?,
             tenant: tenant.clone(),
             replies: ReplyTable::new(tenant, config.requests)?,
@@ -555,6 +572,12 @@ impl Drop for Scheduler {
             .registered_modules
             .write()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        self.handle
+            .shared
+            .actor_policies
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let mut state = self
             .handle
             .shared

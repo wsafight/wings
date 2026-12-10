@@ -545,6 +545,14 @@ fn string_copy_budget_and_cancellation_release_unpublished_reservations() {
             } else {
                 0
             };
+            // Warm up one full operation so the elastic heap table and the
+            // incremental root array reach their steady-state capacities, then
+            // collect the warm-up output. Measured usage must stay flat.
+            context.remaining_steps = 4096;
+            let (warm_status, _) =
+                unsafe { bytes(&mut context, operation, [source as i64, other as i64, 0]) };
+            assert_eq!(warm_status, STATUS_OK);
+            unsafe { heap.collect(context.roots) }.unwrap();
             let before = vm.used();
             context.remaining_steps = steps;
             assert_eq!(
@@ -558,6 +566,7 @@ fn string_copy_budget_and_cancellation_release_unpublished_reservations() {
                 unsafe { bytes(&mut context, operation, [source as i64, other as i64, 0]) },
                 (wings_abi::STATUS_CANCELLED, 79)
             );
+            flag.store(0, std::sync::atomic::Ordering::SeqCst);
             assert_eq!(vm.used(), before);
             drop(heap);
             assert_eq!(vm.used(), Resources::default());
@@ -797,6 +806,27 @@ fn string_index_and_slice_reject_bounds_budget_cancel_and_stale_types_without_ou
         )
     };
     assert_eq!(utf8_status, STATUS_OK);
+    // Root both sources: with the small initial heap capacity, slice allocation
+    // can trigger GC and would otherwise free them mid-test.
+    let roots = [source, utf8_source];
+    let frame = ShadowFrame {
+        previous: std::ptr::null(),
+        slots: roots.as_ptr(),
+        count: 2,
+    };
+    context.roots = &frame;
+    // Warm up one full slice so the elastic heap table and the incremental
+    // root array reach their steady-state capacities, then collect the output.
+    context.remaining_steps = 4096;
+    let (warm_status, _) = unsafe {
+        bytes(
+            &mut context,
+            wings_abi::HEAP_STRING_SLICE,
+            [source as i64, 0, 1024],
+        )
+    };
+    assert_eq!(warm_status, STATUS_OK);
+    unsafe { heap.collect(context.roots) }.unwrap();
     let baseline = vm.used();
     // ASCII HEAP_STRING_AT completes in O(1) (1 step); multi-byte UTF-8 scans 256B chunks.
     context.remaining_steps = 0;
@@ -920,6 +950,8 @@ fn string_equality_compares_contents_without_allocating_and_survives_every_gc_ch
         };
         context.roots = &frame;
         context.slow_path = Some(collect_on_resume);
+        // Warm up the incremental root array so byte equality measures leaks only.
+        unsafe { heap.collect(context.roots) }.unwrap();
         let before = vm.used();
         assert_eq!(
             unsafe {
@@ -1239,6 +1271,9 @@ fn string_import_budget_cancel_and_three_level_admission_roll_back() {
         .unwrap();
         heap.clear_incoming();
         unsafe { heap.collect(std::ptr::null()) }.unwrap();
+        // The incoming-parameter cache and grown root array are lazily charged;
+        // idle compaction releases them and refunds their bytes.
+        heap.release_idle_caches();
         assert_eq!(levels.map(ResourceAccount::used), baseline);
         drop((payload, heap, account, tenant));
         assert_eq!(vm.used(), Resources::default());
@@ -1863,13 +1898,13 @@ fn incoming_parameters_survive_gc_before_entry_and_later_parameter_allocation() 
     assert_eq!(heap.list_node(arguments[1]), Ok(None));
     let first = heap.heap.import_reference(arguments[0] as u64).unwrap();
     let second = heap.heap.import_reference(arguments[1] as u64).unwrap();
-    heap.incoming = Some(Box::new(std::array::from_fn(|index| {
+    *heap.ensure_incoming().unwrap() = std::array::from_fn(|index| {
         if index % 2 == 0 {
             first.encoded()
         } else {
             second.encoded()
         }
-    })));
+    });
     let frame_slots = [arguments[1] as u64; MAX_SHADOW_ROOTS];
     let frame = ShadowFrame {
         previous: std::ptr::null(),
@@ -2029,6 +2064,9 @@ fn nested_compiler_frames_keep_only_explicit_references() {
     assert!(heap.heap.get(second, 0).is_err());
     unsafe { heap.collect(std::ptr::null()) }.unwrap();
     assert_eq!(heap.stats().allocated, 0);
+    // Root array growth is incremental; idle compaction refunds the retained
+    // capacity, after which usage must match the pre-collection charge exactly.
+    assert!(heap.roots.shrink_to_min());
     assert_eq!(vm.used(), charged);
     drop(heap);
     assert_eq!(vm.used(), Resources::default());
@@ -2116,7 +2154,7 @@ fn cold_actor_hibernation_sweeps_burst_garbage_and_shrinks_elastic_heap() {
     let (vm, mut heap) = fixture(64);
     let base_cap = heap.stats().capacity;
     let base_bytes = heap.stats().charged_bytes;
-    assert_eq!(base_cap, 8);
+    assert_eq!(base_cap, 2);
 
     // Commit a single live record, then allocate 20 dead burst temporaries so
     // the elastic heap expands from 8 -> 32 slots.
@@ -2173,7 +2211,12 @@ fn idle_compaction_releases_caches_and_lazy_worklist_without_gc() {
     assert!(heap.byte_undos.is_none());
 
     // Populate transient incoming, byte_undos, and expanded shadow roots without growing slots.
-    heap.incoming = Some(Box::new([0; 64]));
+    let before_transient = vm.used().bytes;
+    let _ = heap.ensure_incoming().unwrap();
+    assert_eq!(
+        vm.used().bytes,
+        before_transient + std::mem::size_of::<[u64; 64]>() as u64
+    );
     let live_ref = heap
         .heap
         .allocate(heap.heap.layout_for_index(0), &[RecordValue::Unit])
@@ -2192,6 +2235,7 @@ fn idle_compaction_releases_caches_and_lazy_worklist_without_gc() {
     assert!(heap.incoming.is_none());
     assert!(heap.byte_undos.is_none());
     assert!(!heap.roots.is_expanded());
+    assert_eq!(vm.used().bytes, before_transient);
 
     // GC lazily allocates worklist, and subsequent idle compaction releases it.
     heap.roots.replace(&[Some(live_ref)]);
@@ -2338,6 +2382,9 @@ fn aot_heap_purges_cached_empty_list_and_dead_byte_undos_across_generation_wrap(
     assert_eq!(vm.used(), Resources::default());
 }
 
+// Frame slots/count are read through raw pointers during GC, so incremental
+// writes only look unused to static analysis.
+#[allow(unused_assignments)]
 #[test]
 fn string_metadata_preserves_char_len_across_shared_transfers_and_o1_fast_paths() {
     let limits = Resources {
@@ -2388,6 +2435,16 @@ fn string_metadata_preserves_char_len_across_shared_transfers_and_o1_fast_paths(
     // Receiver imports shared Arc<[u8]> and also reports O(1) char_len = 256.
     unsafe { import_arguments(&mut r_ctx, &mut args, &ListPayload::default(), &payload) }.unwrap();
     let r_str = args[0] as u64;
+    // Root the imported string immediately: with the small initial heap capacity,
+    // literal allocation below can trigger GC and would otherwise free it.
+    let mut r_roots = [r_str, 0, 0, 0];
+    let mut r_frame = ShadowFrame {
+        previous: std::ptr::null(),
+        slots: r_roots.as_ptr(),
+        count: 1,
+    };
+    r_ctx.roots = &r_frame;
+    r_ctx.slow_path = Some(collect_on_resume);
     r_ctx.remaining_steps = 0;
     assert_eq!(
         unsafe { bytes(&mut r_ctx, wings_abi::HEAP_STRING_LEN, [r_str as i64, 0, 0]) },
@@ -2404,6 +2461,8 @@ fn string_metadata_preserves_char_len_across_shared_transfers_and_o1_fast_paths(
             ["é".as_ptr() as usize as i64, 2, 0],
         )
     };
+    r_roots[1] = e_acute;
+    r_frame.count = 2;
     let (_, ab) = unsafe {
         bytes(
             &mut r_ctx,
@@ -2411,6 +2470,8 @@ fn string_metadata_preserves_char_len_across_shared_transfers_and_o1_fast_paths(
             ["ab".as_ptr() as usize as i64, 2, 0],
         )
     };
+    r_roots[2] = ab;
+    r_frame.count = 3;
     let (_, a_grave) = unsafe {
         bytes(
             &mut r_ctx,
@@ -2418,14 +2479,8 @@ fn string_metadata_preserves_char_len_across_shared_transfers_and_o1_fast_paths(
             ["à".as_ptr() as usize as i64, 2, 0],
         )
     };
-    let r_roots = [r_str, e_acute, ab, a_grave];
-    let r_frame = ShadowFrame {
-        previous: std::ptr::null(),
-        slots: r_roots.as_ptr(),
-        count: 4,
-    };
-    r_ctx.roots = &r_frame;
-    r_ctx.slow_path = Some(collect_on_resume);
+    r_roots[3] = a_grave;
+    r_frame.count = 4;
     r_ctx.remaining_steps = 1;
     assert_eq!(
         unsafe {
@@ -2749,6 +2804,9 @@ fn format_string_fuses_parts_reuses_unique_slot_in_place_and_refunds_slack_on_co
     assert_eq!(vm.used(), Resources::default());
 }
 
+// Frame slots/count are read through raw pointers during GC, so incremental
+// writes only look unused to static analysis.
+#[allow(unused_assignments)]
 #[test]
 fn multi_buffer_messages_and_record_replies_share_arcs_zero_copy_and_preserve_char_len() {
     let schemas = [wings_abi::RecordSchema {
@@ -2781,6 +2839,17 @@ fn multi_buffer_messages_and_record_replies_share_arcs_zero_copy_and_preserve_ch
     let raw_bytes = vec![0x5Au8; 1500];
     let text2 = "😀a".repeat(250); // 1250 bytes, 500 chars
 
+    // Root references in a frame from the start: with the small initial heap
+    // capacity, allocation during creation can trigger GC before later roots exist.
+    let mut s_roots = [0u64; 5];
+    let mut s_frame = ShadowFrame {
+        previous: std::ptr::null(),
+        slots: s_roots.as_ptr(),
+        count: 0,
+    };
+    s_ctx.roots = &s_frame;
+    s_ctx.slow_path = Some(collect_on_resume);
+
     let (_, s1) = unsafe {
         bytes(
             &mut s_ctx,
@@ -2788,6 +2857,8 @@ fn multi_buffer_messages_and_record_replies_share_arcs_zero_copy_and_preserve_ch
             [text1.as_ptr() as usize as i64, text1.len() as i64, 0],
         )
     };
+    s_roots[0] = s1;
+    s_frame.count = 1;
     let (_, sm) = unsafe {
         bytes(
             &mut s_ctx,
@@ -2795,6 +2866,8 @@ fn multi_buffer_messages_and_record_replies_share_arcs_zero_copy_and_preserve_ch
             [small.as_ptr() as usize as i64, small.len() as i64, 0],
         )
     };
+    s_roots[1] = sm;
+    s_frame.count = 2;
     let (_, b1) = unsafe {
         bytes(
             &mut s_ctx,
@@ -2802,6 +2875,8 @@ fn multi_buffer_messages_and_record_replies_share_arcs_zero_copy_and_preserve_ch
             [raw_bytes.len() as i64, 0x5A, 0],
         )
     };
+    s_roots[2] = b1;
+    s_frame.count = 3;
     let (_, s2) = unsafe {
         bytes(
             &mut s_ctx,
@@ -2809,16 +2884,8 @@ fn multi_buffer_messages_and_record_replies_share_arcs_zero_copy_and_preserve_ch
             [text2.as_ptr() as usize as i64, text2.len() as i64, 0],
         )
     };
-
-    // Root all 4 live references and stress GC at every checkpoint!
-    let mut s_roots = [s1, sm, b1, s2, 0];
-    let mut s_frame = ShadowFrame {
-        previous: std::ptr::null(),
-        slots: s_roots.as_ptr(),
-        count: 4,
-    };
-    s_ctx.roots = &s_frame;
-    s_ctx.slow_path = Some(collect_on_resume);
+    s_roots[3] = s2;
+    s_frame.count = 4;
 
     // 1. Multi-argument actor message export + import shares all 3 >=1KB buffers zero-copy.
     let mut msg_args = [s1 as i64, sm as i64, b1 as i64, s2 as i64];

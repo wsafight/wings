@@ -128,12 +128,18 @@ pub(crate) struct AotHeap {
 
 impl Drop for AotHeap {
     fn drop(&mut self) {
+        if self.incoming.take().is_some() {
+            self.heap
+                .account
+                .refund_bytes(std::mem::size_of::<[u64; 64]>() as u64);
+        }
         self.heap
             .account
             .refund_bytes(u64::from(self.metadata_bytes));
     }
 }
 
+mod collect;
 mod format;
 mod hibernate;
 mod ops;
@@ -143,6 +149,7 @@ mod strings;
 mod tests;
 mod transfer;
 
+use collect::{collect_managed, collect_managed_recycling};
 use ops::string_literal;
 pub(crate) use ops::{allocate_host_bytes, heap_call};
 pub(crate) use record_transfer::export_record_reply;
@@ -161,6 +168,7 @@ struct NamedLayout {
 enum ShadowRootError {
     Invalid,
     Exhausted,
+    Quota,
 }
 
 impl AotHeap {
@@ -200,7 +208,7 @@ impl AotHeap {
         capacity: usize,
         shared: &Arc<SharedAotLayouts>,
     ) -> Result<Box<Self>, String> {
-        let initial_cap = capacity.min(8);
+        let initial_cap = capacity.min(2);
         let heap = RecordHeap::new_elastic_shared(
             account,
             initial_cap,
@@ -208,7 +216,7 @@ impl AotHeap {
             Arc::clone(&shared.schemas),
         )?;
         let metadata = account.reserve(Resources {
-            bytes: (std::mem::size_of::<Self>() + std::mem::size_of::<[u64; 64]>()
+            bytes: (std::mem::size_of::<Self>()
                 - std::mem::size_of::<RecordHeap>()
                 - std::mem::size_of::<ShadowRoots>()) as u64,
             ..Resources::default()
@@ -236,6 +244,25 @@ impl AotHeap {
             })
         };
         Ok(unsafe { Box::from_raw(pointer) })
+    }
+
+    pub(crate) fn ensure_incoming(&mut self) -> Result<&mut [u64; 64], u32> {
+        if self.incoming.is_none() {
+            let charge = self
+                .heap
+                .account
+                .reserve_bytes(std::mem::size_of::<[u64; 64]>() as u64)
+                .map_err(|_| STATUS_HEAP_EXHAUSTED)?;
+            let layout = Layout::new::<[u64; 64]>();
+            let pointer = unsafe { alloc(layout) }.cast::<[u64; 64]>();
+            if pointer.is_null() {
+                return Err(STATUS_HEAP_EXHAUSTED);
+            }
+            unsafe { pointer.write([0; 64]) };
+            let _ = charge.into_raw_bytes();
+            self.incoming = Some(unsafe { Box::from_raw(pointer) });
+        }
+        Ok(self.incoming.as_deref_mut().expect("incoming initialized"))
     }
 
     pub(crate) fn take_fault_message(&mut self) -> Option<Box<str>> {
@@ -466,7 +493,10 @@ impl AotHeap {
             unsafe { std::slice::from_raw_parts(references.as_ptr().cast::<u64>(), count) };
         self.roots
             .try_replace_encoded(initialized)
-            .map_err(|_| ShadowRootError::Exhausted)?;
+            .map_err(|err| match err {
+                crate::heap::RootReplaceError::Capacity => ShadowRootError::Exhausted,
+                crate::heap::RootReplaceError::Quota => ShadowRootError::Quota,
+            })?;
         Ok(())
     }
 
@@ -477,6 +507,7 @@ impl AotHeap {
             Err(ShadowRootError::Exhausted) => {
                 Err("shadow frame depth or root capacity exhausted".into())
             }
+            Err(ShadowRootError::Quota) => Err("shadow root growth exceeds byte quota".into()),
             Err(ShadowRootError::Invalid) => Err("invalid shadow root count or slots".into()),
         }
     }
@@ -530,71 +561,6 @@ impl AotHeap {
             return Err(STATUS_INVALID_ROOT);
         };
         Ok(Some((value, tail.encoded() as i64)))
-    }
-}
-
-pub(super) unsafe fn collect_managed(context: &mut ScalarContext) -> Result<(), u32> {
-    let pointer = context.heap_data.cast::<AotHeap>();
-    let result = unsafe { collect_managed_recycling_inner(context, 0, false, pointer) };
-    unsafe { &mut *pointer }.roots.replace(&[]);
-    result.map(|_| ())
-}
-
-pub(super) unsafe fn collect_managed_recycling(
-    context: &mut ScalarContext,
-    recycle_len: usize,
-) -> Result<Option<crate::heap::ByteBuffer>, u32> {
-    let pointer = context.heap_data.cast::<AotHeap>();
-    let result = unsafe { collect_managed_recycling_inner(context, recycle_len, true, pointer) };
-    // The imported root snapshot is only valid input for this one collection;
-    // leaving it populated would permanently disqualify hibernation and
-    // sole-leaf recycling (both guard on `roots.is_empty()`) after the first GC.
-    unsafe { &mut *pointer }.roots.replace(&[]);
-    result
-}
-
-unsafe fn collect_managed_recycling_inner(
-    context: &mut ScalarContext,
-    recycle_len: usize,
-    allow_minor: bool,
-    pointer: *mut AotHeap,
-) -> Result<Option<crate::heap::ByteBuffer>, u32> {
-    let mut recycled = None;
-    let mut collection = {
-        let heap = unsafe { &mut *pointer };
-        unsafe { heap.prepare_roots_checked(context.roots) }.map_err(|err| match err {
-            ShadowRootError::Exhausted => wings_abi::STATUS_STACK_EXHAUSTED,
-            ShadowRootError::Invalid => STATUS_INVALID_ROOT,
-        })?;
-        if allow_minor && heap.heap.has_young() {
-            let stats = heap
-                .heap
-                .collect_minor_recycling(&heap.roots, recycle_len, &mut recycled)
-                .map_err(|_| STATUS_INVALID_ROOT)?;
-            if stats.reclaimed > 0 {
-                heap.refresh_cached_handles();
-                let _ = heap.heap.try_shrink();
-                return Ok(recycled);
-            }
-        }
-        heap.heap
-            .begin_collection(&heap.roots)
-            .map_err(|_| STATUS_INVALID_ROOT)?
-    };
-    loop {
-        crate::execution::runtime_checkpoint(context, true)?;
-        let finished = {
-            let heap = unsafe { &mut *pointer };
-            heap.heap
-                .collect_chunk_recycling(&heap.roots, &mut collection, recycle_len, &mut recycled)
-                .is_some()
-        };
-        if finished {
-            let heap = unsafe { &mut *pointer };
-            heap.refresh_cached_handles();
-            let _ = heap.heap.try_shrink();
-            return Ok(recycled);
-        }
     }
 }
 

@@ -33,14 +33,16 @@ impl State {
             // for delivery) and the deadline-ordered index's due prefix
             // (timeouts). Work is proportional to what actually needs it.
             let mut candidates = Vec::new();
-            for w in 0..inner.words {
-                let mut bits = inner.ready_bits[w];
-                while bits != 0 {
-                    let bit = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let local_idx = (w << 6) + bit;
-                    if local_idx < inner.slots.len() {
-                        candidates.push(local_idx);
+            if inner.ready_count > 0 {
+                for w in 0..inner.words {
+                    let mut bits = inner.ready_bits[w];
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let local_idx = (w << 6) + bit;
+                        if local_idx < inner.slots.len() {
+                            candidates.push(local_idx);
+                        }
                     }
                 }
             }

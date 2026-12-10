@@ -1079,7 +1079,8 @@ fn large_mailboxes_preserve_fifo_wraparound_and_reserved_starting_position() {
             assert_eq!(actor.mailbox.pop().max_steps, sequence as u64);
         }
         assert_eq!(actor.mailbox.count(), 0);
-        // Growth segments the mailbox filled into stay charged until exit.
+        // Any remaining dynamic chunk beyond the pre-paid first chunk (at most
+        // one cached spare chunk while active) matches `growth_charged_bytes`.
         let mut expected = baseline;
         expected.bytes += actor.mailbox.inner.growth_charged_bytes();
         assert_eq!(actor.account().used(), expected);
@@ -1955,11 +1956,10 @@ fn batched_fast_messages_refund_merged_envelope_charges() {
                 request.wait(Duration::from_secs(5)).unwrap(),
                 Some(RequestOutcome::Reply(32640))
             );
-            // Growth segments stay charged for the actor's lifetime: the
-            // reply can reach the host before the worker finishes its final
-            // envelope refunds, so poll until usage settles to exactly the
-            // spawn baseline plus the growth segments actually allocated —
-            // the charge ledger must track segment allocation precisely.
+            // After the burst drains and the worker releases ownership, every
+            // extra chunk and the cached spare chunk are freed and refunded,
+            // bringing usage back to the spawn baseline (plus any live growth
+            // chunk if still mid-transition).
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 let state = handle.shared.lock();
@@ -2777,7 +2777,7 @@ fn segmented_mailbox_allocates_segments_lazily() {
     {
         let state = handle.shared.lock();
         let actor = state.actor(handle.shared.identity, pid).unwrap();
-        assert_eq!(actor.mailbox.allocated_segments(), 0);
+        assert_eq!(actor.mailbox.allocated_chunks(), 0);
     }
     let mut req = handle
         .request(pid, &bump, &[1], 64, Duration::from_secs(5))
@@ -2789,7 +2789,7 @@ fn segmented_mailbox_allocates_segments_lazily() {
     {
         let state = handle.shared.lock();
         let actor = state.actor(handle.shared.identity, pid).unwrap();
-        assert_eq!(actor.mailbox.allocated_segments(), 1);
+        assert_eq!(actor.mailbox.allocated_chunks(), 1);
     }
     for _ in 0..8 {
         let mut r = handle
@@ -2797,13 +2797,15 @@ fn segmented_mailbox_allocates_segments_lazily() {
             .unwrap();
         assert!(r.wait(Duration::from_secs(5)).unwrap().is_some());
     }
-    // Positions swept past the first segment, so a second growth segment is
-    // allocated; growth segments stay charged for the actor's lifetime and
-    // are only refunded when it exits.
+    // Sweeping past the first chunk allocates the next chunk and retires the
+    // first one; once the actor goes idle its cached spare chunk is freed too,
+    // keeping steady-state chunk count bounded at 1 instead of growing forever.
+    assert!(handle.drain(Duration::from_secs(5)).drained);
     {
         let state = handle.shared.lock();
         let actor = state.actor(handle.shared.identity, pid).unwrap();
-        assert_eq!(actor.mailbox.allocated_segments(), 2);
+        assert_eq!(actor.mailbox.allocated_chunks(), 1);
+        assert_eq!(actor.mailbox.inner.growth_charged_bytes(), 0);
     }
     drop((req, handle, scheduler, module, tenant));
     assert_eq!(vm.used(), Resources::default());
@@ -3492,9 +3494,9 @@ fn push_admitted_returns_envelope_when_mailbox_is_full() {
     {
         let mut state = handle.shared.lock();
         let actor = state.actor(handle.shared.identity, pid).unwrap();
-        let ring_len = actor.mailbox.inner.ring_len as usize;
-        let mut envelopes = Vec::with_capacity(ring_len + 1);
-        for _ in 0..=ring_len {
+        let capacity = actor.mailbox.capacity();
+        let mut envelopes = Vec::with_capacity(capacity + 1);
+        for _ in 0..=capacity {
             envelopes.push(
                 envelope_checked(
                     actor,
@@ -3523,6 +3525,280 @@ fn push_admitted_returns_envelope_when_mailbox_is_full() {
         drop(retired);
     }
 
+    drop((handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn spawn_child_clamps_defaults_and_honors_actor_spawn_policy() {
+    let limits = Resources {
+        bytes: 64 << 20,
+        processes: 32,
+        messages: 512,
+        requests: 256,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 16,
+            requests: 64,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let module = module();
+    let parent_pid = handle.spawn(&module, limits, 128).unwrap();
+
+    // Default child: mailbox clamped to CHILD_MAILBOX, limits clamped to bounded defaults.
+    let parent_mailbox = {
+        let state = handle.shared.lock();
+        state
+            .actor(handle.shared.identity, parent_pid)
+            .unwrap()
+            .mailbox
+            .clone()
+    };
+    let (default_child, _) = handle.shared.spawn_child(&module, &parent_mailbox).unwrap();
+    {
+        let state = handle.shared.lock();
+        let child = state.actor(handle.shared.identity, default_child).unwrap();
+        assert_eq!(child.mailbox.capacity(), CHILD_MAILBOX);
+        assert_eq!(child.account().limit().bytes, CHILD_DEFAULT_BYTES);
+        assert_eq!(child.account().limit().messages, CHILD_MAILBOX as u64);
+        assert_eq!(child.account().limit().requests, CHILD_DEFAULT_REQUESTS);
+        assert_eq!(child.account().limit().processes, 1);
+    }
+
+    // Custom per-actor policy overrides mailbox and limits.
+    let custom_limits = Resources {
+        bytes: 2 << 20,
+        processes: 1,
+        messages: 32,
+        requests: 12,
+    };
+    handle
+        .set_actor_policy(
+            &module,
+            ActorSpawnPolicy {
+                mailbox: Some(24),
+                heap_records: None,
+                limits: Some(custom_limits),
+            },
+        )
+        .unwrap();
+    let (policy_child, _) = handle.shared.spawn_child(&module, &parent_mailbox).unwrap();
+    {
+        let state = handle.shared.lock();
+        let child = state.actor(handle.shared.identity, policy_child).unwrap();
+        assert_eq!(child.mailbox.capacity(), 24);
+        assert_eq!(child.account().limit(), custom_limits);
+    }
+
+    drop((parent_mailbox, handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn chunked_mailbox_reclaims_burst_chunks_during_drain_and_recovers_from_chunk_quota_denial() {
+    let limits = Resources {
+        bytes: 32 << 20,
+        processes: 4,
+        messages: 512,
+        requests: 16,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 4,
+            requests: 16,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let module = module();
+    let drop_handler = module.handler("Drop").unwrap();
+
+    // 1. Burst to full MAX_MAILBOX, then drain chunk by chunk and verify
+    //    chunks are freed and refunded as they are consumed (not held until exit).
+    let pid = handle.spawn(&module, limits, MAX_MAILBOX).unwrap();
+    {
+        let mut state = handle.shared.lock();
+        let actor = state.actor_mut(handle.shared.identity, pid).unwrap();
+        let baseline = actor.account().used();
+        assert_eq!(actor.mailbox.allocated_chunks(), 0);
+
+        for seq in 0..MAX_MAILBOX {
+            let msg = envelope(
+                actor,
+                &drop_handler,
+                &[],
+                seq as u64,
+                ListPayload::default(),
+                BytePayload::default(),
+                false,
+                Reply::NONE,
+            )
+            .unwrap();
+            actor.mailbox.push(msg).unwrap();
+        }
+        let peak_chunks = actor.mailbox.allocated_chunks();
+        let peak_growth = actor.mailbox.inner.growth_charged_bytes();
+        assert_eq!(peak_chunks, MAX_MAILBOX / mailbox::MAILBOX_CHUNK_SIZE);
+        assert!(peak_growth > 0);
+
+        // Drain half the burst: consumed chunks beyond the single spare cache
+        // must already be freed and refunded while the mailbox is still non-empty.
+        for seq in 0..MAX_MAILBOX / 2 {
+            assert_eq!(actor.mailbox.pop().max_steps, seq as u64);
+        }
+        assert!(actor.mailbox.allocated_chunks() < peak_chunks);
+        assert!(actor.mailbox.inner.growth_charged_bytes() < peak_growth);
+
+        // Drain the rest and simulate idle ownership release: spare chunk is
+        // freed, leaving only the active chunk (0 growth bytes charged).
+        for seq in MAX_MAILBOX / 2..MAX_MAILBOX {
+            assert_eq!(actor.mailbox.pop().max_steps, seq as u64);
+        }
+        assert_eq!(actor.mailbox.count(), 0);
+        assert!(!actor.mailbox.release_active_if_empty_owner());
+        assert_eq!(actor.mailbox.allocated_chunks(), 1);
+        assert_eq!(actor.mailbox.inner.growth_charged_bytes(), 0);
+        assert_eq!(actor.account().used(), baseline);
+    }
+    handle.stop(pid).unwrap();
+
+    // 2. Deny dynamic chunk allocation at a chunk boundary under a tight byte
+    //    quota: the push must fail with MailboxFull without wedging the tail
+    //    lock, and once quota frees up the boundary push must succeed.
+    let tight_limits = Resources {
+        bytes: 1 << 20,
+        ..limits
+    };
+    let pid2 = handle.spawn(&module, tight_limits, MAX_MAILBOX).unwrap();
+    {
+        let mut state = handle.shared.lock();
+        let actor = state.actor_mut(handle.shared.identity, pid2).unwrap();
+        for seq in 0..mailbox::MAILBOX_CHUNK_SIZE {
+            let msg = envelope(
+                actor,
+                &drop_handler,
+                &[],
+                seq as u64,
+                ListPayload::default(),
+                BytePayload::default(),
+                false,
+                Reply::NONE,
+            )
+            .unwrap();
+            actor.mailbox.push(msg).unwrap();
+        }
+        assert_eq!(actor.mailbox.allocated_chunks(), 1);
+
+        // Prepare the 9th envelope (which will cross onto chunk 1), then pin
+        // almost all remaining process bytes so chunk allocation is denied.
+        let ninth = envelope(
+            actor,
+            &drop_handler,
+            &[],
+            999,
+            ListPayload::default(),
+            BytePayload::default(),
+            false,
+            Reply::NONE,
+        )
+        .unwrap();
+        let remaining = actor.account().limit().bytes - actor.account().used().bytes;
+        let guard = actor
+            .account()
+            .reserve(Resources {
+                bytes: remaining - 16,
+                ..Resources::default()
+            })
+            .unwrap();
+        assert_eq!(
+            actor.mailbox.push_checked(ninth),
+            Err(crate::VmError::MailboxFull)
+        );
+        assert_eq!(actor.mailbox.allocated_chunks(), 1);
+
+        // Release the quota pin: the tail lock must be clear and a fresh push
+        // at the same boundary must allocate chunk 1 and succeed.
+        drop(guard);
+        let retry = envelope(
+            actor,
+            &drop_handler,
+            &[],
+            1000,
+            ListPayload::default(),
+            BytePayload::default(),
+            false,
+            Reply::NONE,
+        )
+        .unwrap();
+        actor.mailbox.push(retry).unwrap();
+        assert_eq!(actor.mailbox.allocated_chunks(), 2);
+        for seq in 0..mailbox::MAILBOX_CHUNK_SIZE {
+            assert_eq!(actor.mailbox.pop().max_steps, seq as u64);
+        }
+        assert_eq!(actor.mailbox.pop().max_steps, 1000);
+        assert_eq!(actor.mailbox.count(), 0);
+    }
+    handle.stop(pid2).unwrap();
+
+    drop((handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn concurrent_fast_producers_racing_stop_leave_zero_leaks() {
+    let limits = Resources {
+        bytes: 32 << 20,
+        processes: 32,
+        messages: 1024,
+        requests: 32,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 2,
+            capacity: 16,
+            requests: 16,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let module = crate::tests::module();
+    let add = module.handler("Add").unwrap();
+
+    for _ in 0..16 {
+        let pid = handle.spawn(&module, limits, 64).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let handle = handle.clone();
+                let add = add.clone();
+                scope.spawn(move || {
+                    for i in 0..64i64 {
+                        let _ = handle.send(pid, &add, &[i], 4096);
+                    }
+                });
+            }
+            std::thread::yield_now();
+            let _ = handle.stop(pid);
+        });
+    }
+
+    assert!(handle.drain(Duration::from_secs(5)).drained);
     drop((handle, scheduler, module, tenant));
     assert_eq!(vm.used(), Resources::default());
 }

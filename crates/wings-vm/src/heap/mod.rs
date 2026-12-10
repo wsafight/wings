@@ -18,7 +18,7 @@ use storage::{BufferStorage, OverflowPool, SlotExtraHandle};
 
 const MAX_FIELDS: usize = 8;
 const INLINE_RECORD_FIELDS: usize = 2;
-const MAX_RECORDS: usize = 1024;
+pub(crate) const MAX_RECORDS: usize = 1024;
 const MAX_LAYOUTS: usize = 128;
 const MAX_ROOTS: usize = 64;
 const WORK_CHUNK: usize = 16;
@@ -375,9 +375,16 @@ impl ByteBuffer {
 pub struct ShadowRoots {
     heap: u64,
     slots: Box<[u64]>,
+    min_capacity: usize,
     max_capacity: usize,
     count: usize,
     charge: Reservation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RootReplaceError {
+    Capacity,
+    Quota,
 }
 
 pub struct RootFrame<'roots> {

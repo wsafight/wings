@@ -313,6 +313,7 @@ pub(super) struct RequestKey {
 pub(super) struct RequestSlot {
     pub(super) generation: u64,
     pub(super) pending: Option<Pending>,
+    pub(super) deadline_key: Option<(u64, u32)>,
 }
 
 pub(super) struct Pending {

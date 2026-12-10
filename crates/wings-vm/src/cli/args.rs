@@ -5,13 +5,16 @@ use std::os::unix::ffi::OsStrExt;
 use wings_abi::DEFAULT_MAX_STEPS;
 use wings_vm::{Reservation, ResourceAccount, ResourceLevel, Resources};
 
-pub const USAGE: &str = "Usage: wings-vm run --trusted <artifact-directory> [--max-steps <u64>] [--heap-records <1..=1024>]\n       wings-vm serve --trusted <bundle-or-artifact> [--workers <1..=16>] [--max-steps <u64>] [--heap-records <1..=1024>] [--mailbox <1..=256>] [--requests <1..=16384>] [--entry-instances <1..=16>] [--tcp <ip:port> | --http <ip:port>]";
-const MAX_ARGUMENTS: usize = 17;
+pub const USAGE: &str = "Usage: wings-vm run --trusted <artifact-directory> [--max-steps <u64>] [--heap-records <1..=1024>]\n       wings-vm serve --trusted <bundle-or-artifact> [--workers <1..=16>] [--max-steps <u64>] [--heap-records <1..=1024>] [--actors <1..=2097152>] [--mailbox <1..=256>] [--requests <1..=16384>] [--entry-instances <1..=16>] [--tcp <ip:port> | --http <ip:port>]";
+const MAX_ARGUMENTS: usize = 19;
+/// Scheduler actor slot hard cap (`wings_abi::MAX_ACTOR_SLOTS`).
+pub const MAX_ACTORS: usize = wings_abi::MAX_ACTOR_SLOTS as usize;
 /// Scheduler mailbox hard cap (`MAX_MAILBOX`).
 pub const MAX_ENTRY_MAILBOX: usize = 256;
 /// Ingress reply table hard cap (`wings_abi::MAX_REQUEST_SLOTS`).
 pub const MAX_INGRESS_REQUESTS: usize = wings_abi::MAX_REQUEST_SLOTS as usize;
 pub const MAX_ENTRY_INSTANCES: usize = 16;
+pub const DEFAULT_ACTORS: usize = 256;
 pub const DEFAULT_ENTRY_MAILBOX: usize = 256;
 pub const DEFAULT_INGRESS_REQUESTS: usize = 1024;
 const MAX_BYTES: usize = 16 << 10;
@@ -41,6 +44,7 @@ pub enum Command {
         workers: usize,
         max_steps: u64,
         heap_records: Option<usize>,
+        actors: usize,
         mailbox: usize,
         requests: usize,
         entry_instances: usize,
@@ -85,6 +89,7 @@ impl Startup {
             let mut steps = None;
             let mut heap_records = None;
             let mut workers = None;
+            let mut actors = None;
             let mut mailbox = None;
             let mut requests = None;
             let mut entry_instances = None;
@@ -110,6 +115,9 @@ impl Startup {
                     }
                     b"--workers" if is_serve && workers.is_none() => {
                         workers = Some(parse_bounded(option[1], 1..=16, "--workers")?);
+                    }
+                    b"--actors" if is_serve && actors.is_none() => {
+                        actors = Some(parse_bounded(option[1], 1..=MAX_ACTORS, "--actors")?);
                     }
                     b"--mailbox" if is_serve && mailbox.is_none() => {
                         mailbox = Some(parse_bounded(
@@ -151,15 +159,20 @@ impl Startup {
             }
             if is_serve {
                 let workers = workers.unwrap_or(2);
+                let actors = actors.unwrap_or(DEFAULT_ACTORS);
                 let entry_instances = entry_instances.unwrap_or(1);
                 if entry_instances > workers {
                     return Err("--entry-instances must not exceed --workers".into());
+                }
+                if entry_instances > actors {
+                    return Err("--entry-instances must not exceed --actors".into());
                 }
                 Command::Serve {
                     directory: std::ffi::OsStr::from_bytes(values[2]).to_os_string(),
                     workers,
                     max_steps: steps.unwrap_or(DEFAULT_MAX_STEPS),
                     heap_records,
+                    actors,
                     mailbox: mailbox.unwrap_or(DEFAULT_ENTRY_MAILBOX),
                     requests: requests.unwrap_or(DEFAULT_INGRESS_REQUESTS),
                     entry_instances,
@@ -647,6 +660,7 @@ mod tests {
         )
         .unwrap();
         let Command::Serve {
+            actors,
             mailbox,
             requests,
             entry_instances,
@@ -656,8 +670,13 @@ mod tests {
             panic!("expected serve")
         };
         assert_eq!(
-            (*mailbox, *requests, *entry_instances),
-            (DEFAULT_ENTRY_MAILBOX, DEFAULT_INGRESS_REQUESTS, 1)
+            (*actors, *mailbox, *requests, *entry_instances),
+            (
+                DEFAULT_ACTORS,
+                DEFAULT_ENTRY_MAILBOX,
+                DEFAULT_INGRESS_REQUESTS,
+                1
+            )
         );
         drop(defaults);
 
@@ -669,6 +688,8 @@ mod tests {
                 b"bundle",
                 b"--workers",
                 b"4",
+                b"--actors",
+                b"65536",
                 b"--mailbox",
                 b"256",
                 b"--requests",
@@ -684,6 +705,7 @@ mod tests {
             explicit.command(),
             Command::Serve {
                 workers: 4,
+                actors: 65536,
                 mailbox: 256,
                 requests: 16384,
                 entry_instances: 4,
@@ -693,6 +715,10 @@ mod tests {
         drop(explicit);
 
         for (option, values) in [
+            (
+                b"--actors".as_slice(),
+                vec![b"0".as_slice(), b"2097153", b"-1", b"", b"\xff"],
+            ),
             (
                 b"--mailbox".as_slice(),
                 vec![b"0".as_slice(), b"257", b"-1", b"", b"\xff"],
@@ -725,6 +751,7 @@ mod tests {
             assert!(parse(&account, &[b"run", b"--trusted", b"artifact", option, b"1"]).is_err());
         }
         for (option, value) in [
+            (b"--actors".as_slice(), b"1024".as_slice()),
             (b"--mailbox".as_slice(), b"256".as_slice()),
             (b"--requests", b"1024"),
             (b"--entry-instances", b"1"),
@@ -763,6 +790,25 @@ mod tests {
             .err()
             .unwrap(),
             "--entry-instances must not exceed --workers"
+        );
+        assert_eq!(
+            parse(
+                &account,
+                &[
+                    b"serve",
+                    b"--trusted",
+                    b"bundle",
+                    b"--workers",
+                    b"4",
+                    b"--actors",
+                    b"2",
+                    b"--entry-instances",
+                    b"3",
+                ]
+            )
+            .err()
+            .unwrap(),
+            "--entry-instances must not exceed --actors"
         );
         assert_eq!(account.used(), before);
     }

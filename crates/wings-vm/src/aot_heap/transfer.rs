@@ -545,18 +545,7 @@ unsafe fn root_incoming(
         .import_reference(encoded)
         .map_err(|_| STATUS_INVALID_ROOT)?;
     heap.heap.pin_shared(reference);
-    let slots = match heap.incoming.as_mut() {
-        Some(slots) => slots,
-        None => {
-            let layout = std::alloc::Layout::new::<[u64; 64]>();
-            let pointer = unsafe { std::alloc::alloc(layout) }.cast::<[u64; 64]>();
-            if pointer.is_null() {
-                return Err(STATUS_HEAP_EXHAUSTED);
-            }
-            unsafe { pointer.write([0; 64]) };
-            heap.incoming.insert(unsafe { Box::from_raw(pointer) })
-        }
-    };
+    let slots = heap.ensure_incoming()?;
     slots[index] = reference.encoded();
     heap.incoming_mask |= 1u64 << index;
     Ok(())

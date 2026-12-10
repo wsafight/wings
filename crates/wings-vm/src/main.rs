@@ -76,6 +76,7 @@ fn start(vm: &ResourceAccount, reporter: &mut cli_report::Reporter) -> Result<Ex
             workers,
             max_steps,
             heap_records,
+            actors,
             mailbox,
             requests,
             entry_instances,
@@ -87,6 +88,7 @@ fn start(vm: &ResourceAccount, reporter: &mut cli_report::Reporter) -> Result<Ex
                 *workers,
                 *max_steps,
                 *heap_records,
+                *actors,
                 *mailbox,
                 *requests,
                 *entry_instances,
@@ -104,15 +106,17 @@ fn serve(
     workers: usize,
     max_steps: u64,
     heap_records: Option<usize>,
+    actors: usize,
     mailbox: usize,
     requests: usize,
     entry_instances: usize,
     listen: Option<cli_args::ListenEndpoint>,
 ) -> Result<(), String> {
+    let actor_cap = actors as u64;
     let app_limits = Resources {
-        bytes: 256 << 20,
-        processes: 1024,
-        messages: 4096,
+        bytes: (256u64 << 20).max(actor_cap.saturating_mul(2048)),
+        processes: actor_cap,
+        messages: 4096u64.max(actor_cap.saturating_mul(16)),
         requests: requests as u64,
     };
     let app_vm = ResourceAccount::vm_accounted(app_limits)?;
@@ -127,7 +131,7 @@ fn serve(
         &app_tenant,
         SchedulerConfig {
             workers,
-            capacity: 256,
+            capacity: actors,
             requests,
             ..SchedulerConfig::default()
         },
