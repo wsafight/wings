@@ -398,6 +398,7 @@ impl Shared {
         let owner_account = item.completion.owner_account.clone();
         let handler = item.completion.handler.clone();
         let max_steps = item.completion.max_steps;
+        self.requests.record_delivered(&item.outcome);
         let message = build_completion_envelope(item.capability, item.outcome, item.completion);
 
         let mut pending_msg = Some(message);

@@ -467,6 +467,7 @@ impl SchedulerHandle {
         let closed = self.shared.run_queues.closed.load(Ordering::Acquire);
         let live_actors = self.shared.slot_pool.live_count();
         let queued_messages = self.queued_count_for_metrics(live_actors);
+        let delivered = self.shared.requests.delivered_totals();
         let alloc = crate::global_allocator_stats();
         let rss = crate::sample_process_memory().map(|m| m.resident_bytes);
         crate::SchedulerMetrics {
@@ -479,6 +480,13 @@ impl SchedulerHandle {
             completed_messages: self.shared.run_queues.total_completed(),
             failed_messages: self.shared.run_queues.total_failed(),
             rejected_messages: self.shared.run_queues.total_rejected(),
+            requests_active: self.shared.requests.pending_count(),
+            requests_ready: self.shared.requests.ready_count(),
+            requests_replied: delivered[0],
+            requests_timed_out: delivered[1],
+            requests_cancelled: delivered[2],
+            requests_failed: delivered[3],
+            timers_pending: self.shared.timers.pending_count(),
             fault_reports_recorded: self.shared.fault_log.total(),
             allocator_requested_bytes: alloc.requested_bytes,
             allocator_usable_bytes: alloc.usable_bytes,

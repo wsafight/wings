@@ -20,6 +20,15 @@ pub struct SchedulerMetrics {
     pub completed_messages: u64,
     pub failed_messages: u64,
     pub rejected_messages: u64,
+    /// In-language `.ask` requests currently pending.
+    pub requests_active: usize,
+    /// Pending requests whose outcome is set and awaits owner delivery.
+    pub requests_ready: usize,
+    pub requests_replied: u64,
+    pub requests_timed_out: u64,
+    pub requests_cancelled: u64,
+    pub requests_failed: u64,
+    pub timers_pending: usize,
     pub fault_reports_recorded: u64,
     pub allocator_requested_bytes: u64,
     pub allocator_usable_bytes: u64,
@@ -60,6 +69,24 @@ impl SchedulerMetrics {
             "wings_vm_rejected_messages_total {}",
             self.rejected_messages
         );
+        let _ = writeln!(out, "# TYPE wings_vm_requests_active gauge");
+        let _ = writeln!(out, "wings_vm_requests_active {}", self.requests_active);
+        let _ = writeln!(out, "# TYPE wings_vm_requests_ready gauge");
+        let _ = writeln!(out, "wings_vm_requests_ready {}", self.requests_ready);
+        let _ = writeln!(out, "# TYPE wings_vm_requests_completed_total counter");
+        for (outcome, total) in [
+            ("replied", self.requests_replied),
+            ("timed_out", self.requests_timed_out),
+            ("cancelled", self.requests_cancelled),
+            ("failed", self.requests_failed),
+        ] {
+            let _ = writeln!(
+                out,
+                "wings_vm_requests_completed_total{{outcome=\"{outcome}\"}} {total}"
+            );
+        }
+        let _ = writeln!(out, "# TYPE wings_vm_timers_pending gauge");
+        let _ = writeln!(out, "wings_vm_timers_pending {}", self.timers_pending);
         let _ = writeln!(out, "# TYPE wings_vm_fault_reports_total counter");
         let _ = writeln!(
             out,
@@ -202,6 +229,13 @@ mod tests {
             completed_messages: 100,
             failed_messages: 1,
             rejected_messages: 3,
+            requests_active: 7,
+            requests_ready: 1,
+            requests_replied: 20,
+            requests_timed_out: 4,
+            requests_cancelled: 2,
+            requests_failed: 1,
+            timers_pending: 6,
             fault_reports_recorded: 1,
             allocator_requested_bytes: 1024,
             allocator_usable_bytes: 1280,
@@ -212,6 +246,9 @@ mod tests {
         assert!(text.contains("wings_vm_workers 4"));
         assert!(text.contains("wings_vm_completed_messages_total 100"));
         assert!(text.contains("wings_vm_rejected_messages_total 3"));
+        assert!(text.contains("wings_vm_requests_active 7"));
+        assert!(text.contains("wings_vm_requests_completed_total{outcome=\"timed_out\"} 4"));
+        assert!(text.contains("wings_vm_timers_pending 6"));
         assert!(text.contains("wings_vm_process_rss_bytes 4096"));
     }
 

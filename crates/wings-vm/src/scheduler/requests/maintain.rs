@@ -112,6 +112,7 @@ impl State {
                 let owner_account = completion.owner_account.clone();
                 let handler_clone = completion.handler.clone();
                 let max_steps = completion.max_steps;
+                requests.record_delivered(&outcome);
                 let message = build_completion_envelope(capability, outcome, completion);
                 let owner_actor = self.actor_mut(identity, owner).expect("completion owner");
                 match owner_actor.mailbox.push_admitted(message) {
