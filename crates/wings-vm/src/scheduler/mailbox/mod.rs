@@ -1,15 +1,19 @@
 use super::*;
-use std::sync::atomic::AtomicPtr;
+use std::sync::atomic::{AtomicPtr, AtomicU64};
 
+mod chunk;
 mod exec_state;
 mod fast_slot;
 mod ops;
+use chunk::MAILBOX_CHUNK_MASK;
+pub(in crate::scheduler) use chunk::{Chunk, MAILBOX_CHUNK_SIZE};
 pub(in crate::scheduler) use exec_state::*;
 pub(in crate::scheduler) use fast_slot::*;
 
-pub(in crate::scheduler) const MAILBOX_SEGMENT_SHIFT: usize = 3;
-pub(in crate::scheduler) const MAILBOX_SEGMENT_SIZE: usize = 1 << MAILBOX_SEGMENT_SHIFT;
-const MAILBOX_SEGMENT_MASK: usize = MAILBOX_SEGMENT_SIZE - 1;
+/// High bit of `tail`, held briefly by the producer that wins a chunk-boundary
+/// reservation while it reuses `spare_chunk` or allocates and links the next
+/// `Chunk`.
+const TAIL_LOCK_BIT: usize = 1usize << (usize::BITS - 1);
 
 #[derive(Clone)]
 pub(crate) struct SharedMailbox {
@@ -41,32 +45,48 @@ pub(super) struct Align64;
 /// Cache-line-partitioned actor mailbox + execution control block.
 ///
 /// `#[repr(C, align(64))]` with `Align64` barriers keeps the read-mostly
-/// header (line 0), producer `tail` (line 1), consumer `head`/`stash` (line 2),
-/// scheduling flags (line 3), and execution/cold tail (lines 4+) on distinct
-/// 64-byte cache lines while avoiding the trailing padding of `CachePadded`.
+/// header (line 0), producer `tail`/`tail_chunk`/`cached_head`/`spare_chunk`
+/// (line 1), consumer `head`/`head_chunk`/`stash` (line 2), scheduling flags
+/// (line 3), and execution/cold tail (lines 4+) on distinct 64-byte cache lines
+/// while staying within 384 bytes.
 #[repr(C, align(64))]
 pub(super) struct SharedMailboxInner {
-    // --- Cache line 0 (0..64): immutable / read-mostly hot header (58 B) ---
-    pub(super) seg0: AtomicPtr<SeqSlot>,
-    pub(super) extra_segs: Box<[AtomicPtr<SeqSlot>]>,
-    // Daniel Lemire FastMod reciprocal: `ceil(2^64 / ring_len)` so hot-path
-    // ring indexing compiles to two multiplies instead of a 64-bit hardware div.
-    pub(super) slot_recip: u64,
+    // --- Cache line 0 (0..64): read-mostly header & chunk accounting ---
+    pub(super) first_chunk: AtomicPtr<Chunk>,
+    /// Number of currently allocated chunks (chain + spare). The first chunk is
+    /// pre-paid by `reserve_actor` at spawn time; every chunk beyond the first
+    /// (`chunk_tokens.saturating_sub(1)`) is dynamically charged to `account`
+    /// and refunded when freed.
+    pub(super) chunk_tokens: AtomicUsize,
     pub(super) pid: SchedulerPid,
     pub(super) account: ResourceAccount,
-    pub(super) ring_len: u16,
+    pub(super) capacity: u16,
     pub(super) heap_records: Option<std::num::NonZeroU16>,
 
-    // --- Cache line 1 (64..128): producer-hot CAS counter ---
+    // --- Cache line 1 (64..128): producer-hot CAS state ---
     _align_tail: Align64,
+    /// Logical producer position in the low 63 bits; `TAIL_LOCK_BIT` set while
+    /// a producer is installing a new chunk at a chunk boundary.
     pub(super) tail: AtomicUsize,
+    /// Chunk covering the current `tail` position (null until the first push).
+    pub(super) tail_chunk: AtomicPtr<Chunk>,
+    /// Producer-local cached snapshot of effective head so hot pushes avoid
+    /// pulling the consumer cache line across cores until the queue nears full.
+    pub(super) cached_head: AtomicUsize,
+    /// Single recyclable chunk cached between consumer retirement and the next
+    /// chunk-boundary push so steady-state streams allocate zero chunks.
+    pub(super) spare_chunk: AtomicPtr<Chunk>,
 
     // --- Cache line 2 (128..192): consumer-hot fields (owning worker only) ---
     _align_head: Align64,
     pub(super) head: UnsafeCell<usize>,
+    pub(super) head_chunk: UnsafeCell<*mut Chunk>,
     pub(super) head_atomic: AtomicUsize,
-    pub(super) stash_count: AtomicUsize,
-    pub(super) claimed: AtomicUsize,
+    /// Packed owner-written counters: low 32 bits = `stash_count`, high 32 bits
+    /// = `claimed` (popped-but-not-started messages). Packing both into one
+    /// word lets `pop_for_claim`, `mark_started`, and `restore` update counts
+    /// with a single non-RMW store and prevents torn sums in readers.
+    pub(super) stash_and_claimed: AtomicU64,
     pub(super) stash: UnsafeCell<VecDeque<Envelope>>,
 
     // --- Cache line 3 (192..256): scheduling flags, run-queue link & cold fields ---
@@ -107,183 +127,74 @@ impl SharedMailboxInner {
     }
 
     #[inline(always)]
-    pub(super) fn slot_index(&self, pos: usize) -> usize {
-        let n = usize::from(self.ring_len);
-        if pos <= u32::MAX as usize {
-            let lowbits = self.slot_recip.wrapping_mul(pos as u64);
-            ((u128::from(lowbits) * u128::from(n as u64)) >> 64) as usize
-        } else {
-            pos % n
-        }
+    pub(super) fn tail_pos(&self) -> usize {
+        self.tail.load(Ordering::Acquire) & !TAIL_LOCK_BIT
     }
 
     #[inline(always)]
-    fn segment_len(&self, seg: usize) -> usize {
-        MAILBOX_SEGMENT_SIZE.min(usize::from(self.ring_len) - (seg << MAILBOX_SEGMENT_SHIFT))
+    pub(super) fn tail_pos_relaxed(&self) -> usize {
+        self.tail.load(Ordering::Relaxed) & !TAIL_LOCK_BIT
     }
 
     #[inline(always)]
-    fn segment_slot(&self, seg: usize) -> &AtomicPtr<SeqSlot> {
-        if seg == 0 {
-            &self.seg0
-        } else {
-            &self.extra_segs[seg - 1]
-        }
+    pub(super) fn tail_pos_seqcst(&self) -> usize {
+        self.tail.load(Ordering::SeqCst) & !TAIL_LOCK_BIT
     }
 
     #[inline(always)]
-    pub(super) fn slot_if_allocated(&self, idx: usize) -> Option<&SeqSlot> {
-        let ptr = self
-            .segment_slot(idx >> MAILBOX_SEGMENT_SHIFT)
-            .load(Ordering::Acquire);
-        if ptr.is_null() {
-            None
-        } else {
-            Some(unsafe { &*ptr.add(idx & MAILBOX_SEGMENT_MASK) })
-        }
+    pub(super) fn unpack_stash_claimed(packed: u64) -> (usize, usize) {
+        ((packed as u32) as usize, (packed >> 32) as usize)
     }
 
     #[inline(always)]
-    pub(super) fn slot_or_alloc(&self, idx: usize) -> Option<&SeqSlot> {
-        let seg = idx >> MAILBOX_SEGMENT_SHIFT;
-        let ptr = self.segment_slot(seg).load(Ordering::Acquire);
-        let ptr = if ptr.is_null() {
-            self.alloc_segment(seg)
-        } else {
-            ptr
-        };
-        if ptr.is_null() {
-            None
-        } else {
-            Some(unsafe { &*ptr.add(idx & MAILBOX_SEGMENT_MASK) })
-        }
-    }
-
-    /// Bytes currently charged for allocated growth segments.
-    #[cfg(test)]
-    pub(super) fn growth_charged_bytes(&self) -> u64 {
-        (0..self.extra_segs.len())
-            .filter(|&i| !self.extra_segs[i].load(Ordering::Acquire).is_null())
-            .map(|i| self.growth_segment_bytes(i + 1))
-            .sum()
-    }
-
-    /// Bytes charged to the actor account for growth segment `seg` (`>= 1`).
-    /// Segment 0 is covered by the spawn charge.
-    #[inline]
-    fn growth_segment_bytes(&self, seg: usize) -> u64 {
-        (self.segment_len(seg) * std::mem::size_of::<SeqSlot>()) as u64
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn alloc_segment(&self, seg: usize) -> *mut SeqSlot {
-        let len = self.segment_len(seg);
-        let Ok(layout) = std::alloc::Layout::array::<SeqSlot>(len) else {
-            return std::ptr::null_mut();
-        };
-        // Growth segments are charged as they are allocated, so a large
-        // mailbox only pays for the depth it actually reaches. A failed
-        // charge reports the mailbox as full (ordinary backpressure).
-        let charge = if seg == 0 {
-            None
-        } else {
-            match self.account.reserve_bytes(self.growth_segment_bytes(seg)) {
-                Ok(charge) => Some(charge),
-                Err(_) => return std::ptr::null_mut(),
-            }
-        };
-        let raw = unsafe { std::alloc::alloc(layout) }.cast::<SeqSlot>();
-        if raw.is_null() {
-            return std::ptr::null_mut();
-        }
-        // Fresh segments always come online in ring cycle zero: positions
-        // are reserved in strictly increasing `tail` order, so the first
-        // scan reaching this segment still asks for `seq == base + off`.
-        let base = seg << MAILBOX_SEGMENT_SHIFT;
-        unsafe {
-            for off in 0..len {
-                raw.add(off).write(SeqSlot {
-                    seq: AtomicUsize::new(base + off),
-                    data: UnsafeCell::new(std::mem::MaybeUninit::uninit()),
-                });
-            }
-        }
-        match self.segment_slot(seg).compare_exchange(
-            std::ptr::null_mut(),
-            raw,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                // Released by `Drop` through `growth_segment_bytes`.
-                if let Some(charge) = charge {
-                    charge.into_raw_bytes();
-                }
-                raw
-            }
-            Err(existing) => {
-                unsafe {
-                    std::alloc::dealloc(raw.cast::<u8>(), layout);
-                }
-                existing
-            }
-        }
+    pub(super) fn pack_stash_claimed(stash: usize, claimed: usize) -> u64 {
+        debug_assert!(stash <= u32::MAX as usize && claimed <= u32::MAX as usize);
+        ((claimed as u64) << 32) | (stash as u64)
     }
 }
-
-pub(super) struct SeqSlot {
-    pub(super) seq: AtomicUsize,
-    pub(super) data: UnsafeCell<std::mem::MaybeUninit<Envelope>>,
-}
-
-unsafe impl Send for SeqSlot {}
-unsafe impl Sync for SeqSlot {}
 
 impl Drop for SharedMailboxInner {
     /// `MaybeUninit` slots never run destructors, so any envelope left
     /// published-but-unpopped (retired mailbox dropped without a prior
-    /// `retire_clear`, e.g. a teardown path that only removed the actor)
-    /// would leak its reservation. Dropping the inner value means no
-    /// concurrent access remains, so drain what is left here.
+    /// `retire_clear`, or a late producer racing `retire_clear`) would leak its
+    /// reservation. Dropping the inner value means no concurrent access
+    /// remains, so drain remaining envelopes and reclaim every chunk here.
     fn drop(&mut self) {
         let mut stash = std::mem::take(self.stash.get_mut());
         while let Some(message) = stash.pop_front() {
             message.discard(&self.account, &self.replies);
         }
         let head = *self.head.get_mut();
-        let tail = *self.tail.get_mut();
+        let tail = *self.tail.get_mut() & !TAIL_LOCK_BIT;
+        let mut cur = *self.head_chunk.get_mut();
+        if cur.is_null() {
+            cur = *self.first_chunk.get_mut();
+        }
         for pos in head..tail {
-            if let Some(slot) = self.slot_if_allocated(self.slot_index(pos)) {
-                if slot.seq.load(Ordering::Relaxed) == pos + 1 {
-                    let message = unsafe { (*slot.data.get()).assume_init_read() };
-                    message.discard(&self.account, &self.replies);
-                }
+            while !cur.is_null() && pos >= unsafe { (*cur).base } + MAILBOX_CHUNK_SIZE {
+                let next = unsafe { *(*cur).next.get_mut() };
+                self.free_chunk(cur);
+                cur = next;
+            }
+            if cur.is_null() {
+                break;
+            }
+            let off = pos & MAILBOX_CHUNK_MASK;
+            if unsafe { *(*cur).slots[off].ready.get_mut() } != 0 {
+                let message = unsafe { (*(*cur).slots[off].data.get()).assume_init_read() };
+                message.discard(&self.account, &self.replies);
             }
         }
-        let ring_len = usize::from(self.ring_len);
-        let seg0_ptr = *self.seg0.get_mut();
-        if !seg0_ptr.is_null() {
-            let layout = std::alloc::Layout::array::<SeqSlot>(MAILBOX_SEGMENT_SIZE.min(ring_len))
-                .expect("validated segment layout");
-            unsafe {
-                std::alloc::dealloc(seg0_ptr.cast::<u8>(), layout);
-            }
+        while !cur.is_null() {
+            let next = unsafe { *(*cur).next.get_mut() };
+            self.free_chunk(cur);
+            cur = next;
         }
-        let mut growth_bytes = 0u64;
-        for i in 0..self.extra_segs.len() {
-            let ptr = *self.extra_segs[i].get_mut();
-            if !ptr.is_null() {
-                let len = MAILBOX_SEGMENT_SIZE.min(ring_len - ((i + 1) << MAILBOX_SEGMENT_SHIFT));
-                let layout =
-                    std::alloc::Layout::array::<SeqSlot>(len).expect("validated segment layout");
-                unsafe {
-                    std::alloc::dealloc(ptr.cast::<u8>(), layout);
-                }
-                growth_bytes += self.growth_segment_bytes(i + 1);
-            }
+        let spare = *self.spare_chunk.get_mut();
+        if !spare.is_null() {
+            self.free_chunk(spare);
         }
-        self.account.refund_bytes(growth_bytes);
+        debug_assert_eq!(*self.chunk_tokens.get_mut(), 0);
     }
 }
 
@@ -302,47 +213,45 @@ impl SharedMailbox {
         cancellation: CancellationToken,
         image: DetachedProcess,
         committed_state: Option<i64>,
-        extra_segs: Box<[AtomicPtr<SeqSlot>]>,
-        ring_len: usize,
+        capacity: usize,
         heap_records: Option<std::num::NonZeroU16>,
         stash: VecDeque<Envelope>,
         contention_observation: Option<Arc<locks::LockContentionObservation>>,
     ) -> Self {
-        // `count()` derives as `tail - head + stash_len`. The segmented ring
-        // logically holds `ring_len` envelopes (allocated lazily in up to
-        // 8-slot exact-sized segments) and the stash a small prefetch/restore run.
-        let slot_recip = (u64::MAX / (ring_len as u64)).wrapping_add(1);
-        let ring_len = u16::try_from(ring_len).expect("mailbox ring_len fits in u16");
+        let capacity = u16::try_from(capacity).expect("mailbox capacity fits in u16");
         Self {
             inner: Arc::new(SharedMailboxInner {
+                first_chunk: AtomicPtr::new(std::ptr::null_mut()),
+                chunk_tokens: AtomicUsize::new(0),
                 pid,
-                module,
                 account,
-                replies,
-                cancellation,
-                seg0: AtomicPtr::new(std::ptr::null_mut()),
-                extra_segs,
-                ring_len,
+                capacity,
                 heap_records,
-                slot_recip,
                 _align_tail: Align64,
                 tail: AtomicUsize::new(0),
+                tail_chunk: AtomicPtr::new(std::ptr::null_mut()),
+                cached_head: AtomicUsize::new(0),
+                spare_chunk: AtomicPtr::new(std::ptr::null_mut()),
                 _align_head: Align64,
                 head: UnsafeCell::new(0),
+                head_chunk: UnsafeCell::new(std::ptr::null_mut()),
                 head_atomic: AtomicUsize::new(0),
+                stash_and_claimed: AtomicU64::new(0),
                 stash: UnsafeCell::new(stash),
-                stash_count: AtomicUsize::new(0),
-                claimed: AtomicUsize::new(0),
                 _align_sched: Align64,
                 active_or_queued: AtomicBool::new(false),
                 stopping: AtomicBool::new(false),
                 retired: AtomicBool::new(false),
                 has_scheduled_timer: AtomicBool::new(false),
                 next_ready: AtomicPtr::new(std::ptr::null_mut()),
+                module,
+                replies,
+                cancellation,
+                live_execution: UnsafeCell::new(None),
+                contention_observation,
                 _align_exec: Align64,
                 exec_locked: AtomicBool::new(false),
                 live_execution_locked: AtomicBool::new(false),
-                live_execution: UnsafeCell::new(None),
                 exec: UnsafeCell::new(ActorExecState {
                     image: Some(image),
                     owner: NO_WORKER,
@@ -353,7 +262,6 @@ impl SharedMailbox {
                     queued: false,
                     retired: false,
                 }),
-                contention_observation,
             }),
         }
     }
@@ -390,7 +298,7 @@ impl SharedMailbox {
 
     #[inline]
     pub(super) fn capacity(&self) -> usize {
-        usize::from(self.inner.ring_len) - 1
+        usize::from(self.inner.capacity)
     }
 
     /// Logical occupancy: published queue length, the owner stash, and
@@ -398,22 +306,20 @@ impl SharedMailbox {
     /// reservations, so this is conservative (never under-counts) while a
     /// producer is between its CAS and slot publish.
     pub(super) fn count(&self) -> usize {
-        self.inner
-            .tail
-            .load(Ordering::Acquire)
-            .saturating_sub(self.inner.head_atomic.load(Ordering::Acquire))
-            + self.inner.stash_count.load(Ordering::Acquire)
-            + self.inner.claimed.load(Ordering::Acquire)
+        let head = self.inner.head_atomic.load(Ordering::Acquire);
+        let (stash, claimed) = SharedMailboxInner::unpack_stash_claimed(
+            self.inner.stash_and_claimed.load(Ordering::Acquire),
+        );
+        self.inner.tail_pos().saturating_sub(head) + stash + claimed
     }
 
     #[inline]
     pub(super) fn occupancy_hint(&self) -> usize {
-        self.inner
-            .tail
-            .load(Ordering::Relaxed)
-            .saturating_sub(self.inner.head_atomic.load(Ordering::Relaxed))
-            + self.inner.stash_count.load(Ordering::Relaxed)
-            + self.inner.claimed.load(Ordering::Relaxed)
+        let head = self.inner.head_atomic.load(Ordering::Relaxed);
+        let (stash, claimed) = SharedMailboxInner::unpack_stash_claimed(
+            self.inner.stash_and_claimed.load(Ordering::Relaxed),
+        );
+        self.inner.tail_pos_relaxed().saturating_sub(head) + stash + claimed
     }
 
     pub(super) fn is_retired(&self) -> bool {
@@ -436,8 +342,9 @@ impl SharedMailbox {
     /// Drains every published envelope plus the owner stash. Callers
     /// (`finish_process` on the owner, `Scheduler::drop` after join, the
     /// `stop`/`retire` path with no owner) guarantee no consumer is active;
-    /// producers may still be finishing a CAS, so the drain waits for any
-    /// reserved-but-unpublished slot instead of losing it.
+    /// producers may still be finishing a CAS or boundary chunk install, so
+    /// the drain waits for any reserved-but-unpublished slot instead of losing
+    /// it.
     pub(super) fn retire_clear(&self) {
         self.inner.retired.store(true, Ordering::Release);
         self.inner.stopping.store(true, Ordering::Relaxed);
@@ -449,7 +356,13 @@ impl SharedMailbox {
             exec.image.take()
         };
         drop(dropped_image);
-        self.inner.stash_count.store(0, Ordering::Relaxed);
+        let (_, claimed) = SharedMailboxInner::unpack_stash_claimed(
+            self.inner.stash_and_claimed.load(Ordering::Relaxed),
+        );
+        self.inner.stash_and_claimed.store(
+            SharedMailboxInner::pack_stash_claimed(0, claimed),
+            Ordering::Relaxed,
+        );
         unsafe {
             let stash = &mut *self.inner.stash.get();
             while let Some(message) = stash.pop_front() {
@@ -457,29 +370,36 @@ impl SharedMailbox {
             }
             stash.shrink_to_fit();
         }
-        let n = usize::from(self.inner.ring_len);
-        let head = unsafe { *self.inner.head.get() };
-        let tail = self.inner.tail.load(Ordering::Acquire);
-        let mut drained = Vec::new();
-        let _ = drained.try_reserve_exact(tail - head);
-        for pos in head..tail {
-            let Some(slot) = self.inner.slot_if_allocated(self.inner.slot_index(pos)) else {
-                continue;
-            };
-            // A live producer that reserved `pos` publishes imminently; spin
-            // with backoff until the envelope is visible rather than dropping it.
-            let mut backoff = locks::Backoff::new();
-            while slot.seq.load(Ordering::Acquire) != pos + 1 {
-                backoff.snooze();
+        // Wait out any in-flight boundary chunk installation so `tail` reflects
+        // linked chunks.
+        let mut backoff = locks::Backoff::new();
+        let tail = loop {
+            let raw = self.inner.tail.load(Ordering::Acquire);
+            if (raw & TAIL_LOCK_BIT) == 0 {
+                break raw;
             }
-            let message = unsafe { (*slot.data.get()).assume_init_read() };
-            slot.seq.store(pos + n, Ordering::Release);
+            backoff.snooze();
+        };
+        let head = unsafe { *self.inner.head.get() };
+        let mut drained = Vec::new();
+        let _ = drained.try_reserve_exact(tail.saturating_sub(head));
+        for pos in head..tail {
+            let chunk = unsafe { self.ensure_head_chunk(pos) };
+            let off = pos & MAILBOX_CHUNK_MASK;
+            let mut slot_backoff = locks::Backoff::new();
+            while unsafe { (*chunk).slots[off].ready.load(Ordering::Acquire) } == 0 {
+                slot_backoff.snooze();
+            }
+            let message = unsafe { (*(*chunk).slots[off].data.get()).assume_init_read() };
             drained.push(message);
         }
         unsafe {
             *self.inner.head.get() = tail;
         }
         self.inner.head_atomic.store(tail, Ordering::Release);
+        // Reclaim any cached spare chunk immediately; the single remaining tail
+        // chunk (if any) is freed when `SharedMailboxInner` drops.
+        self.inner.release_spare_chunk();
         for message in drained {
             message.discard(&self.inner.account, &self.inner.replies);
         }
@@ -513,7 +433,7 @@ impl SharedMailbox {
             return false;
         }
         let head = unsafe { *self.inner.head.get() };
-        self.inner.tail.load(Ordering::Acquire) == head
+        self.inner.tail_pos() == head
     }
 
     /// Owner-only Dekker handoff when releasing actor ownership: clears
@@ -530,17 +450,19 @@ impl SharedMailbox {
             self.inner.active_or_queued.store(true, Ordering::Release);
             return true;
         }
-        // Reclaim any burst-grown stash backing while we still hold exclusive
-        // consumer ownership before publishing `active_or_queued = false`.
+        // Reclaim any burst-grown stash backing and cached spare chunk while we
+        // still hold exclusive consumer ownership before publishing
+        // `active_or_queued = false`.
         unsafe {
             let stash = &mut *self.inner.stash.get();
             if stash.capacity() > 0 {
                 stash.shrink_to_fit();
             }
         }
+        self.inner.release_spare_chunk();
         self.inner.active_or_queued.store(false, Ordering::SeqCst);
         let head = unsafe { *self.inner.head.get() };
-        if self.inner.tail.load(Ordering::SeqCst) != head {
+        if self.inner.tail_pos_seqcst() != head {
             self.inner.active_or_queued.store(true, Ordering::Release);
             return true;
         }
@@ -558,9 +480,11 @@ impl SharedMailbox {
         // so a concurrent producer cannot miss both the active flag and our
         // emptiness check.
         self.inner.active_or_queued.store(false, Ordering::SeqCst);
-        let tail = self.inner.tail.load(Ordering::SeqCst);
+        let tail = self.inner.tail_pos_seqcst();
         let head = self.inner.head_atomic.load(Ordering::Acquire);
-        let stash = self.inner.stash_count.load(Ordering::Acquire);
+        let (stash, _) = SharedMailboxInner::unpack_stash_claimed(
+            self.inner.stash_and_claimed.load(Ordering::Acquire),
+        );
         let keep = tail.saturating_sub(head).saturating_add(stash) > 0
             && !self.inner.stopping.load(Ordering::Acquire);
         if keep {

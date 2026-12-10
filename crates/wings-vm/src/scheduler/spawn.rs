@@ -88,28 +88,17 @@ impl Shared {
             } else {
                 1
             };
-            let ring_len = mailbox + 1;
-            let extra_segments = ring_len.div_ceil(MAILBOX_SEGMENT_SIZE).saturating_sub(1);
             let charge = account
                 .reserve_actor(
                     (std::mem::size_of::<Actor>()
                         + std::mem::size_of::<SharedMailboxInner>()
                         + 2 * std::mem::size_of::<usize>()
-                        + extra_segments * std::mem::size_of::<std::sync::atomic::AtomicPtr<u8>>()
-                        // Only the first segment is charged up front; growth
-                        // segments are charged when the mailbox first fills
-                        // past them (`SharedMailboxInner::alloc_segment`).
-                        + ring_len.min(MAILBOX_SEGMENT_SIZE) * std::mem::size_of::<SeqSlot>()
+                        // One chunk is pre-charged up front; additional chunks
+                        // are charged on demand and refunded when consumed.
+                        + std::mem::size_of::<mailbox::Chunk>()
                         + stash_cap * std::mem::size_of::<Envelope>()) as u64,
                 )
                 .map_err(String::from)?;
-            let extra_segs = if extra_segments == 0 {
-                Box::new([])
-            } else {
-                storage(extra_segments, || {
-                    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())
-                })?
-            };
             let stash = VecDeque::new();
             let (image, committed_state) = if let Some(pool) = pool {
                 let bound = pool.for_process(&account)?;
@@ -141,8 +130,7 @@ impl Shared {
                 cancellation,
                 image,
                 committed_state,
-                extra_segs,
-                ring_len,
+                mailbox,
                 heap_records_nz,
                 stash,
                 self.contention_observation.clone(),
