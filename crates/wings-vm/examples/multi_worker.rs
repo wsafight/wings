@@ -86,7 +86,10 @@ fn main() {
         }
         for (index, pid) in parents.iter().copied().enumerate() {
             let before = handle.snapshot(pid).unwrap();
-            assert!(before.execution.unwrap().heap.unwrap().collections > 0);
+            // An idle actor drops its retained execution snapshot, so heap
+            // statistics are no longer visible here. The `gc()` calls in the
+            // handlers are exercised by the replies checked below.
+            assert!(before.execution.is_none());
             for _ in 0..3 {
                 assert_eq!(
                     reply(
