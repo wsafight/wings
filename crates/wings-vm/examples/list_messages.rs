@@ -2,8 +2,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use wings_vm::{
-    ExecutionFault, RequestOutcome, ResourceAccount, Resources, ScalarModule, Scheduler,
-    SchedulerConfig, SchedulerExitReason, SchedulerHandle, SchedulerPid,
+    ActorSpawnPolicy, ExecutionFault, RequestOutcome, ResourceAccount, Resources, ScalarModule,
+    Scheduler, SchedulerConfig, SchedulerExitReason, SchedulerHandle, SchedulerPid,
 };
 
 fn limits() -> Resources {
@@ -29,6 +29,21 @@ fn read(handle: &SchedulerHandle, module: &ScalarModule, pid: SchedulerPid, name
         Some(RequestOutcome::Reply(value)) => value,
         other => panic!("unexpected read reply: {other:?}"),
     }
+}
+
+/// Language `spawn` no longer inherits the parent's heap (children get at most
+/// 64 records unless a policy says otherwise), so a child that receives the
+/// parent's list needs its capacity declared explicitly.
+fn allow_child_heap(handle: &SchedulerHandle, module: &ScalarModule, records: usize) {
+    handle
+        .set_actor_policy(
+            module,
+            ActorSpawnPolicy {
+                heap_records: Some(records),
+                ..ActorSpawnPolicy::default()
+            },
+        )
+        .unwrap();
 }
 
 fn main() {
@@ -60,6 +75,7 @@ fn main() {
         )
         .unwrap();
         let handle = scheduler.handle();
+        allow_child_heap(&handle, &module, heap_records);
         let parent = handle
             .spawn_with_heap(&module, limits(), 2, heap_records)
             .unwrap();
@@ -132,6 +148,7 @@ fn main() {
         )
         .unwrap();
         let handle = scheduler.handle();
+        allow_child_heap(&handle, &module, 96);
         let parent = handle.spawn_with_heap(&module, limits(), 2, 96).unwrap();
         let mut request = handle
             .request(
@@ -209,6 +226,7 @@ fn main() {
         )
         .unwrap();
         let handle = scheduler.handle();
+        allow_child_heap(&handle, &module, 96);
         let parent = handle.spawn_with_heap(&module, limits(), 2, 96).unwrap();
         let mut prepare = handle
             .request(
