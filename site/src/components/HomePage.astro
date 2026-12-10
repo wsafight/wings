@@ -5,7 +5,6 @@ import { type Locale, getDocItems, localePath } from '../lib/docs';
 import { getHomeCopy } from '../lib/homeCopy';
 import '../styles/home-hero.css';
 import '../styles/home-sections.css';
-import '../styles/home-theme.css';
 
 interface Props {
   locale?: Locale;
@@ -60,7 +59,6 @@ const { installCmd, sampleCode, cliCode, copy } = getHomeCopy(locale);
       </div>
 
       <div class="hero-visual">
-        <div class="hero-glow" aria-hidden="true"></div>
         <div class="hero-code-card">
           <div class="code-topbar">
             <div class="window-dots" aria-hidden="true">
@@ -118,7 +116,7 @@ const { installCmd, sampleCode, cliCode, copy } = getHomeCopy(locale);
     <!-- Telemetry Strip -->
     <div class="container metrics-strip">
       {copy.metrics.map((m) => (
-        <div class="metric-card spotlight-card">
+        <div class="metric-card">
           <div class="metric-top">
             <div class="metric-val">{m.value}</div>
             <span class="metric-unit">{m.unit}</span>
@@ -141,7 +139,7 @@ const { installCmd, sampleCode, cliCode, copy } = getHomeCopy(locale);
 
       <div class="arch-flow">
         {copy.archBoxes.map((box, idx) => (
-          <div class:list={['arch-stage', 'spotlight-card', { accent: idx === 3 }]}>
+          <div class:list={['arch-stage', { accent: idx === 3 }]}>
             <div class="arch-step-row">
               <span class="arch-step">{box.step}</span>
               {idx < copy.archBoxes.length - 1 && <span class="arch-connector" aria-hidden="true">→</span>}
@@ -169,7 +167,7 @@ const { installCmd, sampleCode, cliCode, copy } = getHomeCopy(locale);
 
       <div class="pillar-grid">
         {copy.pillars.map((pillar, idx) => (
-          <div class="pillar-card spotlight-card">
+          <div class="pillar-card">
             <div class="pillar-header">
               <div class="pillar-header-left">
                 <div class="pillar-icon" aria-hidden="true">
@@ -264,7 +262,7 @@ const { installCmd, sampleCode, cliCode, copy } = getHomeCopy(locale);
       </div>
 
       <div class="status-grid">
-        <div class="status-box ok spotlight-card">
+        <div class="status-box ok">
           <span class="status-badge ok">{copy.okBadge}</span>
           <h3>{copy.okTitle}</h3>
           <ul class="status-list">
@@ -281,7 +279,7 @@ const { installCmd, sampleCode, cliCode, copy } = getHomeCopy(locale);
           </ul>
         </div>
 
-        <div class="status-box pending spotlight-card">
+        <div class="status-box pending">
           <span class="status-badge pending">{copy.pendingBadge}</span>
           <h3>{copy.pendingTitle}</h3>
           <ul class="status-list">
@@ -313,7 +311,7 @@ const { installCmd, sampleCode, cliCode, copy } = getHomeCopy(locale);
 
       <div class="docs-grid">
         {docItems.map((doc) => (
-          <a class="doc-card spotlight-card" href={localePath(locale, `/docs/${doc.slug}/`)}>
+          <a class="doc-card" href={localePath(locale, `/docs/${doc.slug}/`)}>
             <div class="doc-card-top">
               <span class="doc-num">0{doc.order} · {doc.group}</span>
               <span class="doc-arrow" aria-hidden="true">↗</span>

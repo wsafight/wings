@@ -119,7 +119,7 @@ const headings =
       </p>
       <div class="chapter-grid">
         {docItems.map((item) => (
-          <a class="chapter-card spotlight-card" href={localePath('zh', `/docs/${item.slug}/`)}>
+          <a class="chapter-card" href={localePath('zh', `/docs/${item.slug}/`)}>
             <div class="chapter-top">
               <span class="chapter-group">0{item.order} · {item.group}</span>
               <span class="chapter-arrow" aria-hidden="true">↗</span>
@@ -183,7 +183,7 @@ const headings =
       </p>
       <div class="chapter-grid">
         {docItems.map((item) => (
-          <a class="chapter-card spotlight-card" href={localePath('en', `/docs/${item.slug}/`)}>
+          <a class="chapter-card" href={localePath('en', `/docs/${item.slug}/`)}>
             <div class="chapter-top">
               <span class="chapter-group">0{item.order} · {item.group}</span>
               <span class="chapter-arrow" aria-hidden="true">↗</span>

@@ -277,16 +277,7 @@ const searchEntries = [
           } catch (_) {}
         });
 
-        // 2. Spotlight hover radial follow
-        document.querySelectorAll('.spotlight-card').forEach((card) => {
-          card.addEventListener('pointermove', (e) => {
-            const rect = card.getBoundingClientRect();
-            card.style.setProperty('--mx', `${e.clientX - rect.left}px`);
-            card.style.setProperty('--my', `${e.clientY - rect.top}px`);
-          });
-        });
-
-        // 3. Copy buttons & terminal headers on prose code blocks
+        // 2. Copy buttons & terminal headers on prose code blocks
         function bindCopyButton(btn, getText) {
           btn.addEventListener('click', async () => {
             try {
