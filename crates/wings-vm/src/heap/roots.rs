@@ -8,12 +8,21 @@ impl ShadowRoots {
 
     #[inline]
     pub(crate) fn is_expanded(&self) -> bool {
-        !self.slots.is_empty()
+        self.slots.len() > self.min_capacity
     }
 
     pub(crate) fn shrink_to_min(&mut self) -> bool {
-        if self.count == 0 && !self.slots.is_empty() {
-            self.slots = Box::new([]);
+        if self.count == 0 && self.slots.len() > self.min_capacity {
+            if self.min_capacity == 0 {
+                self.slots = Box::new([]);
+            } else if let Ok(slots) = allocate_array(self.min_capacity, 0u64) {
+                self.slots = slots;
+            } else {
+                return false;
+            }
+            let target = std::mem::size_of::<Self>() as u64
+                + (self.min_capacity * std::mem::size_of::<u64>()) as u64;
+            self.charge.shrink_bytes(target);
             return true;
         }
         false
@@ -36,7 +45,10 @@ impl ShadowRoots {
         }
         if values.len() > self.slots.len() {
             let next_cap = values.len().next_power_of_two().min(self.max_capacity);
+            let delta = ((next_cap - self.slots.len()) * std::mem::size_of::<u64>()) as u64;
+            let extra = self.charge.account().reserve_bytes(delta)?;
             self.slots = allocate_array(next_cap, 0u64)?;
+            self.charge.merge(extra);
         }
         for (dst, src) in self.slots.iter_mut().zip(values.iter()) {
             *dst = src.map_or(0, HeapRef::encoded);
@@ -46,13 +58,20 @@ impl ShadowRoots {
         Ok(())
     }
 
-    pub(crate) fn try_replace_encoded(&mut self, values: &[u64]) -> Result<(), ()> {
+    pub(crate) fn try_replace_encoded(&mut self, values: &[u64]) -> Result<(), RootReplaceError> {
         if values.len() > self.max_capacity {
-            return Err(());
+            return Err(RootReplaceError::Capacity);
         }
         if values.len() > self.slots.len() {
             let next_cap = values.len().next_power_of_two().min(self.max_capacity);
-            self.slots = allocate_array(next_cap, 0u64).map_err(|_| ())?;
+            let delta = ((next_cap - self.slots.len()) * std::mem::size_of::<u64>()) as u64;
+            let extra = self
+                .charge
+                .account()
+                .reserve_bytes(delta)
+                .map_err(|_| RootReplaceError::Quota)?;
+            self.slots = allocate_array(next_cap, 0u64).map_err(|_| RootReplaceError::Quota)?;
+            self.charge.merge(extra);
         }
         self.slots[..values.len()].copy_from_slice(values);
         self.slots[values.len()..self.count.max(values.len())].fill(0);
@@ -68,7 +87,7 @@ impl ShadowRoots {
     }
 
     pub(crate) fn with_state_root(heap: &RecordHeap) -> Result<Self, String> {
-        Self::allocate(heap, 0, MAX_ROOTS + 65)
+        Self::allocate(heap, 1, MAX_ROOTS + 65)
     }
 
     fn allocate(
@@ -76,7 +95,7 @@ impl ShadowRoots {
         initial_capacity: usize,
         max_capacity: usize,
     ) -> Result<Self, String> {
-        let bytes = std::mem::size_of::<Self>() + max_capacity * std::mem::size_of::<u64>();
+        let bytes = std::mem::size_of::<Self>() + initial_capacity * std::mem::size_of::<u64>();
         let charge = heap.account.reserve(Resources {
             bytes: bytes as u64,
             ..Resources::default()
@@ -89,6 +108,7 @@ impl ShadowRoots {
         Ok(Self {
             heap: heap.identity,
             slots,
+            min_capacity: initial_capacity,
             max_capacity,
             count: 0,
             charge,

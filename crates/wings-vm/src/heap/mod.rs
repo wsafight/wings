@@ -375,9 +375,16 @@ impl ByteBuffer {
 pub struct ShadowRoots {
     heap: u64,
     slots: Box<[u64]>,
+    min_capacity: usize,
     max_capacity: usize,
     count: usize,
     charge: Reservation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RootReplaceError {
+    Capacity,
+    Quota,
 }
 
 pub struct RootFrame<'roots> {

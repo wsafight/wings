@@ -96,9 +96,12 @@ impl AotHeap {
         })
     }
 
-    fn release_idle_caches(&mut self) -> bool {
+    pub(crate) fn release_idle_caches(&mut self) -> bool {
         let mut reclaimed = false;
-        if self.incoming.take().is_some() {
+        if self.incoming_mask == 0 && self.incoming.take().is_some() {
+            self.heap
+                .account
+                .refund_bytes(std::mem::size_of::<[u64; 64]>() as u64);
             reclaimed = true;
         }
         if self.byte_undo_len == 0 && self.byte_undos.take().is_some() {
