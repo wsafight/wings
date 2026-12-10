@@ -17,7 +17,7 @@ Wings 用 Rust 实现运行时，通过 LLVM 将 `wings-lang` 业务代码 AOT �
 
 - **语言与前端**：支持 `actor`、不可变 `struct` 与代数枚举 `enum`、顶层纯函数 `fn` / `pub fn`、跨文件 `pub` / `import` 模块、多 `state` 绑定、`int` / `bool` / `()` / 泛型不可变列表 `[T]`（跨 Actor 消息边界当前限 `[int]`） / `bytes` / `str`、非空 `pid<Actor>` 与通用可空 `T?`（`if let`、`??`）、类型化 `Reply<T>` / `ExitReason`、发散 `fail`、`if / else`、穷尽嵌套 `match`、`while` 与 `for` 循环、受管栈帧内的有界函数递归（含互递归），以及配套 `wings-lsp` 语言服务器（诊断、悬停、跳转、引用查找、文档符号、重命名、补全）。
 - **Actor 交互与容错**：支持 `spawn(Actor)`、单向消息（`!` / `.tell`）、带超时回调的异步请求（`.ask(..., timeout: ..., then: ...)`）、延时自定时消息（`send_after`）以及进程监控通知（`monitor`）。
-- **编译与运行时**：支持精确 CFG GC 根计算、进程内分块位图非移动 mark-sweep GC 与单缓冲内联（`BufferStorage::One`）、O(1) `slot + generation` 能力寻址（`Slot <= 64 B`）、可复用协程栈池与零栈直建、分段缓存行隔离无锁快速邮箱（`SharedMailboxInner <= 448 B`、64 B `Envelope`）、带零分配侵入式就绪链表的抢占式 `Scheduler`、`VM -> Tenant -> Process`（128 B `AccountNode`）三级资源准入，以及热路径无全局 RMW 分配器与 OS 物理内存对账（`WingsAllocator` / `native_memory_ledger`）。
+- **编译与运行时**：支持精确 CFG GC 根计算、进程内分块位图非移动 mark-sweep GC 与单缓冲内联（`BufferStorage::One`）、基于分段懒分配进程表与 `SlotPool` 的 O(1) `slot + generation` 能力寻址（`Slot <= 64 B`）、可复用协程栈池与零栈直建、可回收分块链式缓存行隔离无锁快速邮箱（`SharedMailboxInner <= 384 B`、64 B `Envelope`）、带零分配侵入式就绪链表的抢占式 `Scheduler`、`VM -> Tenant -> Process`（128 B `AccountNode`）三级资源准入，以及热路径无全局 RMW 分配器与 OS 物理内存对账（`WingsAllocator` / `native_memory_ledger`）。
 - **应用打包与网络接入**：支持 `wings-compile build-app` 打包多 Actor 应用，并通过 `wings-vm serve` 提供事件驱动非阻塞 `Reactor`（原生 `kqueue`/`epoll` + 固定槽位 Slab 连接索引 + 回复唤醒管道 + `Condvar` 优雅排水）的 `stdio`、`--tcp`（JSON Lines）与 `--http`（JSON-RPC + `/healthz`、`/metrics`、`/faults`）服务入口。
 - **配对基准与当前边界**：手动工作流在 Linux x86-64（2 vCPU 硬配额）与 macOS Arm64 上运行 `hot-queue`、`sparse-256`（1 万 Actor）、`mixed-4k` 和 `fairness`。最新 CI 数据、测量口径和裸金属验收要求见[评测与验收](docs/zh/evaluation.md)。Rust 分配器之外的系统装载器元数据按进程计量；声明式监督树与参数化 `spawn` 仍在[路线图](docs/zh/roadmap.md)中。
 
@@ -57,7 +57,7 @@ cargo run -p wings-vm -- serve --trusted target/session-bundle --workers 2 --htt
 cargo run -p wings-vm -- serve --trusted target/session-bundle --workers 2 --tcp 127.0.0.1:9000
 ```
 
-`serve` 还支持 `--mailbox <1..=256>` 与 `--requests <1..=16384>`，分别调整入口邮箱与在途请求表容量；`--entry-instances <1..=workers>` 将各网络分片绑定到独立的入口 Actor 实例，以利用多个 worker。各实例的 `state` 相互独立，仅适用于无状态或可按分片划分的处理器。
+`serve` 还支持 `--actors <1..=2097152>`（默认 `256`）、`--mailbox <1..=256>` 与 `--requests <1..=16384>`，分别调整调度器 Actor 槽位表、入口邮箱与在途请求表容量；`--entry-instances <1..=workers>`（且不超过 `--actors`）将各网络分片绑定到独立的入口 Actor 实例，以利用多个 worker。各实例的 `state` 相互独立，仅适用于无状态或可按分片划分的处理器。
 
 ### 3. 开发与验证命令
 
