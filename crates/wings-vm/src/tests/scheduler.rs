@@ -407,7 +407,7 @@ fn wait_until(condition: impl FnMut() -> bool) {
 
 /// Like `wait_until`, but on deadline panics with `report()` so CI failures
 /// carry scheduler state instead of a bare assertion.
-fn wait_until_or_report(mut condition: impl FnMut() -> bool, report: impl FnOnce() -> String) {
+fn wait_until_or_report(condition: impl FnMut() -> bool, report: impl FnOnce() -> String) {
     wait_until_deadline_or_report(Duration::from_secs(5), condition, report)
 }
 
