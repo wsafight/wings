@@ -439,10 +439,34 @@ impl SchedulerHandle {
         }
     }
 
+    /// Above `METRICS_SCAN_CACHE_ACTORS` live actors the exact mailbox scan
+    /// costs tens of microseconds or more, so scrapes reuse a scan at most
+    /// `METRICS_SCAN_CACHE_TTL` old. Smaller schedulers stay exact.
+    fn queued_count_for_metrics(&self, live_actors: usize) -> usize {
+        const METRICS_SCAN_CACHE_ACTORS: usize = 10_000;
+        const METRICS_SCAN_CACHE_TTL: Duration = Duration::from_secs(1);
+        if live_actors < METRICS_SCAN_CACHE_ACTORS {
+            return self.queued_count();
+        }
+        let mut cache = self
+            .shared
+            .queued_scan_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((at, value)) = *cache {
+            if at.elapsed() < METRICS_SCAN_CACHE_TTL {
+                return value;
+            }
+        }
+        let value = self.queued_count();
+        *cache = Some((Instant::now(), value));
+        value
+    }
+
     pub fn metrics(&self) -> crate::SchedulerMetrics {
         let closed = self.shared.run_queues.closed.load(Ordering::Acquire);
         let live_actors = self.shared.slot_pool.live_count();
-        let queued_messages = self.queued_count();
+        let queued_messages = self.queued_count_for_metrics(live_actors);
         let alloc = crate::global_allocator_stats();
         let rss = crate::sample_process_memory().map(|m| m.resident_bytes);
         crate::SchedulerMetrics {
@@ -486,13 +510,20 @@ impl SchedulerHandle {
             let remaining_monitor_notifications = self.shared.lock().monitors.pending_count();
             let remaining_timers = self.shared.timers.pending_count();
             let remaining_requests = self.shared.requests.pending_count();
-            let remaining_queued = self.queued_count();
             let remaining_active = queues.total_active();
-            let drained = remaining_active == 0
-                && remaining_queued == 0
+            // The exact mailbox scan is O(live actors), so run it only once
+            // every cheaper condition already holds.
+            let others_idle = remaining_active == 0
                 && remaining_timers == 0
                 && remaining_requests == 0
-                && remaining_monitor_notifications == 0
+                && remaining_monitor_notifications == 0;
+            let remaining_queued = if others_idle || deadline.is_some_and(|l| Instant::now() >= l) {
+                self.queued_count()
+            } else {
+                0
+            };
+            let drained = others_idle
+                && remaining_queued == 0
                 && before == (queues.total_completed(), queues.total_failed());
             if drained || deadline.is_none_or(|limit| Instant::now() >= limit) {
                 return crate::DrainReport {
