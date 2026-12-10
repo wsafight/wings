@@ -65,4 +65,3 @@ unsafe fn collect_managed_recycling_inner(
         }
     }
 }
-

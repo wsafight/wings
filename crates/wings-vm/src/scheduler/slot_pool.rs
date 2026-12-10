@@ -226,8 +226,7 @@ impl SlotPool {
                 }
                 if let Some(index) = claimed {
                     debug_assert!(index < self.capacity);
-                    let generation =
-                        segment_ref.generations[index - base].load(Ordering::Acquire);
+                    let generation = segment_ref.generations[index - base].load(Ordering::Acquire);
                     return Ok((index, generation));
                 }
                 // No free bit was observed: drop the segment's summary bit,
@@ -294,8 +293,7 @@ impl SlotPool {
 
     #[inline]
     pub(super) fn generation(&self, index: usize) -> u32 {
-        self.segment_ref(index).generations[index & (SEGMENT_LEN - 1)]
-            .load(Ordering::Acquire)
+        self.segment_ref(index).generations[index & (SEGMENT_LEN - 1)].load(Ordering::Acquire)
     }
 
     #[inline]
@@ -388,10 +386,7 @@ mod tests {
             // The first claim in the next segment allocates and charges it.
             let (index, _) = pool.claim_slot().unwrap();
             assert_eq!(index, SEGMENT_LEN);
-            assert_eq!(
-                tenant.used().bytes,
-                vm_bytes + 2 * first_segment_bytes
-            );
+            assert_eq!(tenant.used().bytes, vm_bytes + 2 * first_segment_bytes);
             for (index, generation) in first_segment {
                 pool.mark_installed(index);
                 pool.retire_slot(index, generation + 1);
