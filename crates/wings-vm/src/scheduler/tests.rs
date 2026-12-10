@@ -3802,3 +3802,45 @@ fn concurrent_fast_producers_racing_stop_leave_zero_leaks() {
     drop((handle, scheduler, module, tenant));
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn metrics_at_large_actor_counts_reuse_cached_queue_scan() {
+    let limits = Resources {
+        bytes: 1 << 30,
+        processes: 12_000,
+        messages: 12_000,
+        requests: 64,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 2,
+            capacity: 12_000,
+            requests: 32,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let module = crate::tests::module();
+    let per_actor = Resources {
+        bytes: 64 << 10,
+        processes: 1,
+        messages: 1,
+        requests: 0,
+    };
+    let pids: Vec<_> = (0..10_000)
+        .map(|_| handle.spawn(&module, per_actor, 1).unwrap())
+        .collect();
+    let first = handle.metrics();
+    assert_eq!(first.live_actors, 10_000);
+    assert_eq!(first.queued_messages, 0);
+    assert!(handle.shared.queued_scan_cache.lock().unwrap().is_some());
+    assert_eq!(handle.metrics().queued_messages, 0);
+    for pid in pids {
+        handle.stop(pid).unwrap();
+    }
+    assert!(handle.drain(Duration::from_secs(10)).drained);
+}
