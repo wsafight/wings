@@ -91,7 +91,9 @@ impl SchedulerHandle {
         module.validate_vm(&self.shared.tenant)?;
         if let Some(mailbox) = policy.mailbox {
             if !(1..=MAX_MAILBOX).contains(&mailbox) {
-                return Err(format!("actor policy mailbox requires 1..={MAX_MAILBOX} slots"));
+                return Err(format!(
+                    "actor policy mailbox requires 1..={MAX_MAILBOX} slots"
+                ));
             }
         }
         if let Some(records) = policy.heap_records {

@@ -3554,7 +3554,11 @@ fn spawn_child_clamps_defaults_and_honors_actor_spawn_policy() {
     // Default child: mailbox clamped to CHILD_MAILBOX, limits clamped to bounded defaults.
     let parent_mailbox = {
         let state = handle.shared.lock();
-        state.actor(handle.shared.identity, parent_pid).unwrap().mailbox.clone()
+        state
+            .actor(handle.shared.identity, parent_pid)
+            .unwrap()
+            .mailbox
+            .clone()
     };
     let (default_child, _) = handle.shared.spawn_child(&module, &parent_mailbox).unwrap();
     {

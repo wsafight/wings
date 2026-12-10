@@ -159,7 +159,8 @@ impl RequestShardInner {
     /// Drains the deadline-index prefix up to `now_ns`, keeping only entries
     /// whose slot is still armed at the same generation.
     fn pop_due_deadlines(&mut self, now_ns: u64, out: &mut Vec<usize>) {
-        while let Some((&(key_ns, seq), &(idx, generation))) = self.deadline_index.first_key_value() {
+        while let Some((&(key_ns, seq), &(idx, generation))) = self.deadline_index.first_key_value()
+        {
             if key_ns > now_ns {
                 break;
             }
@@ -191,9 +192,8 @@ impl RequestShardInner {
         let (is_active, is_ready) = if let Some(pending) = slot.pending.as_ref() {
             self.maybe_active[w] |= mask;
             self.free_bits[w] &= !mask;
-            let ready = pending.outcome.is_some()
-                && pending.completion.is_some()
-                && !pending.delivering;
+            let ready =
+                pending.outcome.is_some() && pending.completion.is_some() && !pending.delivering;
             if ready {
                 self.ready_bits[w] |= mask;
             } else {
