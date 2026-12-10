@@ -247,6 +247,8 @@ pub(super) struct RequestHub {
     active_total: AtomicUsize,
     completions_pending: AtomicUsize,
     ready_total: AtomicUsize,
+    /// Completions handed to owners, indexed by `OUTCOME_*`.
+    delivered: [AtomicU64; 4],
     epoch: Instant,
 }
 
@@ -289,6 +291,7 @@ impl RequestHub {
             active_total: AtomicUsize::new(0),
             completions_pending: AtomicUsize::new(0),
             ready_total: AtomicUsize::new(0),
+            delivered: std::array::from_fn(|_| AtomicU64::new(0)),
             epoch: Instant::now(),
         }))
     }
@@ -343,6 +346,28 @@ impl RequestHub {
 
     pub(super) fn pending_count(&self) -> usize {
         self.active_total.load(Ordering::Acquire)
+    }
+
+    pub(in crate::scheduler) fn ready_count(&self) -> usize {
+        self.ready_total.load(Ordering::Acquire)
+    }
+
+    /// Counts one completion built for an owner. Replies, timeouts,
+    /// cancellations, and failures are separate monotonic totals.
+    #[inline]
+    pub(in crate::scheduler) fn record_delivered(&self, outcome: &RequestOutcome) {
+        let index = match outcome {
+            RequestOutcome::TimedOut => 1,
+            RequestOutcome::Cancelled => 2,
+            RequestOutcome::Failed => 3,
+            _ => 0,
+        };
+        self.delivered[index].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `[replied, timed_out, cancelled, failed]` completion totals.
+    pub(in crate::scheduler) fn delivered_totals(&self) -> [u64; 4] {
+        std::array::from_fn(|i| self.delivered[i].load(Ordering::Relaxed))
     }
 
     #[inline]
@@ -617,8 +642,8 @@ mod tests {
     use std::time::Instant;
 
     use super::{RequestSlot, retire_request};
-    use crate::ResourceAccount;
     use crate::scheduler::envelope::Pending;
+    use crate::{RequestOutcome, ResourceAccount};
     use crate::{Reservation, Resources, SchedulerPid};
 
     fn pending(account: &ResourceAccount) -> Pending {
@@ -698,6 +723,17 @@ mod tests {
         assert_eq!(idx2, idx);
         assert_eq!(generation2, generation + 1);
         hub.abort_claim(idx2);
+    }
+
+    #[test]
+    fn delivered_outcomes_are_counted_by_kind() {
+        let hub = super::RequestHub::new(4, 1).unwrap();
+        hub.record_delivered(&RequestOutcome::Reply(1));
+        hub.record_delivered(&RequestOutcome::Reply(2));
+        hub.record_delivered(&RequestOutcome::TimedOut);
+        hub.record_delivered(&RequestOutcome::Cancelled);
+        hub.record_delivered(&RequestOutcome::Failed);
+        assert_eq!(hub.delivered_totals(), [2, 1, 1, 1]);
     }
 
     #[test]
