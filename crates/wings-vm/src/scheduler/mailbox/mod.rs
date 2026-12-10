@@ -1,63 +1,15 @@
 use super::*;
 use std::sync::atomic::AtomicPtr;
 
+mod exec_state;
 mod fast_slot;
 mod ops;
+pub(in crate::scheduler) use exec_state::*;
 pub(in crate::scheduler) use fast_slot::*;
 
 pub(in crate::scheduler) const MAILBOX_SEGMENT_SHIFT: usize = 3;
 pub(in crate::scheduler) const MAILBOX_SEGMENT_SIZE: usize = 1 << MAILBOX_SEGMENT_SHIFT;
 const MAILBOX_SEGMENT_MASK: usize = MAILBOX_SEGMENT_SIZE - 1;
-
-pub(super) struct ActorExecState {
-    pub(super) image: Option<DetachedProcess>,
-    pub(super) owner: Option<usize>,
-    pub(super) last_worker: Option<usize>,
-    pub(super) migrations: u64,
-    pub(super) execution: Option<Box<ExecutionSnapshot>>,
-    pub(super) committed_state: Option<i64>,
-    pub(super) queued: bool,
-    pub(super) retired: bool,
-}
-
-impl ActorExecState {
-    #[inline]
-    pub(super) fn set_execution(&mut self, snapshot: Option<ExecutionSnapshot>) {
-        match (&mut self.execution, snapshot) {
-            (Some(boxed), Some(snap)) => **boxed = snap,
-            (slot, Some(snap)) => *slot = Some(Box::new(snap)),
-            (slot, None) => *slot = None,
-        }
-    }
-
-    #[inline]
-    pub(super) fn execution_snapshot(&self) -> Option<ExecutionSnapshot> {
-        self.execution.as_deref().copied()
-    }
-}
-
-pub(super) struct ActorExecGuard<'mailbox> {
-    inner: &'mailbox SharedMailboxInner,
-}
-
-impl std::ops::Deref for ActorExecGuard<'_> {
-    type Target = ActorExecState;
-    fn deref(&self) -> &Self::Target {
-        unsafe { &*self.inner.exec.get() }
-    }
-}
-
-impl std::ops::DerefMut for ActorExecGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        unsafe { &mut *self.inner.exec.get() }
-    }
-}
-
-impl Drop for ActorExecGuard<'_> {
-    fn drop(&mut self) {
-        self.inner.exec_locked.store(false, Ordering::Release);
-    }
-}
 
 #[derive(Clone)]
 pub(crate) struct SharedMailbox {
@@ -117,7 +69,7 @@ pub(super) struct SharedMailboxInner {
     pub(super) claimed: AtomicUsize,
     pub(super) stash: UnsafeCell<VecDeque<Envelope>>,
 
-    // --- Cache line 3 (192..256): scheduling flags & affinity hint ---
+    // --- Cache line 3 (192..256): scheduling flags, run-queue link & cold fields ---
     _align_sched: Align64,
     pub(super) active_or_queued: AtomicBool,
     pub(super) stopping: AtomicBool,
@@ -126,26 +78,34 @@ pub(super) struct SharedMailboxInner {
     // Intrusive next pointer owned by the `WorkerRunQueue` overflow list while
     // this mailbox is queued; guarded by that queue's spin lock.
     pub(in crate::scheduler) next_ready: AtomicPtr<SharedMailboxInner>,
-
-    // --- Cache line 4+ (256..448): execution state lock, owner state & cold tail ---
-    _align_exec: Align64,
-    pub(super) exec_locked: AtomicBool,
-    pub(super) live_execution_locked: AtomicBool,
-    pub(super) exec: UnsafeCell<ActorExecState>,
-    pub(super) capability: i64,
+    // Read-mostly cold fields fill the rest of this line (48 B) instead of
+    // spilling the execution block onto a seventh line.
     pub(super) module: ScalarModule,
     pub(super) replies: Arc<ReplyTable>,
     pub(super) cancellation: CancellationToken,
     pub(super) live_execution: UnsafeCell<Option<Box<ExecutionSnapshot>>>,
     pub(super) contention_observation: Option<Arc<locks::LockContentionObservation>>,
+
+    // --- Cache lines 4..6 (256..384): execution state lock & owner state ---
+    _align_exec: Align64,
+    pub(super) exec_locked: AtomicBool,
+    pub(super) live_execution_locked: AtomicBool,
+    pub(super) exec: UnsafeCell<ActorExecState>,
 }
 
-const _: () = assert!(std::mem::size_of::<SharedMailboxInner>() <= 448);
+const _: () = assert!(std::mem::size_of::<SharedMailboxInner>() <= 384);
 
 unsafe impl Send for SharedMailboxInner {}
 unsafe impl Sync for SharedMailboxInner {}
 
 impl SharedMailboxInner {
+    /// The actor capability, derived from `pid` instead of being stored.
+    #[inline]
+    pub(super) fn capability(&self) -> i64 {
+        wings_abi::encode_capability(self.pid.scheduler, self.pid.slot, self.pid.generation)
+            .expect("installed actor pid encodes a valid capability")
+    }
+
     #[inline(always)]
     pub(super) fn slot_index(&self, pos: usize) -> usize {
         let n = usize::from(self.ring_len);
@@ -199,6 +159,22 @@ impl SharedMailboxInner {
         }
     }
 
+    /// Bytes currently charged for allocated growth segments.
+    #[cfg(test)]
+    pub(super) fn growth_charged_bytes(&self) -> u64 {
+        (0..self.extra_segs.len())
+            .filter(|&i| !self.extra_segs[i].load(Ordering::Acquire).is_null())
+            .map(|i| self.growth_segment_bytes(i + 1))
+            .sum()
+    }
+
+    /// Bytes charged to the actor account for growth segment `seg` (`>= 1`).
+    /// Segment 0 is covered by the spawn charge.
+    #[inline]
+    fn growth_segment_bytes(&self, seg: usize) -> u64 {
+        (self.segment_len(seg) * std::mem::size_of::<SeqSlot>()) as u64
+    }
+
     #[cold]
     #[inline(never)]
     fn alloc_segment(&self, seg: usize) -> *mut SeqSlot {
@@ -206,10 +182,24 @@ impl SharedMailboxInner {
         let Ok(layout) = std::alloc::Layout::array::<SeqSlot>(len) else {
             return std::ptr::null_mut();
         };
+        // Growth segments are charged as they are allocated, so a large
+        // mailbox only pays for the depth it actually reaches. A failed
+        // charge reports the mailbox as full (ordinary backpressure).
+        let charge = if seg == 0 {
+            None
+        } else {
+            match self.account.reserve_bytes(self.growth_segment_bytes(seg)) {
+                Ok(charge) => Some(charge),
+                Err(_) => return std::ptr::null_mut(),
+            }
+        };
         let raw = unsafe { std::alloc::alloc(layout) }.cast::<SeqSlot>();
         if raw.is_null() {
             return std::ptr::null_mut();
         }
+        // Fresh segments always come online in ring cycle zero: positions
+        // are reserved in strictly increasing `tail` order, so the first
+        // scan reaching this segment still asks for `seq == base + off`.
         let base = seg << MAILBOX_SEGMENT_SHIFT;
         unsafe {
             for off in 0..len {
@@ -225,7 +215,13 @@ impl SharedMailboxInner {
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => raw,
+            Ok(_) => {
+                // Released by `Drop` through `growth_segment_bytes`.
+                if let Some(charge) = charge {
+                    charge.into_raw_bytes();
+                }
+                raw
+            }
             Err(existing) => {
                 unsafe {
                     std::alloc::dealloc(raw.cast::<u8>(), layout);
@@ -274,8 +270,9 @@ impl Drop for SharedMailboxInner {
                 std::alloc::dealloc(seg0_ptr.cast::<u8>(), layout);
             }
         }
-        for (i, seg) in self.extra_segs.iter_mut().enumerate() {
-            let ptr = *seg.get_mut();
+        let mut growth_bytes = 0u64;
+        for i in 0..self.extra_segs.len() {
+            let ptr = *self.extra_segs[i].get_mut();
             if !ptr.is_null() {
                 let len = MAILBOX_SEGMENT_SIZE.min(ring_len - ((i + 1) << MAILBOX_SEGMENT_SHIFT));
                 let layout =
@@ -283,8 +280,10 @@ impl Drop for SharedMailboxInner {
                 unsafe {
                     std::alloc::dealloc(ptr.cast::<u8>(), layout);
                 }
+                growth_bytes += self.growth_segment_bytes(i + 1);
             }
         }
+        self.account.refund_bytes(growth_bytes);
     }
 }
 
@@ -297,7 +296,6 @@ impl SharedMailbox {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         pid: SchedulerPid,
-        capability: i64,
         module: ScalarModule,
         account: ResourceAccount,
         replies: Arc<ReplyTable>,
@@ -318,7 +316,6 @@ impl SharedMailbox {
         Self {
             inner: Arc::new(SharedMailboxInner {
                 pid,
-                capability,
                 module,
                 account,
                 replies,
@@ -348,8 +345,8 @@ impl SharedMailbox {
                 live_execution: UnsafeCell::new(None),
                 exec: UnsafeCell::new(ActorExecState {
                     image: Some(image),
-                    owner: None,
-                    last_worker: None,
+                    owner: NO_WORKER,
+                    last_worker: NO_WORKER,
                     migrations: 0,
                     execution: None,
                     committed_state,

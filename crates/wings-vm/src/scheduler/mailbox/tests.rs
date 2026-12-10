@@ -2,12 +2,17 @@ use super::*;
 use std::sync::{Arc, Barrier};
 
 #[test]
-fn fast_slot_is_cache_line_aligned() {
-    assert!(std::mem::align_of::<FastSlot>() >= 64);
-    let pair = [FastSlot::default(), FastSlot::default()];
-    let addr0 = std::ptr::from_ref(&pair[0]) as usize;
-    let addr1 = std::ptr::from_ref(&pair[1]) as usize;
-    assert!(addr1 - addr0 >= 64);
+fn fast_slots_pack_four_per_cache_line() {
+    assert_eq!(std::mem::size_of::<FastSlot>(), 16);
+    let row = [
+        FastSlot::default(),
+        FastSlot::default(),
+        FastSlot::default(),
+        FastSlot::default(),
+    ];
+    let addr0 = std::ptr::from_ref(&row[0]) as usize;
+    let addr3 = std::ptr::from_ref(&row[3]) as usize;
+    assert_eq!(addr3 - addr0, 48);
 }
 
 #[test]
@@ -59,4 +64,9 @@ fn shared_mailbox_inner_isolates_hot_and_cold_cache_lines() {
     assert_ne!(tail_off / 64, head_off / 64);
     assert_ne!(head_off / 64, active_off / 64);
     assert!(live_exec_off > active_off);
+}
+
+#[test]
+fn actor_exec_state_stays_compact() {
+    assert!(std::mem::size_of::<ActorExecState>() <= 80);
 }

@@ -1,3 +1,4 @@
+mod envelope_charge;
 mod reservation;
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -99,7 +100,11 @@ pub struct ResourceAccount {
     node: Arc<AccountNode>,
 }
 
-#[repr(align(64))]
+/// `[0]` packs bytes + messages + requests, `[1]` holds processes. Not
+/// cache-line padded: there is one node per actor, so padding (64 B of
+/// alignment plus a 48 B `ArcInner` header gap) dominated per-actor cost,
+/// while shared VM/tenant nodes already absorb hot-path traffic in their
+/// per-shard `CreditShard` caches.
 struct PaddedCounters([AtomicU64; 2]);
 
 #[repr(align(64))]
@@ -148,11 +153,7 @@ impl std::ops::Deref for PaddedCounters {
     }
 }
 
-#[repr(C, align(64))]
 struct AccountNode {
-    // Read-mostly hierarchy & limit metadata fits inside a single 64-byte
-    // cache line (62 bytes), separating it from the hot atomic `used` line
-    // while shrinking `AccountNode` from 192 B to 128 B.
     limit: Resources,
     parent: Option<ResourceAccount>,
     gate: Arc<Mutex<()>>,
@@ -163,11 +164,11 @@ struct AccountNode {
     parent_charged_bytes: u32,
     level: ResourceLevel,
     accounted_root: bool,
-    // `[0]` packs bytes + messages + requests, `[1]` holds processes.
     used: PaddedCounters,
 }
 
-const _: () = assert!(std::mem::size_of::<AccountNode>() == 128);
+const _: () = assert!(std::mem::size_of::<AccountNode>() <= 80);
+const _: () = assert!(arc_inner_bytes::<AccountNode>() <= 96);
 
 impl Drop for AccountNode {
     fn drop(&mut self) {

@@ -30,7 +30,7 @@ pub(super) fn run_fast_claim(
     };
     let mailbox = claim.mailbox;
     let pid = mailbox.inner.pid;
-    let capability = mailbox.inner.capability;
+    let capability = mailbox.inner.capability();
     let mut inline: Option<EffectSendTarget> = None;
     let mut cached_direct: Option<PreparedDirect> = None;
     let mut batch_ctx = crate::execution::DirectBatchContext::new();

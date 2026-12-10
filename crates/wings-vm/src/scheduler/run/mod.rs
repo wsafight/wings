@@ -114,7 +114,7 @@ pub(super) fn worker(
         shared.run_queues.changed.register(index);
         let pool = StackPool::new_on_demand(
             &shared.tenant,
-            shared.config.capacity,
+            shared.config.capacity.min(MAX_SUSPENDED_PER_WORKER),
             2.min(shared.config.capacity),
         )?;
         let initial_local_cap = shared.config.capacity.min(64);
@@ -246,7 +246,7 @@ pub(super) fn worker(
                 };
                 // Pop from the lock-free mailbox, check direct eligibility, and
                 // reserve the direct lease *after* claiming ownership: once
-                // `exec.owner = Some(index)` is published, this worker is the
+                // `exec.owner() = Some(index)` is published, this worker is the
                 // exclusive consumer of `mailbox`.
                 let claim = acquired.map(|acquired| {
                     let message = acquired.mailbox.pop_for_claim();
@@ -313,11 +313,11 @@ pub(super) fn worker(
                         let stolen = shared.try_steal_suspended()?;
                         {
                             let mut exec = stolen.mailbox.exec_lock();
-                            if exec.owner != Some(index) {
-                                if exec.owner.is_some() {
+                            if exec.owner() != Some(index) {
+                                if exec.owner().is_some() {
                                     exec.migrations = exec.migrations.saturating_add(1);
                                 }
-                                exec.owner = Some(index);
+                                exec.set_owner(Some(index));
                             }
                         }
                         Some(stolen)

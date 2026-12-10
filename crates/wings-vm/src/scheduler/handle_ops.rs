@@ -11,7 +11,7 @@ impl SchedulerHandle {
         let detached = self.shared.fast_slots[pid.slot as usize].detach();
         let unowned = {
             let mut exec = actor.mailbox.exec_lock();
-            if exec.owner.is_none() {
+            if exec.owner().is_none() {
                 exec.retired = true;
                 true
             } else {
@@ -390,8 +390,8 @@ impl SchedulerHandle {
         state.open()?;
         let actor = state.actor(self.shared.identity, pid)?;
         let exec = actor.mailbox.exec_lock();
-        let owner = exec.owner;
-        let last_worker = exec.last_worker;
+        let owner = exec.owner();
+        let last_worker = exec.last_worker();
         let migrations = exec.migrations;
         let committed_state = exec.committed_state;
         let exec_snapshot = exec.execution_snapshot();
@@ -545,7 +545,7 @@ impl SchedulerHandle {
         state.open()?;
         let actor = state.actor(self.shared.identity, pid)?;
         let exec = actor.mailbox.exec_lock();
-        if exec.owner.is_some() {
+        if exec.owner().is_some() {
             return Err("byte state snapshot requires an idle actor".into());
         }
         Ok(exec

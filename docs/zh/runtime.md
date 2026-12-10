@@ -7,7 +7,9 @@
 ## 微进程与能力寻址
 
 - **轻量空闲态与无锁零栈直建**：Actor 仅在执行 handler 或在异步 Effect 检查点短暂让出时借用原生协程栈；handler 返回后立即归还执行栈，空闲等待消息期间不占用独立原生栈。Actor 创建过程通过分片无锁 `SlotPool` 申领槽位并直接初始化状态，不触发临时 `StackPool` `mmap`、协程栈构建或全局调度互斥锁；调度器槽位 `Slot` 通过复用 `SharedMailboxInner` 中的 `module`/`account`/`capability` 与紧凑 `u32` 配额记账压入单条 64 字节缓存行（`<= 64 B`）。
-- **O(1) `slot + generation` 寻址**：`WorkerPid` 与 `SchedulerPid` 均编码槽位下标与递增代次（`generation`）。进程终止释放槽位后代次递增，旧 `pid` 的投递、请求或监控校验自动以过期身份拒绝，避免 ABA 误投递与全表线性扫描。
+- **O(1) `slot + generation` 寻址**：`WorkerPid` 与 `SchedulerPid` 均编码槽位下标与递增代次（`generation`）。进程终止释放槽位后代次递增，旧 `pid` 的投递、请求或监控校验自动以过期身份拒绝，避免 ABA 误投递与全表线性扫描。Actor 能力字携带 21 位槽位与 29 位代次，请求能力字携带 14 位槽位与 36 位代次；代次即将溢出字段宽度的槽位会被永久退役，不会回绕复用。
+- **容量上限与分段进程表**：单个调度器的 `SchedulerConfig::capacity` 最多 `2,097,152` 个 Actor 槽位，在途请求最多 `16,384` 个。每个 Actor 的 `Slot` 与 `FastSlot` 表按每段 1,024 项在首次使用时分配，启动成本为首段加每个配置槽位约 4.3 B（槽位位图、代次数组与段目录），而不是整张表。每个 worker 最多同时持有 `16,384` 个挂起任务（各占一个协程栈）。定时器与 monitor 上限由 `SchedulerConfig::max_timers` / `max_monitors` 控制（默认各 `1,024`，可随大规模 Actor 集群调高），单邮箱最多 `256` 条消息。本机 release 实测（`scheduler_sparse`，AArch64 macOS，空闲标量 Actor）：创建 `1,000,000` 个 Actor 每个约 `233 ns`，每个约占 `690 B` 的 `WingsAllocator` 堆，峰值 RSS 约 `748 MB`；小规模（1,000 个 Actor）实测更接近每个 `610 B`。这是单次有界实测，不是与 BEAM 的对照结论。
+- **按类型的 Spawn 资源策略**：语言级 `spawn` 按子 Actor 自身类型推导资源配置，不再复制父 Actor：模块从不触碰堆的 Actor 启动时不创建 `AotHeap`（编译器在 manifest 中静态输出 `uses_heap` 位）；无堆父 Actor 创建有堆子 Actor 时分配一个较小的默认记录容量；子 Actor 邮箱容量为父邮箱钳制到 `16` 槽，宽入口网关的扇入尺寸不会复制到每个叶子 Actor；进程账户以 `processes: 1` 创建。spawn 与退出时的 `{processes, bytes}` 准入拆分为两次独立的单维原子预留，不经 VM 级准入互斥锁。
 - **唯一执行权**：任一时刻至多一个调度线程持有某 Actor 的执行权；跨消息与跨请求的值传递均在目标堆中深拷贝重建独立副本，微进程之间不共享可变堆指针。
 
 ## 协程栈池与精确分块 GC
@@ -21,9 +23,10 @@
 ## 无锁快速邮箱与 M:N 调度器
 
 - **单发送者 FIFO 与显式背压**：每个 Actor 拥有固定容量邮箱，满槽立即返回显式 `mailbox_full` 错误，不静默丢消息，也不无限扩张内存。
-- **分段无锁邮箱、64B 信封与侵入式就绪链表**：`Scheduler` 维护 `#[repr(C, align(64))]` 缓存行隔离的 `SharedMailboxInner`（通过 `Align64` 屏障与同行 `exec_locked` + `ActorExecState` 压缩至 `<= 448 B`），底层采用按需分配的 8 槽精确尺寸分段无锁环（`seg0` 内联存放，小邮箱免去段指针表分配）、64 字节 `Envelope`（8 字节 `Reply` + 无 `Arc` 扣费句柄）、零堆分配侵入式 `WorkerRunQueue` 就绪链表、按 worker 缓存行隔离的完成/失败计数、TTAS 指数自旋退避（`Backoff`）、按需懒分配并在空闲/退役时弹性回收底层内存的消费者私有预取队列（`stash`）、按 worker 定向唤醒位图（`WorkerWakeHub`）、用于同核 Actor 唤醒的 Go/Tokio 式有界单槽 LIFO（`MAX_LIFO_STREAK = 3`）、优先复用上次 worker 且支持零堆分配最高负载批量窃取（单次窃取拥堵同侪队列一半、上限 16）的亲和路由、回复前置（Reply-Before-Cleanup）外部响应发布，以及无竞争时的有界积压批处理（单轮上限 32 条），并将短路径消息与已挂起长任务按 1:1 切片交错推进。
+- **分段无锁邮箱、64B 信封与侵入式就绪链表**：`Scheduler` 维护 `#[repr(C, align(64))]` 缓存行隔离的 `SharedMailboxInner`（通过 `Align64` 屏障与同行 `exec_locked` + `ActorExecState` 压缩至 `<= 384 B`，其中 `ActorExecState` 将 owner/last_worker 压入 `u8`、能力字由 pid 现算），底层采用按需分配的 8 槽精确尺寸分段无锁环（`seg0` 内联存放，小邮箱免去段指针表分配；增长段按环首次扫过时的实际深度逐段扣费，而非创建时一次性预扣满容量）、64 字节 `Envelope`（8 字节 `Reply` + 无 `Arc` 扣费句柄）、零堆分配侵入式 `WorkerRunQueue` 就绪链表、按 worker 缓存行隔离的完成/失败计数、TTAS 指数自旋退避（`Backoff`）、按需懒分配并在空闲/退役时弹性回收底层内存的消费者私有预取队列（`stash`）、按 worker 定向唤醒位图（`WorkerWakeHub`）、用于同核 Actor 唤醒的 Go/Tokio 式有界单槽 LIFO（`MAX_LIFO_STREAK = 3`）、优先复用上次 worker 且支持零堆分配最高负载批量窃取（单次窃取拥堵同侪队列一半、上限 16）的亲和路由、回复前置（Reply-Before-Cleanup）外部响应发布，以及无竞争时的有界积压批处理（单轮上限 32 条），并将短路径消息与已挂起长任务按 1:1 切片交错推进。
+- **空闲快照释放**：handler 完成时若邮箱已空且未重新入队，worker 会释放常驻的执行快照，避免空闲 Actor 在整个生命周期内占用该内存。邮箱增长段一旦分配即保留至 Actor 退出时统一退还：并发无锁生产者可能在空闲转换摘除段的同时向其中发布消息，安全回收需要在发送热路径上引入按次预留的计数机制（BEAM 依赖 stop-the-actor GC 停顿来实现等价语义）。
 - **抢占式公平调度与共享计时器**：
-  - 编译代码在寄存器内维护有效步数预算，并在分支/循环/调用安全点通过单次 32 位读取轮询 `ScalarContext::control` 合并控制字（`CONTROL_CANCELLED | CONTROL_YIELD_REQUESTED`），同时全调度器共享的单线程抢占计时器（`SharedDeadlineTimer`，每 worker 独立 64B 缓存行槽位）在时间片到期时原子镜像置位让出标志；`send_after` 定时器采用分片 64 槽位分层时间轮（`TimerHub`）并支持按 Actor 索引的 O(1) 退出清理，`monitor` 通过索引化 `MonitorArena` 实现 O(k) 退出通知，VM 内部 `ask` 请求、取消、回复完成与超时回收通过分片 `RequestHub` + `FastSlot` 快路径脱离全局调度锁执行。
+  - 编译代码在寄存器内维护有效步数预算，并在分支/循环/调用安全点通过单次 32 位读取轮询 `ScalarContext::control` 合并控制字（`CONTROL_CANCELLED | CONTROL_YIELD_REQUESTED`），同时全调度器共享的单线程抢占计时器（`SharedDeadlineTimer`，每 worker 独立 64B 缓存行槽位）在时间片到期时原子镜像置位让出标志；`send_after` 定时器采用分片 64 槽位分层时间轮（`TimerHub`）并支持按 Actor 索引的 O(1) 退出清理，`monitor` 通过索引化 `MonitorArena` 实现 O(k) 退出通知，VM 内部 `ask` 请求、取消、回复完成与超时回收通过分片 `RequestHub` + `FastSlot` 快路径脱离全局调度锁执行——维护与到期处理只访问就绪位图和按分片截止时间索引的到期前缀，不再全表扫描在途请求，开销跟随到期工作量而非在途总数。
   - 长计算或死循环 handler 到达安全点后自动挂起活栈并排回就绪队列尾部，同 worker 上的其他健康 Actor 继续获得推进机会。
 - **平台唤醒与定时**：空闲 worker 通过平台原生事件机制（macOS `kqueue`、Linux `epoll` + `eventfd`）阻塞等待新消息或最早到期时间（请求超时与 `send_after` 定时器），避免空转轮询。
 

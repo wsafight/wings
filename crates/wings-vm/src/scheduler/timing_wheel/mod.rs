@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 pub(in crate::scheduler) use wheel::TimerWheel;
 
-use super::{Envelope, ScheduledTimer, SchedulerPid, TimerEntry};
+use super::{Envelope, SchedulerPid};
 use crate::ingress_requests::ReplyTable;
 use crate::{Reservation, ResourceAccount};
 
@@ -250,5 +250,54 @@ impl TimerHub {
         }
         self.pending.fetch_sub(out.len(), Ordering::AcqRel);
         out
+    }
+}
+
+pub(in crate::scheduler) struct ScheduledTimer {
+    pub(in crate::scheduler) target: SchedulerPid,
+    pub(in crate::scheduler) deadline: Instant,
+    pub(in crate::scheduler) seq: u64,
+    pub(in crate::scheduler) envelope: Option<Envelope>,
+    pub(in crate::scheduler) account: ResourceAccount,
+    pub(in crate::scheduler) replies: Arc<ReplyTable>,
+    pub(in crate::scheduler) _node_charge: Reservation,
+    /// Mailbox-full requeue count driving the exponential backoff in
+    /// `requeue_deferred`; a successfully delivered timer never observes it.
+    pub(in crate::scheduler) retries: u32,
+}
+
+impl Drop for ScheduledTimer {
+    fn drop(&mut self) {
+        if let Some(envelope) = self.envelope.take() {
+            envelope.discard(&self.account, &self.replies);
+        }
+    }
+}
+
+/// Min-heap wrapper for `ScheduledTimer` ordered by `(deadline, seq)` so
+/// earliest deadlines fire first and equal deadlines preserve FIFO order.
+pub(in crate::scheduler) struct TimerEntry(pub(in crate::scheduler) Box<ScheduledTimer>);
+
+impl PartialEq for TimerEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.deadline == other.0.deadline && self.0.seq == other.0.seq
+    }
+}
+
+impl Eq for TimerEntry {}
+
+impl PartialOrd for TimerEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TimerEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .0
+            .deadline
+            .cmp(&self.0.deadline)
+            .then_with(|| other.0.seq.cmp(&self.0.seq))
     }
 }

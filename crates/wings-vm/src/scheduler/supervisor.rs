@@ -121,7 +121,9 @@ struct Child {
 impl SchedulerSupervisor {
     pub fn new(tenant: &ResourceAccount, config: SchedulerConfig) -> Result<Self, String> {
         if tenant.level() != ResourceLevel::Tenant || !(1..=MAX_ACTORS).contains(&config.capacity) {
-            return Err("scheduler supervisor requires tenant and 1..=16384 child slots".into());
+            return Err(format!(
+                "scheduler supervisor requires tenant and 1..={MAX_ACTORS} child slots"
+            ));
         }
         let charge = tenant.reserve(Resources {
             bytes: (std::mem::size_of::<Self>()
@@ -564,13 +566,24 @@ mod tests {
                             assert!(Instant::now() < end, "termination blocked actor cleanup");
                             std::thread::yield_now();
                         }
-                        assert_eq!(
-                            account.used(),
-                            Resources {
-                                requests: u64::from(caller == 0),
-                                ..Resources::default()
-                            }
-                        );
+                        // A worker that claimed the actor before retirement
+                        // finishes its in-flight processing asynchronously:
+                        // message and heap refunds can trail the actor charge
+                        // release, so poll until the account converges instead
+                        // of assuming the refund ordering is instantaneous.
+                        let expected = Resources {
+                            requests: u64::from(caller == 0),
+                            ..Resources::default()
+                        };
+                        while account.used() != expected {
+                            assert!(
+                                Instant::now() < end,
+                                "termination left trailing charges {:?} (expected {:?})",
+                                account.used(),
+                                expected
+                            );
+                            std::thread::yield_now();
+                        }
                         if let Some(request) = request.as_mut() {
                             if caller == 0 {
                                 assert_eq!(

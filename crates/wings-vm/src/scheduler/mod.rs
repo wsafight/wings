@@ -1,6 +1,7 @@
 mod effect_target;
 mod handle;
 mod handle_ops;
+mod lazy_table;
 mod requests;
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
@@ -28,9 +29,11 @@ mod run;
 mod shared;
 mod slices;
 mod slot_pool;
+mod spawn;
 mod state;
 mod supervisor;
 mod timing_wheel;
+use timing_wheel::{ScheduledTimer, TimerEntry};
 mod yields;
 
 pub use cpu::SchedulerWorkerCpu;
@@ -50,15 +53,23 @@ pub use yields::{SchedulerYieldSample, SchedulerYieldStatistics};
 #[cfg(test)]
 mod tests;
 
-const MAX_ACTORS: usize = 16384;
-const MAX_REQUESTS: usize = wings_abi::MAX_CAPABILITY_SLOTS as usize;
+const MAX_ACTORS: usize = wings_abi::MAX_ACTOR_SLOTS as usize;
+/// Suspended tasks a worker can hold at once; each pins a coroutine stack
+/// from the worker's `StackPool`, whose capacity is capped at this value.
+const MAX_SUSPENDED_PER_WORKER: usize = crate::stack_pool::MAX_STACK_POOL_SLOTS;
+const MAX_REQUESTS: usize = wings_abi::MAX_REQUEST_SLOTS as usize;
 const MAX_MAILBOX: usize = 256;
 // Envelopes each claim prefetch drains from the shared ring into the owner
 // stash, amortizing `head_atomic` stores across that many messages (the same
 // trick BEAM uses when it moves a run of msgin items into the private queue).
 const CLAIM_PREFETCH: usize = 8;
-const MAX_TIMERS: usize = 1024;
-const MAX_MONITORS: usize = 1024;
+/// Mailbox ceiling for actors created by language `spawn`. A child gets the
+/// parent's mailbox size clamped to this, so a wide entry mailbox (such as
+/// the `serve` gateway's 256 slots) is not copied into every leaf actor.
+const CHILD_MAILBOX: usize = 16;
+/// Heap records given to a spawned child whose actor type needs a heap when
+/// its parent has none to copy.
+const CHILD_HEAP_RECORDS: usize = 64;
 const THREAD_STACK: usize = 2 << 20;
 static NEXT_SCHEDULER: AtomicU64 = AtomicU64::new(1);
 
@@ -73,6 +84,11 @@ pub struct SchedulerConfig {
     pub slice_samples: usize,
     pub lock_statistics: bool,
     pub lock_statistics_sample_stride: u64,
+    /// Scheduler-wide ceiling for `send_after` timers; scales with the
+    /// actor fleet a deployment supervises instead of staying hard-coded.
+    pub max_timers: usize,
+    /// Scheduler-wide ceiling for live `monitor` entries.
+    pub max_monitors: usize,
 }
 
 impl Default for SchedulerConfig {
@@ -87,6 +103,8 @@ impl Default for SchedulerConfig {
             slice_samples: 0,
             lock_statistics: false,
             lock_statistics_sample_stride: 1,
+            max_timers: 1024,
+            max_monitors: 1024,
         }
     }
 }
@@ -96,6 +114,13 @@ pub struct SchedulerPid {
     scheduler: u64,
     slot: u32,
     generation: u32,
+}
+
+#[cfg(test)]
+impl SchedulerPid {
+    pub(crate) fn slot_index(&self) -> usize {
+        self.slot as usize
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,7 +181,7 @@ pub(crate) struct Shared {
     timers: timing_wheel::TimerHub,
     requests: Arc<requests::RequestHub>,
     registered_modules: std::sync::RwLock<Option<Arc<[ScalarModule]>>>,
-    fast_slots: Box<[FastSlot]>,
+    fast_slots: lazy_table::LazyTable<FastSlot>,
     tenant: ResourceAccount,
     replies: Arc<ReplyTable>,
     config: SchedulerConfig,
@@ -178,62 +203,13 @@ pub(crate) struct State {
     published_signals: u32,
     last_exit: Option<SchedulerExitSnapshot>,
     modules: Option<(Arc<[ScalarModule]>, Reservation)>,
-    slots: Box<[Slot]>,
+    slots: lazy_table::LazyTable<Slot>,
     slot_pool: Arc<slot_pool::SlotPool>,
     requests: Arc<requests::RequestHub>,
     monitors: MonitorArena,
     recent_exits: [(i64, i64); 32],
     recent_exit_cursor: usize,
     run_queues: Arc<ready::RunQueues>,
-}
-
-struct ScheduledTimer {
-    target: SchedulerPid,
-    deadline: Instant,
-    seq: u64,
-    envelope: Option<Envelope>,
-    account: ResourceAccount,
-    replies: Arc<ReplyTable>,
-    _node_charge: Reservation,
-    /// Mailbox-full requeue count driving the exponential backoff in
-    /// `requeue_deferred`; a successfully delivered timer never observes it.
-    retries: u32,
-}
-
-impl Drop for ScheduledTimer {
-    fn drop(&mut self) {
-        if let Some(envelope) = self.envelope.take() {
-            envelope.discard(&self.account, &self.replies);
-        }
-    }
-}
-
-/// Min-heap wrapper for `ScheduledTimer` ordered by `(deadline, seq)` so
-/// earliest deadlines fire first and equal deadlines preserve FIFO order.
-struct TimerEntry(Box<ScheduledTimer>);
-
-impl PartialEq for TimerEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.deadline == other.0.deadline && self.0.seq == other.0.seq
-    }
-}
-
-impl Eq for TimerEntry {}
-
-impl PartialOrd for TimerEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for TimerEntry {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        other
-            .0
-            .deadline
-            .cmp(&self.0.deadline)
-            .then_with(|| other.0.seq.cmp(&self.0.seq))
-    }
 }
 
 struct RetiredActor {
@@ -307,7 +283,7 @@ impl Actor {
 
     #[inline]
     fn capability(&self) -> i64 {
-        self.mailbox.inner.capability
+        self.mailbox.inner.capability()
     }
 }
 
@@ -343,16 +319,19 @@ impl Scheduler {
             || config.quantum > Duration::from_secs(1)
             || config.yield_samples > 65536
             || config.slice_samples > 65536
+            || config.max_timers == 0
+            || config.max_monitors == 0
         {
             return Err(format!(
-                "scheduler requires a tenant, 1..=16 workers, 1..={MAX_ACTORS} actor slots, 1..={MAX_REQUESTS} request slots, nonzero bounded slices and 0..=65536 yield/slice samples per worker"
+                "scheduler requires a tenant, 1..=16 workers, 1..={MAX_ACTORS} actor slots, 1..={MAX_REQUESTS} request slots, nonzero bounded slices, 0..=65536 yield/slice samples per worker and nonzero timer/monitor ceilings"
             ));
         }
         let bytes = std::mem::size_of::<Shared>()
             + std::mem::size_of::<slot_pool::SlotPool>()
             + slot_pool::SlotPool::accounting_bytes(config.capacity)
             + std::mem::size_of::<ready::RunQueues>()
-            + config.capacity * (std::mem::size_of::<Slot>() + std::mem::size_of::<FastSlot>())
+            + lazy_table::LazyTable::<Slot>::directory_bytes(config.capacity)
+            + lazy_table::LazyTable::<FastSlot>::directory_bytes(config.capacity)
             + requests::RequestHub::accounting_bytes(config.requests, config.workers)
             + config.workers * std::mem::size_of::<ready::WorkerRunQueue>()
             + if config.yield_samples == 0 {
@@ -380,7 +359,8 @@ impl Scheduler {
         let thread_bytes = config.workers
             * (THREAD_STACK
                 + 65536
-                + config.capacity * std::mem::size_of::<Option<run::Running>>());
+                + config.capacity.min(MAX_SUSPENDED_PER_WORKER)
+                    * std::mem::size_of::<Option<run::Running>>());
         let threads_charge = tenant.reserve(Resources {
             bytes: thread_bytes as u64,
             ..Resources::default()
@@ -429,7 +409,7 @@ impl Scheduler {
                 published_signals: 0,
                 last_exit: None,
                 modules: None,
-                slots: storage(config.capacity, || Slot {
+                slots: lazy_table::LazyTable::new(tenant, config.capacity, || Slot {
                     generation: 1,
                     creating: false,
                     actor: None,
@@ -448,7 +428,7 @@ impl Scheduler {
             timers,
             requests,
             registered_modules: std::sync::RwLock::new(None),
-            fast_slots: storage(config.capacity, FastSlot::default)?,
+            fast_slots: lazy_table::LazyTable::new(tenant, config.capacity, FastSlot::default)?,
             tenant: tenant.clone(),
             replies: ReplyTable::new(tenant, config.requests)?,
             config,
@@ -529,8 +509,15 @@ impl Drop for Scheduler {
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        for index in 0..state.slots.len() {
-            self.handle.shared.fast_slots[index].clear(self.handle.shared.fast_slot_contention());
+        let mut index = 0;
+        while index < state.slots.len() {
+            if state.slots.get(index).is_none() {
+                index = (index | (lazy_table::LAZY_SEGMENT_LEN - 1)) + 1;
+                continue;
+            }
+            if let Some(fast) = self.handle.shared.fast_slots.get(index) {
+                fast.clear(self.handle.shared.fast_slot_contention());
+            }
             let mut actor = state.slots[index].actor.take();
             if let Some(actor_ref) = actor.as_ref() {
                 actor_ref.mailbox.retire_clear();
@@ -539,6 +526,10 @@ impl Drop for Scheduler {
                 publisher.set(SchedulerTermination::Closed);
             }
             state.slots[index].creating = false;
+            index += 1;
+            if actor.is_none() {
+                continue;
+            }
             drop(state);
             drop(actor);
             state = self

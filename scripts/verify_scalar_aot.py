@@ -1325,6 +1325,7 @@ def main():
             assert sparse["metric"] == "logical_reservation_not_rss"
             assert 0 < sparse["empty_bytes"] < sparse["populated_bytes"] <= 256 << 20
             assert sparse["resources_released"] is True
+            assert 0 < sparse["heap_bytes_per_actor"] <= 4096
         print("Sparse scheduler verified: 1000/10000 actors, 100 active, FIFO, generation reuse and cleanup; not BEAM/performance")
         messages = [message("get"), message("inc", 3), message("inc", 4), message("reset"), message("set", 12), message("get"), message("confirm")]
         actual = [json.loads(line) for line in invoke(counter, messages).stdout.splitlines()]
@@ -1877,6 +1878,13 @@ def main():
             expected=1,
         )
         assert "stack" in deep_str_fail.stderr or "heap" in deep_str_fail.stderr, deep_str_fail.stderr
+
+        spawn_policy = parent / "spawn-policy"
+        command([COMPILER, "build-app", ROOT / "examples/spawn-policy.wings", "-o", spawn_policy])
+        policy = json.loads(example("spawn_policy", spawn_policy).stdout)
+        assert policy["record_child_spawned"] is True and policy["resources_released"] is True
+        assert policy["scalar_child_bytes_under_wide_parent"] <= policy["scalar_child_bytes"] + 1024
+        print("Spawn policy verified: heap-free parent spawns record-state child; scalar child skips parent heap and wide mailbox; cleanup")
 
         multi_bundle = parent / "multi-app"
         command([COMPILER, "build-app", ROOT / "examples/multi-actor-app.wings", "-o", multi_bundle])

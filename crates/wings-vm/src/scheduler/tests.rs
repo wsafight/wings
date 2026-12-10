@@ -524,6 +524,7 @@ pub(super) fn module() -> ScalarModule {
                 completion: None,
             },
         ],
+        uses_heap: true,
     };
     ScalarModule {
         inner: Arc::new(ModuleData {
@@ -678,7 +679,7 @@ fn copy_request_protocol_checks_callback_before_publication_and_preserves_failed
                             let actor = state.actor(handle.shared.identity, owner).unwrap();
                             let exec = actor.mailbox.exec_lock();
                             if state.requests.test_all_empty()
-                                && exec.owner.is_none()
+                                && exec.owner().is_none()
                                 && actor.mailbox.count() == 0
                             {
                                 assert_eq!(
@@ -1078,7 +1079,10 @@ fn large_mailboxes_preserve_fifo_wraparound_and_reserved_starting_position() {
             assert_eq!(actor.mailbox.pop().max_steps, sequence as u64);
         }
         assert_eq!(actor.mailbox.count(), 0);
-        assert_eq!(actor.account().used(), baseline);
+        // Growth segments the mailbox filled into stay charged until exit.
+        let mut expected = baseline;
+        expected.bytes += actor.mailbox.inner.growth_charged_bytes();
+        assert_eq!(actor.account().used(), expected);
         drop(state);
         handle.stop(pid).unwrap();
     }
@@ -1526,7 +1530,7 @@ fn ready_queues_preserve_fifo_uniqueness_removal_and_generation_reuse() {
         let actor = state
             .actor_mut(handle.shared.identity, replacement)
             .unwrap();
-        actor.mailbox.exec_lock().owner = Some(0);
+        actor.mailbox.exec_lock().set_owner(Some(0));
     }
     state.enqueue(replacement);
     assert_eq!(state.pop_ready(0), None);
@@ -1535,8 +1539,8 @@ fn ready_queues_preserve_fifo_uniqueness_removal_and_generation_reuse() {
             .actor_mut(handle.shared.identity, replacement)
             .unwrap();
         let mut exec = actor.mailbox.exec_lock();
-        exec.owner = None;
-        exec.last_worker = Some(0);
+        exec.set_owner(None);
+        exec.set_last_worker(Some(0));
     }
     state.enqueue(replacement);
     assert_eq!(state.pop_ready(0), Some(2));
@@ -1951,7 +1955,32 @@ fn batched_fast_messages_refund_merged_envelope_charges() {
                 request.wait(Duration::from_secs(5)).unwrap(),
                 Some(RequestOutcome::Reply(32640))
             );
-            assert_eq!(account.used(), baseline);
+            // Growth segments stay charged for the actor's lifetime: the
+            // reply can reach the host before the worker finishes its final
+            // envelope refunds, so poll until usage settles to exactly the
+            // spawn baseline plus the growth segments actually allocated —
+            // the charge ledger must track segment allocation precisely.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let state = handle.shared.lock();
+                let actor = state.actor(handle.shared.identity, pid).unwrap();
+                let growth = actor.mailbox.inner.growth_charged_bytes();
+                let used = account.used();
+                if used.bytes == baseline.bytes + growth
+                    && used.processes == baseline.processes
+                    && used.messages == baseline.messages
+                    && used.requests == baseline.requests
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "usage never settled (used {:?}, baseline {:?}, growth {growth})",
+                    account.used(),
+                    baseline
+                );
+                std::thread::yield_now();
+            }
             drop(request);
             drop((handle, scheduler));
             assert_eq!(vm.used().messages, 0);
@@ -2030,9 +2059,9 @@ fn work_stealing_claims_congested_peer_without_stealing_uncontested_single_actor
             .expect("worker 1 should steal from congested worker 0");
         assert_eq!(stolen.mailbox.inner.pid, pid0);
         let mut exec = stolen.mailbox.exec_lock();
-        assert_eq!(exec.owner, Some(1));
-        assert_eq!(exec.last_worker, Some(1));
-        exec.owner = None;
+        assert_eq!(exec.owner(), Some(1));
+        assert_eq!(exec.last_worker(), Some(1));
+        exec.set_owner(None);
         exec.image = Some(stolen.image);
         stolen.mailbox.set_active_or_queued(false);
     }
@@ -2048,7 +2077,7 @@ fn work_stealing_claims_congested_peer_without_stealing_uncontested_single_actor
             .expect("worker 1 should steal while worker 0 is active");
         assert_eq!(stolen.mailbox.inner.pid, pid2);
         let mut exec = stolen.mailbox.exec_lock();
-        exec.owner = None;
+        exec.set_owner(None);
         exec.image = Some(stolen.image);
         stolen.mailbox.set_active_or_queued(false);
     }
@@ -2124,6 +2153,7 @@ fn scheduler_hostcall_metrics_and_graceful_drain_end_to_end() {
             source_parameters: None,
             completion: None,
         }],
+        uses_heap: true,
     };
     let module = ScalarModule {
         inner: Arc::new(ModuleData {
@@ -2767,6 +2797,9 @@ fn segmented_mailbox_allocates_segments_lazily() {
             .unwrap();
         assert!(r.wait(Duration::from_secs(5)).unwrap().is_some());
     }
+    // Positions swept past the first segment, so a second growth segment is
+    // allocated; growth segments stay charged for the actor's lifetime and
+    // are only refunded when it exits.
     {
         let state = handle.shared.lock();
         let actor = state.actor(handle.shared.identity, pid).unwrap();
@@ -2774,6 +2807,89 @@ fn segmented_mailbox_allocates_segments_lazily() {
     }
     drop((req, handle, scheduler, module, tenant));
     assert_eq!(vm.used(), Resources::default());
+}
+
+// Stresses multi-producer fast-send concurrency against continuous worker
+// drains: bursts refill the mailbox while the worker empties it, so segment
+// allocation, reservation scans, and lazy growth charging interleave across
+// threads. Any lost or duplicated envelope corrupts the exact final state
+// total.
+#[test]
+fn concurrent_fast_producers_preserve_exact_state_total() {
+    const THREADS: usize = 4;
+    const ROUNDS: usize = 24;
+    const BURST: usize = 64;
+    for iteration in 0..4 {
+        let limits = Resources {
+            bytes: 32 << 20,
+            processes: 4,
+            messages: 1024,
+            requests: 16,
+        };
+        let vm = ResourceAccount::vm(limits);
+        let tenant = vm.tenant_accounted(limits).unwrap();
+        let scheduler = Scheduler::new(
+            &tenant,
+            SchedulerConfig {
+                workers: 2,
+                capacity: 2,
+                requests: 4,
+                ..SchedulerConfig::default()
+            },
+        )
+        .unwrap();
+        let handle = scheduler.handle();
+        let module = crate::tests::module();
+        let add = module.handler("Add").unwrap();
+        let get = module.handler("Get").unwrap();
+        let pid = handle.spawn(&module, limits, 256).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let handle = handle.clone();
+                let add = add.clone();
+                scope.spawn(move || {
+                    for round in 0..ROUNDS {
+                        for index in 0..BURST {
+                            let value = (round * BURST + index) as i64;
+                            let deadline = Instant::now() + Duration::from_secs(10);
+                            while handle.send(pid, &add, &[value], 4096).is_err() {
+                                assert!(Instant::now() < deadline, "send never drained");
+                                std::thread::yield_now();
+                            }
+                        }
+                        // Idle gaps let the worker drain the mailbox to
+                        // empty before the next burst refills it.
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                });
+            }
+        });
+        // Every thread replays values `0..ROUNDS*BURST`, so the final state is
+        // the per-thread triangular sum times the thread count — an exact
+        // total any lost or duplicated envelope would corrupt.
+        let n = (ROUNDS * BURST) as i64;
+        let total = THREADS as i64 * n * (n - 1) / 2;
+        let mut request = {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match handle.request(pid, &get, &[], 32, Duration::from_secs(5)) {
+                    Ok(request) => break request,
+                    Err(_) => {
+                        assert!(Instant::now() < deadline, "request never admitted");
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        };
+        assert_eq!(
+            request.wait(Duration::from_secs(10)).unwrap(),
+            Some(RequestOutcome::Reply(total)),
+            "iteration {iteration}"
+        );
+        drop(request);
+        drop((handle, scheduler, module, tenant));
+        assert_eq!(vm.used(), Resources::default(), "iteration {iteration}");
+    }
 }
 
 #[test]

@@ -206,41 +206,26 @@ fn language(
         if value == 9 {
             continue;
         }
-        let mut status = handle
-            .request(
-                owner,
-                &module.handler("completed_status").unwrap(),
-                &[],
-                32768,
-                remaining(deadline),
-            )
-            .unwrap();
-        let mut size = handle
-            .request(
-                owner,
-                &module.handler("completed_length").unwrap(),
-                &[],
-                32768,
-                remaining(deadline),
-            )
-            .unwrap();
-        let mut edges = handle
-            .request(
-                owner,
-                &module.handler("completed_edges").unwrap(),
-                &[],
-                32768,
-                remaining(deadline),
-            )
-            .unwrap();
-        check(
-            status.wait(remaining(deadline)).unwrap(),
-            size.wait(remaining(deadline)).unwrap(),
-            edges.wait(remaining(deadline)).unwrap(),
-            length,
-            mode,
-            same,
-        );
+        // Query sequentially: the owner mailbox holds 3 envelopes and may
+        // still hold the child's `done` callback, so three concurrent
+        // queries can legitimately be rejected as `mailbox_full`.
+        let query = |handler: &str| {
+            handle
+                .request(
+                    owner,
+                    &module.handler(handler).unwrap(),
+                    &[],
+                    32768,
+                    remaining(deadline),
+                )
+                .unwrap()
+                .wait(remaining(deadline))
+                .unwrap()
+        };
+        let status = query("completed_status");
+        let size = query("completed_length");
+        let edges = query("completed_edges");
+        check(status, size, edges, length, mode, same);
         break;
     }
     remaining(deadline);

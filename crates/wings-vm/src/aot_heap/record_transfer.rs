@@ -9,7 +9,7 @@ pub(crate) unsafe fn export_record_reply(
     let pointer = context.heap_data.cast::<AotHeap>();
     let heap = unsafe { pointer.as_ref() }.ok_or(STATUS_INVALID_ROOT)?;
     heap.typed_reference(wings_abi::ValueType::RecordRef(root), encoded)?;
-    let account = heap.account.clone();
+    let account = heap.account().clone();
     let lease = match RecordReply::reserve_shared(&account, root, Arc::clone(&records)) {
         Ok(lease) => lease,
         Err(STATUS_HEAP_EXHAUSTED) => {

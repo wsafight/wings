@@ -100,7 +100,7 @@ impl DetachedProcess {
         if image
             .heap
             .as_ref()
-            .is_some_and(|heap| !pool.is_for_process(&heap.account))
+            .is_some_and(|heap| !pool.is_for_process(heap.account()))
         {
             return Err(
                 "process image requires its original process-accounted stack pool binding".into(),

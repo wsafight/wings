@@ -114,14 +114,17 @@ thread_local! {
     };
 }
 
-struct EpochGuard {
+pub(in crate::scheduler) struct EpochGuard {
     slot: Option<*const ReaderSlot>,
     nested: bool,
 }
 
 impl EpochGuard {
+    /// Pins this thread into the RCU epoch so reclamation waits for the
+    /// critical section to end. Nested pins (e.g. a mailbox producer already
+    /// inside `with_mailbox`) cost only a thread-local counter bump.
     #[inline]
-    fn pin() -> Option<Self> {
+    pub(in crate::scheduler) fn pin() -> Option<Self> {
         let result = THREAD_READER.try_with(|reader| {
             let depth = reader.depth.get();
             reader.depth.set(depth + 1);
@@ -180,7 +183,7 @@ impl Drop for EpochGuard {
     }
 }
 
-fn synchronize_readers(observation: Option<&locks::ContentionCounters>) {
+pub(in crate::scheduler) fn synchronize_readers(observation: Option<&locks::ContentionCounters>) {
     let retired_epoch = GLOBAL_EPOCH.fetch_add(1, Ordering::SeqCst);
     asymmetric_barrier::synchronize();
     if !asymmetric_barrier::is_enabled() {
@@ -221,7 +224,12 @@ fn synchronize_readers(observation: Option<&locks::ContentionCounters>) {
 /// `clear`, serialized under `Scheduler`'s `State` lock) publish/clear the raw
 /// `Arc<SharedMailboxInner>` pointer and wait for active readers from earlier
 /// epochs to finish before dropping the retired `Arc`.
-#[repr(align(64))]
+///
+/// Slots are packed (16 B, four per cache line) rather than padded to a full
+/// line: readers never write a slot, and writers only touch it on spawn and
+/// retire, so neighbouring slots share a line in MESI Shared state except
+/// during those rare installs. Padding cost 64 B per configured slot, which
+/// dominated the process table at million-actor capacity.
 pub(in crate::scheduler) struct FastSlot {
     pub(super) generation: AtomicU32,
     entry: AtomicPtr<SharedMailboxInner>,
@@ -229,6 +237,8 @@ pub(in crate::scheduler) struct FastSlot {
 
 unsafe impl Send for FastSlot {}
 unsafe impl Sync for FastSlot {}
+
+const _: () = assert!(std::mem::size_of::<FastSlot>() == 16);
 
 impl Default for FastSlot {
     fn default() -> Self {

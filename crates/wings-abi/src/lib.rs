@@ -444,31 +444,63 @@ pub const fn decode_actor_handler(encoded: usize) -> (usize, usize) {
     ((encoded >> 16) & 0xFFFF, encoded & 0xFFFF)
 }
 
-pub const MAX_CAPABILITY_SLOTS: u32 = 1 << 14;
+// Capability word layout (always positive as an `i64`):
+//
+// | bits   | actor capability        | request capability       |
+// |--------|-------------------------|--------------------------|
+// | 63     | 0                       | 0                        |
+// | 62     | 0                       | 1                        |
+// | 50..62 | scheduler instance tag  | scheduler instance tag   |
+// | ..50   | generation 29 / slot 21 | generation 36 / slot 14  |
+//
+// Actor slots get 21 bits so one scheduler can address about two million
+// actors; requests keep 14 slot bits and spend the rest on generation, since
+// request slots churn far faster than actor slots. A generation of zero is
+// never minted; the runtime retires a slot permanently when its generation
+// would exceed the field instead of wrapping into reuse.
+const CAPABILITY_REQUEST_BIT: u64 = 1 << 62;
+const CAPABILITY_INSTANCE_SHIFT: u32 = 50;
+const CAPABILITY_INSTANCE_MASK: u64 = 0xFFF;
+pub const ACTOR_CAPABILITY_SLOT_BITS: u32 = 21;
+pub const MAX_ACTOR_SLOTS: u32 = 1 << ACTOR_CAPABILITY_SLOT_BITS;
+pub const MAX_ACTOR_GENERATION: u32 =
+    (1 << (CAPABILITY_INSTANCE_SHIFT - ACTOR_CAPABILITY_SLOT_BITS)) - 1;
+pub const REQUEST_CAPABILITY_SLOT_BITS: u32 = 14;
+pub const MAX_REQUEST_SLOTS: u32 = 1 << REQUEST_CAPABILITY_SLOT_BITS;
+pub const MAX_REQUEST_GENERATION: u64 =
+    (1 << (CAPABILITY_INSTANCE_SHIFT - REQUEST_CAPABILITY_SLOT_BITS)) - 1;
+
+#[inline]
+const fn capability_tag(instance: u64) -> u64 {
+    (instance & CAPABILITY_INSTANCE_MASK) << CAPABILITY_INSTANCE_SHIFT
+}
 
 pub const fn encode_capability(instance: u64, slot: u32, generation: u32) -> Option<i64> {
-    if slot >= MAX_CAPABILITY_SLOTS || generation == 0 {
+    if slot >= MAX_ACTOR_SLOTS || generation == 0 || generation > MAX_ACTOR_GENERATION {
         return None;
     }
-    let tag = (instance & 0xFFFF) << 47;
-    let raw = tag | ((generation as u64) << 14) | (slot as u64);
+    let raw = capability_tag(instance)
+        | ((generation as u64) << ACTOR_CAPABILITY_SLOT_BITS)
+        | (slot as u64);
     Some(raw as i64)
 }
 
-/// Encodes a request capability, folding the 64-bit slot generation into the
-/// 32 bits the capability word carries. Validation inside the runtime compares
-/// the full 64-bit generation, so a generation at or above 2^32 would mint a
-/// capability that can never match again; the runtime retires request slots at
-/// that boundary instead, keeping every issued capability resolvable.
 pub const fn encode_request_capability(instance: u64, slot: u32, generation: u64) -> Option<i64> {
-    if slot >= MAX_CAPABILITY_SLOTS || generation == 0 {
+    if slot >= MAX_REQUEST_SLOTS || generation == 0 || generation > MAX_REQUEST_GENERATION {
         return None;
     }
-    let folded = (generation ^ (generation >> 32)) as u32;
-    let gen32 = if folded == 0 { 1 } else { folded };
-    let tag = ((instance & 0xFFFF) << 47) | (1u64 << 46);
-    let raw = tag | ((gen32 as u64) << 14) | (slot as u64);
+    let raw = CAPABILITY_REQUEST_BIT
+        | capability_tag(instance)
+        | (generation << REQUEST_CAPABILITY_SLOT_BITS)
+        | (slot as u64);
     Some(raw as i64)
+}
+
+#[inline]
+const fn capability_matches(instance: u64, raw: u64, request: bool) -> bool {
+    ((raw & CAPABILITY_REQUEST_BIT) != 0) == request
+        && (raw >> CAPABILITY_INSTANCE_SHIFT) & CAPABILITY_INSTANCE_MASK
+            == instance & CAPABILITY_INSTANCE_MASK
 }
 
 pub const fn decode_capability(instance: u64, encoded: i64) -> Option<(usize, u32)> {
@@ -476,27 +508,32 @@ pub const fn decode_capability(instance: u64, encoded: i64) -> Option<(usize, u3
         return None;
     }
     let raw = encoded as u64;
-    if ((raw >> 46) & 1) != 0 || ((raw >> 47) & 0xFFFF) != (instance & 0xFFFF) {
+    if !capability_matches(instance, raw, false) {
         return None;
     }
-    let generation = ((raw >> 14) & 0xFFFF_FFFF) as u32;
+    let field = raw & ((1 << CAPABILITY_INSTANCE_SHIFT) - 1);
+    let generation = (field >> ACTOR_CAPABILITY_SLOT_BITS) as u32;
     if generation == 0 {
         return None;
     }
-    Some(((raw & 0x3FFF) as usize, generation))
+    Some(((field & (MAX_ACTOR_SLOTS as u64 - 1)) as usize, generation))
 }
 
-pub const fn decode_request_capability(instance: u64, encoded: i64) -> Option<(usize, u32)> {
+pub const fn decode_request_capability(instance: u64, encoded: i64) -> Option<(usize, u64)> {
     if encoded <= 0 {
         return None;
     }
     let raw = encoded as u64;
-    if ((raw >> 46) & 1) != 1 || ((raw >> 47) & 0xFFFF) != (instance & 0xFFFF) {
+    if !capability_matches(instance, raw, true) {
         return None;
     }
-    let generation = ((raw >> 14) & 0xFFFF_FFFF) as u32;
+    let field = raw & ((1 << CAPABILITY_INSTANCE_SHIFT) - 1);
+    let generation = field >> REQUEST_CAPABILITY_SLOT_BITS;
     if generation == 0 {
         return None;
     }
-    Some(((raw & 0x3FFF) as usize, generation))
+    Some((
+        (field & (MAX_REQUEST_SLOTS as u64 - 1)) as usize,
+        generation,
+    ))
 }

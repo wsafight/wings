@@ -52,7 +52,7 @@ impl SharedMailbox {
     unsafe fn publish_position(&self, pos: usize, message: Envelope) {
         let slot = self
             .inner
-            .slot_if_allocated(self.inner.slot_index(pos))
+            .slot_or_alloc(self.inner.slot_index(pos))
             .expect("reserved mailbox segment must be allocated");
         unsafe {
             (*slot.data.get()).write(message);

@@ -9,7 +9,7 @@ pub(super) fn start(
     fibers: &mut WorkerFibers,
 ) -> Option<Running> {
     let pid = claim.mailbox.inner.pid;
-    let capability = claim.mailbox.inner.capability;
+    let capability = claim.mailbox.inner.capability();
     if claim.message.fast_eligible() {
         let prepared = match claim.image.attach_trusted_scheduled() {
             Ok(process) => match fibers.prepare(&process, &claim.mailbox.inner.account) {
@@ -148,7 +148,7 @@ pub(super) fn rollback_failed_start(shared: &Shared, index: usize, claim: Claim)
     let image_failed = claim.image.is_failed();
     {
         let mut exec = actor.mailbox.exec_lock();
-        exec.owner = None;
+        exec.set_owner(None);
         exec.image = Some(claim.image);
     }
     actor.mailbox.restore(claim.message, true);
@@ -243,6 +243,22 @@ pub(super) fn finish(
 /// per-actor `exec_lock` and per-worker `RunQueues` without touching the
 /// global `Mutex<State>`.
 #[allow(clippy::too_many_arguments)]
+/// Idle-transition housekeeping: when a completed actor drains its mailbox
+/// and is not re-enqueued, release the retained execution snapshot (the
+/// `Box` would otherwise stay resident for the actor's entire lifetime).
+/// A no-op for busy actors and stopping/retired mailboxes.
+pub(super) fn hibernate_idle_actor(mailbox: &SharedMailbox) {
+    let mut exec = mailbox.exec_lock();
+    if exec.owner().is_none() && !exec.retired && mailbox.owner_is_empty() {
+        exec.execution = None;
+    }
+}
+
+/// Commits one completed message and releases ownership. On the healthy
+/// non-Language-reply path, ownership release and re-enqueue stay on the
+/// per-actor `exec_lock` and per-worker `RunQueues` without touching the
+/// global `Mutex<State>`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn finish_process(
     shared: &Arc<Shared>,
     index: usize,
@@ -274,7 +290,7 @@ pub(super) fn finish_process(
             && !mailbox.is_stopping()
             && !shared.run_queues.closed.load(Ordering::Acquire)
         {
-            assert_eq!(exec.owner, Some(index));
+            assert_eq!(exec.owner(), Some(index));
             exec.set_execution(snapshot);
             exec.committed_state = committed_state;
             if allow_continue
@@ -305,11 +321,11 @@ pub(super) fn finish_process(
                     });
                 }
             }
-            exec.owner = None;
+            exec.set_owner(None);
             exec.image = image.take();
             let reenqueued_worker = if !exec.queued && mailbox.release_active_if_empty_owner() {
                 exec.queued = true;
-                let last_worker = exec.last_worker;
+                let last_worker = exec.last_worker();
                 let slot_index = pid.slot as usize;
                 Some(shared.run_queues.select_worker(slot_index, last_worker))
             } else {
@@ -336,6 +352,7 @@ pub(super) fn finish_process(
             if let Some(worker) = reenqueued_worker {
                 shared.run_queues.push_and_wake(worker, mailbox);
             } else {
+                hibernate_idle_actor(&mailbox);
                 drop(mailbox);
             }
             return None;
@@ -353,11 +370,11 @@ pub(super) fn finish_process(
         || state
             .actor(shared.identity, pid)
             .map_or(true, |actor| actor.stopping);
-    // Fused continuation: keep `exec.owner` and pop the next fast message in
+    // Fused continuation: keep `exec.owner()` and pop the next fast message in
     // the same critical section instead of re-linking the ready queue.
     let continuation = if !failed && allow_continue && shared.run_queues.is_empty(index) {
         let exec = mailbox.exec_lock();
-        debug_assert_eq!(exec.owner, Some(index));
+        debug_assert_eq!(exec.owner(), Some(index));
         if !mailbox.is_stopping() && mailbox.count() > 0 && mailbox.front_is_fast() {
             let next_msg = mailbox.pop_for_claim();
             drop(exec);
@@ -378,7 +395,7 @@ pub(super) fn finish_process(
             .actor_mut(shared.identity, pid)
             .expect("finishing actor");
         let mut exec = actor.mailbox.exec_lock();
-        assert_eq!(exec.owner, Some(index));
+        assert_eq!(exec.owner(), Some(index));
         exit_reason = if closed {
             i64::from(wings_abi::STATUS_CANCELLED)
         } else if actor.stopping {
@@ -451,7 +468,7 @@ pub(super) fn finish_process(
         exec.set_execution(snapshot);
         exec.committed_state = committed_state;
         if release {
-            exec.owner = None;
+            exec.set_owner(None);
             exec.image = image.take();
         }
         drop(exec);
@@ -542,6 +559,9 @@ pub(super) fn finish_process(
             mailbox: mailbox.clone(),
         })
     });
+    if !failed && continued.is_none() {
+        hibernate_idle_actor(&mailbox);
+    }
     drop(mailbox);
     if let Some((slot, generation, outcome)) = external_reply {
         shared.replies.complete(slot, generation, outcome);

@@ -135,7 +135,7 @@ pub(super) unsafe fn export_heap_buffers(
         inline_length += len;
     }
 
-    let account = unsafe { &*pointer }.account.clone();
+    let account = unsafe { &*pointer }.account().clone();
     if shared_mask.count_ones() == 1 && inline_length == 0 {
         let seg = shared_segs.pop().expect("single shared segment");
         let shared_len = seg.data.len();
@@ -506,7 +506,9 @@ pub(crate) unsafe fn import_arguments(
             *argument = encoded as i64;
             continue;
         }
-        let layout = unsafe { &*context.heap_data.cast::<AotHeap>() }.empty_list;
+        let layout = unsafe { &*context.heap_data.cast::<AotHeap>() }
+            .heap
+            .layout_for_index(0);
         let mut encoded = unsafe { allocate_managed(context, layout, &[RecordValue::Unit]) }?;
         unsafe { root_incoming(context, index, encoded) }?;
         let (start, length) = ListPayload::segment(*argument);
@@ -517,7 +519,7 @@ pub(crate) unsafe fn import_arguments(
                 .heap
                 .import_reference(encoded)
                 .map_err(|_| STATUS_INVALID_ROOT)?;
-            let layout = heap.cons_list;
+            let layout = heap.heap.layout_for_index(1);
             encoded = unsafe {
                 allocate_managed(
                     context,

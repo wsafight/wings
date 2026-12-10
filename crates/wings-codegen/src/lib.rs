@@ -187,6 +187,7 @@ fn compile_actor_into_module(
                 completion: handler.completion,
             })
             .collect(),
+        uses_heap: program.uses_heap(),
     };
     manifest.encode()?;
     let proc_symbol = |idx: usize| match actor_index {

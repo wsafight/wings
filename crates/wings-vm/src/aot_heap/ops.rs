@@ -512,7 +512,7 @@ unsafe fn heap_call_inner(
             }
             return STATUS_OK;
         }
-        let layout = unsafe { heap_ref(pointer) }.empty_list;
+        let layout = unsafe { heap_ref(pointer) }.heap.layout_for_index(0);
         return match unsafe { allocate_managed(context, layout, &[RecordValue::Unit]) } {
             Ok(value) => {
                 let heap = unsafe { heap_mut(pointer) };
@@ -533,7 +533,7 @@ unsafe fn heap_call_inner(
             };
             let (layout, values) = if operation == HEAP_PREPEND_INT {
                 (
-                    heap.cons_list,
+                    heap.heap.layout_for_index(1),
                     [RecordValue::Int(argument as i64), RecordValue::Ref(tail)],
                 )
             } else {
@@ -541,7 +541,7 @@ unsafe fn heap_call_inner(
                     return STATUS_INVALID_ROOT;
                 };
                 (
-                    heap.cons_ref_list,
+                    heap.heap.layout_for_index(2),
                     [RecordValue::Ref(head), RecordValue::Ref(tail)],
                 )
             };
@@ -565,7 +565,7 @@ unsafe fn heap_call_inner(
             };
             let empty = heap
                 .heap
-                .has_layout(reference, heap.empty_list)
+                .has_layout(reference, heap.heap.layout_for_index(0))
                 .unwrap_or(false);
             if operation == HEAP_IS_EMPTY_INTS {
                 u64::from(empty)
@@ -573,9 +573,9 @@ unsafe fn heap_call_inner(
                 return STATUS_EMPTY_LIST;
             } else {
                 let expected = if matches!(operation, HEAP_HEAD_INT | HEAP_TAIL_INTS) {
-                    heap.cons_list
+                    heap.heap.layout_for_index(1)
                 } else {
-                    heap.cons_ref_list
+                    heap.heap.layout_for_index(2)
                 };
                 if !heap.heap.has_layout(reference, expected).unwrap_or(false) {
                     return STATUS_INVALID_ROOT;

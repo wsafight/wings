@@ -45,7 +45,7 @@ fn named_records_reject_same_shape_wrong_tags_and_stale_references() {
         .unwrap();
     let scalar = heap
         .heap
-        .allocate(heap.empty_list, &[RecordValue::Unit])
+        .allocate(heap.heap.layout_for_index(0), &[RecordValue::Unit])
         .unwrap();
     heap.commit_typed(ValueType::RecordRef(0), first.encoded() as i64)
         .unwrap();
@@ -1102,7 +1102,7 @@ fn mixed_string_imports_validate_utf8_and_preserve_incoming_gc_roots() {
     let flag = std::sync::atomic::AtomicU32::new(0);
     let mut context = context(&mut heap, &flag);
     let text = "a".repeat(255) + "中😀\0";
-    let mut payload = BytePayload::new(&heap.account, 7, text.len() + 2).unwrap();
+    let mut payload = BytePayload::new(heap.account(), 7, text.len() + 2).unwrap();
     payload.string_mask = 5;
     payload.data.extend_from_slice(text.as_bytes());
     payload.data.extend_from_slice(&[255, 0]);
@@ -1303,7 +1303,7 @@ fn byte_imports_root_mixed_arguments_at_every_copy_and_collection_checkpoint() {
     }
     let flag = std::sync::atomic::AtomicU32::new(0);
     let mut context = context(&mut heap, &flag);
-    let mut bytes = BytePayload::new(&heap.account, 0b11001, MAX_MESSAGE_BYTES).unwrap();
+    let mut bytes = BytePayload::new(heap.account(), 0b11001, MAX_MESSAGE_BYTES).unwrap();
     bytes
         .data
         .extend((0..MAX_MESSAGE_BYTES).map(|index| (index % 251) as u8));
@@ -1625,13 +1625,13 @@ fn list_exports_poll_each_node_keep_source_roots_and_reject_stale_layouts() {
     let (vm, mut heap) = fixture(68);
     let mut tail = heap
         .heap
-        .allocate(heap.empty_list, &[RecordValue::Unit])
+        .allocate(heap.heap.layout_for_index(0), &[RecordValue::Unit])
         .unwrap();
     for value in 0..65 {
         tail = heap
             .heap
             .allocate(
-                heap.cons_list,
+                heap.heap.layout_for_index(1),
                 &[RecordValue::Int(value), RecordValue::Ref(tail)],
             )
             .unwrap();
@@ -1892,19 +1892,19 @@ fn typed_state_roots_reject_other_shapes_and_trace_list_tails() {
     let (vm, mut heap) = fixture(5);
     let empty = heap
         .heap
-        .allocate(heap.empty_list, &[RecordValue::Unit])
+        .allocate(heap.heap.layout_for_index(0), &[RecordValue::Unit])
         .unwrap();
     let tail = heap
         .heap
         .allocate(
-            heap.cons_list,
+            heap.heap.layout_for_index(1),
             &[RecordValue::Int(7), RecordValue::Ref(empty)],
         )
         .unwrap();
     let head = heap
         .heap
         .allocate(
-            heap.cons_list,
+            heap.heap.layout_for_index(1),
             &[RecordValue::Int(11), RecordValue::Ref(tail)],
         )
         .unwrap();
@@ -2176,7 +2176,7 @@ fn idle_compaction_releases_caches_and_lazy_worklist_without_gc() {
     heap.incoming = Some(Box::new([0; 64]));
     let live_ref = heap
         .heap
-        .allocate(heap.empty_list, &[RecordValue::Unit])
+        .allocate(heap.heap.layout_for_index(0), &[RecordValue::Unit])
         .unwrap();
     heap.record_byte_undo(live_ref, 0, 1, [1, 0, 0, 0, 0, 0, 0, 0]);
     heap.commit_byte_undos();
@@ -2971,4 +2971,14 @@ fn multi_buffer_messages_and_record_replies_share_arcs_zero_copy_and_preserve_ch
         tenant,
     ));
     assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn probe_struct_sizes() {
+    eprintln!(
+        "AotHeap={} RecordHeap={} ShadowRoots={}",
+        std::mem::size_of::<crate::aot_heap::AotHeap>(),
+        std::mem::size_of::<crate::RecordHeap>(),
+        std::mem::size_of::<crate::ShadowRoots>()
+    );
 }

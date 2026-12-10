@@ -1,0 +1,31 @@
+struct Cell {
+  value: int,
+}
+
+actor RecordChild {
+  state item = Cell { value: 7 }
+
+  on get -> int { item.value }
+}
+
+actor ScalarChild {
+  state count = 3
+
+  on get -> int { count }
+}
+
+actor Parent {
+  state spawned = 0
+
+  on spawn_record -> int {
+    let child = spawn(RecordChild)
+    spawned += 1
+    spawned
+  }
+
+  on spawn_scalar -> int {
+    let child = spawn(ScalarChild)
+    spawned += 1
+    spawned
+  }
+}

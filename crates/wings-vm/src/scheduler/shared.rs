@@ -17,34 +17,27 @@ impl Shared {
             if self.run_queues.closed.load(Ordering::Acquire) {
                 return (wings_abi::STATUS_SPAWN_REJECTED, 0);
             }
-            let parent_opts = self
+            let parent = self
                 .fast_slots
                 .get(pid.slot as usize)
                 .and_then(|slot| {
                     slot.with_mailbox(pid.generation, self.fast_slot_contention(), |mailbox| {
-                        (!mailbox.is_stopping() && !mailbox.is_retired()).then(|| {
-                            (
-                                mailbox.inner.module.clone(),
-                                mailbox.inner.account.limit(),
-                                mailbox.capacity(),
-                                mailbox.inner.heap_records.map(|n| usize::from(n.get())),
-                            )
-                        })
+                        (!mailbox.is_stopping() && !mailbox.is_retired()).then(|| mailbox.clone())
                     })
                 })
                 .flatten();
-            let Some((parent_mod, limits, capacity, heap)) = parent_opts else {
+            let Some(parent) = parent else {
                 return (wings_abi::STATUS_SPAWN_REJECTED, 0);
             };
             let target_mod = if effect.operation == wings_abi::EFFECT_SPAWN_SELF {
-                parent_mod
+                parent.inner.module.clone()
             } else {
                 let Some(m) = self.registered_module(effect.handler) else {
                     return (wings_abi::STATUS_SPAWN_REJECTED, 0);
                 };
                 m
             };
-            return match self.spawn_actor(&target_mod, limits, capacity, heap, None, None, 0) {
+            return match self.spawn_child(&target_mod, &parent) {
                 Ok((_, capability)) => (wings_abi::STATUS_OK, capability),
                 Err(_) => (wings_abi::STATUS_SPAWN_REJECTED, 0),
             };
@@ -85,7 +78,7 @@ impl Shared {
                 wings_abi::EFFECT_MONITOR => {
                     if !effect.arguments.is_empty()
                         || effect.target <= 0
-                        || state.monitors.count() >= MAX_MONITORS
+                        || state.monitors.count() >= self.config.max_monitors
                     {
                         return Err(crate::VmError::InvalidArguments(
                             "invalid monitor target or capacity",
@@ -191,7 +184,7 @@ impl Shared {
                     if is_after {
                         if schema.reply.is_some()
                             || !(0..=86_400_000).contains(&effect.timeout_ms)
-                            || !self.timers.try_reserve_slot(MAX_TIMERS)
+                            || !self.timers.try_reserve_slot(self.config.max_timers)
                         {
                             return Err(crate::VmError::InvalidArguments(
                                 "invalid send_after parameters or timer capacity",
@@ -379,7 +372,7 @@ impl Shared {
                 {
                     return Err(());
                 }
-                if !self.timers.try_reserve_slot(MAX_TIMERS) {
+                if !self.timers.try_reserve_slot(self.config.max_timers) {
                     return Err(());
                 }
                 let node_bytes = std::mem::size_of::<ScheduledTimer>()
