@@ -3,9 +3,9 @@ use std::time::{Duration, Instant};
 
 use wings_abi::ValueType;
 use wings_vm::{
-    CancellationToken, ExecutionFault, ExecutionPhase, ExecutionStatus, IntListReply, MessageValue,
-    PreemptionToken, RequestOutcome, ResourceAccount, Resources, ScalarModule, ScalarTask,
-    Scheduler, SchedulerConfig, SchedulerExitReason, StackPool,
+    ActorSpawnPolicy, CancellationToken, ExecutionFault, ExecutionPhase, ExecutionStatus,
+    IntListReply, MessageValue, PreemptionToken, RequestOutcome, ResourceAccount, Resources,
+    ScalarModule, ScalarTask, Scheduler, SchedulerConfig, SchedulerExitReason, StackPool,
 };
 
 fn limits() -> Resources {
@@ -233,6 +233,17 @@ fn language_scheduler(
     )
     .unwrap();
     let handle = scheduler.handle();
+    // Language `spawn` no longer inherits the parent's heap (children get at
+    // most 64 records by default), and the replied lists need 140.
+    handle
+        .set_actor_policy(
+            module,
+            ActorSpawnPolicy {
+                heap_records: Some(140),
+                ..ActorSpawnPolicy::default()
+            },
+        )
+        .unwrap();
     let owner = handle.spawn_with_heap(module, limits(), 3, 140).unwrap();
     let mut request = handle
         .request(
