@@ -1327,6 +1327,12 @@ def main():
             assert sparse["resources_released"] is True
             assert 0 < sparse["heap_bytes_per_actor"] <= 4096
         print("Sparse scheduler verified: 1000/10000 actors, 100 active, FIFO, generation reuse and cleanup; not BEAM/performance")
+        for count in (1000, 10000):
+            scrape = json.loads(example("scheduler_metrics", counter, count, 1).stdout)
+            assert scrape["actors"] == count and scrape["live_actors"] == count
+            for key in ("request_service_baseline", "request_service_with_1khz_scrape", "metrics_call_under_load"):
+                assert scrape[key]["samples"] > 0 and scrape[key]["p50_ns"] <= scrape[key]["max_ns"]
+        print("Metrics scrape probe verified: 1000/10000 actors, closed-loop stream with and without a 1 kHz scraper; not performance acceptance")
         messages = [message("get"), message("inc", 3), message("inc", 4), message("reset"), message("set", 12), message("get"), message("confirm")]
         actual = [json.loads(line) for line in invoke(counter, messages).stdout.splitlines()]
         assert actual == [{"reply": 0}, {"reply": 3}, {"reply": 7}, {"accepted": True}, {"accepted": True}, {"reply": 12}, {"reply": None}]
