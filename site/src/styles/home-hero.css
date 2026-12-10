@@ -1,11 +1,11 @@
 .hero {
-  padding: 4.4rem 0 2.6rem;
+  padding: 4rem 0 2rem;
 }
 
 .hero-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.03fr) minmax(0, 0.97fr);
-  gap: 2.8rem;
+  gap: 3rem;
   align-items: center;
 }
 
@@ -18,15 +18,14 @@
   display: inline-flex;
   align-items: center;
   gap: 0.55rem;
-  padding: 0.26rem 0.85rem 0.26rem 0.32rem;
-  border-radius: 999px;
-  background: var(--bg-elev);
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--specular);
+  padding: 0.22rem 0.68rem 0.22rem 0.28rem;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
   color: var(--text-muted);
   font-size: 0.79rem;
   font-weight: 500;
-  margin-bottom: 1.35rem;
+  margin-bottom: 1.1rem;
 }
 
 .eyebrow-pill {
@@ -34,38 +33,32 @@
   font-size: 0.68rem;
   font-weight: 700;
   letter-spacing: 0.04em;
-  padding: 0.18rem 0.54rem;
-  border-radius: 999px;
-  background: linear-gradient(135deg, #ff9848, #ea580c);
+  padding: 0.2rem 0.48rem;
+  border-radius: 4px;
+  background: var(--amber);
   color: #fff;
 }
 
 .hero-copy h1 {
-  margin: 0 0 1.2rem;
-  font-size: clamp(2.25rem, 3.95vw, 3.38rem);
-  line-height: 1.11;
-  letter-spacing: -0.034em;
+  margin: 0 0 1rem;
+  font-size: clamp(2.25rem, 3.6vw, 3rem);
+  line-height: 1.13;
+  letter-spacing: -0.02em;
   text-wrap: balance;
 }
 
-.highlight {
-  display: block;
-  background: linear-gradient(96deg, #ff9544 0%, #ffb877 45%, #38bdf8 100%);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-}
-
+.highlight,
 html[data-theme="light"] .highlight {
-  background: linear-gradient(96deg, #ea580c 0%, #d97706 48%, #0284c7 100%);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
+  display: block;
+  color: var(--accent);
 }
 
 .lead {
-  margin: 0 0 1.65rem;
-  color: var(--text-muted);
-  font-size: 1.03rem;
-  line-height: 1.76;
+  max-width: 62ch;
+  margin: 0 0 1.4rem;
+  color: var(--text-body);
+  font-size: 1rem;
+  line-height: 1.75;
 }
 
 .install-bar {
@@ -73,17 +66,15 @@ html[data-theme="light"] .highlight {
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
-  padding: 0.58rem 0.65rem 0.58rem 0.68rem;
-  border-radius: 13px;
+  padding: 0.5rem 0.58rem 0.5rem 0.68rem;
+  border-radius: 8px;
   background: var(--bg-code);
-  border: 1px solid rgba(255, 255, 255, 0.13);
-  box-shadow: 0 18px 38px -22px rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  margin-bottom: 1.6rem;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  margin-bottom: 1.5rem;
 }
 
 html[data-theme="light"] .install-bar {
-  border-color: rgba(15, 23, 42, 0.2);
-  box-shadow: 0 16px 32px -20px rgba(15, 23, 42, 0.25);
+  border-color: rgba(15, 27, 21, 0.18);
 }
 
 .install-cmd {
@@ -93,21 +84,21 @@ html[data-theme="light"] .install-bar {
   align-items: center;
   gap: 0.62rem;
   font-size: 0.81rem;
-  color: #f8fafc;
+  color: #edf4ef;
 }
 
 .install-cmd code {
   min-width: 0;
   white-space: normal;
   overflow-wrap: anywhere;
-  line-height: 1.65;
+  line-height: 1.6;
 }
 
 .install-bar .copy-btn,
 .code-topbar .copy-btn {
   flex-shrink: 0;
-  min-width: 4.25rem;
-  min-height: 2.75rem;
+  min-width: 3.75rem;
+  min-height: 30px;
   justify-content: center;
   white-space: nowrap;
 }
@@ -119,41 +110,31 @@ html[data-theme="light"] .install-bar {
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  padding: 0.18rem 0.46rem;
-  border-radius: 6px;
-  background: rgba(255, 140, 59, 0.18);
-  border: 1px solid rgba(255, 140, 59, 0.35);
-  color: #ffb067;
+  padding: 0.16rem 0.44rem;
+  border-radius: 4px;
+  background: rgba(114, 197, 159, 0.16);
+  border: 1px solid rgba(114, 197, 159, 0.34);
+  color: #8bdab5;
   user-select: none;
 }
 
 .hero-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.82rem;
+  gap: 0.65rem;
 }
 
-/* Hero IDE Window with Ambient Halo */
+/* Hero Code Window */
 .hero-visual {
   position: relative;
 }
 
-.hero-glow {
-  position: absolute;
-  inset: -18px;
-  border-radius: 28px;
-  background: radial-gradient(circle at 35% 25%, rgba(255, 140, 59, 0.2), rgba(56, 189, 248, 0.14) 55%, transparent 76%);
-  filter: blur(26px);
-  z-index: -1;
-  pointer-events: none;
-}
-
 .hero-code-card {
   container-type: inline-size;
-  border-radius: 17px;
+  border-radius: 10px;
   background: var(--bg-code);
-  border: 1px solid rgba(255, 255, 255, 0.13);
-  box-shadow: var(--shadow-float);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow: 0 12px 36px rgba(15, 27, 21, 0.14);
   overflow: hidden;
 }
 
@@ -161,11 +142,11 @@ html[data-theme="light"] .install-bar {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  gap: 0.55rem 0.75rem;
-  padding: 0.55rem 0.85rem;
+  gap: 0.4rem 0.7rem;
+  padding: 0.48rem 0.75rem;
   background: var(--bg-code-bar);
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  font-size: 0.75rem;
+  font-size: 0.74rem;
 }
 
 .window-dots {
@@ -175,8 +156,8 @@ html[data-theme="light"] .install-bar {
 }
 
 .window-dots span {
-  width: 10px;
-  height: 10px;
+  width: 9px;
+  height: 9px;
   border-radius: 999px;
 }
 
@@ -198,46 +179,46 @@ html[data-theme="light"] .install-bar {
   flex-wrap: wrap;
   min-width: 0;
   align-items: center;
-  gap: 0.25rem;
+  gap: 0.2rem;
   background: rgba(255, 255, 255, 0.04);
-  padding: 3px;
-  border-radius: 9px;
+  padding: 2px;
+  border-radius: 7px;
   border: 1px solid rgba(255, 255, 255, 0.07);
 }
 
 .code-tab {
   flex: 1 1 auto;
   min-width: 0;
-  min-height: 2.75rem;
+  min-height: 28px;
   border: none;
   background: transparent;
-  color: #94a3b8;
+  color: #9bb0a4;
   font-family: var(--font-mono);
-  font-size: 0.73rem;
-  padding: 0.26rem 0.62rem;
-  border-radius: 6px;
+  font-size: 0.72rem;
+  padding: 0.2rem 0.55rem;
+  border-radius: 5px;
   cursor: pointer;
   transition: color 0.14s ease, background 0.14s ease;
   overflow-wrap: anywhere;
 }
 
 .code-tab:hover {
-  color: #e2e8f0;
+  color: #e4efe8;
 }
 
 .code-tab.active {
-  background: rgba(255, 140, 59, 0.18);
-  color: #ffb067;
+  background: rgba(114, 197, 159, 0.18);
+  color: #8bdab5;
   font-weight: 600;
 }
 
 .code-tag {
   grid-column: 1 / -1;
   min-width: 0;
-  color: #94a3b8;
-  font-size: 0.72rem;
+  color: #93a79c;
+  font-size: 0.71rem;
   font-weight: 500;
-  line-height: 1.5;
+  line-height: 1.45;
   overflow-wrap: anywhere;
 }
 
@@ -258,9 +239,9 @@ html[data-theme="light"] .install-bar {
 .pipeline-strip {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0.5rem;
+  gap: 0.48rem;
   margin: 0;
-  padding: 0.8rem 0.9rem;
+  padding: 0.75rem 0.85rem;
   list-style: none;
   background: var(--bg-code-bar);
   border-top: 1px solid rgba(255, 255, 255, 0.07);
@@ -273,18 +254,19 @@ html[data-theme="light"] .install-bar {
   align-items: center;
   gap: 0.55rem;
   min-width: 0;
-  padding: 0.5rem 0.6rem;
+  padding: 0.45rem 0.6rem;
   border-radius: 6px;
-  background: rgba(255, 255, 255, 0.055);
+  background: rgba(255, 255, 255, 0.045);
   border: 1px solid rgba(255, 255, 255, 0.08);
-  color: #e2e8f0;
-  line-height: 1.5;
+  color: #e2ece6;
+  line-height: 1.48;
 }
 
 .pipe-index {
   flex-shrink: 0;
-  color: #ff9848;
-  font-size: 0.65rem;
+  color: #72c59f;
+  font-size: 0.66rem;
+  font-weight: 600;
 }
 
 .pipe-label {
@@ -316,25 +298,22 @@ html[data-theme="light"] .install-bar {
 
 /* Telemetry Strip */
 .metrics-strip {
-  margin-top: 3rem;
+  margin-top: 2.4rem;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 1.05rem;
+  gap: 0;
+  border-top: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border-strong);
 }
 
 .metric-card {
-  padding: 1.25rem 1.35rem;
-  border-radius: 15px;
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  box-shadow: var(--shadow-card);
-  backdrop-filter: blur(12px);
-  transition: border-color 0.18s ease, transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+  padding: 1.15rem 1.05rem;
+  border: 0;
+  background: transparent;
 }
 
-.metric-card:hover {
-  border-color: var(--accent-border);
-  transform: translateY(-3px);
+.metric-card + .metric-card {
+  border-left: 1px solid var(--border);
 }
 
 .metric-top {
@@ -350,9 +329,7 @@ html[data-theme="light"] .install-bar {
   font-size: 1.55rem;
   font-weight: 700;
   letter-spacing: -0.03em;
-  background: linear-gradient(95deg, var(--accent), var(--accent-bright));
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
+  color: var(--accent);
 }
 
 .metric-unit {
@@ -376,4 +353,3 @@ html[data-theme="light"] .install-bar {
   line-height: 1.52;
   color: var(--text-muted);
 }
-

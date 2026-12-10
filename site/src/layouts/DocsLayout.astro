@@ -129,18 +129,18 @@ const altLangHref = switchLocaleHref(Astro.url.pathname, locale === 'en' ? 'zh' 
       {(prevDoc || nextDoc) && (
         <nav class="doc-pager" aria-label={copy.docs.pagerAria}>
           {prevDoc ? (
-            <a class="pager-card spotlight-card" href={localePath(locale, `/docs/${prevDoc.slug}/`)}>
+            <a class="pager-card" href={localePath(locale, `/docs/${prevDoc.slug}/`)}>
               <span class="pager-dir">← {copy.docs.prevChapter}</span>
               <strong>{prevDoc.title}</strong>
             </a>
           ) : (
-            <a class="pager-card spotlight-card" href={localePath(locale, '/docs/')}>
+            <a class="pager-card" href={localePath(locale, '/docs/')}>
               <span class="pager-dir">← {copy.docs.backToOverview}</span>
               <strong>{copy.docs.overviewLink}</strong>
             </a>
           )}
           {nextDoc ? (
-            <a class="pager-card pager-next spotlight-card" href={localePath(locale, `/docs/${nextDoc.slug}/`)}>
+            <a class="pager-card pager-next" href={localePath(locale, `/docs/${nextDoc.slug}/`)}>
               <span class="pager-dir">{copy.docs.nextChapter} →</span>
               <strong>{nextDoc.title}</strong>
             </a>
