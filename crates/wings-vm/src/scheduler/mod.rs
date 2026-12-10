@@ -418,7 +418,7 @@ impl Scheduler {
         let run_queues = ready::RunQueues::new(config.workers)?;
         let timers = timing_wheel::TimerHub::new(config.workers)?;
         let requests = requests::RequestHub::new(config.requests, config.workers)?;
-        let slot_pool = Arc::new(slot_pool::SlotPool::new(config.capacity)?);
+        let slot_pool = Arc::new(slot_pool::SlotPool::new(tenant, config.capacity)?);
         let shared = Arc::new(Shared {
             state: crate::native_sync::mutex(State {
                 closed: false,
