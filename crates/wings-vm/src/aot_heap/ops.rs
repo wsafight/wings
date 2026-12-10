@@ -31,38 +31,31 @@ pub(super) unsafe fn acquire_managed_buffer(
     length: usize,
 ) -> Result<ByteBuffer, u32> {
     let pointer = context.heap_data.cast::<AotHeap>();
-    if !unsafe { heap_ref(pointer) }.heap.has_free_slot() {
-        match unsafe { collect_managed_recycling(context, length) }? {
-            Some(recycled) => Ok(recycled),
-            None => unsafe { heap_ref(pointer) }
-                .heap
-                .prepare_bytes(length)
-                .map_err(|_| STATUS_HEAP_EXHAUSTED),
-        }
-    } else {
+    // Recovery order is the same whether or not a record slot is free or can be added: reuse a
+    // spare buffer, allocate, release spares and allocate again, then collect
+    // (recycling a dead buffer when one fits) and allocate once more.
+    if unsafe { heap_ref(pointer) }.heap.has_slot_capacity() {
         if let Some(reused) = unsafe { heap_mut(pointer) }.heap.take_spare_bytes(length) {
             return Ok(reused);
         }
-        match unsafe { heap_ref(pointer) }.heap.prepare_bytes(length) {
-            Ok(buffer) => Ok(buffer),
-            Err(_) => {
-                let heap = unsafe { heap_mut(pointer) };
-                if heap.heap.has_spare_buffers() {
-                    heap.heap.drop_spare_buffer();
-                    if let Ok(buffer) = heap.heap.prepare_bytes(length) {
-                        return Ok(buffer);
-                    }
-                }
-                match unsafe { collect_managed_recycling(context, length) }? {
-                    Some(recycled) => Ok(recycled),
-                    None => unsafe { heap_ref(pointer) }
-                        .heap
-                        .prepare_bytes(length)
-                        .map_err(|_| STATUS_HEAP_EXHAUSTED),
-                }
+        if let Ok(buffer) = unsafe { heap_ref(pointer) }.heap.prepare_bytes(length) {
+            return Ok(buffer);
+        }
+        let heap = unsafe { heap_mut(pointer) };
+        if heap.heap.has_spare_buffers() {
+            heap.heap.drop_spare_buffer();
+            if let Ok(buffer) = heap.heap.prepare_bytes(length) {
+                return Ok(buffer);
             }
         }
     }
+    if let Some(recycled) = unsafe { collect_managed_recycling(context, length) }? {
+        return Ok(recycled);
+    }
+    unsafe { heap_ref(pointer) }
+        .heap
+        .prepare_bytes(length)
+        .map_err(|_| STATUS_HEAP_EXHAUSTED)
 }
 
 unsafe fn byte_call(

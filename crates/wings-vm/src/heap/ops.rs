@@ -360,6 +360,12 @@ impl RecordHeap {
         self.allocated + self.retired < self.slots.len()
     }
 
+    /// A record can be allocated without collecting: a slot is free, or the
+    /// elastic slot table has not reached its ceiling and `grow` can add more.
+    pub(crate) fn has_slot_capacity(&self) -> bool {
+        self.has_free_slot() || self.slots.len() < self.max_capacity
+    }
+
     #[inline]
     pub(crate) fn is_expanded(&self) -> bool {
         self.slots.len() > self.min_capacity

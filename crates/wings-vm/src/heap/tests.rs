@@ -646,3 +646,30 @@ fn in_place_string_append_and_slack_shrink_charge_exact_capacity() {
     drop(heap);
     assert_eq!(vm.used(), Resources::default());
 }
+
+#[test]
+fn slot_capacity_includes_room_to_grow_but_not_a_full_table_at_its_ceiling() {
+    let limit = Resources {
+        bytes: 1 << 20,
+        processes: 4,
+        messages: 4,
+        requests: 4,
+    };
+    let vm = ResourceAccount::vm(limit);
+    let tenant = vm.tenant(limit).unwrap();
+    let process = tenant.process(limit).unwrap();
+    let mut heap = RecordHeap::new_elastic(&process, 2, 4, 4).unwrap();
+    let layout = heap.register_layout(&[FieldType::Int]).unwrap();
+    assert!(heap.has_free_slot() && heap.has_slot_capacity());
+    for value in 0..2 {
+        heap.allocate(layout, &[RecordValue::Int(value)]).unwrap();
+    }
+    // Both initial slots are used, but the table can still double to 4.
+    assert!(!heap.has_free_slot());
+    assert!(heap.has_slot_capacity());
+    for value in 2..4 {
+        heap.allocate(layout, &[RecordValue::Int(value)]).unwrap();
+    }
+    assert_eq!(heap.stats().capacity, 4);
+    assert!(!heap.has_free_slot() && !heap.has_slot_capacity());
+}

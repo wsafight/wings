@@ -199,7 +199,13 @@ fn main() {
         assert_eq!(exit.pid, pid);
         assert_eq!(exit.handler(), "count");
         assert_eq!(exit.execution.unwrap().fault, Some(fault));
-        assert_eq!(exit.execution.unwrap().heap.unwrap().capacity, capacity);
+        // Heaps start with `min(capacity, 2)` slots and grow on demand, so a run
+        // cut short early reports somewhere between that and the ceiling.
+        let slots = exit.execution.unwrap().heap.unwrap().capacity;
+        assert!(
+            (capacity.min(2)..=capacity).contains(&slots),
+            "{slots} slots"
+        );
         assert_eq!(exit.committed_state, None);
     }
     drop(handle);
