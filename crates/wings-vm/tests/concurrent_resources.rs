@@ -88,12 +88,11 @@ fn concurrent_overflow_checks_preserve_all_levels_and_dimensions() {
         let vm = ResourceAccount::vm(resources([u64::MAX; 4]));
         let tenant = vm.tenant(resources([u64::MAX; 4])).unwrap();
         let process = tenant.process(resources([u64::MAX; 4])).unwrap();
-        // Bytes, messages, and requests share one packed counter word, so their
-        // widest representable reservation is the account's (saturated) limit,
-        // not u64::MAX. Processes keeps the full width.
+        // Every counter has a fixed width, so the widest representable
+        // reservation is the account's (saturated) limit, not u64::MAX.
         let widest = [
             vm.limit().bytes,
-            u64::MAX,
+            vm.limit().processes,
             vm.limit().messages,
             vm.limit().requests,
         ];
