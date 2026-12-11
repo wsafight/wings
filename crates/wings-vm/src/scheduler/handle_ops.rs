@@ -462,6 +462,7 @@ impl SchedulerHandle {
             requests_failed: delivered[3],
             timers_pending: self.shared.timers.pending_count(),
             latencies: self.latencies(),
+            handlers: self.shared.handler_latency.snapshot(),
             fault_reports_recorded: self.shared.fault_log.total(),
             allocator_requested_bytes: alloc.requested_bytes,
             allocator_usable_bytes: alloc.usable_bytes,

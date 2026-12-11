@@ -469,7 +469,8 @@ def main():
                 results.append({"runtime": runtime, "repetition": repetition + 1, **result["summary"],
                                 "rss_tree_plus_driver_peak_bytes": result["rss_tree_plus_driver_peak_bytes"],
                                 "platform_memory": result["platform_memory"],
-                                "native_ledger": result["result"].get("native_ledger")})
+                                "native_ledger": result["result"].get("native_ledger"),
+                                "scheduler_latencies": result["result"].get("scheduler_latencies")})
                 print(f"{name}: tail_pass={result['summary']['tail_candidate_pass']} svc_p99={result['summary']['service_latency']['p99_ns']}ns", flush=True)
         saturated = any(not result["tail_candidate_pass"] for result in results)
         require(all(hashlib.sha256((frozen / filename).read_bytes()).hexdigest() == digest

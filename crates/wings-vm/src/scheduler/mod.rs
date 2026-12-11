@@ -21,6 +21,7 @@ use crate::{
 
 mod cpu;
 mod envelope;
+mod handler_latency;
 pub(crate) mod locks;
 mod mailbox;
 mod monitors;
@@ -39,6 +40,7 @@ mod yields;
 
 pub use cpu::SchedulerWorkerCpu;
 use envelope::*;
+pub use handler_latency::HandlerLatencySnapshot;
 pub use locks::{
     SchedulerContentionMetrics, SchedulerContentionStatistics, SchedulerLockMetrics,
     SchedulerLockStatistics,
@@ -210,6 +212,8 @@ pub(crate) struct Shared {
     queue_gauge: Arc<queue_gauge::QueueGauge>,
     /// Sampled execution-slice and schedule-delay histograms.
     latency: crate::latency::SchedulerLatency,
+    /// Sampled execution time of each actor handler.
+    handler_latency: handler_latency::HandlerLatency,
     host_capabilities: crate::HostCapabilityRegistry,
     async_driver: crate::async_driver::AsyncDriver,
     suspended_steal: Mutex<std::collections::VecDeque<run::Running>>,
@@ -471,6 +475,7 @@ impl Scheduler {
             fault_log: crate::telemetry::FaultLog::default(),
             queue_gauge: queue_gauge::QueueGauge::new(),
             latency: crate::latency::SchedulerLatency::new(config.workers),
+            handler_latency: handler_latency::HandlerLatency::new(config.workers),
             host_capabilities: crate::HostCapabilityRegistry::with_builtins(),
             async_driver: crate::async_driver::AsyncDriver::new(crate::AsyncDriverConfig::default()),
             suspended_steal: crate::native_sync::mutex(std::collections::VecDeque::new()),

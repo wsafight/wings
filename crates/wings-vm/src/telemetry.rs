@@ -23,7 +23,11 @@ pub struct SchedulerLatencies {
     /// A worker running one actor's handler: a fast-path message or one
     /// preemption slice of a longer handler.
     pub execution_slice: HistogramSnapshot,
-    /// An actor going from idle to runnable until a worker claims it.
+    /// An actor going from idle to runnable until a worker claims it. This is
+    /// how long the message that woke the actor waited in its mailbox, which
+    /// is the only queue wait recorded: timing every message would put a clock
+    /// read on the per-message path, and stamping a sampled subset cost 5 to
+    /// 9% of message throughput in the closed-loop probe.
     pub schedule_delay: HistogramSnapshot,
     /// A garbage collection as seen by the actor. Process-wide, like the
     /// allocator counters.
@@ -51,6 +55,8 @@ pub struct SchedulerMetrics {
     pub requests_failed: u64,
     pub timers_pending: usize,
     pub latencies: SchedulerLatencies,
+    /// Sampled execution time per actor handler.
+    pub handlers: Vec<crate::HandlerLatencySnapshot>,
     pub fault_reports_recorded: u64,
     pub allocator_requested_bytes: u64,
     pub allocator_usable_bytes: u64,
@@ -154,6 +160,31 @@ impl SchedulerMetrics {
             "wings_vm_schedule_delay_seconds",
             "Time from an actor becoming runnable until a worker claims it (sampled 1 in 16).",
         );
+        if !self.handlers.is_empty() {
+            let _ = writeln!(
+                out,
+                "# HELP wings_vm_handler_execution_seconds Sampled handler execution time (about one call in 64)."
+            );
+            let _ = writeln!(out, "# TYPE wings_vm_handler_execution_seconds summary");
+            for row in &self.handlers {
+                let labels = format!("actor=\"{}\",handler=\"{}\"", row.actor, row.handler);
+                let _ = writeln!(
+                    out,
+                    "wings_vm_handler_execution_seconds_sum{{{labels}}} {:e}",
+                    row.sum_ns as f64 / 1e9
+                );
+                let _ = writeln!(
+                    out,
+                    "wings_vm_handler_execution_seconds_count{{{labels}}} {}",
+                    row.samples
+                );
+                let _ = writeln!(
+                    out,
+                    "wings_vm_handler_execution_max_seconds{{{labels}}} {:e}",
+                    row.max_ns as f64 / 1e9
+                );
+            }
+        }
         latencies.gc_pause.write_prometheus(
             &mut out,
             "wings_vm_gc_pause_seconds",
@@ -285,6 +316,13 @@ mod tests {
             requests_failed: 1,
             timers_pending: 6,
             latencies: SchedulerLatencies::default(),
+            handlers: vec![crate::HandlerLatencySnapshot {
+                actor: "Counter".into(),
+                handler: "inc".into(),
+                samples: 3,
+                sum_ns: 3000,
+                max_ns: 2000,
+            }],
             fault_reports_recorded: 1,
             allocator_requested_bytes: 1024,
             allocator_usable_bytes: 1280,
@@ -308,6 +346,9 @@ mod tests {
             assert!(text.contains(&format!("# TYPE {name} histogram")), "{name}");
             assert!(text.contains(&format!("{name}_count 0")), "{name}");
         }
+        assert!(text.contains(
+            "wings_vm_handler_execution_seconds_count{actor=\"Counter\",handler=\"inc\"} 3"
+        ));
         assert!(text.contains("wings_vm_process_rss_bytes 4096"));
     }
 

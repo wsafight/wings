@@ -25,6 +25,7 @@ const SHARDS: usize = 8;
 struct Shard {
     buckets: [AtomicU64; BUCKETS],
     sum_ns: AtomicU64,
+    max_ns: AtomicU64,
 }
 
 pub struct Histogram {
@@ -55,6 +56,7 @@ impl Default for Histogram {
             shards: std::array::from_fn(|_| Shard {
                 buckets: std::array::from_fn(|_| AtomicU64::new(0)),
                 sum_ns: AtomicU64::new(0),
+                max_ns: AtomicU64::new(0),
             }),
         }
     }
@@ -71,22 +73,29 @@ impl Histogram {
         let shard = &self.shards[SHARD_INDEX.try_with(|&index| index).unwrap_or(0)];
         shard.buckets[bucket_index(nanos)].fetch_add(1, Ordering::Relaxed);
         shard.sum_ns.fetch_add(nanos, Ordering::Relaxed);
+        // Plain load first: the maximum rarely changes, so this stays a read.
+        if nanos > shard.max_ns.load(Ordering::Relaxed) {
+            shard.max_ns.fetch_max(nanos, Ordering::Relaxed);
+        }
     }
 
     pub fn snapshot(&self) -> HistogramSnapshot {
         let mut buckets = vec![0u64; BUCKETS];
         let mut sum_ns = 0u64;
+        let mut max_ns = 0u64;
         for shard in &self.shards {
             for (total, bucket) in buckets.iter_mut().zip(&shard.buckets) {
                 *total += bucket.load(Ordering::Relaxed);
             }
             sum_ns = sum_ns.saturating_add(shard.sum_ns.load(Ordering::Relaxed));
+            max_ns = max_ns.max(shard.max_ns.load(Ordering::Relaxed));
         }
         let count = buckets.iter().sum();
         HistogramSnapshot {
             buckets,
             count,
             sum_ns,
+            max_ns,
         }
     }
 }
@@ -98,6 +107,8 @@ pub struct HistogramSnapshot {
     pub buckets: Vec<u64>,
     pub count: u64,
     pub sum_ns: u64,
+    /// The largest single value recorded (exact, not a bucket bound).
+    pub max_ns: u64,
 }
 
 impl HistogramSnapshot {
@@ -142,6 +153,8 @@ impl HistogramSnapshot {
         }
         let _ = writeln!(out, "{name}_sum {:e}", self.sum_ns as f64 / 1e9);
         let _ = writeln!(out, "{name}_count {}", self.count);
+        let _ = writeln!(out, "# TYPE {name}_max gauge");
+        let _ = writeln!(out, "{name}_max {:e}", self.max_ns as f64 / 1e9);
     }
 }
 
@@ -256,6 +269,7 @@ mod tests {
         let snapshot = histogram.snapshot();
         assert_eq!(snapshot.count, 4000);
         assert_eq!(snapshot.sum_ns, 4 * (990 * 300 + 10 * 100_000));
+        assert_eq!(snapshot.max_ns, 100_000);
         assert_eq!(snapshot.quantile_upper_ns(0.5), Some(512));
         assert_eq!(snapshot.quantile_upper_ns(0.99), Some(512));
         assert_eq!(snapshot.quantile_upper_ns(0.999), Some(131_072));
@@ -277,6 +291,7 @@ mod tests {
         assert!(text.contains("wings_vm_test_seconds_bucket{le=\"1.024e-6\"} 2"));
         assert!(text.contains("wings_vm_test_seconds_bucket{le=\"+Inf\"} 3"));
         assert!(text.contains("wings_vm_test_seconds_count 3"));
+        assert!(text.contains("wings_vm_test_seconds_max "));
     }
 
     #[test]
