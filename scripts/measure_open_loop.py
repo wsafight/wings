@@ -380,6 +380,11 @@ def keep_slowest(slowest, service_ns, observed_ns):
 def throttle_during(trace, observed_ns):
     """CPU-quota throttling in the cgroup reading interval around `observed_ns`.
 
+    The readings are about a second apart and a quota period is 10 ms, so under
+    a job that is throttled in even 1% of its periods almost every interval has
+    some. "The slowest replies fall in throttled intervals" is therefore not
+    evidence of cause without the same figure for ordinary replies.
+
     `trace` is a time-ordered list of (monotonic ns, nr_throttled, throttled_usec)
     readings. Returns None when the instant is outside the readings, otherwise the
     interval's length and its throttled periods and microseconds.
