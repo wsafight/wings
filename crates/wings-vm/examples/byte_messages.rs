@@ -47,7 +47,7 @@ fn scheduled(module: &ScalarModule) {
             )
             .unwrap();
             let handle = scheduler.handle();
-            let parent = handle.spawn_with_heap(module, limits(), 2, 10).unwrap();
+            let parent = handle.spawn_with_heap(module, limits(), 10).unwrap();
             let mut pending = handle
                 .request(
                     parent,

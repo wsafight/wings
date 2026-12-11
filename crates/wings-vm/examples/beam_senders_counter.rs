@@ -130,12 +130,12 @@ fn execute(directory: &Path, workload: &Workload) -> Result<Value, String> {
             &module,
             Resources {
                 bytes: 4 << 20,
+                // Two senders keep `WINDOW` requests each in flight, plus the
+                // one a handler is executing: the process message quota is the
+                // mailbox bound.
+                messages: 2 * WINDOW as u64 + 1,
                 ..limits()
             },
-            // Two senders keep `WINDOW` requests each in flight. `Mailbox::count`
-            // over-counts while the owner moves a prefetch run into its stash, so
-            // leave a prefetch run of headroom beyond the 2 * WINDOW in flight.
-            2 * WINDOW + 8,
             4,
         )?;
         let mut request = handle.request(

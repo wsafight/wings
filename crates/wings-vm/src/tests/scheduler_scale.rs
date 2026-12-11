@@ -80,7 +80,7 @@ fn scheduler_spawns_and_addresses_actors_past_sixteen_thousand_slots() {
     let handle = scheduler.handle();
     let module = module();
     let pids: Vec<_> = (0..ACTORS)
-        .map(|_| handle.spawn(&module, actor_limits(), 1).unwrap())
+        .map(|_| handle.spawn(&module, actor_limits()).unwrap())
         .collect();
     let last = *pids.last().unwrap();
     assert!(
@@ -107,7 +107,7 @@ fn scheduler_spawns_and_addresses_actors_past_sixteen_thousand_slots() {
     for pid in &pids {
         handle.stop(*pid).unwrap();
     }
-    let reused = handle.spawn(&module, actor_limits(), 1).unwrap();
+    let reused = handle.spawn(&module, actor_limits()).unwrap();
     assert!(
         reused.slot_index() < 64,
         "a freed low slot is reused first, got {}",
@@ -135,9 +135,9 @@ fn large_mailboxes_charge_segments_as_they_fill_and_refund_on_exit() {
     let handle = scheduler.handle();
     let module = module();
     let before = vm.used().bytes;
-    let small = handle.spawn(&module, actor_limits(), 1).unwrap();
+    let small = handle.spawn(&module, actor_limits()).unwrap();
     let small_cost = vm.used().bytes - before;
-    let large = handle.spawn(&module, actor_limits(), 256).unwrap();
+    let large = handle.spawn(&module, actor_limits()).unwrap();
     let large_cost = vm.used().bytes - before - small_cost;
     // The difference is the claim stash (8 envelopes) and the segment
     // directory; the 256-slot ring itself (about 18 KiB) is not precharged.

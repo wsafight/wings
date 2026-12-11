@@ -35,10 +35,10 @@ fn main() {
     .expect("scheduler");
     let handle = scheduler.handle();
     let first = handle
-        .spawn_with_heap(&module, limits(), 2, 2)
+        .spawn_with_heap(&module, limits(), 2)
         .expect("first heap actor");
     let second = handle
-        .spawn_with_heap(&module, limits(), 2, 2)
+        .spawn_with_heap(&module, limits(), 2)
         .expect("second heap actor");
     let work = module.handler("work").expect("work");
     let mut request = handle

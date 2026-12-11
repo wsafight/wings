@@ -430,21 +430,6 @@ impl Shared {
                                     },
                                 ));
                             }
-                            if mailbox.occupancy_hint() >= mailbox.capacity() {
-                                let mut returned = pending_msg.take().expect("completion message");
-                                let restored = returned
-                                    .take_charge_handle(&owner_account)
-                                    .into_reservation();
-                                return Err((
-                                    false,
-                                    Completion {
-                                        owner_account: owner_account.clone(),
-                                        handler: handler.clone(),
-                                        max_steps,
-                                        charge: restored,
-                                    },
-                                ));
-                            }
                             let msg = pending_msg.take().expect("completion message");
                             match mailbox.try_push_fast_returning(&self.run_queues.closed, msg) {
                                 Ok(true) => Ok(None),

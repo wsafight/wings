@@ -121,10 +121,10 @@ fn main() {
     .unwrap();
     let handle = scheduler.handle();
     let baseline = vm.used();
-    assert!(handle.spawn(&module, limits(), 2).is_err());
+    assert!(handle.spawn(&module, limits()).is_err());
     assert_eq!(vm.used(), baseline);
-    let first = handle.spawn_with_heap(&module, limits(), 2, 2).unwrap();
-    let second = handle.spawn_with_heap(&module, limits(), 2, 2).unwrap();
+    let first = handle.spawn_with_heap(&module, limits(), 2).unwrap();
+    let second = handle.spawn_with_heap(&module, limits(), 2).unwrap();
     assert_eq!(handle.snapshot(first).unwrap().committed_state, None);
     let set = module.handler("set").unwrap();
     let mut first_reply = handle

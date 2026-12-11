@@ -98,7 +98,7 @@ impl State {
                     inner.retire_local(&requests, local_idx);
                     continue;
                 }
-                if pending.outcome.is_none() || actor.mailbox.count() >= actor.mailbox.capacity() {
+                if pending.outcome.is_none() {
                     inner.refresh_slot_bits_indexed(&requests, local_idx);
                     continue;
                 }

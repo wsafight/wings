@@ -441,9 +441,10 @@ fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result
             Resources {
                 bytes: 4 << 20,
                 processes: 1,
+                // `mailbox` queued messages plus the one a handler executes.
+                messages: workload.mailbox as u64 + 1,
                 ..limits()
             },
-            workload.mailbox,
             4,
             &initializer_pool,
         )?);
@@ -571,7 +572,15 @@ fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result
                     });
                     "pending"
                 }
-                Err(error) if error == "mailbox_full" => "mailbox_full",
+                Err(error)
+                    if error
+                        == wings_vm::VmError::ResourceExhausted(
+                            wings_vm::ResourceLevel::Process,
+                        )
+                        .as_str() =>
+                {
+                    "mailbox_full"
+                }
                 Err(error) if error == wings_vm::VmError::RequestTableFull.as_str() => {
                     "pending_full"
                 }

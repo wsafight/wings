@@ -58,7 +58,6 @@ mod tests;
 /// Any `None` field falls back to the scheduler's bounded child defaults.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ActorSpawnPolicy {
-    pub mailbox: Option<usize>,
     pub heap_records: Option<usize>,
     pub limits: Option<Resources>,
 }
@@ -73,15 +72,14 @@ const MAX_ACTORS: usize = wings_abi::MAX_ACTOR_SLOTS as usize;
 /// from the worker's `StackPool`, whose capacity is capped at this value.
 const MAX_SUSPENDED_PER_WORKER: usize = crate::stack_pool::MAX_STACK_POOL_SLOTS;
 const MAX_REQUESTS: usize = wings_abi::MAX_REQUEST_SLOTS as usize;
-const MAX_MAILBOX: usize = 256;
 // Envelopes each claim prefetch drains from the shared ring into the owner
 // stash, amortizing `head_atomic` stores across that many messages (the same
 // trick BEAM uses when it moves a run of msgin items into the private queue).
 const CLAIM_PREFETCH: usize = 8;
-/// Mailbox ceiling for actors created by language `spawn`. A child gets the
-/// parent's mailbox size clamped to this, so a wide entry mailbox (such as
-/// the `serve` gateway's 256 slots) is not copied into every leaf actor.
-const CHILD_MAILBOX: usize = 16;
+/// Default message quota for actors created by language `spawn` when no
+/// policy sets `limits`: the parent's quota clamped to this, so a wide entry
+/// quota (such as the `serve` gateway's) is not copied into every leaf actor.
+const CHILD_DEFAULT_MESSAGES: u64 = 16;
 /// Heap records given to a spawned child whose actor type needs a heap when
 /// its parent has none to copy.
 const CHILD_HEAP_RECORDS: usize = 64;

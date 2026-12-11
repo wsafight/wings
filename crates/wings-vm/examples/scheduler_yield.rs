@@ -36,7 +36,7 @@ fn main() {
     .unwrap();
     let handle = scheduler.handle();
     let actors: Vec<_> = (0..2)
-        .map(|_| handle.spawn_with_heap(&module, limits(), 1, 4).unwrap())
+        .map(|_| handle.spawn_with_heap(&module, limits(), 4).unwrap())
         .collect();
     for pid in &actors {
         handle

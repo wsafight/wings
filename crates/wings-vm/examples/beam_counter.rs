@@ -164,7 +164,7 @@ fn execute(directory: &Path, workload: &Workload) -> Result<(i32, Value), String
     )?;
     let handle = scheduler.handle();
     let deadline = Instant::now() + DEADLINE;
-    let pid = handle.spawn_with_heap(&module, limits(), WINDOW, 4)?;
+    let pid = handle.spawn_with_heap(&module, limits(), 4)?;
     let mut configured = handle.request(
         pid,
         &configure,
@@ -213,7 +213,13 @@ fn execute(directory: &Path, workload: &Workload) -> Result<(i32, Value), String
                     // Capacity one intentionally exercises explicit backpressure.
                     // Retrying this same request preserves per-sender FIFO; a full
                     // queue is not a terminal workload result.
-                    Err(error) if error == "mailbox_full" => {
+                    Err(error)
+                        if error
+                            == wings_vm::VmError::ResourceExhausted(
+                                wings_vm::ResourceLevel::Process,
+                            )
+                            .as_str() =>
+                    {
                         if Instant::now() >= deadline {
                             return Err("request admission deadline".into());
                         }

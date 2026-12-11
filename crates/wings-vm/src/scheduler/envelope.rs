@@ -413,9 +413,6 @@ pub(super) fn envelope_precopied(
     max_steps: u64,
     reply: Reply,
 ) -> Result<Envelope, String> {
-    if actor.mailbox.count() >= actor.mailbox.capacity() {
-        return Err(crate::VmError::MailboxFull.into());
-    }
     let charge_bytes = actor.account().reserve_envelope_raw(
         std::mem::size_of::<Envelope>() as u64 + MessageArguments::overflow_bytes(arguments.len()),
     )?;
@@ -469,9 +466,6 @@ pub(super) fn envelope_checked(
     _system: bool,
     reply: Reply,
 ) -> Result<Envelope, crate::VmError> {
-    if actor.mailbox.count() >= actor.mailbox.capacity() {
-        return Err(crate::VmError::MailboxFull);
-    }
     delayed_envelope_checked(actor, handler, arguments, max_steps, lists, bytes, reply)
 }
 

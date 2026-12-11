@@ -148,7 +148,7 @@ fn scheduler_explicit_initializer_pool_preserves_states_and_rejects_foreign_or_b
     let baseline = vm.used();
     for _ in 0..2 {
         let pid = handle
-            .spawn_with_heap_in_pool(&module, quota(), 1, 4, &pool)
+            .spawn_with_heap_in_pool(&module, quota(), 4, &pool)
             .unwrap();
         assert_eq!(pool.stats().cached, 1);
         assert_eq!(pool.stats().active, 0);
@@ -173,7 +173,7 @@ fn scheduler_explicit_initializer_pool_preserves_states_and_rejects_foreign_or_b
         let before = vm.used();
         assert!(
             handle
-                .spawn_with_heap_in_pool(&module, quota(), 1, 4, invalid)
+                .spawn_with_heap_in_pool(&module, quota(), 4, invalid)
                 .is_err()
         );
         assert_eq!(vm.used(), before);
@@ -184,13 +184,13 @@ fn scheduler_explicit_initializer_pool_preserves_states_and_rejects_foreign_or_b
     let before = vm.used();
     assert!(
         handle
-            .spawn_with_heap_in_pool(&module, quota(), 1, 4, &pool)
+            .spawn_with_heap_in_pool(&module, quota(), 4, &pool)
             .is_err()
     );
     assert_eq!(vm.used(), before);
     drop((stack, bound, occupied));
     let pid = handle
-        .spawn_with_heap_in_pool(&module, quota(), 1, 4, &pool)
+        .spawn_with_heap_in_pool(&module, quota(), 4, &pool)
         .unwrap();
     handle.stop(pid).unwrap();
     drop((handle, scheduler, module, foreign, unaccounted, other));
@@ -210,20 +210,20 @@ fn scheduler_explicit_initializer_pool_rolls_back_quota_and_initializer_failure(
     let module = module();
     let pool = StackPool::new_accounted(&tenant, 1, 1).unwrap();
     let pid = handle
-        .spawn_with_heap_in_pool(&module, quota(), 1, 4, &pool)
+        .spawn_with_heap_in_pool(&module, quota(), 4, &pool)
         .unwrap();
     handle.stop(pid).unwrap();
     wait_until(|| handle.snapshot(pid).is_err());
     let baseline = vm.used();
     assert!(
         handle
-            .spawn_with_heap_in_pool(&failed, quota(), 1, 4, &pool)
+            .spawn_with_heap_in_pool(&failed, quota(), 4, &pool)
             .is_err()
     );
     assert_eq!(vm.used(), baseline);
     assert!(
         handle
-            .spawn_with_heap_in_pool(&module, limits(128 << 10), 1, 4, &pool)
+            .spawn_with_heap_in_pool(&module, limits(128 << 10), 4, &pool)
             .is_err()
     );
     assert_eq!(vm.used(), baseline);
@@ -237,14 +237,14 @@ fn scheduler_explicit_initializer_pool_rolls_back_quota_and_initializer_failure(
         let before = vm.used();
         assert!(
             handle
-                .spawn_with_heap_in_pool(&module, quota(), 1, 4, &pool)
+                .spawn_with_heap_in_pool(&module, quota(), 4, &pool)
                 .is_err()
         );
         assert_eq!(vm.used(), before);
         drop(fill);
     }
     let pid = handle
-        .spawn_with_heap_in_pool(&module, quota(), 1, 4, &pool)
+        .spawn_with_heap_in_pool(&module, quota(), 4, &pool)
         .unwrap();
     assert_eq!(handle.snapshot(pid).unwrap().committed_state, Some(0));
     drop((scheduler, handle, pool, module, failed, tenant));
@@ -263,7 +263,6 @@ fn supervisor_does_not_retain_explicit_initializer_pool_across_restart() {
         .spawn_with_heap_in_pool(
             &module,
             quota(),
-            1,
             4,
             RestartPolicy::OnFailure {
                 max_restarts: 1,
@@ -342,7 +341,7 @@ fn scheduler_timer_yields_have_worker_and_pid_identity_without_losing_cleanup() 
     let handle = scheduler.handle();
     let module = spinning_module();
     let actors: Vec<_> = (0..2)
-        .map(|_| handle.spawn(&module, quota(), 1).unwrap())
+        .map(|_| handle.spawn(&module, quota()).unwrap())
         .collect();
     for pid in &actors {
         handle
@@ -482,9 +481,9 @@ fn scheduler_runs_more_actors_than_workers_and_migrates_without_reinitializing()
     let handle = scheduler.handle();
     let module = module();
     let actors: Vec<_> = (0..8)
-        .map(|_| handle.spawn(&module, quota(), 16).unwrap())
+        .map(|_| handle.spawn(&module, quota()).unwrap())
         .collect();
-    assert!(handle.spawn(&module, quota(), 1).is_err());
+    assert!(handle.spawn(&module, quota()).is_err());
     for round in 1..=8 {
         for (index, pid) in actors.iter().copied().enumerate() {
             let request = handle
@@ -513,7 +512,7 @@ fn scheduler_concurrent_producers_preserve_single_actor_fifo_and_state() {
     let (vm, tenant, scheduler) = fixture(3, 4);
     let handle = scheduler.handle();
     let module = module();
-    let pid = handle.spawn(&module, quota(), 32).unwrap();
+    let pid = handle.spawn(&module, quota()).unwrap();
     std::thread::scope(|scope| {
         for _ in 0..4 {
             let handle = handle.clone();
@@ -554,9 +553,9 @@ fn scheduler_rejects_foreign_schema_and_rolls_back_failed_spawn() {
     let handle = scheduler.handle();
     let module = module();
     let baseline = vm.used();
-    assert!(handle.spawn(&module, limits(0), 2).is_err());
+    assert!(handle.spawn(&module, limits(0)).is_err());
     assert_eq!(vm.used(), baseline);
-    let pid = handle.spawn(&module, quota(), 2).unwrap();
+    let pid = handle.spawn(&module, quota()).unwrap();
     let baseline = vm.used();
     for handler in [
         module.handler("Bump").unwrap(),
@@ -590,7 +589,7 @@ fn scheduler_rejects_foreign_schema_and_rolls_back_failed_spawn() {
     assert!(foreign.2.handle().snapshot(pid).is_err());
     handle.stop(pid).unwrap();
     assert!(handle.snapshot(pid).is_err());
-    let replacement = handle.spawn(&module, quota(), 2).unwrap();
+    let replacement = handle.spawn(&module, quota()).unwrap();
     assert_ne!(pid, replacement);
     assert!(
         handle
@@ -606,7 +605,7 @@ fn scheduler_deadline_and_cancel_do_not_retract_messages_and_failure_retires_pid
     let (vm, tenant, scheduler) = fixture(2, 2);
     let handle = scheduler.handle();
     let module = module();
-    let pid = handle.spawn(&module, quota(), 8).unwrap();
+    let pid = handle.spawn(&module, quota()).unwrap();
     let expired = handle
         .request(
             pid,
@@ -671,7 +670,7 @@ fn scheduler_result_leases_outlive_shutdown_but_handle_cannot_execute() {
     let (vm, tenant, scheduler) = fixture(2, 2);
     let handle = scheduler.handle();
     let module = module();
-    let pid = handle.spawn(&module, quota(), 8).unwrap();
+    let pid = handle.spawn(&module, quota()).unwrap();
     let result = handle
         .request(
             pid,
@@ -683,7 +682,7 @@ fn scheduler_result_leases_outlive_shutdown_but_handle_cannot_execute() {
         .unwrap();
     drop((scheduler, tenant));
     assert!(handle.snapshot(pid).is_err());
-    assert!(handle.spawn(&module, quota(), 8).is_err());
+    assert!(handle.spawn(&module, quota()).is_err());
     assert!(matches!(
         reply(result),
         RequestOutcome::Failed | RequestOutcome::Reply(0)
@@ -698,8 +697,18 @@ fn scheduler_pins_live_stack_bounds_mailbox_and_stops_without_starving_other_act
     let (vm, tenant, scheduler) = fixture(2, 4);
     let handle = scheduler.handle();
     let module = spinning_module();
-    let busy = handle.spawn(&module, quota(), 1).unwrap();
-    let healthy = handle.spawn(&module, quota(), 8).unwrap();
+    // One message executing (`Spin`) plus one queued: the process message quota
+    // is the mailbox bound.
+    let busy = handle
+        .spawn(
+            &module,
+            Resources {
+                messages: 2,
+                ..quota()
+            },
+        )
+        .unwrap();
+    let healthy = handle.spawn(&module, quota()).unwrap();
     assert_eq!(handle.byte_state_snapshot(healthy).unwrap(), None);
     handle
         .send(busy, &module.handler("Spin").unwrap(), &[], u64::MAX)
@@ -780,13 +789,22 @@ fn scheduler_large_mailboxes_bound_queued_messages_and_release_full_queues_on_st
         let handle = scheduler.handle();
         let module = spinning_module();
         let baseline = vm.used();
-        for invalid in [0, 257, usize::MAX] {
-            assert!(handle.spawn(&module, limits, invalid).is_err());
-            assert_eq!(vm.used(), baseline);
-        }
+        // An actor that may never hold a message cannot be spawned.
         assert!(
             handle
-                .spawn(&module, Resources { bytes: 1, ..limits }, capacity)
+                .spawn(
+                    &module,
+                    Resources {
+                        messages: 0,
+                        ..limits
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(vm.used(), baseline);
+        assert!(
+            handle
+                .spawn(&module, Resources { bytes: 1, ..limits })
                 .is_err()
         );
         assert_eq!(vm.used(), baseline);
@@ -798,12 +816,21 @@ fn scheduler_large_mailboxes_bound_queued_messages_and_release_full_queues_on_st
                 })
                 .unwrap();
             let baseline = vm.used();
-            assert!(handle.spawn(&module, limits, capacity).is_err());
+            assert!(handle.spawn(&module, limits).is_err());
             assert_eq!(vm.used(), baseline);
             drop(blocked);
         }
-        let busy = handle.spawn(&module, limits, capacity).unwrap();
-        let healthy = handle.spawn(&module, limits, 1).unwrap();
+        // `capacity` queued messages plus the one `Spin` executes.
+        let busy = handle
+            .spawn(
+                &module,
+                Resources {
+                    messages: capacity as u64 + 1,
+                    ..limits
+                },
+            )
+            .unwrap();
+        let healthy = handle.spawn(&module, limits).unwrap();
         handle
             .send(busy, &module.handler("Spin").unwrap(), &[], u64::MAX)
             .unwrap();
@@ -831,7 +858,7 @@ fn scheduler_large_mailboxes_bound_queued_messages_and_release_full_queues_on_st
             handle
                 .send(busy, &module.handler("Add").unwrap(), &[1], 32)
                 .unwrap_err(),
-            "mailbox_full"
+            crate::VmError::ResourceExhausted(crate::ResourceLevel::Process).as_str()
         );
         assert_eq!(
             handle
@@ -844,7 +871,7 @@ fn scheduler_large_mailboxes_bound_queued_messages_and_release_full_queues_on_st
                 )
                 .err()
                 .unwrap(),
-            "mailbox_full"
+            crate::VmError::ResourceExhausted(crate::ResourceLevel::Process).as_str()
         );
         assert_eq!(vm.used(), baseline);
         if capacity == 256 {
@@ -892,15 +919,18 @@ fn scheduler_start_admission_failure_restores_front_message_and_other_actors_pro
     let (vm, tenant, scheduler) = fixture(2, 3);
     let handle = scheduler.handle();
     let module = module();
-    let original = handle.spawn(&module, quota(), 1).unwrap();
+    // The one queued `Bump` fills the quota: nothing else may be accepted. The
+    // baseline probe uses the same quota so it pre-pays the same actor metadata.
+    let mut limited = quota();
+    limited.messages = 1;
+    let original = handle.spawn(&module, limited).unwrap();
     let baseline = handle.snapshot(original).unwrap().resources.bytes;
     handle.stop(original).unwrap();
-    let mut limited = quota();
     limited.bytes = baseline
         + crate::stack_pool::EXECUTION_STACK_BYTES as u64
         + unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64
         + crate::execution::INVOCATION_OVERHEAD;
-    let constrained = handle.spawn(&module, limited, 1).unwrap();
+    let constrained = handle.spawn(&module, limited).unwrap();
     let queued = handle
         .request(
             constrained,
@@ -910,7 +940,7 @@ fn scheduler_start_admission_failure_restores_front_message_and_other_actors_pro
             Duration::from_secs(5),
         )
         .unwrap();
-    let healthy = handle.spawn(&module, quota(), 2).unwrap();
+    let healthy = handle.spawn(&module, quota()).unwrap();
     for expected in 1..=8 {
         let result = handle
             .request(
@@ -1013,7 +1043,7 @@ fn scheduler_idle_capacity_does_not_premap_all_execution_stacks() {
     assert!(vm.used().bytes < 12 << 20);
     let handle = scheduler.handle();
     let module = module();
-    let pid = handle.spawn(&module, quota(), 1).unwrap();
+    let pid = handle.spawn(&module, quota()).unwrap();
     assert_eq!(
         reply(
             handle
@@ -1040,11 +1070,11 @@ fn scheduler_bool_replies_and_initializer_failure_preserve_budget() {
     let mut failed = module();
     Arc::get_mut(&mut failed.inner).unwrap().initializer = fail;
     let baseline = vm.used();
-    assert!(handle.spawn(&failed, quota(), 1).is_err());
+    assert!(handle.spawn(&failed, quota()).is_err());
     assert_eq!(vm.used(), baseline);
     let mut module = module();
     Arc::get_mut(&mut module.inner).unwrap().manifest.handlers[1].reply = Some(ValueType::Bool);
-    let pid = handle.spawn(&module, quota(), 2).unwrap();
+    let pid = handle.spawn(&module, quota()).unwrap();
     let result = handle
         .request(
             pid,
@@ -1234,8 +1264,8 @@ fn scheduler_language_request_deadlines_and_cancellation_keep_terminal_outcome()
     let mut entries = data.entries.to_vec();
     entries.push(spin);
     data.entries = entries.into_boxed_slice();
-    let owner = handle.spawn(&module, quota(), 8).unwrap();
-    let target = handle.spawn(&module, quota(), 8).unwrap();
+    let owner = handle.spawn(&module, quota()).unwrap();
+    let target = handle.spawn(&module, quota()).unwrap();
     let capability = match reply(
         handle
             .request(
@@ -1293,7 +1323,7 @@ fn scheduler_exit_diagnostics_keep_old_state_and_survive_cleanup_without_busines
     let handle = scheduler.handle();
     let module = module();
     assert_eq!(handle.last_exit(), None);
-    let first = handle.spawn(&module, quota(), 8).unwrap();
+    let first = handle.spawn(&module, quota()).unwrap();
     let result = handle
         .request(
             first,
@@ -1332,7 +1362,7 @@ fn scheduler_exit_diagnostics_keep_old_state_and_survive_cleanup_without_busines
     );
     assert!(handle.snapshot(first).is_err());
     assert_eq!(handle.last_exit(), Some(diagnostic));
-    let second = handle.spawn(&module, quota(), 8).unwrap();
+    let second = handle.spawn(&module, quota()).unwrap();
     let result = handle
         .request(
             second,
@@ -1362,7 +1392,7 @@ fn scheduler_exit_diagnostics_keep_old_state_and_survive_cleanup_without_busines
     );
     assert_eq!(budget_exit.committed_state, Some(3));
     assert_eq!(budget_exit.execution.unwrap().remaining_steps, 0);
-    let stopped = handle.spawn(&module, quota(), 8).unwrap();
+    let stopped = handle.spawn(&module, quota()).unwrap();
     handle.stop(stopped).unwrap();
     assert_eq!(handle.last_exit(), Some(budget_exit));
     drop((scheduler, tenant));
@@ -1389,7 +1419,7 @@ fn scheduler_reference_exit_does_not_expose_heap_handle_and_active_stop_preserve
     data.manifest.records = super::persistent_state::box_schema();
     data.manifest.state = ValueType::RecordRef(0);
     data.initializer = super::persistent_state::record_initializer;
-    let pid = handle.spawn_with_heap(&module, quota(), 4, 8).unwrap();
+    let pid = handle.spawn_with_heap(&module, quota(), 8).unwrap();
     assert_eq!(handle.byte_state_snapshot(pid).unwrap(), None);
     let failed = handle
         .request(
@@ -1406,7 +1436,7 @@ fn scheduler_reference_exit_does_not_expose_heap_handle_and_active_stop_preserve
     assert_eq!(diagnostic.committed_state, None);
     assert_eq!(diagnostic.byte_state, None);
     assert!(diagnostic.execution.unwrap().heap.is_some());
-    let busy = handle.spawn_with_heap(&module, quota(), 4, 8).unwrap();
+    let busy = handle.spawn_with_heap(&module, quota(), 8).unwrap();
     handle
         .send(busy, &module.handler("Spin").unwrap(), &[], u64::MAX)
         .unwrap();
@@ -1414,7 +1444,7 @@ fn scheduler_reference_exit_does_not_expose_heap_handle_and_active_stop_preserve
     handle.stop(busy).unwrap();
     wait_until(|| handle.snapshot(busy).is_err());
     assert_eq!(handle.last_exit(), Some(diagnostic));
-    let busy = handle.spawn_with_heap(&module, quota(), 4, 8).unwrap();
+    let busy = handle.spawn_with_heap(&module, quota(), 8).unwrap();
     handle
         .send(busy, &module.handler("Spin").unwrap(), &[], u64::MAX)
         .unwrap();
@@ -1461,9 +1491,9 @@ fn scheduler_shared_reply_capacity_spans_actors_and_preserves_mixed_types_after_
     let integers = module();
     let mut booleans = module();
     Arc::get_mut(&mut booleans.inner).unwrap().manifest.handlers[1].reply = Some(ValueType::Bool);
-    let first = handle.spawn(&integers, quota(), 4).unwrap();
-    let second = handle.spawn(&booleans, quota(), 4).unwrap();
-    let unused = handle.spawn(&integers, quota(), 4).unwrap();
+    let first = handle.spawn(&integers, quota()).unwrap();
+    let second = handle.spawn(&booleans, quota()).unwrap();
+    let unused = handle.spawn(&integers, quota()).unwrap();
     let mut int_result = handle
         .request(
             first,
@@ -1577,7 +1607,7 @@ fn scheduler_supervision_reuses_indexed_slots_and_rejects_foreign_or_stale_child
     .unwrap();
     let module = module();
     let foreign_child = foreign
-        .spawn(&module, quota(), 1, RestartPolicy::Never)
+        .spawn(&module, quota(), RestartPolicy::Never)
         .unwrap();
     assert!(supervisor.current_pid(foreign_child).is_err());
     assert!(supervisor.stop(foreign_child).is_err());
@@ -1586,7 +1616,7 @@ fn scheduler_supervision_reuses_indexed_slots_and_rejects_foreign_or_stale_child
         let children: Vec<_> = (0..4)
             .map(|_| {
                 supervisor
-                    .spawn(&module, quota(), 1, RestartPolicy::Never)
+                    .spawn(&module, quota(), RestartPolicy::Never)
                     .unwrap()
             })
             .collect();
@@ -1601,7 +1631,7 @@ fn scheduler_supervision_reuses_indexed_slots_and_rejects_foreign_or_stale_child
         let baseline = vm.used();
         assert!(
             supervisor
-                .spawn(&module, quota(), 1, RestartPolicy::Never)
+                .spawn(&module, quota(), RestartPolicy::Never)
                 .is_err()
         );
         assert_eq!(vm.used(), baseline);
@@ -1616,7 +1646,7 @@ fn scheduler_supervision_reuses_indexed_slots_and_rejects_foreign_or_stale_child
         let baseline = vm.used();
         assert!(
             supervisor
-                .spawn(&module, limits(0), 1, RestartPolicy::Never)
+                .spawn(&module, limits(0), RestartPolicy::Never)
                 .is_err()
         );
         assert_eq!(vm.used(), baseline);
@@ -1639,7 +1669,6 @@ fn scheduler_supervision_restarts_fresh_state_and_enforces_finite_intensity() {
         .spawn(
             &module,
             quota(),
-            4,
             RestartPolicy::OnFailure {
                 max_restarts: 2,
                 within: Duration::from_secs(60),
@@ -1714,7 +1743,7 @@ fn scheduler_supervision_keeps_each_concurrent_exit_despite_overwritten_last_fai
     let mut results = Vec::new();
     for _ in 0..8 {
         let child = supervisor
-            .spawn(&module, quota(), 2, RestartPolicy::Never)
+            .spawn(&module, quota(), RestartPolicy::Never)
             .unwrap();
         let pid = supervisor.current_pid(child).unwrap();
         results.push(
@@ -1758,7 +1787,7 @@ fn scheduler_supervision_stops_and_restart_admission_failures_do_not_retry() {
         max_restarts: 1,
         within: Duration::from_secs(60),
     };
-    let child = supervisor.spawn(&module, quota(), 4, policy).unwrap();
+    let child = supervisor.spawn(&module, quota(), policy).unwrap();
     let pid = supervisor.current_pid(child).unwrap();
     handle
         .send(pid, &module.handler("Spin").unwrap(), &[], u64::MAX)
@@ -1770,11 +1799,11 @@ fn scheduler_supervision_stops_and_restart_admission_failures_do_not_retry() {
         SchedulerRestartStatus::Stopped
     );
     assert!(supervisor.current_pid(child).is_err());
-    let child = supervisor.spawn(&module, quota(), 4, policy).unwrap();
+    let child = supervisor.spawn(&module, quota(), policy).unwrap();
     supervisor.stop(child).unwrap();
     assert!(supervisor.current_pid(child).is_err());
     assert!(supervisor.poll().is_none());
-    let child = supervisor.spawn(&module, quota(), 4, policy).unwrap();
+    let child = supervisor.spawn(&module, quota(), policy).unwrap();
     let pid = supervisor.current_pid(child).unwrap();
     let result = handle
         .request(
@@ -1800,7 +1829,7 @@ fn scheduler_supervision_stops_and_restart_admission_failures_do_not_retry() {
     assert!(supervisor.current_pid(child).is_err());
     assert!(supervisor.poll().is_none());
     let replacement = supervisor
-        .spawn(&module, quota(), 1, RestartPolicy::Never)
+        .spawn(&module, quota(), RestartPolicy::Never)
         .unwrap();
     assert!(supervisor.current_pid(child).is_err());
     supervisor.stop(replacement).unwrap();
@@ -1835,7 +1864,7 @@ fn scheduler_supervision_initializer_failure_and_spawn_admission_release_tickets
     let baseline = vm.used();
     assert!(
         supervisor
-            .spawn(&module, limits(0), 2, RestartPolicy::Never)
+            .spawn(&module, limits(0), RestartPolicy::Never)
             .is_err()
     );
     assert_eq!(vm.used(), baseline);
@@ -1844,7 +1873,6 @@ fn scheduler_supervision_initializer_failure_and_spawn_admission_release_tickets
             .spawn(
                 &module,
                 quota(),
-                2,
                 RestartPolicy::OnFailure {
                     max_restarts: 0,
                     within: Duration::from_secs(1)
@@ -1857,7 +1885,6 @@ fn scheduler_supervision_initializer_failure_and_spawn_admission_release_tickets
         .spawn(
             &module,
             quota(),
-            2,
             RestartPolicy::OnFailure {
                 max_restarts: 1,
                 within: Duration::from_secs(60),
@@ -1888,7 +1915,7 @@ fn scheduler_supervision_initializer_failure_and_spawn_admission_release_tickets
     assert!(supervisor.current_pid(child).is_err());
     assert!(supervisor.poll().is_none());
     let replacement = supervisor
-        .spawn(&module, quota(), 1, RestartPolicy::Never)
+        .spawn(&module, quota(), RestartPolicy::Never)
         .unwrap();
     supervisor.stop(replacement).unwrap();
     drop((supervisor, handle, tenant));

@@ -127,7 +127,7 @@ fn main() {
     )
     .unwrap();
     let handle = scheduler.handle();
-    let pid = handle.spawn_with_heap(&module, limits, 1, 3).unwrap();
+    let pid = handle.spawn_with_heap(&module, limits, 3).unwrap();
     let mut pending = handle
         .request(
             pid,
@@ -173,9 +173,7 @@ fn main() {
         (3, 16, ExecutionFault::BudgetExhausted),
         (1, 4096, ExecutionFault::HeapExhausted),
     ] {
-        let pid = handle
-            .spawn_with_heap(&module, limits, 1, capacity)
-            .unwrap();
+        let pid = handle.spawn_with_heap(&module, limits, capacity).unwrap();
         let mut request = handle
             .request(
                 pid,

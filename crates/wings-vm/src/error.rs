@@ -5,7 +5,6 @@ use crate::ResourceLevel;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VmError {
     ResourceExhausted(ResourceLevel),
-    MailboxFull,
     RequestTableFull,
     SchedulerClosed,
     SchedulerDraining,
@@ -47,7 +46,6 @@ impl VmError {
             Self::ResourceExhausted(ResourceLevel::Process) => {
                 "resource_exhausted at Process account"
             }
-            Self::MailboxFull => "mailbox_full",
             Self::RequestTableFull => "request_table_full",
             Self::SchedulerClosed => "scheduler is closed",
             Self::SchedulerDraining => "scheduler is draining",
@@ -114,7 +112,6 @@ mod tests {
                 VmError::ResourceExhausted(ResourceLevel::Process),
                 "resource_exhausted at Process account",
             ),
-            (VmError::MailboxFull, "mailbox_full"),
             (VmError::RequestTableFull, "request_table_full"),
             (VmError::SchedulerClosed, "scheduler is closed"),
             (VmError::SchedulerDraining, "scheduler is draining"),

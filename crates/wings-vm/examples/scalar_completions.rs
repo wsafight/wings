@@ -78,7 +78,7 @@ fn scheduled(
     // `Reply<T>` is lowered to a builtin record, including its `ExitReason`
     // payload, so completion handlers need a small managed heap even when T
     // itself is scalar. Child spawns inherit this capacity.
-    let owner = handle.spawn_with_heap(module, limits(), 2, 16).unwrap();
+    let owner = handle.spawn_with_heap(module, limits(), 16).unwrap();
     for name in ["completed_bool", "completed_unit"] {
         let baseline = tenant.used();
         assert!(

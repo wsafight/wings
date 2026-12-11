@@ -62,9 +62,9 @@ fn main() {
             .unwrap();
             let handle = scheduler.handle();
             let pid = if heap {
-                handle.spawn_with_heap(&module, limits(), 2, 3).unwrap()
+                handle.spawn_with_heap(&module, limits(), 3).unwrap()
             } else {
-                handle.spawn(&module, limits(), 2).unwrap()
+                handle.spawn(&module, limits()).unwrap()
             };
             assert_eq!(
                 handle.snapshot(pid).unwrap().committed_state,
@@ -127,9 +127,9 @@ fn main() {
         .unwrap();
         let handle = scheduler.handle();
         let pid = if heap {
-            handle.spawn_with_heap(&module, limits(), 1, 3).unwrap()
+            handle.spawn_with_heap(&module, limits(), 3).unwrap()
         } else {
-            handle.spawn(&module, limits(), 1).unwrap()
+            handle.spawn(&module, limits()).unwrap()
         };
         let mut ticket = handle
             .request(
@@ -169,9 +169,9 @@ fn main() {
         .unwrap();
         let handle = scheduler.handle();
         let pid = if heap {
-            handle.spawn_with_heap(&module, limits(), 1, 3).unwrap()
+            handle.spawn_with_heap(&module, limits(), 3).unwrap()
         } else {
-            handle.spawn(&module, limits(), 1).unwrap()
+            handle.spawn(&module, limits()).unwrap()
         };
         let mut ticket = handle
             .request(
@@ -211,7 +211,7 @@ fn main() {
     )
     .unwrap();
     let handle = scheduler.handle();
-    let pid = handle.spawn(&module, limits(), 2).unwrap();
+    let pid = handle.spawn(&module, limits()).unwrap();
     let mut ticket = handle
         .request(
             pid,

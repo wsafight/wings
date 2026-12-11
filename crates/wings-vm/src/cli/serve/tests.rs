@@ -689,7 +689,6 @@ fn connection_header_parses_comma_separated_tokens() {
 #[test]
 fn dispatch_backpressure_errors_map_to_503_not_400() {
     for error in [
-        wings_vm::VmError::MailboxFull.as_str(),
         wings_vm::VmError::RequestTableFull.as_str(),
         "resource_exhausted at Process account",
     ] {

@@ -210,7 +210,6 @@ pub(super) fn epoch(
                 bytes: 4 << 20,
                 ..limits()
             },
-            2 * WINDOW,
             4,
             RestartPolicy::Never,
             &pool,

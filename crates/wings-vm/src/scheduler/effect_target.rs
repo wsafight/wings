@@ -259,7 +259,7 @@ impl Shared {
                     match mailbox.try_push_fast_returning(&self.run_queues.closed, msg) {
                         Ok(true) => Ok(None),
                         Ok(false) => Ok(Some(mailbox.clone())),
-                        Err((FastPushError::MailboxFull, returned)) => Err(Some(returned)),
+                        Err((FastPushError::ResourceExhausted, returned)) => Err(Some(returned)),
                         Err((FastPushError::ClosedOrStopped, returned)) => {
                             returned.discard(&mailbox.inner.account, &mailbox.inner.replies);
                             Err(None)
@@ -456,7 +456,6 @@ impl EffectSendTarget {
                             &target.inner.module.inner,
                             &self.mailbox.inner.module.inner,
                         )
-                        || target.occupancy_hint() >= target.capacity()
                     {
                         return (reject(), None);
                     }
@@ -499,7 +498,7 @@ impl EffectSendTarget {
                             unsafe { output.write(0) };
                             (wings_abi::STATUS_OK, to_enqueue)
                         }
-                        Err(FastPushError::MailboxFull) => (reject(), None),
+                        Err(FastPushError::ResourceExhausted) => (reject(), None),
                         Err(FastPushError::ClosedOrStopped) => {
                             if self.shared.run_queues.closed.load(Ordering::Acquire) {
                                 (wings_abi::STATUS_CANCELLED, None)

@@ -181,7 +181,7 @@ actor SessionManager {
 - **Cross-Actor Operations**:
   - `spawn(TargetActor)` creates a child actor and returns `pid<TargetActor>`; bare `spawn()` spawns the current actor type and `self` refers to the current actor, both typed `pid<SelfActor>` so they can always be messaged directly.
   - `target ! msg(args...)` or `target.tell(msg(args...))` enqueues a non-blocking one-way message. The target must be a statically typed `pid<Actor>`: a bare `pid` carries no actor evidence, so `!`, `.ask` and `send_after` on it are rejected at compile time rather than silently resolved against the current actor's handler table. Typed pids widen implicitly into bare `pid` bindings, but bare pids never narrow back into `pid<Actor>`.
-  - `target.ask(msg(args...), timeout: ms, then: on_done)` submits a non-blocking request. Once accepted, completion is delivered to `on reply on_done(id: req, res: Reply<ReplyType>)`. Submission rejection (for example, a full mailbox) fails at the call site and does not deliver a callback.
+  - `target.ask(msg(args...), timeout: ms, then: on_done)` submits a non-blocking request. Once accepted, completion is delivered to `on reply on_done(id: req, res: Reply<ReplyType>)`. Submission rejection (for example, the target's message quota is exhausted) fails at the call site and does not deliver a callback.
   - `==` / `!=` on pid values is symmetric: operands must overlap in either direction (identical types, `null` against any `pid?`, or a typed pid against bare `pid`); pids of two different actors never compare.
 - **Timers, Monitors & Hostcalls**:
   - `target.send_after(delay_ms, msg(args...))` schedules a delayed one-way message. The bare form `send_after(delay_ms, msg(args...))` targets `self`.
@@ -254,7 +254,7 @@ Eliminates ad-hoc boolean flags and raw `status == 0` / `reason != 0` integer co
        Killed,
      }
      ```
-   - `Reply<T>` covers only accepted requests. Submission failures such as a full mailbox remain synchronous managed faults, not completion variants. Cancellation after submission races with completion and timeout; define and test which outcome wins before exposing the typed API.
+   - `Reply<T>` covers only accepted requests. Submission failures such as an exhausted message quota remain synchronous managed faults, not completion variants. Cancellation after submission races with completion and timeout; define and test which outcome wins before exposing the typed API.
    - Upgrades `monitor` down handlers to `on on_worker_down(dead: pid<SessionWorker>, reason: ExitReason)`.
 
 #### Phase 3: Multi-File Module System (Roadmap M1)

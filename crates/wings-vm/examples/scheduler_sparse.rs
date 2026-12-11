@@ -58,7 +58,6 @@ fn run(directory: &Path, count: usize) -> Result<(), String> {
                 bytes: 4 << 20,
                 ..limits()
             },
-            2,
         )?);
     }
     let spawn_ns = spawn_started.elapsed().as_nanos() as u64;
@@ -70,7 +69,7 @@ fn run(directory: &Path, count: usize) -> Result<(), String> {
         .saturating_sub(heap_empty)
         .saturating_sub(pids_bytes);
     let baseline = vm.used();
-    if handle.spawn(&module, limits(), 2).is_ok() || vm.used() != baseline {
+    if handle.spawn(&module, limits()).is_ok() || vm.used() != baseline {
         return Err("sparse scheduler full table admission mismatch".into());
     }
     let increment = module.handler("inc")?;
@@ -123,7 +122,6 @@ fn run(directory: &Path, count: usize) -> Result<(), String> {
             bytes: 4 << 20,
             ..limits()
         },
-        2,
     )?;
     if replacement == old {
         return Err("sparse scheduler reused Pid generation".into());

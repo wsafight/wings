@@ -56,7 +56,7 @@ fn scheduled(module: &ScalarModule, tenant: &ResourceAccount, workers: usize) {
     )
     .unwrap();
     let handle = scheduler.handle();
-    let pid = handle.spawn_with_heap(module, limits(), 2, 68).unwrap();
+    let pid = handle.spawn_with_heap(module, limits(), 68).unwrap();
     for (first_length, second_length, list_length) in
         [(0, 0, 0), (0, 65536, 1), (32768, 32768, 2), (65536, 0, 64)]
     {
@@ -139,7 +139,7 @@ fn scheduled(module: &ScalarModule, tenant: &ResourceAccount, workers: usize) {
             .send(pid, &module.handler("store").unwrap(), &[0; 6], 32)
             .is_err()
     );
-    let failing = handle.spawn_with_heap(module, limits(), 1, 2).unwrap();
+    let failing = handle.spawn_with_heap(module, limits(), 2).unwrap();
     let mut query = handle
         .request_values(
             failing,

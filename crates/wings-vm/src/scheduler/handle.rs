@@ -81,7 +81,7 @@ impl SchedulerHandle {
         Ok(())
     }
 
-    /// Configures per-actor-type mailbox, heap, and resource ceilings used by
+    /// Configures per-actor-type heap and resource ceilings used by
     /// language-level `spawn` for `module`.
     pub fn set_actor_policy(
         &self,
@@ -89,13 +89,6 @@ impl SchedulerHandle {
         policy: ActorSpawnPolicy,
     ) -> Result<(), String> {
         module.validate_vm(&self.shared.tenant)?;
-        if let Some(mailbox) = policy.mailbox {
-            if !(1..=MAX_MAILBOX).contains(&mailbox) {
-                return Err(format!(
-                    "actor policy mailbox requires 1..={MAX_MAILBOX} slots"
-                ));
-            }
-        }
         if let Some(records) = policy.heap_records {
             if !(1..=crate::heap::MAX_RECORDS).contains(&records) {
                 return Err(format!(
@@ -191,47 +184,39 @@ impl SchedulerHandle {
             .map(yields::WorkerObservation::statistics))
     }
 
-    pub fn spawn(
-        &self,
-        module: &ScalarModule,
-        limits: Resources,
-        mailbox: usize,
-    ) -> Result<SchedulerPid, String> {
-        self.spawn_with_options(module, limits, mailbox, None, None, None)
+    pub fn spawn(&self, module: &ScalarModule, limits: Resources) -> Result<SchedulerPid, String> {
+        self.spawn_with_options(module, limits, None, None, None)
     }
 
     pub fn spawn_with_heap(
         &self,
         module: &ScalarModule,
         limits: Resources,
-        mailbox: usize,
         records: usize,
     ) -> Result<SchedulerPid, String> {
-        self.spawn_with_options(module, limits, mailbox, Some(records), None, None)
+        self.spawn_with_options(module, limits, Some(records), None, None)
     }
 
     pub fn spawn_with_heap_in_pool(
         &self,
         module: &ScalarModule,
         limits: Resources,
-        mailbox: usize,
         records: usize,
         pool: &StackPool,
     ) -> Result<SchedulerPid, String> {
-        self.spawn_with_options(module, limits, mailbox, Some(records), Some(pool), None)
+        self.spawn_with_options(module, limits, Some(records), Some(pool), None)
     }
 
     pub(super) fn spawn_with_options(
         &self,
         module: &ScalarModule,
         limits: Resources,
-        mailbox: usize,
         heap_records: Option<usize>,
         pool: Option<&StackPool>,
         termination: Option<supervisor::ExitPublisher>,
     ) -> Result<SchedulerPid, String> {
         self.shared
-            .spawn_actor(module, limits, mailbox, heap_records, pool, termination)
+            .spawn_actor(module, limits, heap_records, pool, termination)
             .map(|(pid, _)| pid)
     }
 }
@@ -272,9 +257,6 @@ impl SchedulerHandle {
                             if meta.reply.is_some() {
                                 return Some(Err(crate::VmError::OneWayHandlerRequired.into()));
                             }
-                            if mailbox.occupancy_hint() >= mailbox.capacity() {
-                                return None;
-                            }
                             let charge_bytes = match mailbox.inner.account.reserve_envelope_raw(
                                 std::mem::size_of::<Envelope>() as u64
                                     + MessageArguments::overflow_bytes(arguments.len()),
@@ -306,8 +288,11 @@ impl SchedulerHandle {
                             match mailbox.try_push_fast(&self.shared.run_queues.closed, message) {
                                 Ok(true) => Some(Ok(None)),
                                 Ok(false) => Some(Ok(Some(mailbox.clone()))),
-                                Err(FastPushError::MailboxFull) => {
-                                    Some(Err(crate::VmError::MailboxFull.into()))
+                                Err(FastPushError::ResourceExhausted) => {
+                                    Some(Err(crate::VmError::ResourceExhausted(
+                                        mailbox.inner.account.level(),
+                                    )
+                                    .into()))
                                 }
                                 Err(FastPushError::ClosedOrStopped) => None,
                             }
@@ -381,9 +366,6 @@ impl SchedulerHandle {
                                     "request requires a scalar, Pid, IntList, Bytes, String or Record reply".into(),
                                 ));
                             };
-                            if mailbox.occupancy_hint() >= mailbox.capacity() {
-                                return None;
-                            }
                             let (charge_bytes, request_charge) = match mailbox
                                 .inner
                                 .account
@@ -437,9 +419,12 @@ impl SchedulerHandle {
                             match mailbox.try_push_fast(&self.shared.run_queues.closed, message) {
                                 Ok(true) => Some(Ok((request, None))),
                                 Ok(false) => Some(Ok((request, Some(mailbox.clone())))),
-                                Err(FastPushError::MailboxFull) => {
-                                    Some(Err(crate::VmError::MailboxFull.into()))
-                                }
+                                Err(FastPushError::ResourceExhausted) => Some(Err(
+                                    crate::VmError::ResourceExhausted(
+                                        mailbox.inner.account.level(),
+                                    )
+                                    .into(),
+                                )),
                                 Err(FastPushError::ClosedOrStopped) => None,
                             }
                         },

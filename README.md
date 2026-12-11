@@ -57,7 +57,7 @@ cargo run -p wings-vm -- serve --trusted target/session-bundle --workers 2 --htt
 cargo run -p wings-vm -- serve --trusted target/session-bundle --workers 2 --tcp 127.0.0.1:9000
 ```
 
-`serve` also accepts `--actors <1..=2097152>` (default `256`), `--mailbox <1..=256>`, and `--requests <1..=16384>` to size the scheduler actor slot table, entry mailbox, and in-flight request table. `--entry-instances <1..=workers>` (and `<= --actors`) binds each network shard to its own entry actor instance for multi-worker scaling; instances have independent `state`, so use it only for stateless or shardable handlers.
+`serve` also accepts `--actors <1..=2097152>` (default `256`), `--messages <1..=16384>`, and `--requests <1..=16384>` to size the scheduler actor slot table, the entry actor's message quota (its mailbox bound), and in-flight request table. `--entry-instances <1..=workers>` (and `<= --actors`) binds each network shard to its own entry actor instance for multi-worker scaling; instances have independent `state`, so use it only for stateless or shardable handlers.
 
 ### 3. Development & Verification Commands
 

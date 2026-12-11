@@ -122,7 +122,7 @@ fn scheduler(module: &ScalarModule, tenant: &ResourceAccount, workers: usize) {
     .unwrap();
     let handle = scheduler.handle();
     for failure in ["invalid", "double"] {
-        let pid = handle.spawn_with_heap(module, limits(), 2, 16).unwrap();
+        let pid = handle.spawn_with_heap(module, limits(), 16).unwrap();
         for (name, arguments, expected) in [
             ("literal", vec![], 813),
             ("unicode", vec![], 207),
@@ -218,7 +218,7 @@ fn message_scheduler(module: &ScalarModule, tenant: &ResourceAccount, workers: u
         )
         .unwrap();
         let handle = scheduler.handle();
-        let pid = handle.spawn_with_heap(module, limits(), 2, 16).unwrap();
+        let pid = handle.spawn_with_heap(module, limits(), 16).unwrap();
         let data = vec![255; 65536 - text.len()];
         let mut request = handle
             .request_values(
@@ -318,7 +318,7 @@ fn message_scheduler(module: &ScalarModule, tenant: &ResourceAccount, workers: u
         )
         .unwrap();
         let handle = scheduler.handle();
-        let pid = handle.spawn_with_heap(module, limits(), 2, 16).unwrap();
+        let pid = handle.spawn_with_heap(module, limits(), 16).unwrap();
         let mut request = handle
             .request_values(
                 pid,

@@ -31,7 +31,7 @@ fn fast_slot_epoch_reclamation_synchronizes_readers_and_writers() {
             for iter in 1..=1000u32 {
                 // `with_mailbox` must be safe under concurrent generation
                 // churn and `clear` without ever writing to `FastSlot`.
-                let _ = slot.with_mailbox(iter, Some(&contention), |mb| mb.capacity());
+                let _ = slot.with_mailbox(iter, Some(&contention), |mb| mb.queued());
             }
         }));
     }

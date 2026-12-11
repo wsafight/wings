@@ -18,19 +18,15 @@ impl Shared {
     /// - heap: none when `target` never touches the heap; otherwise the policy's
     ///   `heap_records`, or the parent's capacity clamped to `CHILD_HEAP_RECORDS`
     ///   (falling back to `CHILD_HEAP_RECORDS` when the parent has no heap);
-    /// - mailbox: the policy's `mailbox`, or the parent's size clamped to
-    ///   `CHILD_MAILBOX`;
     /// - limits: the policy's `limits` (with `processes = 1`), or the parent's
-    ///   ceilings clamped to bounded child defaults.
+    ///   ceilings clamped to bounded child defaults. `limits.messages` is the
+    ///   child's mailbox bound: the mailbox itself has no capacity.
     pub(super) fn spawn_child(
         &self,
         target: &ScalarModule,
         parent: &SharedMailbox,
     ) -> Result<(SchedulerPid, i64), String> {
         let policy = self.actor_policy(target);
-        let mailbox = policy
-            .and_then(|p| p.mailbox)
-            .unwrap_or_else(|| parent.capacity().min(CHILD_MAILBOX));
         let heap_records = target.manifest().uses_heap.then(|| {
             policy.and_then(|p| p.heap_records).unwrap_or_else(|| {
                 parent
@@ -51,11 +47,11 @@ impl Shared {
             Resources {
                 bytes: parent_limits.bytes.min(CHILD_DEFAULT_BYTES),
                 processes: 1,
-                messages: parent_limits.messages.min(mailbox as u64),
+                messages: parent_limits.messages.min(CHILD_DEFAULT_MESSAGES),
                 requests: parent_limits.requests.min(CHILD_DEFAULT_REQUESTS),
             }
         };
-        self.spawn_actor(target, limits, mailbox, heap_records, None, None)
+        self.spawn_actor(target, limits, heap_records, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -63,13 +59,12 @@ impl Shared {
         &self,
         module: &ScalarModule,
         limits: Resources,
-        mailbox: usize,
         heap_records: Option<usize>,
         pool: Option<&StackPool>,
         termination: Option<supervisor::ExitPublisher>,
     ) -> Result<(SchedulerPid, i64), String> {
-        if !(1..=MAX_MAILBOX).contains(&mailbox) {
-            return Err("scheduler mailbox requires 1..=256 slots".into());
+        if limits.messages == 0 {
+            return Err("scheduler actor requires a message quota of at least 1".into());
         }
         if self.run_queues.closed.load(Ordering::Acquire) {
             return Err(crate::VmError::SchedulerClosed.into());
@@ -83,11 +78,12 @@ impl Shared {
         };
         let result = (|| {
             let account = self.tenant.process_accounted(limits)?;
-            let stash_cap = if mailbox > 1 {
-                mailbox.min(CLAIM_PREFETCH)
-            } else {
-                1
-            };
+            // The owner stages at most this many envelopes in its private stash;
+            // a process that may hold one message at a time never stages any.
+            let prefetch_limit = usize::try_from(limits.messages)
+                .unwrap_or(usize::MAX)
+                .clamp(1, CLAIM_PREFETCH);
+            let stash_cap = prefetch_limit;
             let charge = account
                 .reserve_actor(
                     (std::mem::size_of::<Actor>()
@@ -130,7 +126,7 @@ impl Shared {
                 cancellation,
                 image,
                 committed_state,
-                mailbox,
+                prefetch_limit,
                 heap_records_nz,
                 stash,
                 self.contention_observation.clone(),

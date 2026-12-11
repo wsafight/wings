@@ -160,16 +160,16 @@ fn scheduler(directory: &Path, heap: bool) {
         let handle = scheduler.handle();
         let before = vm.used();
         let rejected = if heap {
-            handle.spawn_with_heap(&tool_module, limits(), 1, 4)
+            handle.spawn_with_heap(&tool_module, limits(), 4)
         } else {
-            handle.spawn(&tool_module, limits(), 1)
+            handle.spawn(&tool_module, limits())
         };
         assert!(rejected.unwrap_err().contains("accounted module"));
         assert_eq!(vm.used(), before);
         let pid = if heap {
-            handle.spawn_with_heap(&module, limits(), 1, 4)
+            handle.spawn_with_heap(&module, limits(), 4)
         } else {
-            handle.spawn(&module, limits(), 1)
+            handle.spawn(&module, limits())
         }
         .unwrap();
         let (handler, arguments, steps, expected) = if heap {
