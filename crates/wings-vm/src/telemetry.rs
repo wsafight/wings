@@ -6,8 +6,29 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::Serialize;
 
 use crate::ExecutionFault;
+use crate::latency::HistogramSnapshot;
 
 pub const MAX_FAULT_REPORTS: usize = 64;
+
+/// Latency histograms, in power-of-two nanosecond buckets (the first holds
+/// everything up to 256 ns). Execution slices and schedule delays are sampled
+/// (one event in 64 and one in 16); the others record every event.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct SchedulerLatencies {
+    /// A request made by `.ask`, from the call until its completion (reply,
+    /// timeout, cancel or failure) is queued for the owner.
+    pub ask_lifecycle: HistogramSnapshot,
+    /// How long past its deadline a request was when it was timed out.
+    pub ask_timeout_lag: HistogramSnapshot,
+    /// A worker running one actor's handler: a fast-path message or one
+    /// preemption slice of a longer handler.
+    pub execution_slice: HistogramSnapshot,
+    /// An actor going from idle to runnable until a worker claims it.
+    pub schedule_delay: HistogramSnapshot,
+    /// A garbage collection as seen by the actor. Process-wide, like the
+    /// allocator counters.
+    pub gc_pause: HistogramSnapshot,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SchedulerMetrics {
@@ -29,6 +50,7 @@ pub struct SchedulerMetrics {
     pub requests_cancelled: u64,
     pub requests_failed: u64,
     pub timers_pending: usize,
+    pub latencies: SchedulerLatencies,
     pub fault_reports_recorded: u64,
     pub allocator_requested_bytes: u64,
     pub allocator_usable_bytes: u64,
@@ -110,6 +132,32 @@ impl SchedulerMetrics {
             out,
             "wings_vm_allocator_slack_bytes {}",
             self.allocator_slack_bytes
+        );
+        let latencies = &self.latencies;
+        latencies.ask_lifecycle.write_prometheus(
+            &mut out,
+            "wings_vm_ask_lifecycle_seconds",
+            "Time from an .ask call until its completion is queued for the owner.",
+        );
+        latencies.ask_timeout_lag.write_prometheus(
+            &mut out,
+            "wings_vm_ask_timeout_lag_seconds",
+            "How long past its deadline a request was when it was timed out.",
+        );
+        latencies.execution_slice.write_prometheus(
+            &mut out,
+            "wings_vm_execution_slice_seconds",
+            "Time a worker spends running one actor handler or slice (sampled 1 in 64).",
+        );
+        latencies.schedule_delay.write_prometheus(
+            &mut out,
+            "wings_vm_schedule_delay_seconds",
+            "Time from an actor becoming runnable until a worker claims it (sampled 1 in 16).",
+        );
+        latencies.gc_pause.write_prometheus(
+            &mut out,
+            "wings_vm_gc_pause_seconds",
+            "Garbage collection duration, process-wide.",
         );
         if let Some(rss) = self.process_rss_bytes {
             let _ = writeln!(out, "# TYPE wings_vm_process_rss_bytes gauge");
@@ -236,6 +284,7 @@ mod tests {
             requests_cancelled: 2,
             requests_failed: 1,
             timers_pending: 6,
+            latencies: SchedulerLatencies::default(),
             fault_reports_recorded: 1,
             allocator_requested_bytes: 1024,
             allocator_usable_bytes: 1280,
@@ -249,6 +298,16 @@ mod tests {
         assert!(text.contains("wings_vm_requests_active 7"));
         assert!(text.contains("wings_vm_requests_completed_total{outcome=\"timed_out\"} 4"));
         assert!(text.contains("wings_vm_timers_pending 6"));
+        for name in [
+            "wings_vm_ask_lifecycle_seconds",
+            "wings_vm_ask_timeout_lag_seconds",
+            "wings_vm_execution_slice_seconds",
+            "wings_vm_schedule_delay_seconds",
+            "wings_vm_gc_pause_seconds",
+        ] {
+            assert!(text.contains(&format!("# TYPE {name} histogram")), "{name}");
+            assert!(text.contains(&format!("{name}_count 0")), "{name}");
+        }
         assert!(text.contains("wings_vm_process_rss_bytes 4096"));
     }
 

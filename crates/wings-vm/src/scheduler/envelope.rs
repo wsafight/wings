@@ -321,6 +321,9 @@ pub(super) struct Pending {
     pub(super) target: SchedulerPid,
     pub(super) capability: i64,
     pub(super) deadline: Instant,
+    /// When the request was made, on the process-wide monotonic clock; `0`
+    /// when unknown.
+    pub(super) created_ns: u64,
     pub(super) outcome: Option<crate::RequestOutcome>,
     pub(super) publisher: bool,
     pub(super) delivering: bool,

@@ -145,7 +145,13 @@ impl SharedMailbox {
         if self.inner.active_or_queued.load(Ordering::Relaxed) {
             return Ok(true);
         }
-        Ok(self.inner.active_or_queued.swap(true, Ordering::AcqRel))
+        let was_active = self.inner.active_or_queued.swap(true, Ordering::AcqRel);
+        if !was_active && pos & (crate::latency::SCHEDULE_SAMPLE_EVERY - 1) == 0 {
+            self.inner
+                .ready_at_us
+                .store(crate::latency::monotonic_us32(), Ordering::Relaxed);
+        }
+        Ok(was_active)
     }
 
     pub(in crate::scheduler) fn push(&self, message: Envelope) -> Result<(), String> {

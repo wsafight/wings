@@ -3,8 +3,8 @@ use std::time::Instant;
 
 use super::super::ready::WakeSignal;
 use super::super::*;
-use super::RequestShardInner;
 use super::delivery::build_completion_envelope;
+use super::{RequestHub, RequestShardInner};
 use crate::RequestOutcome;
 
 impl State {
@@ -53,6 +53,8 @@ impl State {
                 if let Some(pending) = inner.slots[local_idx].pending.as_mut() {
                     if RequestShardInner::is_armed(pending) && now >= pending.deadline {
                         pending.outcome = Some(RequestOutcome::TimedOut);
+                        requests
+                            .record_timeout_lag(now.saturating_duration_since(pending.deadline));
                         inner.refresh_slot_bits_indexed(&requests, local_idx);
                         if inner.slots[local_idx].generation == slot_generation
                             && !candidates.contains(&local_idx)
@@ -108,15 +110,17 @@ impl State {
                     .expect("ready completion");
                 let completion = pending_mut.completion.take().expect("completion route");
                 let capability = pending_mut.capability;
+                let created_ns = pending_mut.created_ns;
                 let outcome = pending_mut.outcome.clone().expect("terminal completion");
+                let kind = RequestHub::outcome_kind(&outcome);
                 let owner_account = completion.owner_account.clone();
                 let handler_clone = completion.handler.clone();
                 let max_steps = completion.max_steps;
-                requests.record_delivered(&outcome);
                 let message = build_completion_envelope(capability, outcome, completion);
                 let owner_actor = self.actor_mut(identity, owner).expect("completion owner");
                 match owner_actor.mailbox.push_admitted(message) {
                     None => {
+                        requests.record_delivered(kind, created_ns);
                         if let Some(pending_mut) = inner.slots[local_idx].pending.as_mut() {
                             pending_mut.publisher = false;
                         }

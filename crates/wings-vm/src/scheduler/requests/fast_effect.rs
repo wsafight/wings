@@ -346,6 +346,7 @@ impl Shared {
             target: target_pid,
             capability,
             deadline,
+            created_ns: crate::latency::monotonic_ns(),
             outcome: None,
             publisher: true,
             delivering: false,

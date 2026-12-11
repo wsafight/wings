@@ -2,7 +2,9 @@ use super::*;
 
 pub(super) unsafe fn collect_managed(context: &mut ScalarContext) -> Result<(), u32> {
     let pointer = context.heap_data.cast::<AotHeap>();
+    let started = std::time::Instant::now();
     let result = unsafe { collect_managed_recycling_inner(context, 0, false, pointer) };
+    crate::latency::GC_PAUSE.record(started.elapsed());
     unsafe { &mut *pointer }.roots.replace(&[]);
     result.map(|_| ())
 }
@@ -12,7 +14,9 @@ pub(super) unsafe fn collect_managed_recycling(
     recycle_len: usize,
 ) -> Result<Option<crate::heap::ByteBuffer>, u32> {
     let pointer = context.heap_data.cast::<AotHeap>();
+    let started = std::time::Instant::now();
     let result = unsafe { collect_managed_recycling_inner(context, recycle_len, true, pointer) };
+    crate::latency::GC_PAUSE.record(started.elapsed());
     // The imported root snapshot is only valid input for this one collection;
     // leaving it populated would permanently disqualify hibernation and
     // sole-leaf recycling (both guard on `roots.is_empty()`) after the first GC.

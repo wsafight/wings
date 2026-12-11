@@ -47,6 +47,13 @@ const SCENARIOS: [Scenario; 3] = [
     },
 ];
 
+/// Count and the bucket bounds, in nanoseconds, that hold p50 and p99.
+fn histogram_summary(histogram: &wings_vm::HistogramSnapshot) -> serde_json::Value {
+    json!({"count": histogram.count,
+        "p50_le_ns": histogram.quantile_upper_ns(0.5),
+        "p99_le_ns": histogram.quantile_upper_ns(0.99)})
+}
+
 fn read(
     handle: &wings_vm::SchedulerHandle,
     pid: wings_vm::SchedulerPid,
@@ -211,6 +218,20 @@ fn run(directory: &Path, inflight: usize) -> Result<(), String> {
                 }
             }
         }
+        // Every completion handed to an owner is also in the lifecycle histogram.
+        let delivered = metrics.requests_replied
+            + metrics.requests_timed_out
+            + metrics.requests_cancelled
+            + metrics.requests_failed;
+        if metrics.latencies.ask_lifecycle.count != delivered {
+            return Err(format!(
+                "{}: {} lifecycle samples for {delivered} completions",
+                scenario.name, metrics.latencies.ask_lifecycle.count
+            ));
+        }
+        if scenario.name == "mass_timeout" && metrics.latencies.ask_timeout_lag.count == 0 {
+            return Err("mass_timeout recorded no timeout lag".into());
+        }
         reports.push(json!({
             "scenario": scenario.name,
             "asks": total,
@@ -225,6 +246,10 @@ fn run(directory: &Path, inflight: usize) -> Result<(), String> {
             "requests_cancelled": metrics.requests_cancelled,
             "requests_failed": metrics.requests_failed,
             "max_metrics_call_ns": max_metrics_ns.load(Ordering::Relaxed),
+            "ask_lifecycle": histogram_summary(&metrics.latencies.ask_lifecycle),
+            "ask_timeout_lag": histogram_summary(&metrics.latencies.ask_timeout_lag),
+            "schedule_delay": histogram_summary(&metrics.latencies.schedule_delay),
+            "execution_slice": histogram_summary(&metrics.latencies.execution_slice),
         }));
         drop((
             fire_requests,

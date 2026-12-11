@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::atomic::AtomicPtr;
+use std::sync::atomic::{AtomicPtr, AtomicU32};
 
 mod chunk;
 mod exec_state;
@@ -97,6 +97,11 @@ pub(super) struct SharedMailboxInner {
     pub(super) stopping: AtomicBool,
     pub(super) retired: AtomicBool,
     pub(super) has_scheduled_timer: AtomicBool,
+    /// When a sampled idle-to-runnable transition happened, in microseconds
+    /// on the wrapping 32-bit clock `latency::monotonic_us32` (`0` = none).
+    /// A `u32` fits the padding after the four flags above, so the struct
+    /// stays within its 384 bytes; only differences are ever used.
+    pub(super) ready_at_us: AtomicU32,
     // Intrusive next pointer owned by the `WorkerRunQueue` overflow list while
     // this mailbox is queued; guarded by that queue's spin lock.
     pub(in crate::scheduler) next_ready: AtomicPtr<SharedMailboxInner>,
@@ -232,6 +237,7 @@ impl SharedMailbox {
                 stopping: AtomicBool::new(false),
                 retired: AtomicBool::new(false),
                 has_scheduled_timer: AtomicBool::new(false),
+                ready_at_us: AtomicU32::new(0),
                 next_ready: AtomicPtr::new(std::ptr::null_mut()),
                 module,
                 replies,

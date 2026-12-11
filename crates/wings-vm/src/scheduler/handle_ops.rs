@@ -426,6 +426,17 @@ impl SchedulerHandle {
         }
     }
 
+    fn latencies(&self) -> crate::telemetry::SchedulerLatencies {
+        let (ask_lifecycle, ask_timeout_lag) = self.shared.requests.latency_snapshots();
+        crate::telemetry::SchedulerLatencies {
+            ask_lifecycle,
+            ask_timeout_lag,
+            execution_slice: self.shared.latency.execution_slice.snapshot(),
+            schedule_delay: self.shared.latency.schedule_delay.snapshot(),
+            gc_pause: crate::latency::GC_PAUSE.snapshot(),
+        }
+    }
+
     pub fn metrics(&self) -> crate::SchedulerMetrics {
         let closed = self.shared.run_queues.closed.load(Ordering::Acquire);
         let live_actors = self.shared.slot_pool.live_count();
@@ -450,6 +461,7 @@ impl SchedulerHandle {
             requests_cancelled: delivered[2],
             requests_failed: delivered[3],
             timers_pending: self.shared.timers.pending_count(),
+            latencies: self.latencies(),
             fault_reports_recorded: self.shared.fault_log.total(),
             allocator_requested_bytes: alloc.requested_bytes,
             allocator_usable_bytes: alloc.usable_bytes,

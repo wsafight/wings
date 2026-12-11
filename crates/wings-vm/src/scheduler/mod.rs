@@ -208,6 +208,8 @@ pub(crate) struct Shared {
     fault_log: crate::telemetry::FaultLog,
     /// Backlog of every mailbox, summed in O(shards) for `metrics()`.
     queue_gauge: Arc<queue_gauge::QueueGauge>,
+    /// Sampled execution-slice and schedule-delay histograms.
+    latency: crate::latency::SchedulerLatency,
     host_capabilities: crate::HostCapabilityRegistry,
     async_driver: crate::async_driver::AsyncDriver,
     suspended_steal: Mutex<std::collections::VecDeque<run::Running>>,
@@ -468,6 +470,7 @@ impl Scheduler {
             contention_observation,
             fault_log: crate::telemetry::FaultLog::default(),
             queue_gauge: queue_gauge::QueueGauge::new(),
+            latency: crate::latency::SchedulerLatency::new(config.workers),
             host_capabilities: crate::HostCapabilityRegistry::with_builtins(),
             async_driver: crate::async_driver::AsyncDriver::new(crate::AsyncDriverConfig::default()),
             suspended_steal: crate::native_sync::mutex(std::collections::VecDeque::new()),

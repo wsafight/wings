@@ -390,6 +390,7 @@ fn reference_completion_is_delivered_without_waiting_or_discarded_with_its_owner
                                 })
                                 .unwrap(),
                         }),
+                        created_ns: 0,
                         _charge: account
                             .reserve(Resources {
                                 requests: 1,
@@ -1276,6 +1277,7 @@ fn requester_exit_and_completion_delivery_retain_target_ticket_until_publication
                             max_steps: 32,
                             charge: completion_charge,
                         }),
+                        created_ns: 0,
                         _charge: request_charge,
                     });
                 });
@@ -1406,6 +1408,7 @@ fn completion_delivery_never_waits_for_mailbox_space_and_late_reply_cannot_reuse
                 max_steps: 32,
                 charge: completion,
             }),
+            created_ns: 0,
             _charge: charge,
         });
     });
@@ -3187,6 +3190,7 @@ fn mid_delivery_owner_retire_balances_completions_pending_across_all_paths() {
                         max_steps: 32,
                         charge: completion_charge,
                     }),
+                    created_ns: 0,
                     _charge: request_charge,
                 });
             });
@@ -3297,6 +3301,7 @@ fn mid_delivery_owner_retire_balances_completions_pending_across_all_paths() {
                         max_steps: 32,
                         charge: completion_charge,
                     }),
+                    created_ns: 0,
                     _charge: request_charge,
                 });
             });
@@ -3401,6 +3406,7 @@ fn stale_ready_delivery_generation_does_not_clobber_reused_slot_and_stopping_own
                         max_steps: 32,
                         charge: comp_charge,
                     }),
+                    created_ns: 0,
                     _charge: req_charge,
                 });
             });
@@ -4059,5 +4065,69 @@ fn queued_never_exceeds_what_producers_pushed_minus_what_the_owner_popped() {
         retired.mailbox.retire_clear();
     }
     drop((mailbox, handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn sampled_latency_histograms_fill_while_actors_run_and_wake() {
+    let limits = Resources {
+        bytes: 64 << 20,
+        processes: 4,
+        messages: 1 << 16,
+        requests: 16,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 4,
+            requests: 8,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let module = crate::tests::module();
+    let pid = handle.spawn(&module, limits).unwrap();
+    let add = module.handler("Add").unwrap();
+    let idle = |handle: &SchedulerHandle| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = handle.snapshot(pid).unwrap();
+            if snapshot.queued == 0 && snapshot.owner.is_none() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "actor never went idle");
+            std::thread::yield_now();
+        }
+    };
+    // One message at a time to an idle actor: each is an idle-to-runnable
+    // transition, of which one in 16 is timed.
+    for _ in 0..400 {
+        handle.send(pid, &add, &[1], 64).unwrap();
+        idle(&handle);
+    }
+    // A burst: workers run it in batches, of which one in 64 is timed.
+    for _ in 0..4000 {
+        handle.send(pid, &add, &[1], 64).unwrap();
+    }
+    idle(&handle);
+    let latencies = handle.metrics().latencies;
+    assert!(
+        latencies.schedule_delay.count > 0,
+        "no schedule delay was sampled"
+    );
+    assert!(
+        latencies.execution_slice.count > 0,
+        "no execution slice was sampled"
+    );
+    // Sampling keeps the counts well below the number of messages.
+    assert!(latencies.execution_slice.count < 4400);
+    // Nothing asked or timed out, so those stay empty.
+    assert_eq!(latencies.ask_lifecycle.count, 0);
+    assert_eq!(latencies.ask_timeout_lag.count, 0);
+    drop((handle, scheduler, module, tenant));
     assert_eq!(vm.used(), Resources::default());
 }

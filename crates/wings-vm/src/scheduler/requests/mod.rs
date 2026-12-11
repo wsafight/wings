@@ -1,6 +1,7 @@
 mod delivery;
 mod fast_effect;
 mod maintain;
+mod stats;
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -27,6 +28,7 @@ pub(super) struct ReadyDelivery {
     pub(super) generation: u64,
     pub(super) owner: SchedulerPid,
     pub(super) capability: i64,
+    pub(super) created_ns: u64,
     pub(super) outcome: RequestOutcome,
     pub(super) completion: Completion,
 }
@@ -249,6 +251,10 @@ pub(super) struct RequestHub {
     ready_total: AtomicUsize,
     /// Completions handed to owners, indexed by `OUTCOME_*`.
     delivered: [AtomicU64; 4],
+    /// Time from making a request to handing its completion to the owner.
+    ask_latency: crate::latency::Histogram,
+    /// How long past its deadline a request was when the sweep timed it out.
+    timeout_lag: crate::latency::Histogram,
     epoch: Instant,
 }
 
@@ -292,6 +298,8 @@ impl RequestHub {
             completions_pending: AtomicUsize::new(0),
             ready_total: AtomicUsize::new(0),
             delivered: std::array::from_fn(|_| AtomicU64::new(0)),
+            ask_latency: crate::latency::Histogram::default(),
+            timeout_lag: crate::latency::Histogram::default(),
             epoch: Instant::now(),
         }))
     }
@@ -346,28 +354,6 @@ impl RequestHub {
 
     pub(super) fn pending_count(&self) -> usize {
         self.active_total.load(Ordering::Acquire)
-    }
-
-    pub(in crate::scheduler) fn ready_count(&self) -> usize {
-        self.ready_total.load(Ordering::Acquire)
-    }
-
-    /// Counts one completion built for an owner. Replies, timeouts,
-    /// cancellations, and failures are separate monotonic totals.
-    #[inline]
-    pub(in crate::scheduler) fn record_delivered(&self, outcome: &RequestOutcome) {
-        let index = match outcome {
-            RequestOutcome::TimedOut => 1,
-            RequestOutcome::Cancelled => 2,
-            RequestOutcome::Failed => 3,
-            _ => 0,
-        };
-        self.delivered[index].fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// `[replied, timed_out, cancelled, failed]` completion totals.
-    pub(in crate::scheduler) fn delivered_totals(&self) -> [u64; 4] {
-        std::array::from_fn(|i| self.delivered[i].load(Ordering::Relaxed))
     }
 
     #[inline]
@@ -474,6 +460,7 @@ impl RequestHub {
                         generation: slot_generation,
                         owner: pending.owner,
                         capability: pending.capability,
+                        created_ns: pending.created_ns,
                         outcome: pending.outcome.clone().expect("completed staged outcome"),
                         completion,
                     });
@@ -665,6 +652,7 @@ mod tests {
             delivering: false,
             owner_retired: false,
             completion: None,
+            created_ns: 0,
             _charge: Reservation::from_raw_bytes(account, 8),
         }
     }
@@ -728,12 +716,20 @@ mod tests {
     #[test]
     fn delivered_outcomes_are_counted_by_kind() {
         let hub = super::RequestHub::new(4, 1).unwrap();
-        hub.record_delivered(&RequestOutcome::Reply(1));
-        hub.record_delivered(&RequestOutcome::Reply(2));
-        hub.record_delivered(&RequestOutcome::TimedOut);
-        hub.record_delivered(&RequestOutcome::Cancelled);
-        hub.record_delivered(&RequestOutcome::Failed);
+        for outcome in [
+            RequestOutcome::Reply(1),
+            RequestOutcome::Reply(2),
+            RequestOutcome::TimedOut,
+            RequestOutcome::Cancelled,
+            RequestOutcome::Failed,
+        ] {
+            hub.record_delivered(super::RequestHub::outcome_kind(&outcome), 0);
+        }
         assert_eq!(hub.delivered_totals(), [2, 1, 1, 1]);
+        // A known creation time also feeds the ask latency histogram.
+        let started = crate::latency::monotonic_ns();
+        hub.record_delivered(0, started);
+        assert_eq!(hub.latency_snapshots().0.count, 1);
     }
 
     #[test]
