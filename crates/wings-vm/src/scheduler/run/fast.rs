@@ -121,6 +121,12 @@ pub(super) fn run_fast_claim(
                     EffectSendTarget::new(shared, &mailbox, capability, index)
                 })
             });
+            reply.trace(
+                &shared.replies,
+                crate::request_trace::PHASE_SLICE_BEGIN,
+                Some(index),
+                0,
+            );
             let started_at = shared.slice_observations.get(index).map(|_| Instant::now());
             let (next_process, snapshot, result) = direct.run(
                 process,
@@ -133,6 +139,12 @@ pub(super) fn run_fast_claim(
                 &mut batch_ctx,
             );
             let returned_at = started_at.map(|_| Instant::now());
+            reply.trace(
+                &shared.replies,
+                crate::request_trace::PHASE_SLICE_END,
+                Some(index),
+                0,
+            );
             (
                 Ok((next_process, snapshot, result)),
                 handler,
@@ -198,6 +210,12 @@ pub(super) fn run_fast_claim(
                 );
                 return (true, None);
             }
+            reply.trace(
+                &shared.replies,
+                crate::request_trace::PHASE_SLICE_BEGIN,
+                Some(index),
+                0,
+            );
             let started_at = shared.slice_observations.get(index).map(|_| Instant::now());
             let outcome = prepared.run_first_slice(
                 fibers,
@@ -210,6 +228,12 @@ pub(super) fn run_fast_claim(
                 Some(inline_target.clone()),
             );
             let returned_at = started_at.map(|_| Instant::now());
+            reply.trace(
+                &shared.replies,
+                crate::request_trace::PHASE_SLICE_END,
+                Some(index),
+                0,
+            );
             if yield_observed {
                 timer.disarm();
             }

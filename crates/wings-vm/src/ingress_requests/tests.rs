@@ -36,6 +36,58 @@ fn unready_result_poll_does_not_lock_slots_and_reuse_clears_readiness() {
 }
 
 #[test]
+fn observed_trace_survives_generation_retirement_and_slot_reuse() {
+    let account = ResourceAccount::vm(Resources {
+        bytes: 1 << 20,
+        requests: 1,
+        ..Resources::default()
+    });
+    let config = crate::RequestTraceConfig::default()
+        .with_targets(&[7])
+        .unwrap();
+    let table = ReplyTable::new_with_trace(&account, 1, Some(config)).unwrap();
+    table.enable_request_trace();
+    let (mut request, publisher) = table
+        .start(
+            Instant::now() + Duration::from_secs(60),
+            &account,
+            ValueType::Int,
+        )
+        .unwrap();
+    table.select_request_trace(&request, &[7]);
+    publisher.complete(17);
+    assert_eq!(request.try_take().unwrap(), Some(RequestOutcome::Reply(17)));
+
+    let snapshot = table.request_trace_snapshot().unwrap();
+    assert_eq!(snapshot.requests.len(), 1);
+    let phases = snapshot.requests[0]
+        .events
+        .iter()
+        .map(|event| event.phase)
+        .collect::<Vec<_>>();
+    assert_eq!(phases, ["admission", "observed"]);
+
+    let (mut reused, publisher) = table
+        .start(
+            Instant::now() + Duration::from_secs(60),
+            &account,
+            ValueType::Int,
+        )
+        .unwrap();
+    assert_ne!(reused.generation, request.generation);
+    table.select_request_trace(&reused, &[7]);
+    publisher.complete(18);
+    assert_eq!(reused.try_take().unwrap(), Some(RequestOutcome::Reply(18)));
+    let snapshot = table.request_trace_snapshot().unwrap();
+    assert_eq!(snapshot.requests.len(), 2);
+    assert_eq!(snapshot.requests[0].label, 7);
+    assert_eq!(snapshot.requests[0].generation, request.generation);
+    assert_eq!(snapshot.requests[0].events.len(), 2);
+    assert_eq!(snapshot.requests[1].generation, reused.generation);
+    assert_eq!(snapshot.requests[1].events.len(), 2);
+}
+
+#[test]
 fn unready_result_still_observes_deadline_and_retains_publisher_capacity() {
     let account = ResourceAccount::vm(Resources {
         bytes: 8192,

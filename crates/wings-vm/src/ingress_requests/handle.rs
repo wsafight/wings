@@ -83,6 +83,8 @@ impl IngressRequest {
         let slot_ref = &self.table.slots[self.slot];
         let packed = slot_ref.gen_phase.load(Ordering::Acquire);
         if slot_ref.wait_scalar_ready_if_writing(self.generation, packed) {
+            self.table
+                .trace_request(self, crate::request_trace::PHASE_OBSERVED, None, 0);
             self.active = false;
             return Ok(Some(RequestOutcome::Reply(self.retire_scalar_ready())));
         }
@@ -107,6 +109,8 @@ impl IngressRequest {
                         slot_ref.wait_scalar_ready_if_writing(self.generation, actual)
                     })
             {
+                self.table
+                    .trace_request(self, crate::request_trace::PHASE_OBSERVED, None, 0);
                 self.active = false;
                 return Ok(Some(RequestOutcome::Reply(self.retire_scalar_ready())));
             }
@@ -125,6 +129,10 @@ impl IngressRequest {
             pending.outcome.clone()
         };
         if outcome.is_some() {
+            // Record before `retire` advances the generation and releases the
+            // slot; otherwise a reused slot can drop the observation event.
+            self.table
+                .trace_request(self, crate::request_trace::PHASE_OBSERVED, None, 0);
             pending.caller = false;
             self.active = false;
         }

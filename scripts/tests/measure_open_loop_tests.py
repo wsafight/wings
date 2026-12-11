@@ -1,4 +1,10 @@
+import hashlib
+import json
+from pathlib import Path
+import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 import measure_open_loop as measure
 
@@ -104,6 +110,149 @@ class SlowestVersusThrottle(unittest.TestCase):
         self.assertEqual(measure.throttled_share(trace, [150, 999]),
                          {"instants": 1, "in_throttled_interval": 1, "share": 1.0})
         self.assertIsNone(measure.throttled_share(trace, [5, 999]))
+
+
+class DisabledMemorySamplingLifecycle(unittest.TestCase):
+    def test_disabled_memory_does_not_call_probe_or_invent_a_peak(self):
+        child = (
+            "import json; "
+            "print(json.dumps({'event':'start','warmup_seconds':0,'sample_seconds':0})); "
+            "print(json.dumps({'event':'sampling','elapsed_ns':0})); "
+            "print(json.dumps({'environment':{'runtime':'beam'}}))"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "run"
+            with patch.object(measure, "memory_snapshot", side_effect=AssertionError("memory probe called")):
+                manifest = measure.measurement(
+                    [sys.executable, "-c", child], Path(directory) / "events.bin", destination,
+                    "sparse-256", 1000, runtime="beam", warmup_seconds=0, sample_seconds=0,
+                    memory_sampling=False, validator=lambda *_: {"ok": True},
+                )
+            memory = manifest["platform_memory"]
+            self.assertFalse(memory["enabled"])
+            self.assertEqual(memory["samples"], 0)
+            self.assertIsNone(memory["all_samples_complete"])
+            self.assertEqual(manifest["rss_tree_plus_driver_peak_bytes"], 0)
+            self.assertEqual(destination.with_suffix(".memory.jsonl").read_text(), "")
+
+
+class SchedstatRequestAttribution(unittest.TestCase):
+    def statistics(self):
+        return {
+            "version": 1, "status": "ok", "runtime": "wings",
+            "target_interval_ns": 10_000_000, "threads_truncated": False,
+            "intervals": [[1_000, 2_000], [2_000, 3_000], [3_000, 4_000]],
+            "threads": [
+                {"tid": 101, "role": "wings_worker",
+                 "samples": [[0, 10, 50, 2], [1, 20, 70, 3]]},
+                {"tid": 100, "role": "driver", "samples": [[1, 5, 1, 1]]},
+            ],
+        }
+
+    def test_maps_overlapping_intervals_without_calling_them_request_cpu_time(self):
+        summary = {
+            "slowest_requests": [{"sequence": 1, "sent_ns": 1_500, "observed_ns": 2_500}],
+            "ordinary_requests": [{"sequence": 2, "sent_ns": 2_200, "observed_ns": 2_600}],
+        }
+        result = {"start_monotonic_ns": 100, "start_monotonic_offset_ns": 100,
+                  "environment": {"runtime": "wings"}}
+        report = measure.schedstat_vs_requests(summary, self.statistics(), result)
+        self.assertTrue(report["available"] and report["complete"])
+        slow = summary["slowest_requests"][0]["schedstat"]
+        self.assertTrue(slow["covered"])
+        self.assertEqual(slow["interval_indexes"], [0, 1])
+        self.assertEqual(slow["request_interval_overlap_ns"], 1_000)
+        self.assertEqual(slow["tids"], [100, 101])
+        self.assertEqual(slow["whole_interval_by_role"]["wings_worker"],
+                         {"cpu_ns": 30, "runqueue_wait_ns": 120, "timeslices": 5})
+        self.assertEqual(slow["whole_interval_by_role"]["driver"]["runqueue_wait_ns"], 1)
+        self.assertEqual(report["slowest"]["covered"], 1)
+        self.assertEqual(report["slowest"]["with_worker_wait_in_overlap"], 1)
+        self.assertIn("not the thread that executed", report["attribution_limit"])
+
+    def test_uncovered_requests_and_beam_without_clock_mapping_are_explicit(self):
+        summary = {"slowest_requests": [{"sent_ns": 5_000, "observed_ns": 5_100}],
+                   "ordinary_requests": []}
+        result = {"start_monotonic_ns": 0, "environment": {"runtime": "wings"}}
+        report = measure.schedstat_vs_requests(summary, self.statistics(), result)
+        self.assertFalse(summary["slowest_requests"][0]["schedstat"]["covered"])
+        self.assertEqual(report["slowest"]["covered"], 0)
+
+        beam = {"start_monotonic_ns": 0, "environment": {"runtime": "beam"}}
+        unavailable = measure.schedstat_vs_requests(summary, self.statistics(), beam)
+        self.assertFalse(unavailable["available"])
+        self.assertIn("BEAM", unavailable["reason"])
+
+    def test_truncated_thread_discovery_marks_association_incomplete(self):
+        statistics = self.statistics()
+        statistics["threads_truncated"] = True
+        summary = {"slowest_requests": [], "ordinary_requests": []}
+        report = measure.schedstat_vs_requests(
+            summary, statistics, {"start_monotonic_ns": 0, "environment": {"runtime": "wings"}})
+        self.assertFalse(report["complete"])
+
+
+class RequestTraceArtifact(unittest.TestCase):
+    def snapshot(self):
+        phases = ["admission", "mailbox_publish", "ready_enqueue", "worker_claim",
+                  "envelope_pop", "slice_begin", "slice_end", "reply_publish", "observed"]
+        return {
+            "version": 1, "clock": "test", "label_argument": 0, "sample_stride": 0,
+            "targets": [17], "event_capacity_per_request": 24, "requests_truncated": False,
+            "requests": [{
+                "trace_id": 1, "label": 17, "slot": 3, "generation": 9,
+                "events_dropped": False,
+                "events": [{"phase": phase, "at_ns": 1000 + index * 10,
+                            "tid": 100 if index < 3 else 101, "worker": None, "detail": 0}
+                           for index, phase in enumerate(phases)],
+            }],
+        }
+
+    def test_phase_rows_and_request_association_are_hashed(self):
+        result = {"start_monotonic_ns": 1000, "request_trace": self.snapshot()}
+        summary = {"slowest_requests": [{"sequence": 17}], "ordinary_requests": []}
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "run"
+            report = measure.write_request_trace(destination, result, summary)
+            encoded = (Path(directory) / report["path"]).read_bytes()
+            self.assertEqual(hashlib.sha256(encoded).hexdigest(), report["sha256"])
+            row = report["requests"][0]
+            self.assertTrue(row["complete"])
+            self.assertEqual(row["first_offset_ns"]["admission"], 0)
+            self.assertEqual(row["last_offset_ns"]["observed"], 80)
+            self.assertEqual(row["durations_ns"]["reply_to_observed_ns"], 10)
+            self.assertEqual(row["tids"], [100, 101])
+            associated = summary["slowest_requests"][0]["request_trace"]
+            self.assertEqual(associated["durations_ns"]["first_slice_ns"], 10)
+            self.assertEqual(summary["request_trace_attribution"]["matched_retained_requests"], 1)
+
+    def test_invalid_identity_or_clock_origin_is_rejected(self):
+        result = {"start_monotonic_ns": 2000, "request_trace": self.snapshot()}
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ValueError):
+                measure.write_request_trace(Path(directory) / "run", result, {})
+
+
+class SchedstatArtifact(unittest.TestCase):
+    def test_full_rows_are_hashed_while_report_keeps_only_totals(self):
+        statistics = {
+            "version": 1, "status": "ok", "error": None, "runtime": "wings",
+            "scope": "test", "clock": "test", "target_interval_ns": 10,
+            "interval_count": 1, "sample_rows": 1, "thread_limit": 64,
+            "threads_truncated": False, "task_root_missing_after_exit": False,
+            "intervals": [[0, 10]],
+            "threads": [{"tid": 7, "comm": "wings-worker-0", "role": "wings_worker",
+                         "active": True, "cpu_ns": 5, "runqueue_wait_ns": 2,
+                         "timeslices": 1, "samples": [[0, 5, 2, 1]]}],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "run"
+            report = measure.write_thread_schedstat(destination, statistics)
+            encoded = (Path(directory) / report["path"]).read_bytes()
+            self.assertEqual(hashlib.sha256(encoded).hexdigest(), report["sha256"])
+            self.assertEqual(json.loads(encoded)["threads"][0]["samples"], [[0, 5, 2, 1]])
+            self.assertNotIn("samples", report["threads"][0])
+            self.assertEqual(report["threads"][0]["tid"], 7)
 
 
 if __name__ == "__main__":

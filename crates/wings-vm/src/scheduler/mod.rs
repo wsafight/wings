@@ -105,6 +105,9 @@ pub struct SchedulerConfig {
     pub max_timers: usize,
     /// Scheduler-wide ceiling for live `monitor` entries.
     pub max_monitors: usize,
+    /// Opt-in diagnostic tracing for selected external requests. Disabled by
+    /// default and never used by the normal benchmark measurement path.
+    pub request_trace: Option<crate::RequestTraceConfig>,
 }
 
 impl Default for SchedulerConfig {
@@ -121,6 +124,7 @@ impl Default for SchedulerConfig {
             lock_statistics_sample_stride: 1,
             max_timers: 1024,
             max_monitors: 1024,
+            request_trace: None,
         }
     }
 }
@@ -454,7 +458,7 @@ impl Scheduler {
             actor_policies: std::sync::RwLock::new(Vec::new()),
             fast_slots: lazy_table::LazyTable::new(tenant, config.capacity, FastSlot::default)?,
             tenant: tenant.clone(),
-            replies: ReplyTable::new(tenant, config.requests)?,
+            replies: ReplyTable::new_with_trace(tenant, config.requests, config.request_trace)?,
             config,
             identity,
             observations: observations.into_boxed_slice(),

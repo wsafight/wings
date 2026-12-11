@@ -32,6 +32,36 @@ on:
           - all
           - linux
           - macos
+      disable_memory_sampler:
+        description: 'Disable per-second memory sampling for observer A/B; memory acceptance becomes inapplicable'
+        required: false
+        default: false
+        type: boolean
+      disable_fine_throttle_sampler:
+        description: 'Disable the 10 ms cgroup throttle reader for observer A/B (Linux only when a quota is set)'
+        required: false
+        default: false
+        type: boolean
+      thread_schedstat:
+        description: 'Record per-TID CPU/runqueue-wait deltas (Linux only; skipped on macOS)'
+        required: false
+        default: false
+        type: boolean
+      request_trace_targets:
+        description: 'Comma-separated Wings request sequence labels to trace; diagnostic runs do not prove the paired gate'
+        required: false
+        default: ''
+        type: string
+      request_trace_stride:
+        description: 'Trace Wings request labels divisible by this positive stride; mutually exclusive with targets'
+        required: false
+        default: ''
+        type: string
+      request_trace_max:
+        description: 'Maximum traced Wings requests, 1..64 (default 64)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -82,6 +112,12 @@ jobs:
           SAMPLE_S: ${{ inputs.sample_seconds || '5' }}
           REPS: ${{ inputs.repetitions || '3' }}
           QUOTA_US: ${{ inputs.cpu_quota_us || '20000' }}
+          DISABLE_MEMORY: ${{ inputs.disable_memory_sampler }}
+          DISABLE_FINE_THROTTLE: ${{ inputs.disable_fine_throttle_sampler }}
+          THREAD_SCHEDSTAT: ${{ inputs.thread_schedstat }}
+          REQUEST_TRACE_TARGETS: ${{ inputs.request_trace_targets }}
+          REQUEST_TRACE_STRIDE: ${{ inputs.request_trace_stride }}
+          REQUEST_TRACE_MAX: ${{ inputs.request_trace_max }}
         run: |
           set -euo pipefail
           OUT_ROOT="$PWD/target/bench-results-linux-x86_64"
@@ -120,6 +156,26 @@ jobs:
             ' _ "$label" "$RUNNER_UID" "$RUNNER_GID" "$CURRENT_PATH" "$CURRENT_HOME" "$QUOTA_US" "$@"
           }
 
+          OBSERVER_ARGS=()
+          if [[ "$DISABLE_MEMORY" == "true" ]]; then
+            OBSERVER_ARGS+=(--disable-memory-sampler)
+          fi
+          if [[ "$DISABLE_FINE_THROTTLE" == "true" ]]; then
+            OBSERVER_ARGS+=(--disable-fine-throttle-sampler)
+          fi
+          if [[ "$THREAD_SCHEDSTAT" == "true" ]]; then
+            OBSERVER_ARGS+=(--thread-schedstat)
+          fi
+          if [[ -n "$REQUEST_TRACE_TARGETS" ]]; then
+            OBSERVER_ARGS+=(--request-trace-targets "$REQUEST_TRACE_TARGETS")
+          fi
+          if [[ -n "$REQUEST_TRACE_STRIDE" ]]; then
+            OBSERVER_ARGS+=(--request-trace-stride "$REQUEST_TRACE_STRIDE")
+          fi
+          if [[ -n "$REQUEST_TRACE_MAX" ]]; then
+            OBSERVER_ARGS+=(--request-trace-max "$REQUEST_TRACE_MAX")
+          fi
+
           for CASE in hot-queue sparse-256 mixed-4k; do
             run_in_leaf_cgroup "open_${CASE//-/_}" \
               python3 scripts/measure_open_loop.py \
@@ -130,7 +186,8 @@ jobs:
                 --sample-seconds "$SAMPLE_S" \
                 --repetitions "$REPS" \
                 --cpu-quota-us "$QUOTA_US" \
-                --cpu-period-us 10000
+                --cpu-period-us 10000 \
+                "${OBSERVER_ARGS[@]+"${OBSERVER_ARGS[@]}"}"
           done
 
           run_in_leaf_cgroup "fairness" \
@@ -149,13 +206,32 @@ jobs:
           summary = {}
           for sub in ("hot-queue", "sparse-256", "mixed-4k", "fairness"):
               rep = json.loads((root / sub / "report.json").read_text())
+              comparison = rep["points"][0]["comparison"] if "points" in rep else rep["comparison"]
               summary[sub] = {
                   "mvp_dual_gate_passed": rep["mvp_dual_gate_passed"],
                   "cpu_quota_enforced": rep["cpu_quota_enforced"],
-                  "comparison": rep["points"][0]["comparison"] if "points" in rep else rep["comparison"],
+                  "memory_acceptance_enabled": rep.get("memory_acceptance_enabled"),
+                  "request_trace_diagnostic": rep.get("request_trace_diagnostic"),
+                  "observers": rep.get("observers"),
+                  "comparison": comparison,
               }
               assert rep["cpu_quota_enforced"] is True, f"{sub} missing cgroup v2 enforcement"
-              assert rep["mvp_dual_gate_passed"] is True, f"{sub} failed dual gate: {summary[sub]}"
+              if sub == "fairness":
+                  assert rep["mvp_dual_gate_passed"] is True, f"{sub} failed dual gate: {summary[sub]}"
+                  continue
+              memory_enabled = rep["memory_acceptance_enabled"]
+              request_diagnostic = rep["request_trace_diagnostic"]
+              assert rep["memory_gate_applicable"] is memory_enabled
+              assert comparison["memory_gate_applicable"] is memory_enabled
+              if not memory_enabled:
+                  assert rep["memory_gate_proven"] is False
+                  assert comparison["memory_gate_passed"] is False
+                  assert comparison["wings_median_footprint_bytes"] is None
+                  assert comparison["beam_median_footprint_bytes"] is None
+              if memory_enabled and not request_diagnostic:
+                  assert rep["mvp_dual_gate_passed"] is True, f"{sub} failed dual gate: {summary[sub]}"
+              else:
+                  assert rep["mvp_dual_gate_passed"] is False, f"{sub} diagnostic run claimed acceptance"
           (root / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
           print(json.dumps(summary, indent=2))
           PY
@@ -166,6 +242,12 @@ jobs:
           WARMUP_S: ${{ inputs.warmup_seconds || '5' }}
           SAMPLE_S: ${{ inputs.sample_seconds || '5' }}
           REPS: ${{ inputs.repetitions || '3' }}
+          DISABLE_MEMORY: ${{ inputs.disable_memory_sampler }}
+          DISABLE_FINE_THROTTLE: ${{ inputs.disable_fine_throttle_sampler }}
+          THREAD_SCHEDSTAT: ${{ inputs.thread_schedstat }}
+          REQUEST_TRACE_TARGETS: ${{ inputs.request_trace_targets }}
+          REQUEST_TRACE_STRIDE: ${{ inputs.request_trace_stride }}
+          REQUEST_TRACE_MAX: ${{ inputs.request_trace_max }}
         run: |
           set -euo pipefail
           OUT_ROOT="$PWD/target/bench-results-macos-arm64"
@@ -175,6 +257,25 @@ jobs:
           target/release/examples/beam_fairness --trusted target/bench-artifacts/fairness 10 >/dev/null
           escript scripts/beam_fairness.escript 10 >/dev/null
           sleep 2
+          OBSERVER_ARGS=()
+          if [[ "$DISABLE_MEMORY" == "true" ]]; then
+            OBSERVER_ARGS+=(--disable-memory-sampler)
+          fi
+          if [[ "$DISABLE_FINE_THROTTLE" == "true" ]]; then
+            OBSERVER_ARGS+=(--disable-fine-throttle-sampler)
+          fi
+          if [[ "$THREAD_SCHEDSTAT" == "true" ]]; then
+            echo "thread_schedstat is Linux-only; skipping it on macOS"
+          fi
+          if [[ -n "$REQUEST_TRACE_TARGETS" ]]; then
+            OBSERVER_ARGS+=(--request-trace-targets "$REQUEST_TRACE_TARGETS")
+          fi
+          if [[ -n "$REQUEST_TRACE_STRIDE" ]]; then
+            OBSERVER_ARGS+=(--request-trace-stride "$REQUEST_TRACE_STRIDE")
+          fi
+          if [[ -n "$REQUEST_TRACE_MAX" ]]; then
+            OBSERVER_ARGS+=(--request-trace-max "$REQUEST_TRACE_MAX")
+          fi
           for CASE in hot-queue sparse-256 mixed-4k; do
             WINGS_PROFILE=release python3 scripts/measure_open_loop.py \
               --case "$CASE" \
@@ -182,7 +283,8 @@ jobs:
               --output "$OUT_ROOT/$CASE" \
               --warmup-seconds "$WARMUP_S" \
               --sample-seconds "$SAMPLE_S" \
-              --repetitions "$REPS"
+              --repetitions "$REPS" \
+              "${OBSERVER_ARGS[@]+"${OBSERVER_ARGS[@]}"}"
           done
           WINGS_PROFILE=release python3 scripts/measure_fairness.py \
             --artifact target/bench-artifacts/fairness \
@@ -197,11 +299,30 @@ jobs:
           summary = {}
           for sub in ("hot-queue", "sparse-256", "mixed-4k", "fairness"):
               rep = json.loads((root / sub / "report.json").read_text())
+              comparison = rep["points"][0]["comparison"] if "points" in rep else rep["comparison"]
               summary[sub] = {
                   "mvp_dual_gate_passed": rep["mvp_dual_gate_passed"],
-                  "comparison": rep["points"][0]["comparison"] if "points" in rep else rep["comparison"],
+                  "memory_acceptance_enabled": rep.get("memory_acceptance_enabled"),
+                  "request_trace_diagnostic": rep.get("request_trace_diagnostic"),
+                  "observers": rep.get("observers"),
+                  "comparison": comparison,
               }
-              assert rep["mvp_dual_gate_passed"] is True, f"{sub} failed dual gate: {summary[sub]}"
+              if sub == "fairness":
+                  assert rep["mvp_dual_gate_passed"] is True, f"{sub} failed dual gate: {summary[sub]}"
+                  continue
+              memory_enabled = rep["memory_acceptance_enabled"]
+              request_diagnostic = rep["request_trace_diagnostic"]
+              assert rep["memory_gate_applicable"] is memory_enabled
+              assert comparison["memory_gate_applicable"] is memory_enabled
+              if not memory_enabled:
+                  assert rep["memory_gate_proven"] is False
+                  assert comparison["memory_gate_passed"] is False
+                  assert comparison["wings_median_footprint_bytes"] is None
+                  assert comparison["beam_median_footprint_bytes"] is None
+              if memory_enabled and not request_diagnostic:
+                  assert rep["mvp_dual_gate_passed"] is True, f"{sub} failed dual gate: {summary[sub]}"
+              else:
+                  assert rep["mvp_dual_gate_passed"] is False, f"{sub} diagnostic run claimed acceptance"
           (root / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
           print(json.dumps(summary, indent=2))
           PY
@@ -216,5 +337,8 @@ jobs:
             target/bench-results-*/*/report.json
             target/bench-results-*/*/environment.json
             target/bench-results-*/*/*.stderr.txt
+            target/bench-results-*/*/*.stdout.jsonl
+            target/bench-results-*/*/*.memory.jsonl
+            target/bench-results-*/*/*.events.bin
             target/bench-results-*/*/*.json
           if-no-files-found: ignore

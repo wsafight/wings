@@ -31,6 +31,7 @@ mod native_sync;
 mod preemption;
 mod record_reply;
 mod reply;
+mod request_trace;
 mod resources;
 mod scheduler;
 mod stack_pool;
@@ -71,6 +72,10 @@ pub use preemption::{
 };
 pub use record_reply::{RecordReply, RecordReplyValues};
 pub use reply::{BytesReply, IntListReply, ReplyValue, RequestOutcome, StringReply};
+pub use request_trace::{
+    RequestTraceConfig, RequestTraceEventSnapshot, RequestTraceRequestSnapshot,
+    RequestTraceSnapshot,
+};
 pub use resources::{Reservation, ResourceAccount, ResourceLevel, Resources};
 pub use scheduler::HandlerLatencySnapshot;
 pub use scheduler::{

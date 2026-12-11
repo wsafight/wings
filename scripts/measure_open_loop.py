@@ -1,5 +1,6 @@
 import argparse
 from array import array
+import bisect
 import hashlib
 import heapq
 import threading
@@ -377,11 +378,24 @@ def footprint_metric_bytes(run):
     return run.get("rss_tree_plus_driver_peak_bytes", 0)
 
 
-def measurement(command, trace, destination, name, rate, memory_probe=None, *, runtime, validator=validate_trace, cpu_control=None, warmup_seconds=30, sample_seconds=60):
+def measurement(command, trace, destination, name, rate, memory_probe=None, *, runtime, validator=validate_trace,
+                cpu_control=None, warmup_seconds=30, sample_seconds=60,
+                memory_sampling=True, fine_throttle_sampling=True, thread_schedstat=False,
+                request_trace=None):
     require(runtime in ("wings", "beam"), "expected measurement runtime")
     environment = os.environ.copy()
-    for variable in ("ERL_FLAGS", "ERL_AFLAGS", "ERL_ZFLAGS", "ERL_LIBS"):
+    for variable in ("ERL_FLAGS", "ERL_AFLAGS", "ERL_ZFLAGS", "ERL_LIBS",
+                     "WINGS_REQUEST_TRACE_TARGETS", "WINGS_REQUEST_TRACE_STRIDE",
+                     "WINGS_REQUEST_TRACE_MAX"):
         environment.pop(variable, None)
+    if request_trace is not None and runtime == "wings":
+        if request_trace.get("targets"):
+            environment["WINGS_REQUEST_TRACE_TARGETS"] = ",".join(
+                str(value) for value in request_trace["targets"])
+        elif request_trace.get("stride"):
+            environment["WINGS_REQUEST_TRACE_STRIDE"] = str(request_trace["stride"])
+        if request_trace.get("max_requests") is not None:
+            environment["WINGS_REQUEST_TRACE_MAX"] = str(request_trace["max_requests"])
     environment["ERL_CRASH_DUMP"] = os.devnull
     environment["ERL_CRASH_DUMP_SECONDS"] = "0"
     if (warmup_seconds, sample_seconds) != (30, 60):
@@ -392,7 +406,9 @@ def measurement(command, trace, destination, name, rate, memory_probe=None, *, r
     raw = destination.with_suffix(".stdout.jsonl")
     errors = destination.with_suffix(".stderr.txt")
     memory = destination.with_suffix(".memory.jsonl")
-    manifest = {"command": [str(value) for value in command], "trace": str(trace), "runtime": runtime, "status": "running"}
+    manifest = {"command": [str(value) for value in command], "trace": str(trace), "runtime": runtime, "status": "running",
+                "observers": {"memory": memory_sampling, "fine_throttle": fine_throttle_sampling,
+                              "thread_schedstat": thread_schedstat, "request_trace": request_trace}}
     destination.with_suffix(".json").write_text(json.dumps(manifest, indent=2) + "\n")
     try:
         if cpu_control is not None:
@@ -414,46 +430,71 @@ def measurement(command, trace, destination, name, rate, memory_probe=None, *, r
     buffer = b""
     events = []
     peak = 0
-    memory_summary = {"samples": 0, "complete_samples": 0, "host_error_samples": 0,
+    memory_summary = {"enabled": memory_sampling, "samples": 0, "complete_samples": 0, "host_error_samples": 0,
                       "identity_changes": 0, "sampled_metric_peaks": {},
                       "scope": "driver plus captured descendants; helper costs recorded separately"}
     memory_identities = {}
-    next_snapshot = started
+    next_memory_snapshot = started if memory_sampling else float("inf")
+    next_cpu_snapshot = started if cpu_control is not None else float("inf")
     wall_limit = warmup_seconds + sample_seconds + 40
     warmup_ns = warmup_seconds * 1_000_000_000
+    sampler = None
+    sched_sampler = None
+    schedstat_statistics = None
+    request_trace_report = None
+
+    def close_schedstat():
+        nonlocal sched_sampler, schedstat_statistics
+        if sched_sampler is None:
+            return schedstat_statistics
+        statistics = sched_sampler.close()
+        sched_sampler = None
+        schedstat_statistics = statistics
+        manifest["thread_schedstat"] = write_thread_schedstat(destination, statistics)
+        return statistics
+
     try:
-        sampler = ThrottleSampler(cpu_control) if cpu_control is not None else None
+        sampler = (ThrottleSampler(cpu_control) if cpu_control is not None and fine_throttle_sampling else None)
         if sampler is not None:
             sampler.__enter__()
+        if thread_schedstat:
+            require(platform.system() == "Linux", "thread schedstat requires native Linux")
+            sched_sampler = ThreadSchedstatSampler(child.pid, runtime)
+            sched_sampler.__enter__()
         with raw.open("xb") as stdout, memory.open("x") as snapshots:
             while selector.get_map():
                 now = time.monotonic()
                 require(now - started < wall_limit, "measurement wall deadline")
-                if now >= next_snapshot:
-                    sample = memory_snapshot(os.getpid(), memory_probe)
-                    if cpu_control is not None:
-                        sample["cpu_quota"] = cpu_control.snapshot()
+                memory_due = now >= next_memory_snapshot
+                cpu_due = now >= next_cpu_snapshot
+                if memory_due or cpu_due:
+                    sample = memory_snapshot(os.getpid(), memory_probe) if memory_due else {}
+                    if cpu_due:
+                        reading = cpu_control.snapshot()
                         manifest["cpu_quota"]["samples"] += 1
-                        reading = sample["cpu_quota"]
                         stats = reading.get("statistics") or {}
                         manifest["cpu_quota"].setdefault("trace", []).append(
                             [reading["finished_ns"], stats.get("nr_throttled", 0), stats.get("throttled_usec", 0)])
-                    sample["elapsed_seconds"] = now - started
-                    sample["phase"] = "initializing" if not events else "sampling" if len(events) >= 2 else "warmup"
-                    peak = max(peak, sample["rss_bytes"])
-                    details = sample["platform_memory"]
-                    memory_summary["identity_changes"] += measure_memory.track_identities(details, memory_identities)
-                    memory_summary["samples"] += 1
-                    if details["complete"]:
-                        memory_summary["complete_samples"] += 1
-                        for field, value in details["totals"].items():
-                            memory_summary["sampled_metric_peaks"][field] = max(
-                                memory_summary["sampled_metric_peaks"].get(field, 0), value)
-                    memory_summary["host_error_samples"] += details.get("host", {}).get("status") == "error"
-                    snapshots.write(json.dumps(sample) + "\n")
-                    snapshots.flush()
-                    require(sample["rss_bytes"] <= MAX_RSS, "observed RSS safety stop, not OS quota")
-                    next_snapshot = now + 1
+                        if memory_due:
+                            sample["cpu_quota"] = reading
+                        next_cpu_snapshot = now + 1
+                    if memory_due:
+                        sample["elapsed_seconds"] = now - started
+                        sample["phase"] = "initializing" if not events else "sampling" if len(events) >= 2 else "warmup"
+                        peak = max(peak, sample["rss_bytes"])
+                        details = sample["platform_memory"]
+                        memory_summary["identity_changes"] += measure_memory.track_identities(details, memory_identities)
+                        memory_summary["samples"] += 1
+                        if details["complete"]:
+                            memory_summary["complete_samples"] += 1
+                            for field, value in details["totals"].items():
+                                memory_summary["sampled_metric_peaks"][field] = max(
+                                    memory_summary["sampled_metric_peaks"].get(field, 0), value)
+                        memory_summary["host_error_samples"] += details.get("host", {}).get("status") == "error"
+                        snapshots.write(json.dumps(sample) + "\n")
+                        snapshots.flush()
+                        require(sample["rss_bytes"] <= MAX_RSS, "observed RSS safety stop, not OS quota")
+                        next_memory_snapshot = now + 1
                 for key, _ in selector.select(timeout=0.05):
                     chunk = os.read(key.fileobj.fileno(), 65536)
                     if not chunk:
@@ -479,10 +520,19 @@ def measurement(command, trace, destination, name, rate, memory_probe=None, *, r
         if runtime == "wings":
             receipts.validate(events[-1])
         summary = validator(trace, name, rate, events[-1])
+        request_trace_report = write_request_trace(destination, events[-1], summary)
+        if thread_schedstat:
+            statistics = close_schedstat()
+            if statistics is not None:
+                summary["schedstat_attribution"] = schedstat_vs_requests(summary, statistics, events[-1])
         if cpu_control is not None:
             manifest["cpu_quota"].update({"status": "observations_complete", "final": cpu_control.snapshot(),
                                          "performance_gate_proven": bool(summary.get("tail_candidate_pass"))})
-        manifest.update({"status": "ok", "summary": summary, "result": events[-1],
+        stored_result = events[-1]
+        if request_trace_report is not None:
+            stored_result = {**events[-1], "request_trace": request_trace_report}
+        manifest.update({"status": "ok", "summary": summary, "result": stored_result,
+                         "request_trace": request_trace_report,
                          "rss_tree_plus_driver_peak_bytes": peak, "wall_seconds": time.monotonic() - started})
     except BaseException as error:
         if cpu_control is not None:
@@ -490,16 +540,21 @@ def measurement(command, trace, destination, name, rate, memory_probe=None, *, r
         manifest.update({"status": "invalid_experiment", "error": str(error), "wall_seconds": time.monotonic() - started})
         raise
     finally:
-        if sampler is not None:
-            sampler.__exit__(None, None, None)
-            manifest.setdefault("cpu_quota", {})["fine_trace"] = sampler.readings
-        stop(child, manifest["status"] != "ok")
-        selector.close()
-        child.stdout.close()
-        memory_summary["all_samples_complete"] = (memory_summary["samples"] > 0
-                                                    and memory_summary["complete_samples"] == memory_summary["samples"])
-        manifest["platform_memory"] = memory_summary
-        destination.with_suffix(".json").write_text(json.dumps(manifest, indent=2) + "\n")
+        try:
+            if sampler is not None:
+                sampler.__exit__(None, None, None)
+                manifest.setdefault("cpu_quota", {})["fine_trace"] = sampler.readings
+            close_schedstat()
+        finally:
+            stop(child, manifest["status"] != "ok")
+            selector.close()
+            child.stdout.close()
+            memory_summary["all_samples_complete"] = (
+                memory_summary["samples"] > 0
+                and memory_summary["complete_samples"] == memory_summary["samples"]
+                if memory_sampling else None)
+            manifest["platform_memory"] = memory_summary
+            destination.with_suffix(".json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
 
 
@@ -543,13 +598,207 @@ class ThrottleSampler:
                 return
             self.stop.wait(FINE_INTERVAL_S)
 
+    def close(self):
+        self.stop.set()
+        self.thread.join(timeout=2)
+
     def __enter__(self):
         self.thread.start()
         return self
 
     def __exit__(self, *exc):
+        self.close()
+
+
+class ThreadSchedstatSampler:
+    """Samples child TID schedstat without adding work to the child itself."""
+
+    def __init__(self, pid, runtime):
+        self.trace = measure_cpu.ThreadSchedstat(pid, runtime=runtime)
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def run(self):
+        while not self.stop.is_set():
+            self.trace.sample()
+            if self.trace.error is not None:
+                return
+            self.stop.wait(FINE_INTERVAL_S)
+
+    def close(self):
         self.stop.set()
-        self.thread.join(timeout=2)
+        self.thread.join(timeout=5)
+        if self.thread.is_alive() and self.trace.error is None:
+            self.trace.error = "schedstat sampler thread did not stop before its deadline"
+        return self.trace.statistics()
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+
+def write_thread_schedstat(destination, statistics):
+    """Keep full interval/TID rows out of the request and report summaries."""
+    path = destination.with_suffix(".schedstat.json")
+    encoded = (json.dumps(statistics, separators=(",", ":")) + "\n").encode()
+    path.write_bytes(encoded)
+    threads = []
+    for thread in statistics["threads"]:
+        threads.append({key: thread[key] for key in (
+            "tid", "comm", "role", "active", "cpu_ns", "runqueue_wait_ns", "timeslices")})
+    return {
+        "path": path.name, "sha256": hashlib.sha256(encoded).hexdigest(),
+        "version": statistics["version"], "status": statistics["status"], "error": statistics["error"],
+        "runtime": statistics["runtime"], "scope": statistics["scope"], "clock": statistics["clock"],
+        "target_interval_ns": statistics["target_interval_ns"],
+        "interval_count": statistics["interval_count"], "sample_rows": statistics["sample_rows"],
+        "thread_limit": statistics["thread_limit"], "threads_truncated": statistics["threads_truncated"],
+        "task_root_missing_after_exit": statistics["task_root_missing_after_exit"], "threads": threads,
+        "sampler": "python measurement process; its own CPU is not in child TID rows",
+        "attribution_limit": "whole sampling intervals; runqueue wait is not an exact request wakeup latency",
+    }
+
+
+REQUEST_TRACE_PHASES = {
+    "admission", "send_return", "mailbox_publish", "ready_noop", "ready_enqueue",
+    "worker_claim", "envelope_pop", "slice_begin", "slice_end", "reply_publish", "observed",
+}
+
+
+def monotonic_origin_ns(result):
+    """Absolute CLOCK_MONOTONIC time corresponding to workload offset zero.
+
+    `start_monotonic_ns` is read a few instructions after the `Instant` origin;
+    subtract that measured offset before adding trace event offsets.
+    """
+    if result.get("start_monotonic_ns") is None:
+        return None
+    start_ns = integer(result["start_monotonic_ns"])
+    offset_ns = integer(result.get("start_monotonic_offset_ns", 0))
+    require(start_ns >= offset_ns, "invalid monotonic start origin")
+    return start_ns - offset_ns
+
+
+def request_trace_rows(snapshot, start_ns):
+    require(type(snapshot) is dict and snapshot.get("version") == 1, "request trace version")
+    require(type(snapshot.get("clock")) is str and snapshot["clock"], "request trace clock")
+    require(integer(snapshot.get("label_argument")) <= 16, "request trace label argument")
+    sample_stride = integer(snapshot.get("sample_stride", 0))
+    require(sample_stride <= 2**64 - 1, "request trace sample stride")
+    targets = snapshot.get("targets")
+    require(type(targets) is list and len(targets) <= 64
+            and all(0 < integer(target) <= 2**64 - 1 for target in targets)
+            and len(set(targets)) == len(targets), "request trace targets")
+    if targets:
+        require(sample_stride == 0, "request trace selector")
+    require(snapshot.get("event_capacity_per_request") == 24, "request trace event capacity")
+    require(type(snapshot.get("requests_truncated")) is bool, "request trace truncation")
+    requests = snapshot.get("requests")
+    require(type(requests) is list and len(requests) <= 64, "request trace request bound")
+    rows = []
+    seen = set()
+    for request in requests:
+        require(type(request) is dict, "request trace request")
+        label = integer(request["label"], 1)
+        trace_id = integer(request["trace_id"], 1)
+        require(trace_id == len(rows) + 1 and trace_id not in seen, "request trace identity")
+        seen.add(trace_id)
+        require(type(request.get("events_dropped")) is bool, "request trace drop flag")
+        integer(request["slot"])
+        integer(request["generation"], 1)
+        events = request["events"]
+        require(type(events) is list and len(events) <= 24, "request trace events")
+        by_phase = {}
+        tids = set()
+        for event in events:
+            require(type(event) is dict and event["phase"] in REQUEST_TRACE_PHASES,
+                    "request trace phase")
+            at_ns = integer(event["at_ns"], 1)
+            require(at_ns >= start_ns, "request trace clock origin")
+            integer(event["tid"])
+            integer(event["detail"])
+            require(event["worker"] is None or integer(event["worker"]) >= 0,
+                    "request trace worker")
+            tids.add(event["tid"])
+            by_phase.setdefault(event["phase"], []).append(at_ns - start_ns)
+        first = {phase: min(values) for phase, values in by_phase.items()}
+        last = {phase: max(values) for phase, values in by_phase.items()}
+
+        def elapsed(from_phase, to_phase, *, first_end=False):
+            if from_phase not in first or to_phase not in first:
+                return None
+            end = first[to_phase] if first_end else last[to_phase]
+            duration = end - first[from_phase]
+            require(duration >= 0, "request trace phase order")
+            return duration
+
+        durations = {
+            "admission_to_mailbox_publish_ns": elapsed("admission", "mailbox_publish"),
+            "mailbox_to_worker_claim_ns": elapsed("mailbox_publish", "worker_claim"),
+            "ready_to_worker_claim_ns": elapsed("ready_enqueue", "worker_claim"),
+            "claim_to_pop_ns": elapsed("worker_claim", "envelope_pop"),
+            "pop_to_slice_begin_ns": elapsed("envelope_pop", "slice_begin"),
+            "first_slice_ns": elapsed("slice_begin", "slice_end", first_end=True),
+            "slice_end_to_reply_ns": elapsed("slice_end", "reply_publish"),
+            "reply_to_observed_ns": elapsed("reply_publish", "observed"),
+            "admission_to_observed_ns": elapsed("admission", "observed"),
+        }
+        rows.append({
+            "sequence": label, "trace_id": trace_id,
+            "slot": integer(request["slot"]), "generation": integer(request["generation"]),
+            "events_dropped": request["events_dropped"] is True,
+            "event_count": len(events), "tids": sorted(tids),
+            "first_offset_ns": first, "last_offset_ns": last, "durations_ns": durations,
+            "complete": all(phase in first for phase in
+                            ("admission", "mailbox_publish", "reply_publish", "observed")),
+        })
+    return rows
+
+
+def write_request_trace(destination, result, summary):
+    """Persist full phase events separately and retain bounded per-request timings."""
+    snapshot = result.get("request_trace")
+    if snapshot is None:
+        return None
+    start_ns = monotonic_origin_ns(result)
+    require(start_ns is not None, "request trace clock origin")
+    rows = request_trace_rows(snapshot, start_ns)
+    path = destination.with_suffix(".request-trace.json")
+    encoded = (json.dumps(snapshot, separators=(",", ":")) + "\n").encode()
+    path.write_bytes(encoded)
+    by_sequence = {row["sequence"]: row for row in rows}
+    retained = summary.get("slowest_requests", []) + summary.get("ordinary_requests", [])
+    matched = 0
+    for request in retained:
+        row = by_sequence.get(request["sequence"])
+        if row is not None:
+            matched += 1
+            request["request_trace"] = {
+                "trace_id": row["trace_id"], "tids": row["tids"],
+                "first_offset_ns": row["first_offset_ns"],
+                "last_offset_ns": row["last_offset_ns"],
+                "durations_ns": row["durations_ns"], "complete": row["complete"],
+                "events_dropped": row["events_dropped"],
+            }
+    report = {
+        "version": 1, "path": path.name, "sha256": hashlib.sha256(encoded).hexdigest(),
+        "clock": snapshot["clock"], "label_argument": snapshot["label_argument"],
+        "sample_stride": snapshot["sample_stride"], "targets": snapshot["targets"],
+        "requests_truncated": snapshot["requests_truncated"],
+        "requests": rows, "matched_retained_requests": matched,
+        "attribution_limit": (
+            "selected requests only; phase boundaries can include scheduler and driver gaps; "
+            "TID is the recording thread, not proof of runqueue wait or causal delay"
+        ),
+    }
+    summary["request_trace_attribution"] = {
+        "traced_requests": len(rows), "matched_retained_requests": matched,
+        "requests_truncated": snapshot["requests_truncated"],
+        "events_dropped_requests": sum(row["events_dropped"] for row in rows),
+        "complete_requests": sum(row["complete"] for row in rows),
+        "attribution_limit": report["attribution_limit"],
+    }
+    return report
 
 
 def throttled_share(trace, instants):
@@ -647,7 +896,7 @@ def slowest_vs_throttle(manifest):
     gap between the two suggests throttling is what slowed them.
     """
     quota = manifest.get("cpu_quota") or {}
-    start = (manifest.get("result") or {}).get("start_monotonic_ns")
+    start = monotonic_origin_ns(manifest.get("result") or {})
     if start is None:
         return None
     # Event times are offsets from the workload's start; the cgroup readings
@@ -671,6 +920,106 @@ def slowest_vs_throttle(manifest):
     }
 
 
+def schedstat_vs_requests(summary, statistics, result):
+    """Associate whole TID intervals overlapping each retained request.
+
+    This is deliberately not a per-request on-CPU or runqueue decomposition.
+    A TID's counters cover the complete sampling interval, and several requests
+    can overlap the same interval. BEAM has no proven common clock mapping yet,
+    so only its process-wide TID totals are reported.
+    """
+    unavailable = {
+        "version": 1,
+        "available": False,
+        "status": statistics.get("status"),
+        "reason": "BEAM monotonic clock mapping is not established; only TID totals are available"
+                  if result.get("environment", {}).get("runtime") == "beam"
+                  else "Wings CLOCK_MONOTONIC request mapping or schedstat observations unavailable",
+        "attribution_limit": "whole intervals only; no exact wakeup-to-claim latency",
+    }
+    start_ns = monotonic_origin_ns(result)
+    if (statistics.get("status") != "ok" or start_ns is None
+            or result.get("environment", {}).get("runtime") != "wings"):
+        return unavailable
+    intervals = statistics.get("intervals", [])
+    if not intervals:
+        return unavailable
+    activity = {}
+    for thread in statistics["threads"]:
+        for interval, cpu_ns, wait_ns, timeslices in thread["samples"]:
+            row = activity.setdefault(interval, [])
+            row.append({"tid": thread["tid"], "role": thread["role"],
+                        "cpu_ns": cpu_ns, "runqueue_wait_ns": wait_ns,
+                        "timeslices": timeslices})
+    starts = [interval[0] for interval in intervals]
+
+    def annotate(request):
+        begin = start_ns + request["sent_ns"]
+        end = start_ns + request["observed_ns"]
+        index = max(0, bisect.bisect_right(starts, begin) - 1)
+        selected = []
+        overlap_ns = 0
+        role_totals = {}
+        tids = set()
+        while index < len(intervals) and intervals[index][0] <= end:
+            t0, t1 = intervals[index]
+            if t1 >= begin and t0 <= end:
+                selected.append(index)
+                overlap_ns += max(0, min(end, t1) - max(begin, t0))
+                for row in activity.get(index, []):
+                    tids.add(row["tid"])
+                    totals = role_totals.setdefault(row["role"], {
+                        "cpu_ns": 0, "runqueue_wait_ns": 0, "timeslices": 0})
+                    totals["cpu_ns"] += row["cpu_ns"]
+                    totals["runqueue_wait_ns"] += row["runqueue_wait_ns"]
+                    totals["timeslices"] += row["timeslices"]
+            index += 1
+        if not selected:
+            request["schedstat"] = {"covered": False}
+            return
+        request["schedstat"] = {
+            "covered": True,
+            "interval_indexes": selected,
+            "request_interval_overlap_ns": overlap_ns,
+            "tids": sorted(tids),
+            "whole_interval_by_role": role_totals,
+        }
+
+    requests = summary.get("slowest_requests", []) + summary.get("ordinary_requests", [])
+    for request in requests:
+        annotate(request)
+
+    def group(items):
+        covered = [request["schedstat"] for request in items if request["schedstat"]["covered"]]
+        worker_wait = sum(row["whole_interval_by_role"].get("wings_worker", {}).get("runqueue_wait_ns", 0)
+                          for row in covered)
+        with_wait = sum(row["whole_interval_by_role"].get("wings_worker", {}).get("runqueue_wait_ns", 0) > 0
+                        for row in covered)
+        return {
+            "requests": len(items), "covered": len(covered),
+            "with_worker_wait_in_overlap": with_wait,
+            "worker_wait_overlap_share": with_wait / len(covered) if covered else None,
+            "whole_interval_worker_runqueue_wait_ns": worker_wait,
+            "max_whole_interval_worker_runqueue_wait_ns": max(
+                (row["whole_interval_by_role"].get("wings_worker", {}).get("runqueue_wait_ns", 0)
+                 for row in covered), default=0),
+        }
+
+    return {
+        "version": 1,
+        "available": True,
+        "complete": not statistics.get("threads_truncated", False),
+        "clock": "Wings start_monotonic_ns plus request offsets; Python/Linux CLOCK_MONOTONIC",
+        "interval_target_ns": statistics.get("target_interval_ns"),
+        "slowest": group(summary.get("slowest_requests", [])),
+        "ordinary": group(summary.get("ordinary_requests", [])),
+        "attribution_limit": (
+            "counters are whole sampling intervals shared by requests; tids identify active threads, "
+            "not the thread that executed a particular request; runqueue wait is not exact wakeup latency"
+        ),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description="Paired open-loop Wings vs BEAM experiment")
     parser.add_argument("--case", choices=CASES, required=True)
@@ -680,13 +1029,48 @@ def main():
     parser.add_argument("--warmup-seconds", type=int, default=30)
     parser.add_argument("--sample-seconds", type=int, default=60)
     parser.add_argument("--repetitions", type=int, default=5)
+    parser.add_argument("--disable-memory-sampler", action="store_true",
+                        help="disable per-second memory/cgroup snapshots for observer A/B; invalidates memory acceptance")
+    parser.add_argument("--disable-fine-throttle-sampler", action="store_true",
+                        help="disable the 10 ms cgroup throttle reader for observer A/B")
+    parser.add_argument("--thread-schedstat", action="store_true",
+                        help="record Linux per-thread CPU/runqueue-wait deltas at the fine sampling interval")
+    parser.add_argument("--request-trace-targets",
+                        help="comma-separated request sequence labels to trace in Wings; diagnostic rerun only")
+    parser.add_argument("--request-trace-stride", type=int,
+                        help="trace Wings request labels divisible by this stride; diagnostic rerun only")
+    parser.add_argument("--request-trace-max", type=int,
+                        help="maximum selected Wings requests, 1..64 (default 64)")
     measure_cpu.add_arguments(parser)
     arguments = parser.parse_args()
     warmup_s = arguments.warmup_seconds
     sample_s = arguments.sample_seconds
     reps = arguments.repetitions
     require(1 <= warmup_s <= 60 and 1 <= sample_s <= 120 and 1 <= reps <= 10, "invalid window/repetitions")
+    request_trace = None
+    if (arguments.request_trace_targets is not None or arguments.request_trace_stride is not None
+            or arguments.request_trace_max is not None):
+        require(arguments.request_trace_targets is None or arguments.request_trace_stride is None,
+                "request trace targets and stride are mutually exclusive")
+        if arguments.request_trace_targets is not None:
+            try:
+                targets = [int(value.strip()) for value in arguments.request_trace_targets.split(",")]
+            except ValueError:
+                raise ValueError("invalid request trace target sequence") from None
+            require(1 <= len(targets) <= 64 and all(0 < value < 2**64 for value in targets)
+                    and len(set(targets)) == len(targets), "request trace targets require 1..64 unique positive sequences")
+            request_trace = {"targets": targets}
+        else:
+            require(arguments.request_trace_stride is not None,
+                    "request trace max requires targets or stride")
+            require(arguments.request_trace_stride > 0,
+                    "request trace stride requires a positive integer")
+            request_trace = {"stride": arguments.request_trace_stride}
+        if arguments.request_trace_max is not None:
+            require(1 <= arguments.request_trace_max <= 64, "request trace max must be 1..64")
+            request_trace["max_requests"] = arguments.request_trace_max
     cpu_control = measure_cpu.from_arguments(arguments)
+    require(not arguments.thread_schedstat or platform.system() == "Linux", "thread schedstat requires native Linux")
     require(platform.system() in ("Darwin", "Linux"), "supported measurement OS")
     require(aot.PROFILE == "release", "WINGS_PROFILE=release required")
     require(platform.machine() in ("arm64", "aarch64", "x86_64"), "measurement architecture")
@@ -702,13 +1086,18 @@ def main():
     shutil.copy2(aot.ROOT / "scripts/measure_memory.c", frozen / "measure_memory.c")
     memory_probe = frozen / "measure_memory"
     memory_setup = {"status": "running"}
+    memory_build = None
+    memory_preflight = {"status": "disabled"}
     try:
-        memory_build = measure_memory.build(frozen / "measure_memory.c", memory_probe)
-        # Setup-only: the freshly built probe's first execution can exceed the
-        # 2-second in-measurement snapshot deadline; preflight uses the same
-        # 30-second tool budget as the probe build. Measured samples keep 2s.
-        memory_preflight = measure_memory.snapshot(os.getpid(), memory_probe, timeout=30)
-        memory_setup.update({"status": "ok", "command": memory_build})
+        if arguments.disable_memory_sampler:
+            memory_setup = {"status": "disabled", "reason": "--disable-memory-sampler; memory acceptance is invalid"}
+        else:
+            memory_build = measure_memory.build(frozen / "measure_memory.c", memory_probe)
+            # Setup-only: the freshly built probe's first execution can exceed the
+            # 2-second in-measurement snapshot deadline; preflight uses the same
+            # 30-second tool budget as the probe build. Measured samples keep 2s.
+            memory_preflight = measure_memory.snapshot(os.getpid(), memory_probe, timeout=30)
+            memory_setup.update({"status": "ok", "command": memory_build})
     except BaseException as error:
         memory_setup.update({"status": "invalid_experiment", "error": str(error)})
         raise
@@ -748,6 +1137,10 @@ def main():
         "limits": {"cpu_seconds": 240, "wall_seconds": warmup_s + sample_s + 40, "stage_seconds": warmup_s + sample_s + 30,
                    "file_bytes": MAX_TRACE, "observed_rss_stop_bytes": MAX_RSS},
         "memory_probe_build": memory_build,
+        "observers": {"memory": not arguments.disable_memory_sampler,
+                      "fine_throttle": not arguments.disable_fine_throttle_sampler,
+                      "thread_schedstat": arguments.thread_schedstat,
+                      "request_trace": request_trace},
         "cpu_quota_preflight": None if cpu_control is None else cpu_control.initial,
         "memory_scope": "driver plus captured descendants; census/probe helpers excluded from tree totals; host compressor/swap not attributed to VM; non-atomic samples",
     }
@@ -777,6 +1170,10 @@ def main():
                     cpu_control=cpu_control,
                     warmup_seconds=warmup_s,
                     sample_seconds=sample_s,
+                    memory_sampling=not arguments.disable_memory_sampler,
+                    fine_throttle_sampling=not arguments.disable_fine_throttle_sampler,
+                    thread_schedstat=arguments.thread_schedstat,
+                    request_trace=request_trace,
                     validator=lambda p, n, r, res: validate_trace(p, n, r, res, warmup_seconds=warmup_s, sample_seconds=sample_s),
                 )
                 results.append({"runtime": runtime, "repetition": repetition + 1, **result["summary"],
@@ -784,6 +1181,8 @@ def main():
                                 "platform_memory": result["platform_memory"],
                                 "native_ledger": result["result"].get("native_ledger"),
                                 "scheduler_latencies": result["result"].get("scheduler_latencies"),
+                                "thread_schedstat": result.get("thread_schedstat"),
+                                "request_trace": result.get("request_trace"),
                                 "cpu_throttle": throttle_delta(result),
                                 "slowest_vs_throttle": slowest_vs_throttle(result),
                                 "slowest_vs_trace_flush": slowest_vs_trace_flush(result)})
@@ -811,15 +1210,21 @@ def main():
             )
         w_svc_p99 = py_stats.median(r["service_latency"]["p99_ns"] for r in wings_runs)
         b_svc_p99 = py_stats.median(r["service_latency"]["p99_ns"] for r in beam_runs)
-        w_mem = py_stats.median(footprint_metric_bytes(r) for r in wings_runs)
-        b_mem = py_stats.median(footprint_metric_bytes(r) for r in beam_runs)
+        if arguments.disable_memory_sampler:
+            w_mem = b_mem = None
+        else:
+            w_mem = py_stats.median(footprint_metric_bytes(r) for r in wings_runs)
+            b_mem = py_stats.median(footprint_metric_bytes(r) for r in beam_runs)
         throughput_ok = wings_tail_ok and w_rps >= b_rps
         service_p99_ok = wings_tail_ok and (
             w_svc_p99 <= max(100_000, int(b_svc_p99 * 4))
             if arguments.case == "hot-queue"
             else w_svc_p99 <= 20_000_000
         )
-        memory_ok = w_mem < b_mem
+        memory_ok = (not arguments.disable_memory_sampler
+                     and all(r["platform_memory"].get("all_samples_complete") for r in results)
+                     and w_mem is not None and b_mem is not None and w_mem > 0 and b_mem > 0
+                     and w_mem < b_mem)
         comparison = {
             "wings_clean_runs": wings_clean,
             "beam_clean_runs": beam_clean,
@@ -832,14 +1237,22 @@ def main():
             "throughput_gate_passed": throughput_ok,
             "service_latency_gate_passed": service_p99_ok,
             "memory_gate_passed": memory_ok,
+            "memory_gate_applicable": not arguments.disable_memory_sampler,
         }
         points.append({"rate": rate, "saturated_or_tail_failed": saturated, "comparison": comparison, "runs": results})
-        dual_gate_ok = throughput_ok and service_p99_ok and memory_ok
+        dual_gate_ok = (throughput_ok and service_p99_ok and memory_ok
+                        and request_trace is None)
         report = {
             "case": arguments.case,
             "warmup_seconds": warmup_s,
             "sample_seconds": sample_s,
             "repetitions": reps,
+            "observers": environment["observers"],
+            "memory_acceptance_enabled": not arguments.disable_memory_sampler,
+            "memory_gate_applicable": not arguments.disable_memory_sampler,
+            "request_trace_diagnostic": request_trace is not None,
+            "acceptance_note": ("request-trace runs are diagnostic and cannot prove the paired performance gate"
+                                if request_trace is not None else None),
             "cpu_quota_enforced": cpu_control is not None,
             "points": points,
             "scan_requested": arguments.scan,

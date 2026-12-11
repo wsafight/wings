@@ -106,6 +106,156 @@ def from_arguments(arguments):
     return CpuQuota(group, mount, path, quota, period)
 
 
+def schedstat(text):
+    fields = text.split()
+    if len(fields) != 3:
+        raise ValueError("invalid per-thread schedstat")
+    return tuple(number(field) for field in fields)
+
+
+class ThreadSchedstat:
+    """Bounded per-TID CPU/runqueue-wait deltas sampled on the driver thread.
+
+    Each sample row points at a global wall-clock interval. The values cover
+    the whole interval, so request attribution is intentionally coarse at the
+    sampling interval and does not claim an exact wakeup-to-claim delay.
+    """
+
+    MAX_THREADS = 64
+    MAX_INTERVALS = 100_000
+    DISCOVER_EVERY = 100
+
+    def __init__(self, pid, *, proc_root=Path("/proc"), interval_ns=10_000_000,
+                 clock=time.monotonic_ns, runtime="wings"):
+        if runtime not in ("wings", "beam"):
+            raise ValueError("invalid schedstat runtime")
+        self.pid = pid
+        self.proc_root = Path(proc_root)
+        self.interval_ns = interval_ns
+        self.clock = clock
+        self.runtime = runtime
+        self.intervals = []
+        self.threads = {}
+        self.truncated = False
+        self.task_root_missing = False
+        self.error = None
+        self.last_at = None
+        self.tick = 0
+
+    def role(self, tid, comm):
+        if self.runtime == "beam":
+            return "beam_thread"
+        if tid == self.pid:
+            return "driver"
+        if comm.startswith("wings-worker-"):
+            return "wings_worker"
+        if comm == "wings-deadline-shared":
+            return "wings_timer"
+        return "other"
+
+    def discover(self):
+        task_root = self.proc_root / str(self.pid) / "task"
+        candidates = []
+        try:
+            entries = list(task_root.iterdir())
+        except FileNotFoundError:
+            if not self.threads:
+                raise
+            # The child can exit between the last stdout read and sampler
+            # shutdown. Existing TID rows remain useful; each schedstat read
+            # below marks the corresponding thread inactive.
+            self.task_root_missing = True
+            for state in self.threads.values():
+                state["active"] = False
+            return
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            tid = int(entry.name)
+            if tid in self.threads:
+                continue
+            try:
+                comm = read(entry / "comm", 128).strip()
+            except FileNotFoundError:
+                continue
+            role = self.role(tid, comm)
+            priority = {"driver": 0, "wings_worker": 1, "wings_timer": 2,
+                        "beam_thread": 1, "other": 3}[role]
+            candidates.append((priority, tid, comm, role))
+        candidates.sort()
+        for _priority, tid, comm, role in candidates:
+            if len(self.threads) >= self.MAX_THREADS:
+                self.truncated = True
+                break
+            self.threads[tid] = {"comm": comm, "role": role, "previous": None,
+                                 "active": None, "samples": []}
+
+    def sample(self):
+        if self.error is not None:
+            return
+        try:
+            if self.tick % self.DISCOVER_EVERY == 0:
+                self.discover()
+            self.tick += 1
+            now = self.clock()
+            if self.last_at is None:
+                self.last_at = now
+                return
+            if now < self.last_at:
+                raise ValueError("schedstat clock moved backwards")
+            if len(self.intervals) >= self.MAX_INTERVALS:
+                raise ValueError("too many schedstat intervals")
+            interval = len(self.intervals)
+            self.intervals.append([self.last_at, now])
+            self.last_at = now
+            for tid, state in list(self.threads.items()):
+                path = self.proc_root / str(self.pid) / "task" / str(tid) / "schedstat"
+                try:
+                    current = schedstat(read(path, 4096))
+                except FileNotFoundError:
+                    state["active"] = False
+                    state["previous"] = None
+                    continue
+                state["active"] = True
+                previous = state["previous"]
+                state["previous"] = current
+                if previous is None:
+                    continue
+                deltas = tuple(current[index] - previous[index] for index in range(3))
+                if any(value < 0 for value in deltas):
+                    raise ValueError("per-thread schedstat regressed")
+                if any(deltas):
+                    state["samples"].append([interval, *deltas])
+        except (OSError, ValueError) as error:
+            self.error = str(error)
+
+    def statistics(self):
+        threads = []
+        for tid, state in sorted(self.threads.items()):
+            cpu = wait = slices = 0
+            for _interval, cpu_delta, wait_delta, slice_delta in state["samples"]:
+                cpu += cpu_delta
+                wait += wait_delta
+                slices += slice_delta
+            threads.append({
+                "tid": tid, "comm": state["comm"], "role": state["role"],
+                "active": state.get("active"), "cpu_ns": cpu, "runqueue_wait_ns": wait,
+                "timeslices": slices, "samples": state["samples"],
+            })
+        return {
+            "version": 1, "status": "error" if self.error else "ok", "error": self.error,
+            "runtime": self.runtime,
+            "scope": "per_thread_schedstat_deltas; whole-interval attribution, not exact wakeup latency",
+            "clock": "Linux CLOCK_MONOTONIC via time.monotonic_ns",
+            "target_interval_ns": self.interval_ns,
+            "interval_count": len(self.intervals), "intervals": self.intervals,
+            "thread_limit": self.MAX_THREADS, "threads_truncated": self.truncated,
+            "task_root_missing_after_exit": self.task_root_missing,
+            "sample_rows": sum(len(thread["samples"]) for thread in threads),
+            "threads": threads,
+        }
+
+
 class CpuQuota:
     def __init__(self, group, mount, path, quota, period):
         self.group = group.resolve(strict=True)

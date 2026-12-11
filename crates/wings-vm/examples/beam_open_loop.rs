@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use wings_abi::ValueType;
 use wings_vm::{
-    IngressRequest, RequestOutcome, ResourceAccount, Resources, ScalarModule, Scheduler,
-    SchedulerConfig, SchedulerContentionMetrics, SchedulerContentionStatistics, SchedulerHandle,
-    SchedulerLockMetrics, StackPool, WingsAllocator, native_memory_ledger,
+    IngressRequest, RequestOutcome, RequestTraceConfig, ResourceAccount, Resources, ScalarModule,
+    Scheduler, SchedulerConfig, SchedulerContentionMetrics, SchedulerContentionStatistics,
+    SchedulerHandle, SchedulerLockMetrics, StackPool, WingsAllocator, native_memory_ledger,
 };
 
 #[global_allocator]
@@ -415,6 +415,38 @@ fn monotonic_ns() -> u64 {
     now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
+fn request_trace_config() -> Result<Option<RequestTraceConfig>, String> {
+    let targets = std::env::var("WINGS_REQUEST_TRACE_TARGETS");
+    let stride = std::env::var("WINGS_REQUEST_TRACE_STRIDE");
+    if targets.is_err() && stride.is_err() {
+        return Ok(None);
+    }
+    if targets.is_ok() && stride.is_ok() {
+        return Err("set only one request trace selector".into());
+    }
+    let mut config = RequestTraceConfig::default();
+    if let Ok(raw) = targets {
+        let mut selected = Vec::new();
+        for value in raw.split(',') {
+            if value.is_empty() {
+                return Err("invalid request trace target list".into());
+            }
+            selected.push(number(value)?);
+        }
+        config = config.with_targets(&selected)?;
+    }
+    if let Ok(raw) = stride {
+        config.sample_stride = number(&raw)?;
+        if config.sample_stride == 0 {
+            return Err("request trace stride must be positive".into());
+        }
+    }
+    if let Ok(raw) = std::env::var("WINGS_REQUEST_TRACE_MAX") {
+        config.max_requests = usize::try_from(number(&raw)?).map_err(|_| "request trace max")?;
+    }
+    Ok(Some(config))
+}
+
 fn remaining(deadline: Instant, stage: &str) -> Result<Duration, String> {
     let duration = deadline.saturating_duration_since(Instant::now());
     if duration.is_zero() {
@@ -513,12 +545,14 @@ fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result
         return Err("open-loop artifact schema mismatch".into());
     }
     let tenant = vm.tenant_accounted(limits())?;
+    let request_trace = request_trace_config()?;
     let scheduler = Scheduler::new(
         &tenant,
         SchedulerConfig {
             capacity: workload.actors,
             requests: PENDING,
             lock_statistics: workload.observe_locks,
+            request_trace,
             ..SchedulerConfig::default()
         },
     )?;
@@ -569,6 +603,7 @@ fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result
             }
         }
     }
+    handle.enable_request_trace();
     let mut pending = Vec::with_capacity(PENDING);
     let mut cursor = 0;
     let mut committed = vec![0i64; workload.actors];
@@ -589,6 +624,7 @@ fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result
     if let Recorder::Measure(writer) = &mut recorder {
         writer.started = Some(start);
     }
+    let start_monotonic_offset_ns = elapsed(start);
     let start_monotonic_ns = monotonic_ns();
     let mut next = 0;
     let mut sampling = false;
@@ -754,6 +790,8 @@ fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result
     // slow slice, a late wakeup or a long GC pause.
     let scheduler_latencies =
         serde_json::to_value(handle.metrics().latencies).map_err(|error| error.to_string())?;
+    let request_trace =
+        serde_json::to_value(handle.request_trace_snapshot()).map_err(|error| error.to_string())?;
     drop(scheduler);
     let statistics = if workload.observe_locks {
         Some(lock_statistics(&handle, &committed)?)
@@ -771,8 +809,10 @@ fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result
         "message_bytes": 32, "samples": samples, "committed": committed,
         "states_verified": true, "resources_released": true,
         "scheduler_latencies": scheduler_latencies,
+        "request_trace": request_trace,
         "trace_recorder": trace_recorder,
         "start_monotonic_ns": start_monotonic_ns,
+        "start_monotonic_offset_ns": start_monotonic_offset_ns,
         "bootstrap_bytes": bootstrap.bytes, "remaining_bytes": vm.used().bytes,
         "native_ledger": {
             "vm_ledger_bytes": native_ledger.vm_ledger_bytes,
