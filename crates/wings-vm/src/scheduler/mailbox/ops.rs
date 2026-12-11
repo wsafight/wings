@@ -274,12 +274,6 @@ impl SharedMailbox {
         };
         message.reply.trace(
             &self.inner.replies,
-            crate::request_trace::PHASE_WORKER_CLAIM,
-            None,
-            0,
-        );
-        message.reply.trace(
-            &self.inner.replies,
             crate::request_trace::PHASE_ENVELOPE_POP,
             None,
             0,

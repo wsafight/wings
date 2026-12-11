@@ -661,7 +661,7 @@ def write_thread_schedstat(destination, statistics):
 
 REQUEST_TRACE_PHASES = {
     "admission", "send_return", "mailbox_publish", "ready_noop", "ready_enqueue",
-    "worker_claim", "envelope_pop", "slice_begin", "slice_end", "reply_publish", "observed",
+    "envelope_pop", "slice_begin", "slice_end", "reply_publish", "observed",
 }
 
 
@@ -710,11 +710,15 @@ def request_trace_rows(snapshot, start_ns):
         require(type(events) is list and len(events) <= 24, "request trace events")
         by_phase = {}
         tids = set()
+        previous_at = None
         for event in events:
             require(type(event) is dict and event["phase"] in REQUEST_TRACE_PHASES,
                     "request trace phase")
             at_ns = integer(event["at_ns"], 1)
             require(at_ns >= start_ns, "request trace clock origin")
+            require(previous_at is None or at_ns >= previous_at,
+                    "request trace event order")
+            previous_at = at_ns
             integer(event["tid"])
             integer(event["detail"])
             require(event["worker"] is None or integer(event["worker"]) >= 0,
@@ -724,24 +728,31 @@ def request_trace_rows(snapshot, start_ns):
         first = {phase: min(values) for phase, values in by_phase.items()}
         last = {phase: max(values) for phase, values in by_phase.items()}
 
-        def elapsed(from_phase, to_phase, *, first_end=False):
-            if from_phase not in first or to_phase not in first:
+        def elapsed(from_phase, to_phase, *, start="first", end="last"):
+            starts = first if start == "first" else last
+            ends = first if end == "first" else last
+            if from_phase not in starts or to_phase not in ends:
                 return None
-            end = first[to_phase] if first_end else last[to_phase]
-            duration = end - first[from_phase]
+            duration = ends[to_phase] - starts[from_phase]
             require(duration >= 0, "request trace phase order")
             return duration
 
         durations = {
-            "admission_to_mailbox_publish_ns": elapsed("admission", "mailbox_publish"),
-            "mailbox_to_worker_claim_ns": elapsed("mailbox_publish", "worker_claim"),
-            "ready_to_worker_claim_ns": elapsed("ready_enqueue", "worker_claim"),
-            "claim_to_pop_ns": elapsed("worker_claim", "envelope_pop"),
-            "pop_to_slice_begin_ns": elapsed("envelope_pop", "slice_begin"),
-            "first_slice_ns": elapsed("slice_begin", "slice_end", first_end=True),
-            "slice_end_to_reply_ns": elapsed("slice_end", "reply_publish"),
-            "reply_to_observed_ns": elapsed("reply_publish", "observed"),
-            "admission_to_observed_ns": elapsed("admission", "observed"),
+            "admission_to_mailbox_publish_ns": elapsed(
+                "admission", "mailbox_publish", end="first"),
+            "mailbox_to_envelope_pop_ns": elapsed(
+                "mailbox_publish", "envelope_pop", end="first"),
+            "ready_to_envelope_pop_ns": elapsed(
+                "ready_enqueue", "envelope_pop", end="first"),
+            "envelope_pop_to_first_slice_begin_ns": elapsed(
+                "envelope_pop", "slice_begin", end="first"),
+            "first_slice_ns": elapsed("slice_begin", "slice_end", end="first"),
+            "last_slice_end_to_reply_ns": elapsed(
+                "slice_end", "reply_publish", start="last", end="first"),
+            "reply_to_observed_ns": elapsed(
+                "reply_publish", "observed", end="first"),
+            "admission_to_observed_ns": elapsed(
+                "admission", "observed", end="first"),
         }
         rows.append({
             "sequence": label, "trace_id": trace_id,

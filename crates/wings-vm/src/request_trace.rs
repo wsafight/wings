@@ -20,7 +20,6 @@ pub(crate) const PHASE_SEND_RETURN: u8 = 2;
 pub(crate) const PHASE_MAILBOX_PUBLISH: u8 = 3;
 pub(crate) const PHASE_READY_NOOP: u8 = 4;
 pub(crate) const PHASE_READY_ENQUEUE: u8 = 5;
-pub(crate) const PHASE_WORKER_CLAIM: u8 = 6;
 pub(crate) const PHASE_ENVELOPE_POP: u8 = 7;
 pub(crate) const PHASE_SLICE_BEGIN: u8 = 8;
 pub(crate) const PHASE_SLICE_END: u8 = 9;
@@ -336,7 +335,6 @@ fn phase_name(phase: u8) -> &'static str {
         PHASE_MAILBOX_PUBLISH => "mailbox_publish",
         PHASE_READY_NOOP => "ready_noop",
         PHASE_READY_ENQUEUE => "ready_enqueue",
-        PHASE_WORKER_CLAIM => "worker_claim",
         PHASE_ENVELOPE_POP => "envelope_pop",
         PHASE_SLICE_BEGIN => "slice_begin",
         PHASE_SLICE_END => "slice_end",

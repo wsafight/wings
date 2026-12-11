@@ -562,6 +562,15 @@ pub(super) fn finish_process(
     }
     drop(mailbox);
     if let Some((slot, generation, outcome)) = external_reply {
+        // Failed and stopping actors reach this delayed completion path.
+        // Keep its phase ordering identical to the healthy fast path.
+        shared.replies.record_trace(
+            slot,
+            generation,
+            crate::request_trace::PHASE_REPLY_PUBLISH,
+            Some(index),
+            0,
+        );
         shared.replies.complete(slot, generation, outcome);
     }
     if let Some((mut publisher, reason)) = termination {

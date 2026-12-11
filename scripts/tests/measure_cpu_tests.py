@@ -2,6 +2,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import measure_cpu
 
@@ -50,7 +51,7 @@ class ThreadSchedstatTests(unittest.TestCase):
         self.proc.thread(100, "beam_open_loop")
         self.proc.thread(101, "wings-worker-0")
         self.proc.thread(102, "wings-worker-1")
-        self.proc.thread(103, "wings-deadline-shared")
+        self.proc.thread(103, "wings-deadline-")
         trace = self.sampler()
         self.assertEqual(trace.statistics()["status"], "ok")
         self.assertEqual(trace.threads[100]["role"], "driver")
@@ -69,6 +70,37 @@ class ThreadSchedstatTests(unittest.TestCase):
         self.assertEqual(thread["timeslices"], 2)
         self.assertEqual(statistics["intervals"][1], [1_010_000_000, 1_020_000_000])
         self.assertEqual(statistics["sample_rows"], 1)
+
+    def test_interval_clock_is_read_after_per_tid_schedstat_reads(self):
+        self.proc.thread(100, "driver")
+        trace = self.sampler()
+        original_read = measure_cpu.read
+
+        def advancing_read(path, maximum=65536):
+            text = original_read(path, maximum)
+            if str(path).endswith("schedstat"):
+                self.now += 7
+            return text
+
+        self.now = 2_000_000_000
+        with patch.object(measure_cpu, "read", side_effect=advancing_read):
+            trace.sample()
+        statistics = trace.statistics()
+        self.assertEqual(statistics["status"], "ok")
+        self.assertEqual(statistics["intervals"], [[1_000_000_000, 2_000_000_007]])
+
+    def test_statistics_during_an_active_sample_returns_a_bounded_error(self):
+        self.proc.thread(100, "driver")
+        trace = self.sampler()
+        trace._lock.acquire()
+        try:
+            statistics = trace.statistics()
+        finally:
+            trace._lock.release()
+        self.assertEqual(statistics["status"], "error")
+        self.assertIn("active", statistics["error"])
+        self.assertEqual(statistics["threads"], [])
+        self.assertEqual(statistics["intervals"], [])
 
     def test_marks_a_disappeared_tid_inactive_without_regression(self):
         self.proc.thread(100, "driver")
@@ -98,7 +130,7 @@ class ThreadSchedstatTests(unittest.TestCase):
     def test_thread_limit_prioritizes_driver_and_workers(self):
         self.proc.thread(100, "driver")
         self.proc.thread(101, "wings-worker-0")
-        self.proc.thread(102, "wings-deadline-shared")
+        self.proc.thread(102, "wings-deadline-")
         for tid in range(200, 270):
             self.proc.thread(tid, "other")
         trace = self.sampler()

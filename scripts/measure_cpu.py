@@ -2,6 +2,7 @@ import os
 from pathlib import Path, PurePosixPath
 import platform
 import re
+import threading
 import time
 
 
@@ -116,9 +117,10 @@ def schedstat(text):
 class ThreadSchedstat:
     """Bounded per-TID CPU/runqueue-wait deltas sampled on the driver thread.
 
-    Each sample row points at a global wall-clock interval. The values cover
-    the whole interval, so request attribution is intentionally coarse at the
-    sampling interval and does not claim an exact wakeup-to-claim delay.
+    Each sample row points at a global wall-clock interval ending after the
+    procfs reads. Values are per-TID deltas since that TID's previous read, so
+    request attribution is intentionally coarse and does not claim an exact
+    wakeup-to-claim delay.
     """
 
     MAX_THREADS = 64
@@ -141,6 +143,7 @@ class ThreadSchedstat:
         self.error = None
         self.last_at = None
         self.tick = 0
+        self._lock = threading.Lock()
 
     def role(self, tid, comm):
         if self.runtime == "beam":
@@ -149,7 +152,8 @@ class ThreadSchedstat:
             return "driver"
         if comm.startswith("wings-worker-"):
             return "wings_worker"
-        if comm == "wings-deadline-shared":
+        # Linux task comm is truncated to 15 bytes: wings-deadline-.
+        if comm.startswith("wings-deadline-"):
             return "wings_timer"
         return "other"
 
@@ -191,23 +195,22 @@ class ThreadSchedstat:
                                  "active": None, "samples": []}
 
     def sample(self):
+        with self._lock:
+            self._sample_locked()
+
+    def _sample_locked(self):
         if self.error is not None:
             return
         try:
             if self.tick % self.DISCOVER_EVERY == 0:
                 self.discover()
             self.tick += 1
-            now = self.clock()
             if self.last_at is None:
-                self.last_at = now
+                self.last_at = self.clock()
                 return
-            if now < self.last_at:
-                raise ValueError("schedstat clock moved backwards")
             if len(self.intervals) >= self.MAX_INTERVALS:
                 raise ValueError("too many schedstat intervals")
             interval = len(self.intervals)
-            self.intervals.append([self.last_at, now])
-            self.last_at = now
             for tid, state in list(self.threads.items()):
                 path = self.proc_root / str(self.pid) / "task" / str(tid) / "schedstat"
                 try:
@@ -225,35 +228,67 @@ class ThreadSchedstat:
                 if any(value < 0 for value in deltas):
                     raise ValueError("per-thread schedstat regressed")
                 if any(deltas):
+                    assert interval is not None
                     state["samples"].append([interval, *deltas])
+            # Timestamp after the proc reads. Each TID delta still spans its
+            # own previous-read to current-read interval, not this exact global
+            # interval; request association remains deliberately coarse.
+            now = self.clock()
+            previous_at = self.last_at
+            if previous_at is None:
+                self.last_at = now
+                return
+            if now < previous_at:
+                raise ValueError("schedstat clock moved backwards")
+            self.intervals.append([previous_at, now])
+            self.last_at = now
         except (OSError, ValueError) as error:
             self.error = str(error)
 
     def statistics(self):
-        threads = []
-        for tid, state in sorted(self.threads.items()):
-            cpu = wait = slices = 0
-            for _interval, cpu_delta, wait_delta, slice_delta in state["samples"]:
-                cpu += cpu_delta
-                wait += wait_delta
-                slices += slice_delta
-            threads.append({
-                "tid": tid, "comm": state["comm"], "role": state["role"],
-                "active": state.get("active"), "cpu_ns": cpu, "runqueue_wait_ns": wait,
-                "timeslices": slices, "samples": state["samples"],
-            })
-        return {
-            "version": 1, "status": "error" if self.error else "ok", "error": self.error,
-            "runtime": self.runtime,
-            "scope": "per_thread_schedstat_deltas; whole-interval attribution, not exact wakeup latency",
-            "clock": "Linux CLOCK_MONOTONIC via time.monotonic_ns",
-            "target_interval_ns": self.interval_ns,
-            "interval_count": len(self.intervals), "intervals": self.intervals,
-            "thread_limit": self.MAX_THREADS, "threads_truncated": self.truncated,
-            "task_root_missing_after_exit": self.task_root_missing,
-            "sample_rows": sum(len(thread["samples"]) for thread in threads),
-            "threads": threads,
-        }
+        # Sampler shutdown can time out while a read/discover is still active.
+        # Never iterate dictionaries that the surviving thread may mutate.
+        if not self._lock.acquire(blocking=False):
+            error = self.error or "schedstat sampler is active; partial state omitted"
+            return {
+                "version": 1, "status": "error", "error": error,
+                "runtime": self.runtime,
+                "scope": "per_thread_schedstat_deltas; whole-interval attribution, not exact wakeup latency",
+                "clock": "Linux CLOCK_MONOTONIC via time.monotonic_ns",
+                "target_interval_ns": self.interval_ns,
+                "interval_count": 0, "intervals": [],
+                "thread_limit": self.MAX_THREADS, "threads_truncated": False,
+                "task_root_missing_after_exit": False, "sample_rows": 0, "threads": [],
+            }
+        try:
+            threads = []
+            for tid, state in sorted(self.threads.items()):
+                cpu = wait = slices = 0
+                for _interval, cpu_delta, wait_delta, slice_delta in state["samples"]:
+                    cpu += cpu_delta
+                    wait += wait_delta
+                    slices += slice_delta
+                threads.append({
+                    "tid": tid, "comm": state["comm"], "role": state["role"],
+                    "active": state.get("active"), "cpu_ns": cpu, "runqueue_wait_ns": wait,
+                    "timeslices": slices,
+                    "samples": [list(row) for row in state["samples"]],
+                })
+            intervals = [list(interval) for interval in self.intervals]
+            return {
+                "version": 1, "status": "error" if self.error else "ok", "error": self.error,
+                "runtime": self.runtime,
+                "scope": "per_thread_schedstat_deltas; whole-interval attribution, not exact wakeup latency",
+                "clock": "Linux CLOCK_MONOTONIC via time.monotonic_ns",
+                "target_interval_ns": self.interval_ns,
+                "interval_count": len(intervals), "intervals": intervals,
+                "thread_limit": self.MAX_THREADS, "threads_truncated": self.truncated,
+                "task_root_missing_after_exit": self.task_root_missing,
+                "sample_rows": sum(len(thread["samples"]) for thread in threads),
+                "threads": threads,
+            }
+        finally:
+            self._lock.release()
 
 
 class CpuQuota:

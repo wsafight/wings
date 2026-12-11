@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -194,7 +195,7 @@ class SchedstatRequestAttribution(unittest.TestCase):
 
 class RequestTraceArtifact(unittest.TestCase):
     def snapshot(self):
-        phases = ["admission", "mailbox_publish", "ready_enqueue", "worker_claim",
+        phases = ["admission", "mailbox_publish", "ready_enqueue",
                   "envelope_pop", "slice_begin", "slice_end", "reply_publish", "observed"]
         return {
             "version": 1, "clock": "test", "label_argument": 0, "sample_stride": 0,
@@ -219,18 +220,72 @@ class RequestTraceArtifact(unittest.TestCase):
             row = report["requests"][0]
             self.assertTrue(row["complete"])
             self.assertEqual(row["first_offset_ns"]["admission"], 0)
-            self.assertEqual(row["last_offset_ns"]["observed"], 80)
+            self.assertEqual(row["last_offset_ns"]["observed"], 70)
             self.assertEqual(row["durations_ns"]["reply_to_observed_ns"], 10)
             self.assertEqual(row["tids"], [100, 101])
             associated = summary["slowest_requests"][0]["request_trace"]
             self.assertEqual(associated["durations_ns"]["first_slice_ns"], 10)
             self.assertEqual(summary["request_trace_attribution"]["matched_retained_requests"], 1)
 
+    def test_multiple_slices_use_explicit_first_and_last_endpoints(self):
+        snapshot = self.snapshot()
+        offsets = [
+            ("admission", 0), ("mailbox_publish", 1), ("ready_enqueue", 2),
+            ("envelope_pop", 3), ("slice_begin", 10), ("slice_end", 20),
+            ("slice_begin", 30), ("slice_end", 40),
+            ("reply_publish", 50), ("observed", 60),
+        ]
+        snapshot["requests"][0]["events"] = [
+            {"phase": phase, "at_ns": 1000 + offset,
+             "tid": 100, "worker": 0, "detail": 0}
+            for phase, offset in offsets
+        ]
+        row = measure.request_trace_rows(snapshot, 1000)[0]
+        durations = row["durations_ns"]
+        self.assertTrue(row["complete"])
+        self.assertEqual(durations["mailbox_to_envelope_pop_ns"], 2)
+        self.assertEqual(durations["envelope_pop_to_first_slice_begin_ns"], 7)
+        self.assertEqual(durations["first_slice_ns"], 10)
+        self.assertEqual(durations["last_slice_end_to_reply_ns"], 10)
+        self.assertEqual(durations["reply_to_observed_ns"], 10)
+
+    def test_nonmonotonic_events_are_rejected(self):
+        snapshot = self.snapshot()
+        events = snapshot["requests"][0]["events"]
+        events[2]["at_ns"] = events[1]["at_ns"] - 1
+        with self.assertRaises(ValueError):
+            measure.request_trace_rows(snapshot, 1000)
+
     def test_invalid_identity_or_clock_origin_is_rejected(self):
         result = {"start_monotonic_ns": 2000, "request_trace": self.snapshot()}
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(ValueError):
                 measure.write_request_trace(Path(directory) / "run", result, {})
+
+
+class SchedstatShutdown(unittest.TestCase):
+    def test_join_timeout_does_not_iterate_state_owned_by_an_active_sampler(self):
+        trace = measure.measure_cpu.ThreadSchedstat(100, proc_root=Path("/unused"))
+
+        class AliveThread:
+            def join(self, timeout):
+                self.timeout = timeout
+
+            def is_alive(self):
+                return True
+
+        sampler = measure.ThreadSchedstatSampler.__new__(measure.ThreadSchedstatSampler)
+        sampler.stop = threading.Event()
+        sampler.thread = AliveThread()
+        sampler.trace = trace
+        trace._lock.acquire()
+        try:
+            statistics = sampler.close()
+        finally:
+            trace._lock.release()
+        self.assertEqual(statistics["status"], "error")
+        self.assertIn("did not stop", statistics["error"])
+        self.assertEqual(statistics["threads"], [])
 
 
 class SchedstatArtifact(unittest.TestCase):
