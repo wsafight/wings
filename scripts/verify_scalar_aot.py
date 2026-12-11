@@ -1900,7 +1900,7 @@ def main():
         policy = json.loads(example("spawn_policy", spawn_policy).stdout)
         assert policy["record_child_spawned"] is True and policy["resources_released"] is True
         assert policy["scalar_child_bytes_under_wide_parent"] <= policy["scalar_child_bytes"] + 1024
-        print("Spawn policy verified: heap-free parent spawns record-state child; scalar child skips parent heap and wide mailbox; cleanup")
+        print("Spawn policy verified: heap-free parent spawns record-state child; scalar child skips parent heap and wide message quota; cleanup")
 
         multi_bundle = parent / "multi-app"
         command([COMPILER, "build-app", ROOT / "examples/multi-actor-app.wings", "-o", multi_bundle])

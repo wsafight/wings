@@ -129,7 +129,17 @@ fn main() {
         ("budget", vec![], 3, ExecutionFault::BudgetExhausted),
         ("twice", vec![], 128, ExecutionFault::SendRejected),
     ] {
-        let pid = handle.spawn(&module, limits()).unwrap();
+        // The running request plus the one self-send it queues fill the quota,
+        // so a second self-send is rejected.
+        let pid = handle
+            .spawn(
+                &module,
+                Resources {
+                    messages: 2,
+                    ..limits()
+                },
+            )
+            .unwrap();
         let mut reply = request(&handle, &module, pid, name, &arguments, budget);
         assert_eq!(
             reply.wait(Duration::from_secs(60)).unwrap(),

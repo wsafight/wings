@@ -181,7 +181,7 @@ actor SessionManager {
 - **跨 Actor 交互**：
   - `spawn(TargetActor)` 创建子进程并返回 `pid<TargetActor>`；无参 `spawn()` 派生当前 Actor 类型，`self` 指向当前进程，两者均为 `pid<SelfActor>` 类型化引用，可直接收发消息。
   - `target ! msg(args...)` 或 `target.tell(msg(args...))` 发送异步单向消息。消息目标必须是静态类型化的 `pid<Actor>`：裸 `pid` 不携带 Actor 证据，对其直接使用 `!`、`.ask` 或 `send_after` 会在编译期拒绝，而非隐式按当前 Actor 的 handler 表解析。类型化 pid 可隐式放宽存入裸 `pid` 绑定，但裸 `pid` 不可反向收窄为 `pid<Actor>`。
-  - `target.ask(msg(args...), timeout: ms, then: on_done)` 提交非阻塞请求。请求受理后的结果投递给 `on reply on_done(id: req, res: Reply<ReplyType>)`。提交被拒绝（例如邮箱已满）时，调用点触发受管失败，不会投递完成回调。
+  - `target.ask(msg(args...), timeout: ms, then: on_done)` 提交非阻塞请求。请求受理后的结果投递给 `on reply on_done(id: req, res: Reply<ReplyType>)`。提交被拒绝（例如目标消息配额已用尽）时，调用点触发受管失败，不会投递完成回调。
   - pid 的 `==` / `!=` 判等对称：两个操作数类型须在任一方向上兼容（类型相同、`null` 对任意 `pid?`、类型化 pid 对裸 `pid`）；分属不同 Actor 的 pid 不可比较。
 - **延时消息、监控与 Hostcall**：
   - `target.send_after(delay_ms, msg(args...))` 调度延时单向消息；省略接收者的 `send_after(delay_ms, msg(args...))` 以 `self` 为目标。
@@ -254,7 +254,7 @@ actor SessionManager {
        Killed,
      }
      ```
-   - `Reply<T>` 只描述已受理请求的结果。邮箱满等提交失败仍在调用点触发受管失败，不是完成结果。受理后，取消与完成、超时可能竞争；在开放类型化 API 前确定胜出规则并验证。
+   - `Reply<T>` 只描述已受理请求的结果。消息配额耗尽等提交失败仍在调用点触发受管失败，不是完成结果。受理后，取消与完成、超时可能竞争；在开放类型化 API 前确定胜出规则并验证。
    - `monitor` 回调同步升级为 `on on_worker_down(dead: pid<SessionWorker>, reason: ExitReason)`，直接承载类型化退出原因。
 
 #### Phase 3：工程化 — 跨文件模块系统（对应路线图 M1）

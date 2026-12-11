@@ -57,7 +57,7 @@ cargo run -p wings-vm -- serve --trusted target/session-bundle --workers 2 --htt
 cargo run -p wings-vm -- serve --trusted target/session-bundle --workers 2 --tcp 127.0.0.1:9000
 ```
 
-`serve` 还支持 `--actors <1..=2097152>`（默认 `256`）、`--mailbox <1..=256>` 与 `--requests <1..=16384>`，分别调整调度器 Actor 槽位表、入口邮箱与在途请求表容量；`--entry-instances <1..=workers>`（且不超过 `--actors`）将各网络分片绑定到独立的入口 Actor 实例，以利用多个 worker。各实例的 `state` 相互独立，仅适用于无状态或可按分片划分的处理器。
+`serve` 还支持 `--actors <1..=2097152>`（默认 `256`）、`--messages <1..=16384>` 与 `--requests <1..=16384>`，分别调整调度器 Actor 槽位表、入口 Actor 的消息配额（即其邮箱上界）与在途请求表容量；`--entry-instances <1..=workers>`（且不超过 `--actors`）将各网络分片绑定到独立的入口 Actor 实例，以利用多个 worker。各实例的 `state` 相互独立，仅适用于无状态或可按分片划分的处理器。
 
 ### 3. 开发与验证命令
 
