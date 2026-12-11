@@ -72,6 +72,7 @@ pub use preemption::{
 pub use record_reply::{RecordReply, RecordReplyValues};
 pub use reply::{BytesReply, IntListReply, ReplyValue, RequestOutcome, StringReply};
 pub use resources::{Reservation, ResourceAccount, ResourceLevel, Resources};
+pub use scheduler::HandlerLatencySnapshot;
 pub use scheduler::{
     ActorSpawnPolicy, Scheduler, SchedulerChildId, SchedulerConfig, SchedulerContentionMetrics,
     SchedulerContentionStatistics, SchedulerExitReason, SchedulerExitSnapshot, SchedulerHandle,

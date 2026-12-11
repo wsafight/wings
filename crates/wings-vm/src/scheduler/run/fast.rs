@@ -227,7 +227,11 @@ pub(super) fn run_fast_claim(
         let (step_result, handler, max_steps, mut reply, raw_charge, started_at, returned_at) =
             step;
         if let Some(sampled) = sampled {
-            shared.latency.execution_slice.record(sampled.elapsed());
+            let elapsed = sampled.elapsed();
+            shared.latency.execution_slice.record(elapsed);
+            shared
+                .handler_latency
+                .record(index, &mailbox.inner.module, handler, elapsed);
         }
 
         match step_result {

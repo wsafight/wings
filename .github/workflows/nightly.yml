@@ -1,0 +1,47 @@
+name: Nightly Scalar AOT Suite
+
+# The incremental PR check only runs the light AOT smoke. The full scalar AOT
+# suite (every runtime example against compiled artifacts) was last broken by
+# two merged PRs and nobody noticed until it was run by hand, so it runs once a
+# day on the default branch, and on demand.
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  scalar-aot:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: macos-15
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LLVM 23
+        run: ./scripts/install_llvm.sh
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-release-${{ matrix.arch }}
+      - name: Verify runner architecture
+        run: test "$(uname -m)" = "${{ matrix.arch }}"
+      - name: Build release CLI, VM, and examples
+        run: cargo build --release --locked -p wings-compile -p wings-vm --bins --examples
+      - name: Verify full scalar AOT suite (Release)
+        env:
+          WINGS_PROFILE: release
+          WINGS_PREBUILT_EXAMPLES: "1"
+        run: python3 scripts/verify_scalar_aot.py

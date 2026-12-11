@@ -643,6 +643,10 @@ fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result
             Vec::new()
         }
     };
+    // Scheduler-side latency histograms, so a slow request can be matched to a
+    // slow slice, a late wakeup or a long GC pause.
+    let scheduler_latencies =
+        serde_json::to_value(handle.metrics().latencies).map_err(|error| error.to_string())?;
     drop(scheduler);
     let statistics = if workload.observe_locks {
         Some(lock_statistics(&handle, &committed)?)
@@ -659,6 +663,7 @@ fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result
         "rate": workload.rate, "deadline_ns": DEADLINE_NS, "pending_capacity": PENDING,
         "message_bytes": 32, "samples": samples, "committed": committed,
         "states_verified": true, "resources_released": true,
+        "scheduler_latencies": scheduler_latencies,
         "bootstrap_bytes": bootstrap.bytes, "remaining_bytes": vm.used().bytes,
         "native_ledger": {
             "vm_ledger_bytes": native_ledger.vm_ledger_bytes,

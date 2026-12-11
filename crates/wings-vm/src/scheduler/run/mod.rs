@@ -497,7 +497,14 @@ fn run_active_slice(
                 .task
                 .resume_with_fibers(shared.config.slice_steps, fibers);
             if let Some(sampled) = sampled {
-                shared.latency.execution_slice.record(sampled.elapsed());
+                let elapsed = sampled.elapsed();
+                shared.latency.execution_slice.record(elapsed);
+                shared.handler_latency.record(
+                    index,
+                    &active.mailbox.inner.module,
+                    active.handler,
+                    elapsed,
+                );
             }
             if let Some(started_at) = started_at {
                 shared.slice_observations[index].record(

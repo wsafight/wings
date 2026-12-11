@@ -4128,6 +4128,16 @@ fn sampled_latency_histograms_fill_while_actors_run_and_wake() {
     // Nothing asked or timed out, so those stay empty.
     assert_eq!(latencies.ask_lifecycle.count, 0);
     assert_eq!(latencies.ask_timeout_lag.count, 0);
+    // The per-handler table saw the same sampled slices, under the handler's
+    // name.
+    let handlers = handle.metrics().handlers;
+    let add_row = handlers
+        .iter()
+        .find(|row| row.handler == "Add")
+        .expect("a sampled Add slice");
+    assert!(add_row.samples > 0 && add_row.sum_ns > 0 && add_row.max_ns > 0);
+    assert!(add_row.samples <= latencies.execution_slice.count);
+    assert!(add_row.sum_ns <= latencies.execution_slice.sum_ns);
     drop((handle, scheduler, module, tenant));
     assert_eq!(vm.used(), Resources::default());
 }

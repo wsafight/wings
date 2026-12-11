@@ -19,7 +19,7 @@ The repository maintains semantically equivalent Wings and Erlang/OTP workloads 
 
 Automated paired runs in `.github/workflows/benchmark.yml` compare Wings and Erlang/OTP across `hot-queue`, `sparse-256` (10,000 actors), `mixed-4k` (1,000 actors), and `fairness` (101 actors) on both **Linux x86-64 (`ubuntu-24.04`, `cgroup v2` hard CPU quota `cpu.max = 20000 10000`, `cpu.max.burst = 0`, Erlang/OTP 28)** and **macOS AArch64 (`macos-15`, Erlang/OTP 29)**, using 3s warmup / 5s sample × 3 alternating pairs per case.
 
-### Latest Remote CI Snapshot (Run `#47667098303`, commit `d92dc3e`, `rustc 1.100.1`)
+### Latest Remote CI Snapshot (Linux: run `#48770397166`, commit `a4888a7`, 5 pairs; macOS: run `#47667098303`, commit `d92dc3e`, 3 pairs, not re-measured since)
 
 All memory values below use binary mebibytes (`MiB`, `1024²` bytes). Process-tree memory (`PSS` on Linux, `physical footprint` on macOS) includes the Python benchmark driver (~19 MiB baseline); standalone VM numbers come from `WingsAllocator` peak usable heap and `native_memory_ledger` OS footprint.
 
@@ -27,10 +27,10 @@ All memory values below use binary mebibytes (`MiB`, `1024²` bytes). Process-tr
 
 | Workload | Scope | Throughput / CPU Rate (Wings vs. BEAM) | Latency p50 / p99 (Wings vs. BEAM) | Process-Tree Peak PSS (Wings vs. BEAM) | Wings VM Heap / OS | Gate (Clean Runs) |
 |---|---|---|---|---|---|---|
-| `hot-queue` | 1 hot actor, 10,000 RPS | `10,000.0/s` vs. `10,000.0/s` | `1.98 µs / 4.83 µs` vs. `1.65 µs / 8.45 µs` | `25.6 MiB` vs. `70.3 MiB` (`0.36×`) | `1.33 MiB` / `2.41 MiB` | Pass (`3/3` vs. `3/3`) |
-| `sparse-256` | 10,000 actors, 1,000 RPS | `1,000.0/s` vs. `1,000.0/s` | `2.83 µs / 7.46 µs` vs. `3.31 µs / 10.14 µs` | `37.5 MiB` vs. `93.6 MiB` (`0.40×`) | `19.65 MiB` / `21.58 MiB` | Pass (`3/3` vs. `3/3`) |
-| `mixed-4k` | 1,000 actors, 1,000 RPS | `1,000.0/s` vs. `1,000.0/s` | `3.04 µs / 6.88 µs` vs. `3.52 µs / 10.46 µs` | `24.2 MiB` vs. `67.6 MiB` (`0.36×`) | `5.76 MiB` / `3.89 MiB` | Pass (`3/3` vs. `3/3`) |
-| `fairness` | 101 actors, CPU saturation + heartbeat | `1,522.2/s` vs. `61.0/s` (`25.0×`) | `135.4 µs / 362.1 µs` vs. `233.8 µs / 629.6 µs` | `19.9 MiB` vs. `59.3 MiB` (`0.34×`) | `0.31 MiB` / `1.99 MiB` | Pass (`3/3` vs. `3/3`) |
+| `hot-queue` | 1 hot actor, 10,000 RPS | `10,000.0/s` vs. `10,000.0/s` | `2.12 µs / 4.39 µs` vs. `1.70 µs / 9.73 µs` | `16.82 MiB` vs. `59.14 MiB` (`0.28×`) | `0.89 MiB` / `2.42 MiB` | Pass (`5/5` vs. `5/5`) |
+| `sparse-256` | 10,000 actors, 1,000 RPS | `1,000.0/s` vs. `1,000.0/s` | `2.79 µs / 6.34 µs` vs. `3.30 µs / 9.50 µs` | `41.11 MiB` vs. `96.68 MiB` (`0.43×`) | `21.39 MiB` / `23.27 MiB` | Pass (`5/5` vs. `5/5`) |
+| `mixed-4k` | 1,000 actors, 1,000 RPS | `1,000.0/s` vs. `1,000.0/s` | `3.20 µs / 6.40 µs` vs. `3.48 µs / 10.27 µs` | `24.50 MiB` vs. `66.50 MiB` (`0.37×`) | `6.03 MiB` / `4.31 MiB` | Pass (`5/5` vs. `5/5`) |
+| `fairness` | 101 actors, CPU saturation + heartbeat | `2,206.6/s` vs. `61.2/s` (`36.1×`) | `108.26 µs / 250.16 µs` vs. `253.90 µs / 640.38 µs` | `20.19 MiB` vs. `60.26 MiB` (`0.33×`) | `0.51 MiB` / `2.18 MiB` | Pass (`5/5` vs. `5/5`) |
 
 #### macOS AArch64 (`macos-15` Shared Cloud VM Runner, OTP 29)
 
@@ -64,14 +64,14 @@ Aggressive throughput or memory optimizations (superblock check coalescing, fibe
 2. **Attribute Before Changing**: Optional `--observe-locks` reports scheduler mutex wait/hold by phase, worker-thread CPU, and FastSlot/mailbox spin contention (contended acquisitions, failed attempts, yields, and wait time), with configurable power-of-two timing sampling (`SchedulerConfig::lock_statistics_sample_stride`) to keep timing overhead bounded. It preserves direct and batch fast paths. Treat observed runs as diagnostic evidence only, not performance acceptance.
 3. **Paired A/B Validation & Decisive Rollback**: Evaluate each candidate across 5 alternating paired runs measuring throughput, p99/p999, rejections, and platform memory (Linux RSS/PSS, macOS RSS/physical footprint); revert any change that adds complexity without durable gains.
 
-The current workloads do not isolate the cost of many outstanding actor `.ask` requests. Profile throughput and completion/timeout p99 as in-flight requests per shard grow. The shard currently recomputes counts and the next deadline under its lock; consider incremental counters and a deadline index only if that scan is a measured bottleneck.
+The paired workloads do not isolate the cost of many outstanding actor `.ask` requests; `scheduler_asks` (up to 16,000 pending asks, with lifecycle and timeout-lag histograms) is the only probe for it and is not a paired comparison. Request shards keep O(1) counts and a deadline index, so a scan is no longer a suspect; profile before changing them.
 
 ## Incremental Development Checks
 
 `python3 scripts/verify_incremental.py` selects checks for staged, unstaged, deleted, renamed, and untracked files. `--base <ref>` also includes committed changes since the merge-base; an invalid base fails rather than silently skipping changes. `--plan` prints the task graph, `--all` selects all incremental checks, and `--no-cache` forces fresh execution. None of these options runs release or performance acceptance.
 
 - Rust changes select the owning crate and transitive workspace dependents using Cargo metadata, then run formatting, dependency isolation, all-target scoped Clippy, and library/binary/integration test harnesses under the existing CPU/wall/core limits. Changed example targets also run their harnesses; other examples are compile-checked, with all-target execution reserved for release. No individual tests within a selected harness are filtered out.
-- Changes affecting compilation or execution add a bounded counter/session AOT smoke check, including TCP/HTTP serving and recovery. Shared build steps run once, with Cargo incremental artifacts reused. The full AOT suite stays in release verification.
+- Changes affecting compilation or execution add a bounded counter/session AOT smoke check, including TCP/HTTP serving and recovery. Shared build steps run once, with Cargo incremental artifacts reused. The full scalar AOT suite stays out of the per-PR check; it runs in release verification and, since two merged PRs once broke it unnoticed, once a day on `main` in `.github/workflows/nightly.yml` (Linux and macOS, release profile).
 - Script/workflow changes run Python regression tests; documentation/site changes build the website. Unknown paths conservatively expand to every incremental check. Tasks run serially, and a local lock prevents overlapping scheduler runs.
 - Successful local task evidence is keyed by relevant file contents, deletions, file modes, dependencies, runner scripts, lockfiles, tool versions, platform, Cargo configuration, and an environment digest. Failed/interrupted tasks are not cached; edits during execution make the run inconclusive. Cache files and reports live under ignored `target/incremental-validation/` and are local convenience evidence, not trusted release attestations.
 - Routine pull requests and pushes to `main` run the same scheduler on Linux with `--no-cache`. The `incremental` check replaces daily full native/MSRV/site jobs. Pages publishing remains separate. Full dual-platform, MSRV, doctest, and AOT verification is manual through `.github/workflows/release.yml` before publishing; BEAM comparisons are manual through `benchmark.yml`. Incremental success never means release or performance acceptance.
