@@ -14,7 +14,7 @@ main(Arguments) ->
         _:_ -> emit(#{version => version(Arguments), status => <<"oracle_error">>}), halt(3)
     end.
 
-version(["--measure" | _]) -> 6;
+version(["--measure" | _]) -> 7;
 version(_) -> 5.
 
 need(true) -> ok;
@@ -75,7 +75,7 @@ run(#{actors := Count, bytes := Bytes, capacity := Capacity, rate := Rate, count
     Recorder = case Measure of
         true ->
             {ok, File} = file:open(maps:get(trace, Config), [write, binary, raw, exclusive]),
-            {trace, File, [], 0};
+            {trace, File, [], 0, 0, 0, 0, [], false};
         false -> {samples, array:new(Samples, {fixed, true})}
     end,
     WarmupSec = maps:get(warmup_sec, Config, 30),
@@ -110,12 +110,12 @@ run(#{actors := Count, bytes := Bytes, capacity := Capacity, rate := Rate, count
         after remaining(Deadline) -> error(stage_deadline) end
     end, Entries),
     receive _ -> error(unexpected_trailing_message) after 0 -> ok end,
-    OutputSamples = finish(maps:get(recorder, Result)),
-    #{version => case Measure of true -> 6; false -> 5 end, status => <<"ok">>,
+    {OutputSamples, TraceRecorder} = finish(maps:get(recorder, Result), maps:get(start, Result)),
+    #{version => case Measure of true -> 7; false -> 5 end, status => <<"ok">>,
       mode => case Measure of true -> <<"measure">>; false -> <<"smoke">> end, actors => Count, state_bytes => Bytes,
       mailbox_capacity => Capacity, rate => Rate, deadline_ns => 100000000, pending_capacity => 256,
       message_bytes => 32, states_verified => true,
-      samples => OutputSamples,
+      samples => OutputSamples, trace_recorder => TraceRecorder,
       committed => [maps:get(Identity, Values, 0) || Identity <- lists:seq(1, Count)],
       environment => #{runtime => <<"beam">>, otp => list_to_binary(erlang:system_info(otp_release)),
         erts => list_to_binary(erlang:system_info(version)),
@@ -167,7 +167,7 @@ loop(State) ->
     end.
 
 arrive(#{config := #{hot := Hot}, next := Index, pending := Pending,
-         values := Values, routes := Routes, recorder := Recorder} = State, Planned) ->
+         values := Values, routes := Routes, recorder := Recorder, start := Start} = State, Planned) ->
     Identity = target(Index, Hot),
     Sequence = Index + 1,
     Sent = elapsed(State),
@@ -184,12 +184,14 @@ arrive(#{config := #{hot := Hot}, next := Index, pending := Pending,
         {error, pending_full} -> {<<"pending_full">>, Pending, Values};
         _ -> error(admission)
     end,
+    Admitted = elapsed(State),
     Sample = {Sequence, Identity, Planned, Sent, Status, null, null},
     State#{next := Index + 1, pending := NextPending, values := NextValues,
-        recorder := arrival(Recorder, Index, Sample)}.
+        recorder := arrival(Recorder, Index, Sample, Admitted, Start)}.
 
 collect(State, 0) -> State;
-collect(#{pending := Pending, recorder := Recorder, received := Received, config := #{rate := Rate}} = State, Limit) ->
+collect(#{pending := Pending, recorder := Recorder, received := Received,
+          config := #{rate := Rate}, start := Start} = State, Limit) ->
     receive
         {reply, Pid, <<Sequence:64, 3:64, Value:64/signed-big, 0:64>>} ->
             Observed = elapsed(State),
@@ -200,7 +202,8 @@ collect(#{pending := Pending, recorder := Recorder, received := Received, config
             Status = case Observed < Planned + 100000000 of true -> <<"reply">>; false -> <<"timed_out">> end,
             Sample = {Sequence, Identity, Planned, Sent, Status, Observed, Value},
             collect(State#{pending := maps:remove(Sequence, Pending),
-                received := Received#{Identity => Value}, recorder := reply(Recorder, Sequence - 1, Sample)}, Limit - 1);
+                received := Received#{Identity => Value},
+                recorder := reply(Recorder, Sequence - 1, Sample, Start)}, Limit - 1);
         _ -> error(unexpected_message)
     after 0 -> State
     end.
@@ -213,22 +216,48 @@ sampling(#{config := Config, sampling := false} = State) ->
     end;
 sampling(State) -> State.
 
-arrival({samples, Samples}, Index, Sample) -> {samples, array:set(Index, Sample, Samples)};
-arrival(Recorder, _Index, {Sequence, _Identity, _Planned, Sent, Status, null, null}) ->
+arrival({samples, Samples}, Index, Sample, _Admitted, _Start) -> {samples, array:set(Index, Sample, Samples)};
+arrival(Recorder, _Index, {Sequence, _Identity, _Planned, Sent, Status, null, null}, Admitted, Start) ->
     Kind = case Status of <<"pending">> -> 0; <<"mailbox_full">> -> 3; <<"pending_full">> -> 4 end,
-    record(Recorder, <<Sequence:64, Sent:64, 0:128, Kind:64>>).
+    record(Recorder, <<Sequence:64, Sent:64, Admitted:64, 0:64, Kind:64>>, Start).
 
-reply({samples, Samples}, Index, Sample) -> {samples, array:set(Index, Sample, Samples)};
-reply(Recorder, _Index, {Sequence, _Identity, _Planned, Sent, Status, Observed, Value}) ->
+reply({samples, Samples}, Index, Sample, _Start) -> {samples, array:set(Index, Sample, Samples)};
+reply(Recorder, _Index, {Sequence, _Identity, _Planned, Sent, Status, Observed, Value}, Start) ->
     Kind = case Status of <<"reply">> -> 1; <<"timed_out">> -> 2 end,
-    record(Recorder, <<Sequence:64, Sent:64, Observed:64, Value:64/signed-big, Kind:64>>).
+    record(Recorder, <<Sequence:64, Sent:64, Observed:64, Value:64/signed-big, Kind:64>>, Start).
 
-record({trace, File, Buffer, Size}, Event) when Size + 40 > 65536 ->
-    ok = file:write(File, lists:reverse(Buffer)), {trace, File, [Event], 40};
-record({trace, File, Buffer, Size}, Event) -> {trace, File, [Event | Buffer], Size + 40}.
+record({trace, _File, _Buffer, Size, _Count, _Total, _Max, _Flushes, _Truncated} = Recorder, Event, Start)
+  when Size + 40 > 65536 ->
+    add_event(flush_trace(Recorder, Start), Event);
+record(Recorder, Event, _Start) ->
+    add_event(Recorder, Event).
 
-finish({samples, Samples}) -> [tuple_to_list(Sample) || Sample <- array:to_list(Samples)];
-finish({trace, File, Buffer, _Size}) ->
-    ok = file:write(File, lists:reverse(Buffer)), ok = file:close(File), [].
+add_event({trace, File, Buffer, Size, Count, Total, Max, Flushes, Truncated}, Event) ->
+    {trace, File, [Event | Buffer], Size + 40, Count, Total, Max, Flushes, Truncated}.
+
+flush_trace({trace, _File, [], 0, _Count, _Total, _Max, _Flushes, _Truncated} = Recorder, _Start) ->
+    Recorder;
+flush_trace({trace, File, Buffer, _Size, Count, Total, Max, Flushes, Truncated}, Start) ->
+    Before = erlang:monotonic_time(nanosecond),
+    ok = file:write(File, lists:reverse(Buffer)),
+    Duration = erlang:monotonic_time(nanosecond) - Before,
+    At = Before - Start,
+    {Retained, NowTruncated} = case Count < 512 of
+        true -> {[{At, Duration} | Flushes], Truncated};
+        false -> {Flushes, true}
+    end,
+    {trace, File, [], 0, Count + 1, Total + Duration, max(Max, Duration), Retained, NowTruncated}.
+
+trace_info({trace, _File, _Buffer, _Size, Count, Total, Max, Flushes, Truncated}) ->
+    #{version => 1, buffer_bytes => 65536, flush_count => Count, flush_ns => Total,
+      max_flush_ns => Max, retained_flushes => length(Flushes), flushes_truncated => Truncated,
+      flushes => [[At, Duration] || {At, Duration} <- lists:sort(Flushes)]}.
+
+finish({samples, Samples}, _Start) ->
+    {[tuple_to_list(Sample) || Sample <- array:to_list(Samples)], null};
+finish({trace, File, _Buffer, _Size, _Count, _Total, _Max, _Flushes, _Truncated} = Recorder, Start) ->
+    Flushed = flush_trace(Recorder, Start),
+    ok = file:close(File),
+    {[], trace_info(Flushed)}.
 
 emit(Value) -> io:put_chars([json:encode(Value), $\n]).

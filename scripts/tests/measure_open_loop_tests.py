@@ -25,6 +25,38 @@ class ThrottleDelta(unittest.TestCase):
         self.assertIsNone(measure.throttle_delta({"cpu_quota": {"final": reading(1, 0, 0)}}))
 
 
+class TraceFlushAttribution(unittest.TestCase):
+    def test_maps_write_intervals_to_request_lifetimes(self):
+        requests = [
+            {"sent_ns": 100, "observed_ns": 300},
+            {"sent_ns": 400, "observed_ns": 500},
+            {"sent_ns": 700, "observed_ns": 800},
+        ]
+        measure.annotate_trace_flushes(requests, [(150, 100), (900, 10)])
+        self.assertEqual(requests[0]["trace_flush_overlap_count"], 1)
+        self.assertEqual(requests[0]["trace_flush_overlap_ns"], 100)
+        self.assertEqual(requests[1]["trace_flush_overlap_count"], 0)
+        self.assertEqual(requests[2]["trace_flush_overlap_count"], 0)
+
+    def test_compares_slow_and_ordinary_requests(self):
+        requests = [
+            {"trace_flush_overlap_count": 1, "trace_flush_overlap_ns": 20},
+            {"trace_flush_overlap_count": 0, "trace_flush_overlap_ns": 0},
+        ]
+        manifest = {
+            "result": {"trace_recorder": {
+                "flushes_truncated": False, "flush_count": 3,
+                "flush_ns": 30, "max_flush_ns": 20,
+            }},
+            "summary": {"slowest_requests": requests, "ordinary_requests": requests[:1]},
+        }
+        report = measure.slowest_vs_trace_flush(manifest)
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["slowest"], {"requests": 2, "overlapping": 1, "share": 0.5,
+                                              "max_overlap_ns": 20})
+        self.assertEqual(report["ordinary"]["requests"], 1)
+
+
 class SlowestVersusThrottle(unittest.TestCase):
     def test_keeps_only_the_largest_service_times(self):
         slowest = []

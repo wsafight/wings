@@ -75,9 +75,15 @@ def observe(stats, value):
     stats["over_50ms"] += value > 50_000_000
 
 
-def percentiles(path, rate, latency, lateness, service, warmup_ns=WARMUP_NS):
+def percentiles(path, rate, latency, lateness, service, warmup_ns=WARMUP_NS,
+                admission=None, post_admission=None):
+    metrics = [latency, lateness, service]
+    if admission is not None:
+        metrics.append(admission)
+    if post_admission is not None:
+        metrics.append(post_admission)
     queries = []
-    for metric, stats in enumerate((latency, lateness, service)):
+    for metric, stats in enumerate(metrics):
         for field, numerator, denominator in (("p50_ns", 1, 2), ("p99_ns", 99, 100), ("p999_ns", 999, 1000)):
             stats[field] = None
             if stats["samples"] and (field != "p999_ns" or stats["samples"] >= 10000):
@@ -85,12 +91,22 @@ def percentiles(path, rate, latency, lateness, service, warmup_ns=WARMUP_NS):
                 queries.append({"metric": metric, "stats": stats, "field": field, "rank": rank, "prefix": 0})
     for shift in (32, 16, 0):
         buckets = {(query["metric"], query["prefix"]): array("Q", [0]) * 65536 for query in queries}
-        for sequence, sent, observed, _value, kind in trace_events(path):
+        admitted = {}
+        for sequence, sent, third, _value, kind in trace_events(path):
             planned = (sequence - 1) * 1_000_000_000 // rate
             if planned < warmup_ns:
                 continue
-            values = (((0, observed - planned), (2, observed - sent))
-                      if kind in (1, 2) else ((1, sent - planned),))
+            if kind in (0, 3, 4):
+                values = [(1, sent - planned)]
+                if admission is not None:
+                    values.append((3, third - sent))
+                if kind == 0:
+                    admitted[sequence] = third
+            else:
+                observed = third
+                values = [(0, observed - planned), (2, observed - sent)]
+                if post_admission is not None:
+                    values.append((4, observed - admitted.pop(sequence)))
             for metric, value in values:
                 key = (metric, value >> (shift + 16))
                 if key in buckets:
@@ -108,12 +124,91 @@ def percentiles(path, rate, latency, lateness, service, warmup_ns=WARMUP_NS):
         query["stats"][query["field"]] = query["prefix"]
 
 
+def expected_flush_count(events):
+    return 0 if events == 0 else (events - 1) // TRACE_EVENTS_PER_FLUSH + 1
+
+
+def validate_trace_recorder(result, events, stage_limit_ns):
+    value = result.get("trace_recorder")
+    require(type(value) is dict and set(value) == {
+        "version", "buffer_bytes", "flush_count", "flush_ns", "max_flush_ns",
+        "retained_flushes", "flushes_truncated", "flushes",
+    }, "trace recorder fields")
+    for key, expected in (("version", 1), ("buffer_bytes", TRACE_BUFFER_BYTES)):
+        require(type(value[key]) is type(expected) and value[key] == expected, f"trace recorder {key}")
+    count = integer(value["flush_count"])
+    total = integer(value["flush_ns"])
+    maximum = integer(value["max_flush_ns"])
+    retained = integer(value["retained_flushes"])
+    truncated = value["flushes_truncated"]
+    require(type(truncated) is bool, "trace recorder truncation")
+    flushes = value["flushes"]
+    require(type(flushes) is list and retained == len(flushes), "trace recorder retained count")
+    require(count == expected_flush_count(events), "trace recorder flush count")
+    require(truncated == (count > MAX_RETAINED_FLUSHES), "trace recorder truncation flag")
+    require(retained == min(count, MAX_RETAINED_FLUSHES), "trace recorder retained bound")
+    previous_at = 0
+    durations = []
+    for row in flushes:
+        require(type(row) is list and len(row) == 2, "trace flush row")
+        at_ns, duration_ns = (integer(item) for item in row)
+        require(at_ns >= previous_at and at_ns <= stage_limit_ns, "trace flush time")
+        previous_at = at_ns
+        durations.append(duration_ns)
+    require(total >= sum(durations) and maximum >= max(durations, default=0), "trace flush totals")
+    require((not durations and maximum == 0) or maximum > 0, "trace flush maximum")
+    if not truncated:
+        require(total == sum(durations) and maximum == max(durations, default=0), "complete trace flush statistics")
+    return value
+
+
+def request_detail(sequence, actor, planned, sent, admitted, observed, pending_at_arrival,
+                   pending_at_observation, previous_gap, status):
+    return {
+        "sequence": sequence, "actor": actor + 1, "status": status,
+        "planned_ns": planned, "sent_ns": sent, "admitted_ns": admitted, "observed_ns": observed,
+        "generator_lateness_ns": sent - planned, "admission_ns": admitted - sent,
+        "post_admission_ns": observed - admitted, "service_ns": observed - sent,
+        "total_ns": observed - planned, "pending_at_arrival": pending_at_arrival,
+        "pending_at_observation": pending_at_observation,
+        "previous_arrival_gap_ns": previous_gap,
+    }
+
+
+def keep_request(slowest, detail):
+    key = (detail["service_ns"], detail["observed_ns"], detail["sequence"])
+    item = (*key, detail)
+    if len(slowest) < DETAIL_KEPT:
+        heapq.heappush(slowest, item)
+    elif key > slowest[0][:3]:
+        heapq.heapreplace(slowest, item)
+
+
+def annotate_trace_flushes(requests, flushes):
+    for request in requests:
+        sent = request["sent_ns"]
+        observed = request["observed_ns"]
+        count = overlap_ns = 0
+        for at_ns, duration_ns in flushes:
+            end_ns = at_ns + duration_ns
+            if end_ns <= sent:
+                continue
+            if at_ns >= observed:
+                break
+            overlap = min(observed, end_ns) - max(sent, at_ns)
+            if overlap > 0:
+                count += 1
+                overlap_ns += overlap
+        request["trace_flush_overlap_count"] = count
+        request["trace_flush_overlap_ns"] = overlap_ns
+
+
 def validate_trace(path, name, rate, result, *, warmup_seconds=30, sample_seconds=60):
     total_seconds = warmup_seconds + sample_seconds
     warmup_ns = warmup_seconds * 1_000_000_000
     stage_limit_ns = (total_seconds + 30) * 1_000_000_000
     actors, length, capacity, _ = CASES[name]
-    for field, expected in {"version": 6, "status": "ok", "mode": "measure", "actors": actors,
+    for field, expected in {"version": 7, "status": "ok", "mode": "measure", "actors": actors,
                             "state_bytes": length, "mailbox_capacity": capacity, "rate": rate,
                             "deadline_ns": DEADLINE_NS, "pending_capacity": 256, "message_bytes": 32,
                             "states_verified": True, "samples": []}.items():
@@ -134,81 +229,112 @@ def validate_trace(path, name, rate, result, *, warmup_seconds=30, sample_second
     latency = statistics_counter()
     lateness = statistics_counter()
     service = statistics_counter()
+    admission = statistics_counter()
+    post_admission = statistics_counter()
     attribution = new_mailbox_full_attribution()
     next_sequence = 1
     previous_sent = 0
     previous_observed = 0
     previous_event_time = 0
     events = 0
+    sample_completed = 0
+    detail_stride = max(DETAIL_BASELINE_STRIDE, rate * sample_seconds // MAX_ORDINARY_DETAILS)
     slowest = []  # (service_ns, observed_ns) of the SLOWEST_KEPT slowest replies
+    slowest_requests = []
     ordinary = []  # observed_ns of every BASELINE_STRIDE-th reply, to compare the slow ones with
+    ordinary_requests = []
     digest = hashlib.sha256()
     with path.open("rb") as source:
         while block := source.read(EVENT.size * 16384):
             digest.update(block)
-            for sequence, sent, observed, value, kind in EVENT.iter_unpack(block):
+            for sequence, sent, third, value, kind in EVENT.iter_unpack(block):
                 events += 1
                 require(1 <= sequence <= rate * total_seconds, "sequence bounds")
                 actor = target(name, sequence - 1) - 1
                 planned = (sequence - 1) * 1_000_000_000 // rate
-                group = counts if planned >= warmup_ns else warmup
+                sampling = planned >= warmup_ns
+                group = counts if sampling else warmup
                 if kind in (0, 3, 4):
+                    admitted = third
                     require(sent >= previous_event_time, "event clock")
-                    previous_event_time = sent
+                    require(admitted >= sent and admitted < stage_limit_ns, "admission clock")
+                    previous_event_time = admitted
                     require(sequence == next_sequence, "arrival sequence")
                     require(sent >= planned and sent >= previous_sent and sent < stage_limit_ns, "arrival time")
-                    require(observed == 0 and value == 0, "arrival payload")
+                    require(value == 0, "arrival payload")
+                    previous_gap = sent - previous_sent if sequence > 1 else None
                     if kind == 3:
                         attribute_mailbox_full(attribution, sequence, actor + 1,
-                                               "sample" if planned >= warmup_ns else "warmup",
+                                               "sample" if sampling else "warmup",
                                                planned, sent, previous_sent)
                     previous_sent = sent
                     next_sequence += 1
-                    if planned >= warmup_ns:
+                    if sampling:
                         observe(lateness, sent - planned)
+                        observe(admission, admitted - sent)
                     if kind == 0:
                         require(len(pending) < 256, "pending overflow")
                         expected[actor] += 1
-                        pending[sequence] = (sent, expected[actor])
+                        pending[sequence] = (sent, admitted, expected[actor], len(pending), previous_gap)
                     else:
                         if kind == 4:
                             require(len(pending) == 256, "false pending-full")
                         group["mailbox_full" if kind == 3 else "pending_full"] += 1
                 elif kind in (1, 2):
+                    observed = third
                     require(observed >= previous_event_time, "event clock")
                     previous_event_time = observed
                     require(sequence in pending, "unmatched/duplicate reply")
-                    original_sent, original_value = pending.pop(sequence)
+                    pending_at_observation = len(pending)
+                    original_sent, original_admitted, original_value, pending_at_arrival, previous_gap = pending.pop(sequence)
                     require(sent == original_sent and value == original_value, "reply correlation/value")
-                    require(observed >= sent and observed >= previous_observed and observed < stage_limit_ns, "reply clock")
+                    require(observed >= original_admitted and observed >= previous_observed and observed < stage_limit_ns, "reply clock")
                     previous_observed = observed
+                    status = "reply" if kind == 1 else "timed_out"
                     require(kind == (1 if observed < planned + DEADLINE_NS else 2), "deadline")
                     if runtime == "beam":
                         require(value == observed_values[actor] + 1, "actual FIFO")
                         observed_values[actor] = value
-                    group["reply" if kind == 1 else "timed_out"] += 1
-                    if planned >= warmup_ns:
+                    group[status] += 1
+                    if sampling:
+                        sample_completed += 1
                         observe(latency, observed - planned)
                         observe(service, observed - original_sent)
+                        observe(post_admission, observed - original_admitted)
                         keep_slowest(slowest, observed - original_sent, observed)
+                        detail = request_detail(
+                            sequence, actor, planned, original_sent, original_admitted, observed,
+                            pending_at_arrival, pending_at_observation, previous_gap, status,
+                        )
+                        keep_request(slowest_requests, detail)
                         if counts["reply"] % BASELINE_STRIDE == 0:
                             ordinary.append(observed)
+                        if sample_completed % detail_stride == 0:
+                            ordinary_requests.append(detail)
                 else:
                     raise ValueError("unknown event")
     require(next_sequence == rate * total_seconds + 1 and not pending, "missing arrival/result")
     require(result["committed"] == expected and all(type(value) is int for value in result["committed"]), "committed")
     require(sum(warmup.values()) == rate * warmup_seconds and sum(counts.values()) == rate * sample_seconds, "phase accounting")
-    percentiles(path, rate, latency, lateness, service, warmup_ns=warmup_ns)
+    trace_recorder = validate_trace_recorder(result, events, stage_limit_ns)
+    percentiles(path, rate, latency, lateness, service, warmup_ns=warmup_ns,
+                admission=admission, post_admission=post_admission)
     summary = {"arrivals": rate * sample_seconds, **counts, **latency,
                "timeout_ratio": counts["timed_out"] / (rate * sample_seconds),
                "refusal_ratio": (counts["mailbox_full"] + counts["pending_full"]) / (rate * sample_seconds),
                "on_time_replies_per_second": counts["reply"] / sample_seconds,
                "generator_lateness": lateness, "service_latency": service,
+               "admission_latency": admission, "post_admission_latency": post_admission,
                "mailbox_full_attribution": attribution}
     summary["ordinary_reply_times"] = ordinary
     summary["slowest_replies"] = [{"service_ns": ns, "observed_ns": at} for ns, at in sorted(slowest, reverse=True)]
+    slowest_details = [item[3] for item in sorted(slowest_requests, reverse=True)]
+    annotate_trace_flushes(slowest_details + ordinary_requests, trace_recorder["flushes"])
+    summary["slowest_requests"] = slowest_details
+    summary["ordinary_requests"] = ordinary_requests
+    summary["ordinary_request_stride"] = detail_stride
     summary.update({"warmup": warmup, "events": events, "trace_bytes": path.stat().st_size,
-                    "sha256": digest.hexdigest(), "drained": True})
+                    "sha256": digest.hexdigest(), "drained": True, "trace_recorder": trace_recorder})
     summary["tail_candidate_pass"] = (
         counts["mailbox_full"] == counts["pending_full"] == counts["timed_out"] == 0
         and summary["p99_ns"] is not None and summary["p99_ns"] <= 20_000_000
@@ -378,8 +504,14 @@ def measurement(command, trace, destination, name, rate, memory_probe=None, *, r
 
 
 SLOWEST_KEPT = 10
+DETAIL_KEPT = 50
 BASELINE_STRIDE = 50
+DETAIL_BASELINE_STRIDE = 500
+MAX_ORDINARY_DETAILS = 2000
 FINE_INTERVAL_S = 0.01
+TRACE_BUFFER_BYTES = 65536
+TRACE_EVENTS_PER_FLUSH = TRACE_BUFFER_BYTES // EVENT.size
+MAX_RETAINED_FLUSHES = 512
 
 
 def keep_slowest(slowest, service_ns, observed_ns):
@@ -469,6 +601,40 @@ def throttle_delta(manifest):
     return {"periods": after["nr_periods"] - before["nr_periods"],
             "throttled_periods": after["nr_throttled"] - before["nr_throttled"],
             "throttled_us": after["throttled_usec"] - before["throttled_usec"]}
+
+
+def flush_overlap_share(requests):
+    if not requests:
+        return None
+    overlapping = sum(request["trace_flush_overlap_count"] > 0 for request in requests)
+    return {
+        "requests": len(requests), "overlapping": overlapping, "share": overlapping / len(requests),
+        "max_overlap_ns": max(request["trace_flush_overlap_ns"] for request in requests),
+    }
+
+
+def slowest_vs_trace_flush(manifest):
+    """Compare known trace-writer stalls during slow and ordinary request lifetimes.
+
+    A positive overlap only says the synchronous trace write was happening while
+    that request was outstanding. It does not by itself prove the writer blocked
+    the driver or a worker; complete=false means old high-rate runs dropped some
+    flush records and only retained records are considered.
+    """
+    recorder = (manifest.get("result") or {}).get("trace_recorder")
+    if recorder is None:
+        recorder = (manifest.get("summary") or {}).get("trace_recorder")
+    if not recorder:
+        return None
+    summary = manifest["summary"]
+    return {
+        "complete": not recorder["flushes_truncated"],
+        "flush_count": recorder["flush_count"],
+        "flush_ns": recorder["flush_ns"],
+        "max_flush_ns": recorder["max_flush_ns"],
+        "slowest": flush_overlap_share(summary.get("slowest_requests", [])),
+        "ordinary": flush_overlap_share(summary.get("ordinary_requests", [])),
+    }
 
 
 def slowest_vs_throttle(manifest):
@@ -566,7 +732,7 @@ def main():
     executable = frozen / "beam_open_loop"
     artifact = frozen / "artifact"
     environment = {
-        "version": 6, "case": arguments.case, "platform": platform.platform(), "machine": platform.machine(),
+        "version": 7, "case": arguments.case, "platform": platform.platform(), "machine": platform.machine(),
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=aot.ROOT, text=True).strip(),
         "dirty": subprocess.check_output(["git", "status", "--porcelain"], cwd=aot.ROOT, text=True),
         "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
@@ -619,7 +785,8 @@ def main():
                                 "native_ledger": result["result"].get("native_ledger"),
                                 "scheduler_latencies": result["result"].get("scheduler_latencies"),
                                 "cpu_throttle": throttle_delta(result),
-                                "slowest_vs_throttle": slowest_vs_throttle(result)})
+                                "slowest_vs_throttle": slowest_vs_throttle(result),
+                                "slowest_vs_trace_flush": slowest_vs_trace_flush(result)})
                 print(f"{name}: tail_pass={result['summary']['tail_candidate_pass']} svc_p99={result['summary']['service_latency']['p99_ns']}ns", flush=True)
         saturated = any(not result["tail_candidate_pass"] for result in results)
         require(all(hashlib.sha256((frozen / filename).read_bytes()).hexdigest() == digest

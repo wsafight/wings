@@ -23,6 +23,17 @@ def rejected(function):
     raise AssertionError("accepted invalid measurement trace")
 
 
+def model_recorder(trace):
+    events = trace.stat().st_size // measure.EVENT.size
+    count = measure.expected_flush_count(events)
+    return {
+        "version": 1, "buffer_bytes": measure.TRACE_BUFFER_BYTES, "flush_count": count,
+        "flush_ns": count, "max_flush_ns": 1, "retained_flushes": count,
+        "flushes_truncated": False,
+        "flushes": [[index * 1_000_000, 1] for index in range(count)],
+    }
+
+
 def models(parent):
     trace = parent / "synthetic.bin"
     values = [0] * 10000
@@ -34,7 +45,8 @@ def models(parent):
             actor = target("sparse-256", sequence - 1) - 1
             if sequence in (1, 40000):
                 sent = planned + (123456 if sequence == 40000 else 0)
-                output.write(measure.EVENT.pack(sequence, sent, 0, 0, 3))
+                admitted = sent + (50 if sequence == 40000 else 0)
+                output.write(measure.EVENT.pack(sequence, sent, admitted, 0, 3))
                 continue
             values[actor] += 1
             delay = sequence % 1000 * 1000
@@ -42,16 +54,18 @@ def models(parent):
                 delay = measure.DEADLINE_NS
             lateness = 500 if sequence == 30001 else 0
             sent = planned + lateness
-            output.write(measure.EVENT.pack(sequence, sent, 0, 0, 0))
+            admitted = sent + (250 if sequence == 30001 else 0)
+            output.write(measure.EVENT.pack(sequence, sent, admitted, 0, 0))
             output.write(measure.EVENT.pack(sequence, sent, sent + delay, values[actor], 2 if sequence == 90000 else 1))
             if planned >= measure.WARMUP_NS:
                 latencies.append(delay + lateness)
                 service_latencies.append(delay)
-    result = {"version": 6, "status": "ok", "mode": "measure", "actors": 10000,
+    result = {"version": 7, "status": "ok", "mode": "measure", "actors": 10000,
               "state_bytes": 256, "mailbox_capacity": 1, "rate": 1000,
               "deadline_ns": measure.DEADLINE_NS, "pending_capacity": 256, "message_bytes": 32,
               "states_verified": True, "samples": [], "committed": values, "resources_released": True,
               "environment": {"runtime": "wings", "workers": 2}}
+    result["trace_recorder"] = model_recorder(trace)
     summary = measure.validate_trace(trace, "sparse-256", 1000, result)
     ordered = sorted(latencies)
     ordered_service = sorted(service_latencies)
@@ -63,6 +77,20 @@ def models(parent):
     require(summary["max_ns"] == measure.DEADLINE_NS and not summary["tail_candidate_pass"], "late result retained")
     require(summary["generator_lateness"]["p999_ns"] == 0
             and summary["generator_lateness"]["max_ns"] == 123456, "lateness includes refusals without changing quantile semantics")
+    require(summary["admission_latency"]["max_ns"] == 250, "admission time includes every arrival")
+    require(summary["post_admission_latency"]["max_ns"] == measure.DEADLINE_NS,
+            "post-admission phase excludes request admission")
+    require(len(summary["slowest_requests"]) == measure.DETAIL_KEPT
+            and len(summary["ordinary_requests"]) == 119,
+            f"bounded request detail samples: {len(summary['slowest_requests'])}, {len(summary['ordinary_requests'])}")
+    top = summary["slowest_requests"][0]
+    require(top["sequence"] == 90000 and top["status"] == "timed_out"
+            and top["service_ns"] == measure.DEADLINE_NS
+            and top["admission_ns"] == 0 and top["post_admission_ns"] == measure.DEADLINE_NS
+            and top["pending_at_arrival"] >= 0 and top["pending_at_observation"] >= 1
+            and top["previous_arrival_gap_ns"] == 1_000_000, "slow request association")
+    require(all("trace_flush_overlap_count" in request for request in summary["slowest_requests"]),
+            "flush overlap associated with request lifetimes")
     attribution = summary["mailbox_full_attribution"]
     require(attribution["version"] == 1 and attribution["total"] == 2
             and attribution["retained"] == 2 and not attribution["truncated"], "bounded refusal association")
@@ -78,7 +106,7 @@ def models(parent):
     changed = parent / "changed.bin"
     with trace.open("rb") as source:
         prefix = source.read(120)
-    for offset, value in ((0, 2), (8, 120000000000), (16, 1), (24, 1), (32, 4), (32, 5),
+    for offset, value in ((0, 2), (8, 120000000000), (16, 120000000000), (24, 1), (32, 4), (32, 5),
                           (40, 1), (48, 0), (72, 1), (80, 1), (96, 100000000), (104, 2), (112, 2)):
         shutil.copyfile(trace, changed)
         with changed.open("r+b") as output:
@@ -89,8 +117,16 @@ def models(parent):
     rejected(lambda: measure.validate_trace(changed, "sparse-256", 1000, result))
     changed.write_bytes(prefix)
     rejected(lambda: measure.validate_trace(changed, "sparse-256", 1000, result))
+    shutil.copyfile(trace, changed)
+    with changed.open("r+b") as output:
+        output.seek(8)
+        output.write(struct.pack(">Q", 1))
+    rejected(lambda: measure.validate_trace(changed, "sparse-256", 1000, result))
     invalid = copy.deepcopy(result)
     invalid["committed"][0] += 1
+    rejected(lambda: measure.validate_trace(trace, "sparse-256", 1000, invalid))
+    invalid = copy.deepcopy(result)
+    del invalid["trace_recorder"]
     rejected(lambda: measure.validate_trace(trace, "sparse-256", 1000, invalid))
     short = parent / "quantiles.bin"
     short.write_bytes(b"".join(measure.EVENT.pack(30001 + index, 30_000_000_000 + index * 1_000_000,
@@ -110,7 +146,7 @@ def models(parent):
     with bounded.open("wb") as output:
         for sequence in range(1, 258):
             planned = (sequence - 1) * 1_000_000
-            output.write(measure.EVENT.pack(sequence, planned, 0, 0, 0 if sequence <= 256 else 4))
+            output.write(measure.EVENT.pack(sequence, planned, planned, 0, 0 if sequence <= 256 else 4))
             if sequence <= 256:
                 bounded_values[target("sparse-256", sequence - 1) - 1] += 1
         completed = [0] * 10000
@@ -120,9 +156,11 @@ def models(parent):
             output.write(measure.EVENT.pack(sequence, (sequence - 1) * 1_000_000, 500_000_000, completed[actor], 2))
         for sequence in range(258, 90001):
             planned = (sequence - 1) * 1_000_000
-            output.write(measure.EVENT.pack(sequence, max(planned, 500_000_000), 0, 0, 3))
+            sent = max(planned, 500_000_000)
+            output.write(measure.EVENT.pack(sequence, sent, sent, 0, 3))
     bounded_result = copy.deepcopy(result)
     bounded_result["committed"] = bounded_values
+    bounded_result["trace_recorder"] = model_recorder(bounded)
     bounded_summary = measure.validate_trace(bounded, "sparse-256", 1000, bounded_result)
     require(bounded_summary["warmup"]["timed_out"] == 256 and bounded_summary["warmup"]["pending_full"] == 1, "timeout pending retained")
     bounded_attribution = bounded_summary["mailbox_full_attribution"]
@@ -176,7 +214,7 @@ def verify(compare_beam=False):
         wrong_trace = parent / "wrong-open-loop.bin"
         wrong = aot.command([aot.TARGET / aot.PROFILE / "examples/beam_open_loop", "--trusted", wrong_artifact,
                              "--measure", "hot-queue", 10000, wrong_trace], expected=3)
-        require(json.loads(wrong.stdout) == {"version": 6, "status": "oracle_error"}
+        require(json.loads(wrong.stdout) == {"version": 7, "status": "oracle_error"}
                 and "open-loop artifact schema mismatch" in wrong.stderr
                 and wrong_trace.read_bytes() == b"", "open-loop schema rejected before business start")
         commands = [[aot.TARGET / aot.PROFILE / "examples/beam_open_loop", "--trusted", parent / "missing", "--measure"]]
@@ -190,7 +228,7 @@ def verify(compare_beam=False):
                                ("sparse-256", "false"), ("sparse-256", "1.0"), ("sparse-256", -1)):
                 trace = parent / "not-created.bin"
                 code, result = invoke([*command, name, rate, trace], b"")
-                require(code == 2 and result == {"version": 6, "status": "invalid"} and not trace.exists(), "invalid measure config created file or ran")
+                require(code == 2 and result == {"version": 7, "status": "invalid"} and not trace.exists(), "invalid measure config created file or ran")
             trace = parent / "existing.bin"
             trace.write_bytes(b"preserve existing trace")
             try:
@@ -198,7 +236,7 @@ def verify(compare_beam=False):
             except RuntimeError:
                 require(command[0] != shutil.which("escript"), "unexpected BEAM stderr")
             else:
-                require(code == 3 and result == {"version": 6, "status": "oracle_error"}, "existing trace accepted")
+                require(code == 3 and result == {"version": 7, "status": "oracle_error"}, "existing trace accepted")
             require(trace.read_bytes() == b"preserve existing trace", "existing trace overwritten")
         print(f"Measurement config: {'Wings/BEAM' if compare_beam else 'Wings (BEAM not executed)'} pre-load rejections; no long experiment executed")
 

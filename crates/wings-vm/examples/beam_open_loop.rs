@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,9 @@ static GLOBAL_ALLOCATOR: WingsAllocator = WingsAllocator::new();
 
 const PENDING: usize = 256;
 const DEADLINE_NS: u64 = 100_000_000;
+const TRACE_BUFFER_CAPACITY: usize = 65536;
+const TRACE_EVENT_SIZE: usize = 40;
+const MAX_RETAINED_FLUSHES: usize = 512;
 
 #[derive(Clone, Copy, Debug)]
 struct Workload {
@@ -241,6 +244,7 @@ impl Workload {
 struct Sample {
     planned: u64,
     sent: u64,
+    admitted: u64,
     status: &'static str,
     observed: Option<u64>,
     value: Option<i64>,
@@ -253,12 +257,92 @@ struct Pending {
     request: IngressRequest,
 }
 
-enum Recorder {
-    Smoke(Vec<Sample>),
-    Measure(BufWriter<File>),
+struct TraceWriter {
+    file: File,
+    buffer: Vec<u8>,
+    started: Option<Instant>,
+    flush_count: u64,
+    flush_ns: u64,
+    max_flush_ns: u64,
+    flushes: Vec<(u64, u64)>,
+    flushes_truncated: bool,
 }
 
-fn event(sequence: u64, sent: u64, observed: u64, value: i64, kind: u64) -> [u8; 40] {
+impl TraceWriter {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            buffer: Vec::with_capacity(TRACE_BUFFER_CAPACITY),
+            started: None,
+            flush_count: 0,
+            flush_ns: 0,
+            max_flush_ns: 0,
+            flushes: Vec::new(),
+            flushes_truncated: false,
+        }
+    }
+
+    fn write_event(&mut self, event: &[u8; TRACE_EVENT_SIZE]) -> Result<(), String> {
+        if self.buffer.len() + event.len() > TRACE_BUFFER_CAPACITY {
+            self.flush()?;
+        }
+        self.buffer.extend_from_slice(event);
+        Ok(())
+    }
+
+    fn remember_flush(&mut self, at_ns: u64, duration_ns: u64) {
+        if self.flushes.len() < MAX_RETAINED_FLUSHES {
+            self.flushes.push((at_ns, duration_ns));
+        } else {
+            // Keep the first bounded chronological sample; aggregate totals are
+            // still exact and `flushes_truncated` prevents treating it as complete.
+            self.flushes_truncated = true;
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), String> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let before = Instant::now();
+        self.file
+            .write_all(&self.buffer)
+            .map_err(|error| error.to_string())?;
+        let duration_ns = before.elapsed().as_nanos() as u64;
+        let at_ns = self
+            .started
+            .map_or(0, |start| before.duration_since(start).as_nanos() as u64);
+        self.flush_count += 1;
+        self.flush_ns = self.flush_ns.saturating_add(duration_ns);
+        self.max_flush_ns = self.max_flush_ns.max(duration_ns);
+        self.remember_flush(at_ns, duration_ns);
+        self.buffer.clear();
+        Ok(())
+    }
+
+    fn statistics(&self) -> Value {
+        let mut flushes = self.flushes.clone();
+        flushes.sort_unstable();
+        json!({
+            "version": 1,
+            "buffer_bytes": TRACE_BUFFER_CAPACITY,
+            "flush_count": self.flush_count,
+            "flush_ns": self.flush_ns,
+            "max_flush_ns": self.max_flush_ns,
+            "retained_flushes": flushes.len(),
+            "flushes_truncated": self.flushes_truncated,
+            // [workload-relative start ns, write duration ns]
+            "flushes": flushes.into_iter().map(|(at, duration)| json!([at, duration])).collect::<Vec<_>>(),
+        })
+    }
+}
+
+enum Recorder {
+    Smoke(Vec<Sample>),
+    Measure(TraceWriter),
+}
+
+fn event(sequence: u64, sent: u64, observed: u64, value: i64, kind: u64) -> [u8; TRACE_EVENT_SIZE] {
     let mut output = [0; 40];
     for (position, word) in [sequence, sent, observed, value as u64, kind]
         .into_iter()
@@ -280,9 +364,13 @@ impl Recorder {
                     "pending_full" => 4,
                     _ => return Err("unknown admission".into()),
                 };
-                writer
-                    .write_all(&event(index as u64 + 1, sample.sent, 0, 0, kind))
-                    .map_err(|error| error.to_string())?;
+                writer.write_event(&event(
+                    index as u64 + 1,
+                    sample.sent,
+                    sample.admitted,
+                    0,
+                    kind,
+                ))?;
             }
         }
         Ok(())
@@ -303,15 +391,13 @@ impl Recorder {
                 sample.observed = Some(observed);
                 sample.value = Some(value);
             }
-            Self::Measure(writer) => writer
-                .write_all(&event(
-                    entry.index as u64 + 1,
-                    entry.sent,
-                    observed,
-                    value,
-                    if status == "reply" { 1 } else { 2 },
-                ))
-                .map_err(|error| error.to_string())?,
+            Self::Measure(writer) => writer.write_event(&event(
+                entry.index as u64 + 1,
+                entry.sent,
+                observed,
+                value,
+                if status == "reply" { 1 } else { 2 },
+            ))?,
         }
         Ok(())
     }
@@ -393,8 +479,7 @@ fn limits() -> Resources {
 
 fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result<Value, String> {
     let mut recorder = if let Some(path) = trace {
-        Recorder::Measure(BufWriter::with_capacity(
-            65536,
+        Recorder::Measure(TraceWriter::new(
             OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -501,6 +586,9 @@ fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result
             .map_err(|error| error.to_string())?;
     }
     let start = Instant::now();
+    if let Recorder::Measure(writer) = &mut recorder {
+        writer.started = Some(start);
+    }
     let start_monotonic_ns = monotonic_ns();
     let mut next = 0;
     let mut sampling = false;
@@ -600,11 +688,13 @@ fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result
                 Err(error) => return Err(error),
             }
         };
+        let admitted = elapsed(start);
         recorder.arrival(
             index,
             Sample {
                 planned,
                 sent,
+                admitted,
                 status,
                 observed: None,
                 value: None,
@@ -652,9 +742,13 @@ fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result
             })
             .collect(),
         Recorder::Measure(writer) => {
-            writer.flush().map_err(|error| error.to_string())?;
+            writer.flush()?;
             Vec::new()
         }
+    };
+    let trace_recorder = match &recorder {
+        Recorder::Measure(writer) => Some(writer.statistics()),
+        Recorder::Smoke(_) => None,
     };
     // Scheduler-side latency histograms, so a slow request can be matched to a
     // slow slice, a late wakeup or a long GC pause.
@@ -671,12 +765,13 @@ fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result
         return Err("open-loop resources retained".into());
     }
     let native_ledger = native_memory_ledger(&vm);
-    let mut output = json!({"version": if workload.measure { 6 } else { 5 }, "status": "ok", "mode": if workload.measure { "measure" } else { "smoke" }, "actors": workload.actors,
+    let mut output = json!({"version": if workload.measure { 7 } else { 5 }, "status": "ok", "mode": if workload.measure { "measure" } else { "smoke" }, "actors": workload.actors,
         "state_bytes": workload.state_bytes, "mailbox_capacity": workload.mailbox,
         "rate": workload.rate, "deadline_ns": DEADLINE_NS, "pending_capacity": PENDING,
         "message_bytes": 32, "samples": samples, "committed": committed,
         "states_verified": true, "resources_released": true,
         "scheduler_latencies": scheduler_latencies,
+        "trace_recorder": trace_recorder,
         "start_monotonic_ns": start_monotonic_ns,
         "bootstrap_bytes": bootstrap.bytes, "remaining_bytes": vm.used().bytes,
         "native_ledger": {
@@ -714,13 +809,13 @@ fn main() {
                 eprintln!("{error}");
                 (
                     3,
-                    json!({"version": if measure { 6 } else { 5 }, "status": "oracle_error"}),
+                    json!({"version": if measure { 7 } else { 5 }, "status": "oracle_error"}),
                 )
             }
         },
         Err(_) => (
             2,
-            json!({"version": if measure { 6 } else { 5 }, "status": "invalid"}),
+            json!({"version": if measure { 7 } else { 5 }, "status": "invalid"}),
         ),
     };
     println!("{result}");
