@@ -3826,45 +3826,82 @@ fn concurrent_fast_producers_racing_stop_leave_zero_leaks() {
 }
 
 #[test]
-fn metrics_at_large_actor_counts_reuse_cached_queue_scan() {
-    let limits = Resources {
-        bytes: 1 << 30,
-        processes: 12_000,
-        messages: 12_000,
-        requests: 64,
-    };
-    let vm = ResourceAccount::vm(limits);
-    let tenant = vm.tenant_accounted(limits).unwrap();
-    let scheduler = Scheduler::new(
-        &tenant,
-        SchedulerConfig {
-            workers: 2,
-            capacity: 12_000,
-            requests: 32,
-            ..SchedulerConfig::default()
-        },
-    )
-    .unwrap();
+fn queued_messages_metric_tracks_pushes_pops_restores_and_retirement_without_scanning() {
+    let (vm, tenant, scheduler, pid) = mailbox_fixture(64);
     let handle = scheduler.handle();
-    let module = crate::tests::module();
-    let per_actor = Resources {
-        bytes: 64 << 10,
-        processes: 1,
-        messages: 1,
-        requests: 0,
-    };
-    let pids: Vec<_> = (0..10_000)
-        .map(|_| handle.spawn(&module, per_actor).unwrap())
-        .collect();
-    let first = handle.metrics();
-    assert_eq!(first.live_actors, 10_000);
-    assert_eq!(first.queued_messages, 0);
-    assert!(handle.shared.queued_scan_cache.lock().unwrap().is_some());
+    let module = module();
+    let handler = module.handler("Drop").unwrap();
     assert_eq!(handle.metrics().queued_messages, 0);
-    for pid in pids {
-        handle.stop(pid).unwrap();
+    {
+        let mut state = handle.shared.lock();
+        let actor = state.actor_mut(handle.shared.identity, pid).unwrap();
+        for sequence in 1..=10u64 {
+            let message = envelope(
+                actor,
+                &handler,
+                &[],
+                sequence,
+                ListPayload::default(),
+                BytePayload::default(),
+                false,
+                Reply::NONE,
+            )
+            .unwrap();
+            actor.mailbox.push(message).unwrap();
+        }
     }
-    assert!(handle.drain(Duration::from_secs(10)).drained);
+    assert_eq!(handle.metrics().queued_messages, 10);
+    {
+        let mut state = handle.shared.lock();
+        let actor = state.actor_mut(handle.shared.identity, pid).unwrap();
+        let first = actor.mailbox.pop_for_claim();
+        assert_eq!(handle.shared.queue_gauge.total(), 9);
+        actor.mailbox.restore(first);
+        assert_eq!(handle.shared.queue_gauge.total(), 10);
+        for _ in 0..4 {
+            drop(actor.mailbox.pop());
+        }
+        assert_eq!(handle.shared.queue_gauge.total(), 6);
+        // Retiring discards the rest and takes it out of the gauge.
+        let retired = state.retire(handle.shared.identity, pid).unwrap();
+        retired.mailbox.retire_clear();
+    }
+    assert_eq!(handle.metrics().queued_messages, 0);
+    drop((handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn queued_messages_metric_leaves_the_gauge_when_a_mailbox_is_dropped_with_messages() {
+    let (vm, tenant, scheduler, pid) = mailbox_fixture(64);
+    let handle = scheduler.handle();
+    let module = module();
+    let handler = module.handler("Drop").unwrap();
+    {
+        let mut state = handle.shared.lock();
+        let actor = state.actor_mut(handle.shared.identity, pid).unwrap();
+        for sequence in 1..=5u64 {
+            let message = envelope(
+                actor,
+                &handler,
+                &[],
+                sequence,
+                ListPayload::default(),
+                BytePayload::default(),
+                false,
+                Reply::NONE,
+            )
+            .unwrap();
+            actor.mailbox.push(message).unwrap();
+        }
+    }
+    assert_eq!(handle.shared.queue_gauge.total(), 5);
+    // Stopping the actor drops its mailbox together with the 5 queued messages.
+    handle.stop(pid).unwrap();
+    assert!(handle.drain(Duration::from_secs(5)).drained);
+    assert_eq!(handle.shared.queue_gauge.total(), 0);
+    drop((handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
 }
 
 /// Builds a scheduler with one actor whose message quota is `messages`.

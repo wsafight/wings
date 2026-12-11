@@ -103,6 +103,7 @@ impl SharedMailbox {
             (*slot.data.get()).write(message);
             slot.ready.store(1, Ordering::Release);
         }
+        self.inner.gauge.add(1);
     }
 
     pub(in crate::scheduler) fn try_push_fast(
@@ -274,6 +275,7 @@ impl SharedMailbox {
     fn bump_popped(&self, by: usize) {
         let popped = self.inner.popped.load(Ordering::Relaxed);
         self.inner.popped.store(popped + by, Ordering::Release);
+        self.inner.gauge.add(-(by as i64));
     }
 
     /// Owner-only: moves up to `prefetch_limit` published envelopes starting at
@@ -372,6 +374,7 @@ impl SharedMailbox {
         let popped = self.inner.popped.load(Ordering::Relaxed);
         debug_assert!(popped > 0);
         self.inner.popped.store(popped - 1, Ordering::Release);
+        self.inner.gauge.add(1);
     }
 
     #[cfg(test)]

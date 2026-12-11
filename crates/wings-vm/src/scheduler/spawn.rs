@@ -127,6 +127,7 @@ impl Shared {
                 image,
                 committed_state,
                 prefetch_limit,
+                self.queue_gauge.clone(),
                 heap_records_nz,
                 stash,
                 self.contention_observation.clone(),

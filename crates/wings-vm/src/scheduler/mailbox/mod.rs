@@ -62,6 +62,8 @@ pub(super) struct SharedMailboxInner {
     pub(super) account: ResourceAccount,
     /// Envelopes the owner may stage in its private stash per ring pop.
     pub(super) prefetch_limit: u8,
+    /// Scheduler-wide backlog gauge this mailbox keeps up to date.
+    pub(super) gauge: Arc<super::queue_gauge::QueueGauge>,
     pub(super) heap_records: Option<std::num::NonZeroU16>,
 
     // --- Cache line 1 (64..128): producer-hot CAS state ---
@@ -150,6 +152,9 @@ impl Drop for SharedMailboxInner {
         }
         let head = *self.head.get_mut();
         let tail = *self.tail.get_mut() & !TAIL_LOCK_BIT;
+        // Whatever was still queued leaves the scheduler-wide gauge with us.
+        let still_queued = tail.saturating_sub(*self.popped.get_mut());
+        self.gauge.add(-(still_queued as i64));
         let mut cur = *self.head_chunk.get_mut();
         if cur.is_null() {
             cur = *self.first_chunk.get_mut();
@@ -199,6 +204,7 @@ impl SharedMailbox {
         image: DetachedProcess,
         committed_state: Option<i64>,
         prefetch_limit: usize,
+        gauge: Arc<super::queue_gauge::QueueGauge>,
         heap_records: Option<std::num::NonZeroU16>,
         stash: VecDeque<Envelope>,
         contention_observation: Option<Arc<locks::LockContentionObservation>>,
@@ -210,6 +216,7 @@ impl SharedMailbox {
                 pid,
                 account,
                 prefetch_limit: u8::try_from(prefetch_limit).expect("prefetch limit fits in u8"),
+                gauge,
                 heap_records,
                 _align_tail: Align64,
                 tail: AtomicUsize::new(0),
@@ -358,7 +365,9 @@ impl SharedMailbox {
         }
         // Every enqueued message was either discarded above or is being
         // discarded below, so nothing remains queued.
+        let still_queued = tail.saturating_sub(self.inner.popped.load(Ordering::Relaxed));
         self.inner.popped.store(tail, Ordering::Release);
+        self.inner.gauge.add(-(still_queued as i64));
         // Reclaim any cached spare chunk immediately; the single remaining tail
         // chunk (if any) is freed when `SharedMailboxInner` drops.
         self.inner.release_spare_chunk();
