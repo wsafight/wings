@@ -77,7 +77,7 @@ fn main() {
         let handle = scheduler.handle();
         allow_child_heap(&handle, &module, heap_records);
         let parent = handle
-            .spawn_with_heap(&module, limits(), 2, heap_records)
+            .spawn_with_heap(&module, limits(), heap_records)
             .unwrap();
         let mut request = handle
             .request(
@@ -149,7 +149,7 @@ fn main() {
         .unwrap();
         let handle = scheduler.handle();
         allow_child_heap(&handle, &module, 96);
-        let parent = handle.spawn_with_heap(&module, limits(), 2, 96).unwrap();
+        let parent = handle.spawn_with_heap(&module, limits(), 96).unwrap();
         let mut request = handle
             .request(
                 parent,
@@ -193,7 +193,7 @@ fn main() {
             )
             .unwrap();
             let handle = scheduler.handle();
-            let pid = handle.spawn_with_heap(&module, limits(), 2, 48).unwrap();
+            let pid = handle.spawn_with_heap(&module, limits(), 48).unwrap();
             let mut request = handle
                 .request(
                     pid,
@@ -227,7 +227,7 @@ fn main() {
         .unwrap();
         let handle = scheduler.handle();
         allow_child_heap(&handle, &module, 96);
-        let parent = handle.spawn_with_heap(&module, limits(), 2, 96).unwrap();
+        let parent = handle.spawn_with_heap(&module, limits(), 96).unwrap();
         let mut prepare = handle
             .request(
                 parent,
@@ -278,7 +278,7 @@ fn main() {
     )
     .unwrap();
     let handle = scheduler.handle();
-    let parent = handle.spawn_with_heap(&module, limits(), 2, 7).unwrap();
+    let parent = handle.spawn_with_heap(&module, limits(), 7).unwrap();
     let baseline = vm.used();
     for name in ["store", "compute"] {
         let handler = module.handler(name).unwrap();

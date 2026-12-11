@@ -156,8 +156,8 @@ fn main() {
     )
     .unwrap();
     let handle = scheduler.handle();
-    let hot = handle.spawn_with_heap(&module, limits, 1, 1024).unwrap();
-    let cold = handle.spawn_with_heap(&module, limits, 1, 2).unwrap();
+    let hot = handle.spawn_with_heap(&module, limits, 1024).unwrap();
+    let cold = handle.spawn_with_heap(&module, limits, 2).unwrap();
     let timeout = Duration::from_secs(60);
     let mut sweep = handle
         .request(hot, &module.handler("sweep").unwrap(), &[], 4096, timeout)

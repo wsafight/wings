@@ -111,7 +111,6 @@ struct Child {
     pid: SchedulerPid,
     module: ScalarModule,
     limits: Resources,
-    mailbox: usize,
     heap: Option<usize>,
     ticket: Arc<ExitTicket>,
     history: RestartHistory,
@@ -158,21 +157,19 @@ impl SchedulerSupervisor {
         &mut self,
         module: &ScalarModule,
         limits: Resources,
-        mailbox: usize,
         policy: RestartPolicy,
     ) -> Result<SchedulerChildId, String> {
-        self.spawn_configured(module, limits, mailbox, None, policy, None)
+        self.spawn_configured(module, limits, None, policy, None)
     }
 
     pub fn spawn_with_heap(
         &mut self,
         module: &ScalarModule,
         limits: Resources,
-        mailbox: usize,
         records: usize,
         policy: RestartPolicy,
     ) -> Result<SchedulerChildId, String> {
-        self.spawn_configured(module, limits, mailbox, Some(records), policy, None)
+        self.spawn_configured(module, limits, Some(records), policy, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -180,12 +177,11 @@ impl SchedulerSupervisor {
         &mut self,
         module: &ScalarModule,
         limits: Resources,
-        mailbox: usize,
         records: usize,
         policy: RestartPolicy,
         pool: &StackPool,
     ) -> Result<SchedulerChildId, String> {
-        self.spawn_configured(module, limits, mailbox, Some(records), policy, Some(pool))
+        self.spawn_configured(module, limits, Some(records), policy, Some(pool))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -193,7 +189,6 @@ impl SchedulerSupervisor {
         &mut self,
         module: &ScalarModule,
         limits: Resources,
-        mailbox: usize,
         heap: Option<usize>,
         policy: RestartPolicy,
         pool: Option<&StackPool>,
@@ -212,7 +207,6 @@ impl SchedulerSupervisor {
         let pid = self.scheduler.handle.spawn_with_options(
             module,
             limits,
-            mailbox,
             heap,
             pool,
             Some(publisher),
@@ -224,7 +218,6 @@ impl SchedulerSupervisor {
             pid,
             module: module.clone(),
             limits,
-            mailbox,
             heap,
             ticket,
             history,
@@ -331,7 +324,6 @@ impl SchedulerSupervisor {
                                     .spawn_with_options(
                                         &child.module,
                                         child.limits,
-                                        child.mailbox,
                                         child.heap,
                                         None,
                                         Some(publisher),
@@ -452,7 +444,7 @@ mod tests {
                     Arc::get_mut(&mut module.inner).unwrap().manifest.handlers[1].parameters =
                         vec![("payload".into(), ValueType::BytesRef)];
                     let child = supervisor
-                        .spawn_with_heap(&module, limits, 2, 16, RestartPolicy::Never)
+                        .spawn_with_heap(&module, limits, 16, RestartPolicy::Never)
                         .unwrap();
                     let pid = supervisor.current_pid(child).unwrap();
                     let ticket = supervisor.children[0]

@@ -44,7 +44,6 @@ pub(super) fn start(
         };
         return match prepared {
             Ok(task) => {
-                claim.mailbox.mark_started();
                 let handler = claim.message.handler_index();
                 let max_steps = claim.message.max_steps;
                 let reply = claim.message.reply;
@@ -102,7 +101,6 @@ pub(super) fn start(
     })();
     match result {
         Ok(task) => {
-            claim.mailbox.mark_started();
             let handler = claim.message.handler_index();
             let max_steps = claim.message.max_steps;
             let reply = claim.message.reply;
@@ -151,7 +149,7 @@ pub(super) fn rollback_failed_start(shared: &Shared, index: usize, claim: Claim)
         exec.set_owner(None);
         exec.image = Some(claim.image);
     }
-    actor.mailbox.restore(claim.message, true);
+    actor.mailbox.restore(claim.message);
     let mut closed_termination = if closed {
         actor.termination.take()
     } else {
@@ -375,7 +373,7 @@ pub(super) fn finish_process(
     let continuation = if !failed && allow_continue && shared.run_queues.is_empty(index) {
         let exec = mailbox.exec_lock();
         debug_assert_eq!(exec.owner(), Some(index));
-        if !mailbox.is_stopping() && mailbox.count() > 0 && mailbox.front_is_fast() {
+        if !mailbox.is_stopping() && mailbox.queued() > 0 && mailbox.front_is_fast() {
             let next_msg = mailbox.pop_for_claim();
             drop(exec);
             Some(next_msg)
@@ -456,7 +454,7 @@ pub(super) fn finish_process(
                 state_type: actor.module().manifest().state,
                 committed_state,
                 byte_state,
-                queued: actor.mailbox.count(),
+                queued: actor.mailbox.queued(),
                 resources_before_cleanup: actor.account().used(),
                 handler: handler_name,
                 handler_len: copy_len,

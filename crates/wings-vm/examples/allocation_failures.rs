@@ -236,8 +236,8 @@ fn managed_buffer(module: &ScalarModule, tenant: &ResourceAccount, failures: usi
     )
     .unwrap();
     let handle = scheduler.handle();
-    let failing = handle.spawn_with_heap(module, limits(), 1, 8).unwrap();
-    let healthy = handle.spawn_with_heap(module, limits(), 1, 8).unwrap();
+    let failing = handle.spawn_with_heap(module, limits(), 8).unwrap();
+    let healthy = handle.spawn_with_heap(module, limits(), 8).unwrap();
     let old = handle.byte_state_snapshot(failing).unwrap().unwrap();
     assert_eq!(old.length, 256);
     assert_eq!(&old.prefix[..8], &7i64.to_be_bytes());
@@ -315,7 +315,7 @@ fn host_payload(module: &ScalarModule, accounts: [&ResourceAccount; 3]) {
     )
     .unwrap();
     let handle = scheduler.handle();
-    let pid = handle.spawn_with_heap(module, limits(), 1, 8).unwrap();
+    let pid = handle.spawn_with_heap(module, limits(), 8).unwrap();
     let handler = module.handler("echo").unwrap();
     let payload = vec![5; 65536];
     let before = accounts.map(ResourceAccount::used);
@@ -371,7 +371,7 @@ fn reply_payload(module: &ScalarModule, tenant: &ResourceAccount) {
     )
     .unwrap();
     let handle = scheduler.handle();
-    let pid = handle.spawn_with_heap(module, limits(), 1, 8).unwrap();
+    let pid = handle.spawn_with_heap(module, limits(), 8).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     let replace = module.handler("replace").unwrap();
     let mut grow = handle

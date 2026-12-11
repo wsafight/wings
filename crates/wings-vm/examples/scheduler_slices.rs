@@ -85,8 +85,8 @@ fn run(directory: &Path, workers: usize, capacity: usize) -> Result<Value, Strin
     )?;
     let handle = scheduler.handle();
     let actors = [
-        handle.spawn(&module, limits(), 1)?,
-        handle.spawn(&module, limits(), 1)?,
+        handle.spawn(&module, limits())?,
+        handle.spawn(&module, limits())?,
     ];
     let work = module.handler("work")?;
     let read = module.handler("read")?;

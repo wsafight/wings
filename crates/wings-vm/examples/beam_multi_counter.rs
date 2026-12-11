@@ -12,7 +12,6 @@ use wings_vm::{
 const MAX_REQUESTS: usize = 256;
 const MAX_INPUT: usize = 40 + MAX_REQUESTS * 40;
 const WINDOW: usize = 32;
-const MAILBOX_HEADROOM: usize = 8;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Request {
@@ -165,12 +164,11 @@ fn execute(directory: &Path, workload: &Workload) -> Result<(i32, Value), String
             &module,
             Resources {
                 bytes: 4 << 20,
+                // The batch's requests for this actor, plus the one a handler
+                // is executing: the process message quota is the mailbox bound.
+                messages: mailboxes[identity - 1] as u64 + 1,
                 ..limits()
             },
-            // `Mailbox::count` over-counts while the owner moves a prefetch run
-            // into its stash, so a mailbox sized exactly to the batch can reject
-            // the last push spuriously. Leave one prefetch run of headroom.
-            (mailboxes[identity - 1] + MAILBOX_HEADROOM).min(256),
             4,
             RestartPolicy::Never,
             &initializer_pool,

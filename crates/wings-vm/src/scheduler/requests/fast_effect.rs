@@ -83,7 +83,6 @@ impl EffectSendTarget {
                     || target.is_stopping()
                     || target.is_retired()
                     || !Arc::ptr_eq(&target.inner.module.inner, &reg_mod.inner)
-                    || target.occupancy_hint() >= target.capacity()
                 {
                     return reject();
                 }
@@ -123,7 +122,7 @@ impl EffectSendTarget {
                         unsafe { output.write(0) };
                         wings_abi::STATUS_OK
                     }
-                    Err(FastPushError::MailboxFull) => reject(),
+                    Err(FastPushError::ResourceExhausted) => reject(),
                     Err(FastPushError::ClosedOrStopped) => {
                         if self.shared.run_queues.closed.load(Ordering::Acquire) {
                             wings_abi::STATUS_CANCELLED
@@ -374,7 +373,6 @@ impl Shared {
                     || owner_mb.is_stopping()
                     || owner_mb.is_retired()
                     || !Arc::ptr_eq(&target_mb.inner.module.inner, &target_module.inner)
-                    || target_mb.occupancy_hint() >= target_mb.capacity()
                 {
                     return Err(wings_abi::STATUS_REQUEST_REJECTED);
                 }
@@ -422,7 +420,9 @@ impl Shared {
                         }
                         Ok(())
                     }
-                    Err(FastPushError::MailboxFull) => Err(wings_abi::STATUS_REQUEST_REJECTED),
+                    Err(FastPushError::ResourceExhausted) => {
+                        Err(wings_abi::STATUS_REQUEST_REJECTED)
+                    }
                     Err(FastPushError::ClosedOrStopped) => {
                         if self.run_queues.closed.load(Ordering::Acquire) {
                             Err(wings_abi::STATUS_CANCELLED)

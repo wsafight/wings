@@ -114,7 +114,7 @@ fn main() {
     )
     .unwrap();
     let handle = scheduler.handle();
-    let pid = handle.spawn_with_heap(&module, limits, 1, 4).unwrap();
+    let pid = handle.spawn_with_heap(&module, limits, 4).unwrap();
     assert_eq!(handle.snapshot(pid).unwrap().committed_state, None);
     let mut request = handle
         .request(

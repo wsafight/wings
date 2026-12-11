@@ -75,10 +75,10 @@ fn main() {
                     let foreign_handle = foreign_scheduler.handle();
                     let baseline = foreign.used();
                     assert_eq!(handle.metrics().live_actors, 0);
-                    assert!(foreign_handle.spawn(&module, limits(), 1).is_err());
+                    assert!(foreign_handle.spawn(&module, limits()).is_err());
                     assert_eq!(foreign.used(), baseline);
                     drop(foreign_scheduler);
-                    let pid = handle.spawn(&module, limits(), 1).unwrap();
+                    let pid = handle.spawn(&module, limits()).unwrap();
                     drop(module);
                     ready.send(()).unwrap();
                     start_receiver

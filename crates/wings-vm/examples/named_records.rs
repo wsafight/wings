@@ -143,8 +143,8 @@ fn scheduler(module: &ScalarModule, tenant: &ResourceAccount, workers: usize) {
     )
     .unwrap();
     let handle = scheduler.handle();
-    let first = handle.spawn_with_heap(module, limits(), 2, 16).unwrap();
-    let healthy = handle.spawn_with_heap(module, limits(), 2, 16).unwrap();
+    let first = handle.spawn_with_heap(module, limits(), 16).unwrap();
+    let healthy = handle.spawn_with_heap(module, limits(), 16).unwrap();
     for (owner, name, expected) in [
         (first, "advance", RequestOutcome::Reply(8)),
         (first, "fail", RequestOutcome::Failed),

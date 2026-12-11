@@ -97,7 +97,7 @@ fn language_scheduler(module: &ScalarModule, tenant: &ResourceAccount, workers: 
         )
         .unwrap();
         let handle = scheduler.handle();
-        let owner = handle.spawn_with_heap(module, limits(), 4, 16).unwrap();
+        let owner = handle.spawn_with_heap(module, limits(), 16).unwrap();
         let mut request = handle
             .request(
                 owner,
@@ -147,7 +147,7 @@ fn import_failure(module: &ScalarModule, tenant: &ResourceAccount, workers: usiz
     )
     .unwrap();
     let handle = scheduler.handle();
-    let owner = handle.spawn_with_heap(module, limits(), 2, 3).unwrap();
+    let owner = handle.spawn_with_heap(module, limits(), 3).unwrap();
     let mut request = handle
         .request(
             owner,

@@ -492,9 +492,7 @@ fn check_status(status: u32) -> Result<(), String> {
         wings_abi::STATUS_INVALID_STRING_INDEX => {
             Err("managed string index or slice is out of bounds".into())
         }
-        wings_abi::STATUS_SEND_REJECTED => {
-            Err("managed send rejected by identity, mailbox or quota".into())
-        }
+        wings_abi::STATUS_SEND_REJECTED => Err("managed send rejected by identity or quota".into()),
         wings_abi::STATUS_SPAWN_REJECTED => {
             Err("managed spawn rejected by capacity, initialization or quota".into())
         }

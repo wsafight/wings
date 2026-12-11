@@ -5,17 +5,17 @@ use std::os::unix::ffi::OsStrExt;
 use wings_abi::DEFAULT_MAX_STEPS;
 use wings_vm::{Reservation, ResourceAccount, ResourceLevel, Resources};
 
-pub const USAGE: &str = "Usage: wings-vm run --trusted <artifact-directory> [--max-steps <u64>] [--heap-records <1..=1024>]\n       wings-vm serve --trusted <bundle-or-artifact> [--workers <1..=16>] [--max-steps <u64>] [--heap-records <1..=1024>] [--actors <1..=2097152>] [--mailbox <1..=256>] [--requests <1..=16384>] [--entry-instances <1..=16>] [--tcp <ip:port> | --http <ip:port>]";
+pub const USAGE: &str = "Usage: wings-vm run --trusted <artifact-directory> [--max-steps <u64>] [--heap-records <1..=1024>]\n       wings-vm serve --trusted <bundle-or-artifact> [--workers <1..=16>] [--max-steps <u64>] [--heap-records <1..=1024>] [--actors <1..=2097152>] [--messages <1..=16384>] [--requests <1..=16384>] [--entry-instances <1..=16>] [--tcp <ip:port> | --http <ip:port>]";
 const MAX_ARGUMENTS: usize = 19;
 /// Scheduler actor slot hard cap (`wings_abi::MAX_ACTOR_SLOTS`).
 pub const MAX_ACTORS: usize = wings_abi::MAX_ACTOR_SLOTS as usize;
-/// Scheduler mailbox hard cap (`MAX_MAILBOX`).
-pub const MAX_ENTRY_MAILBOX: usize = 256;
+/// Entry actor message quota ceiling (`--messages`).
+pub const MAX_ENTRY_MESSAGES: usize = 16384;
 /// Ingress reply table hard cap (`wings_abi::MAX_REQUEST_SLOTS`).
 pub const MAX_INGRESS_REQUESTS: usize = wings_abi::MAX_REQUEST_SLOTS as usize;
 pub const MAX_ENTRY_INSTANCES: usize = 16;
 pub const DEFAULT_ACTORS: usize = 256;
-pub const DEFAULT_ENTRY_MAILBOX: usize = 256;
+pub const DEFAULT_ENTRY_MESSAGES: usize = 256;
 pub const DEFAULT_INGRESS_REQUESTS: usize = 1024;
 const MAX_BYTES: usize = 16 << 10;
 const CONTROL_BYTES: usize = 4 << 10;
@@ -45,7 +45,7 @@ pub enum Command {
         max_steps: u64,
         heap_records: Option<usize>,
         actors: usize,
-        mailbox: usize,
+        messages: usize,
         requests: usize,
         entry_instances: usize,
         listen: Option<ListenEndpoint>,
@@ -90,7 +90,7 @@ impl Startup {
             let mut heap_records = None;
             let mut workers = None;
             let mut actors = None;
-            let mut mailbox = None;
+            let mut messages = None;
             let mut requests = None;
             let mut entry_instances = None;
             let mut listen = None;
@@ -119,11 +119,11 @@ impl Startup {
                     b"--actors" if is_serve && actors.is_none() => {
                         actors = Some(parse_bounded(option[1], 1..=MAX_ACTORS, "--actors")?);
                     }
-                    b"--mailbox" if is_serve && mailbox.is_none() => {
-                        mailbox = Some(parse_bounded(
+                    b"--messages" if is_serve && messages.is_none() => {
+                        messages = Some(parse_bounded(
                             option[1],
-                            1..=MAX_ENTRY_MAILBOX,
-                            "--mailbox",
+                            1..=MAX_ENTRY_MESSAGES,
+                            "--messages",
                         )?);
                     }
                     b"--requests" if is_serve && requests.is_none() => {
@@ -173,7 +173,7 @@ impl Startup {
                     max_steps: steps.unwrap_or(DEFAULT_MAX_STEPS),
                     heap_records,
                     actors,
-                    mailbox: mailbox.unwrap_or(DEFAULT_ENTRY_MAILBOX),
+                    messages: messages.unwrap_or(DEFAULT_ENTRY_MESSAGES),
                     requests: requests.unwrap_or(DEFAULT_INGRESS_REQUESTS),
                     entry_instances,
                     listen,
@@ -661,7 +661,7 @@ mod tests {
         .unwrap();
         let Command::Serve {
             actors,
-            mailbox,
+            messages,
             requests,
             entry_instances,
             ..
@@ -670,10 +670,10 @@ mod tests {
             panic!("expected serve")
         };
         assert_eq!(
-            (*actors, *mailbox, *requests, *entry_instances),
+            (*actors, *messages, *requests, *entry_instances),
             (
                 DEFAULT_ACTORS,
-                DEFAULT_ENTRY_MAILBOX,
+                DEFAULT_ENTRY_MESSAGES,
                 DEFAULT_INGRESS_REQUESTS,
                 1
             )
@@ -690,7 +690,7 @@ mod tests {
                 b"4",
                 b"--actors",
                 b"65536",
-                b"--mailbox",
+                b"--messages",
                 b"256",
                 b"--requests",
                 b"16384",
@@ -706,7 +706,7 @@ mod tests {
             Command::Serve {
                 workers: 4,
                 actors: 65536,
-                mailbox: 256,
+                messages: 256,
                 requests: 16384,
                 entry_instances: 4,
                 ..
@@ -720,8 +720,8 @@ mod tests {
                 vec![b"0".as_slice(), b"2097153", b"-1", b"", b"\xff"],
             ),
             (
-                b"--mailbox".as_slice(),
-                vec![b"0".as_slice(), b"257", b"-1", b"", b"\xff"],
+                b"--messages".as_slice(),
+                vec![b"0".as_slice(), b"16385", b"-1", b"", b"\xff"],
             ),
             (b"--requests", vec![b"0".as_slice(), b"16385", b"-1", b""]),
             (
@@ -752,7 +752,7 @@ mod tests {
         }
         for (option, value) in [
             (b"--actors".as_slice(), b"1024".as_slice()),
-            (b"--mailbox".as_slice(), b"256".as_slice()),
+            (b"--messages".as_slice(), b"256".as_slice()),
             (b"--requests", b"1024"),
             (b"--entry-instances", b"1"),
         ] {

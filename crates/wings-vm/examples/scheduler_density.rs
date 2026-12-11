@@ -39,7 +39,6 @@ fn run(directory: &Path, count: usize) -> Result<(), String> {
                 bytes: 4 << 20,
                 ..limits()
             },
-            1,
         )?);
     }
     let populated_bytes = vm.used().bytes;

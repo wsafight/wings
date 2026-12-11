@@ -135,7 +135,7 @@ fn messages(module: &ScalarModule, tenant: &ResourceAccount, workers: usize) {
     )
     .unwrap();
     let handle = scheduler.handle();
-    let pid = handle.spawn_with_heap(module, limits(), 2, 16).unwrap();
+    let pid = handle.spawn_with_heap(module, limits(), 16).unwrap();
     for (first, second, expected) in [
         ("中😀\0".into(), "中😀\0".into(), 1),
         ("é".into(), "e\u{301}".into(), 0),

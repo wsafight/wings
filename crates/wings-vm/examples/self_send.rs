@@ -82,7 +82,7 @@ fn main() {
     )
     .unwrap();
     let handle = scheduler.handle();
-    let pid = handle.spawn(&module, limits(), 4).unwrap();
+    let pid = handle.spawn(&module, limits()).unwrap();
     let mut reply = request(&handle, &module, pid, "start", &[1], 128);
     handle
         .send(pid, &module.handler("add").unwrap(), &[2], 128)
@@ -129,7 +129,7 @@ fn main() {
         ("budget", vec![], 3, ExecutionFault::BudgetExhausted),
         ("twice", vec![], 128, ExecutionFault::SendRejected),
     ] {
-        let pid = handle.spawn(&module, limits(), 1).unwrap();
+        let pid = handle.spawn(&module, limits()).unwrap();
         let mut reply = request(&handle, &module, pid, name, &arguments, budget);
         assert_eq!(
             reply.wait(Duration::from_secs(60)).unwrap(),
@@ -148,7 +148,7 @@ fn main() {
         }
     }
 
-    let pid = handle.spawn(&module, limits(), 1).unwrap();
+    let pid = handle.spawn(&module, limits()).unwrap();
     let mut reply = request(&handle, &module, pid, "start", &[1], 128);
     handle.stop(pid).unwrap();
     let _ = reply.wait(Duration::from_secs(60)).unwrap();
@@ -159,7 +159,7 @@ fn main() {
         std::thread::yield_now();
     }
 
-    let pid = handle.spawn_with_heap(&roots, limits(), 2, 3).unwrap();
+    let pid = handle.spawn_with_heap(&roots, limits(), 3).unwrap();
     let mut reply = request(&handle, &roots, pid, "start", &[], 128);
     assert_eq!(
         reply.wait(Duration::from_secs(60)).unwrap(),
@@ -200,7 +200,7 @@ fn main() {
         )
         .unwrap();
         let handle = scheduler.handle();
-        let pid = handle.spawn(&module, inner, 2).unwrap();
+        let pid = handle.spawn(&module, inner).unwrap();
         let mut reply = request(&handle, &module, pid, "start", &[1], 128);
         assert_eq!(
             reply.wait(Duration::from_secs(60)).unwrap(),
@@ -230,7 +230,7 @@ fn main() {
     )
     .unwrap();
     let handle = scheduler.handle();
-    let pid = handle.spawn(&module, limits(), 1).unwrap();
+    let pid = handle.spawn(&module, limits()).unwrap();
     let _reply = request(&handle, &module, pid, "start", &[1], 128);
     drop(_reply);
     drop(handle);

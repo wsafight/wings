@@ -119,7 +119,7 @@ fn main() {
     )
     .unwrap();
     let handle = scheduler.handle();
-    let pid = handle.spawn_with_heap(&module, limits(), 1, 2).unwrap();
+    let pid = handle.spawn_with_heap(&module, limits(), 2).unwrap();
     let mut pending = handle
         .request(
             pid,
@@ -170,8 +170,8 @@ fn main() {
     .unwrap();
     let handle = scheduler.handle();
     let baseline = vm.used();
-    let first = handle.spawn(&module, limits(), 2).unwrap();
-    let second = handle.spawn(&module, limits(), 2).unwrap();
+    let first = handle.spawn(&module, limits()).unwrap();
+    let second = handle.spawn(&module, limits()).unwrap();
     let timeout = Duration::from_secs(60);
     let mut long = handle
         .request(

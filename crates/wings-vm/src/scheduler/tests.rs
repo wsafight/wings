@@ -77,7 +77,7 @@ fn all_admitted_requests_fail_with_terminating_actor() {
         .position(|handler| handler.name == "FailRequest")
         .unwrap();
     Arc::get_mut(&mut module.inner).unwrap().entries[failure_index] = gated_failure;
-    let pid = handle.spawn(&module, limits, COUNT).unwrap();
+    let pid = handle.spawn(&module, limits).unwrap();
     let failure = module.handler("FailRequest").unwrap();
     let get = module.handler("Get").unwrap();
 
@@ -123,7 +123,7 @@ fn all_admitted_requests_fail_with_terminating_actor() {
             .actor(handle.shared.identity, pid)
             .unwrap()
             .mailbox
-            .count(),
+            .queued(),
         COUNT - 1
     );
     drop(state);
@@ -251,7 +251,7 @@ fn actor_control_charge_survives_stop_until_token_and_parked_fiber_release() {
         .unwrap();
         let handle = scheduler.handle();
         let module = module();
-        let pid = handle.spawn(&module, limits, 1).unwrap();
+        let pid = handle.spawn(&module, limits).unwrap();
         let mut request = handle
             .request(
                 pid,
@@ -291,7 +291,7 @@ fn actor_control_charge_survives_stop_until_token_and_parked_fiber_release() {
 }
 
 #[test]
-fn reference_completion_keeps_full_mailbox_route_until_delivery_or_owner_retirement() {
+fn reference_completion_is_delivered_without_waiting_or_discarded_with_its_owner() {
     for reply_type in [
         ValueType::ListRef,
         ValueType::BytesRef,
@@ -329,8 +329,8 @@ fn reference_completion_keeps_full_mailbox_route_until_delivery_or_owner_retirem
                     crate::tests::bytes_completion
                 };
                 data.manifest.validate().unwrap();
-                let owner = handle.spawn_with_heap(&module, limits, 1, 4).unwrap();
-                let target = handle.spawn_with_heap(&module, limits, 1, 4).unwrap();
+                let owner = handle.spawn_with_heap(&module, limits, 4).unwrap();
+                let target = handle.spawn_with_heap(&module, limits, 4).unwrap();
                 let mut state = handle.shared.lock();
                 let actor = state.actor_mut(handle.shared.identity, owner).unwrap();
                 let account = actor.account().clone();
@@ -398,12 +398,14 @@ fn reference_completion_keeps_full_mailbox_route_until_delivery_or_owner_retirem
                             .unwrap(),
                     });
                 });
-                let baseline = vm.used();
+                // The completion's charge was reserved with the request, so it is
+                // delivered at once, queued behind the message already waiting.
                 state.maintain(handle.shared.identity);
-                assert_eq!(vm.used(), baseline);
-                assert!(state.requests.test_with_slot(0, |slot| {
-                    slot.pending.as_ref().unwrap().completion.is_some()
-                }));
+                assert!(
+                    state
+                        .requests
+                        .test_with_slot(0, |slot| slot.pending.is_none())
+                );
                 if owner_exits {
                     drop(state.retire(handle.shared.identity, owner));
                 } else {
@@ -414,7 +416,6 @@ fn reference_completion_keeps_full_mailbox_route_until_delivery_or_owner_retirem
                             .mailbox
                             .pop(),
                     );
-                    state.maintain(handle.shared.identity);
                     let message = state
                         .actor_mut(handle.shared.identity, owner)
                         .unwrap()
@@ -645,8 +646,8 @@ fn copy_request_protocol_checks_callback_before_publication_and_preserves_failed
                         data.entries[3] = crate::tests::bytes_reply;
                     }
                     data.manifest.validate().unwrap();
-                    let owner = handle.spawn_with_heap(&module, limits, 1, 4).unwrap();
-                    let target = handle.spawn_with_heap(&module, limits, 1, 4).unwrap();
+                    let owner = handle.spawn_with_heap(&module, limits, 4).unwrap();
+                    let target = handle.spawn_with_heap(&module, limits, 4).unwrap();
                     let target_capability = handle
                         .shared
                         .lock()
@@ -680,7 +681,7 @@ fn copy_request_protocol_checks_callback_before_publication_and_preserves_failed
                             let exec = actor.mailbox.exec_lock();
                             if state.requests.test_all_empty()
                                 && exec.owner().is_none()
-                                && actor.mailbox.count() == 0
+                                && actor.mailbox.queued() == 0
                             {
                                 assert_eq!(
                                     exec.committed_state,
@@ -755,9 +756,10 @@ fn typed_host_preparation_cannot_publish_to_stopped_reused_or_closed_targets() {
                 &module,
                 Resources {
                     bytes: 8 << 20,
+                    // One queued blocker fills the quota.
+                    messages: 1,
                     ..limits
                 },
-                1,
                 4,
             )
             .unwrap();
@@ -826,6 +828,8 @@ fn typed_host_preparation_cannot_publish_to_stopped_reused_or_closed_targets() {
         );
         assert_eq!(vm.used(), filled);
         drop((fill, account));
+        // Preparing a host message copies its payload; the message quota is
+        // taken when it is published.
         let prepared = handle
             .host_message(pid, &store, &[MessageValue::Bytes(&[17; 8])], false)
             .unwrap();
@@ -851,7 +855,7 @@ fn typed_host_preparation_cannot_publish_to_stopped_reused_or_closed_targets() {
                 .publish_values(pid, &store, prepared, 32, None)
                 .err()
                 .unwrap(),
-            "mailbox_full"
+            crate::VmError::ResourceExhausted(crate::ResourceLevel::Process).as_str()
         );
         assert_eq!(vm.used().bytes + 8, blocked.bytes);
         {
@@ -881,7 +885,7 @@ fn typed_host_preparation_cannot_publish_to_stopped_reused_or_closed_targets() {
                 ..Resources::default()
             }
         );
-        let replacement = handle.spawn_with_heap(&module, limits, 1, 4).unwrap();
+        let replacement = handle.spawn_with_heap(&module, limits, 4).unwrap();
         assert_ne!(replacement, pid);
         let before = vm.used();
         assert!(
@@ -928,7 +932,7 @@ fn ready_publication_after_an_empty_claim_prevents_parking_without_removing_retr
     .unwrap();
     let handle = scheduler.handle();
     let module = module();
-    let pid = handle.spawn(&module, limits, 1).unwrap();
+    let pid = handle.spawn(&module, limits).unwrap();
     let handler = module.handler("Drop").unwrap();
     let mut state = handle.shared.lock();
     let original_queues =
@@ -988,7 +992,17 @@ fn large_mailboxes_preserve_fifo_wraparound_and_reserved_starting_position() {
     let module = module();
     let handler = module.handler("Drop").unwrap();
     for capacity in [100, 256] {
-        let pid = handle.spawn(&module, limits, capacity).unwrap();
+        // The message quota is the mailbox bound: it admits exactly `capacity`
+        // outstanding envelopes.
+        let pid = handle
+            .spawn(
+                &module,
+                Resources {
+                    messages: capacity as u64,
+                    ..limits
+                },
+            )
+            .unwrap();
         let mut state = handle.shared.lock();
         let actor = state.actor_mut(handle.shared.identity, pid).unwrap();
         let baseline = actor.account().used();
@@ -1007,8 +1021,8 @@ fn large_mailboxes_preserve_fifo_wraparound_and_reserved_starting_position() {
             actor.mailbox.push(message).unwrap();
         }
         let first = actor.mailbox.pop_for_claim();
-        // The claim holds admission capacity until its handler starts, so the
-        // mailbox still reports full while the popped message is in flight.
+        // A claimed message keeps its quota charge until its handler finishes,
+        // so the process still counts as full while it is in flight.
         let baseline_full = actor.account().used();
         assert!(
             envelope(
@@ -1024,7 +1038,7 @@ fn large_mailboxes_preserve_fifo_wraparound_and_reserved_starting_position() {
             .is_err()
         );
         assert_eq!(actor.account().used(), baseline_full);
-        actor.mailbox.restore(first, true);
+        actor.mailbox.restore(first);
         for sequence in 1..=capacity / 2 {
             assert_eq!(actor.mailbox.pop().max_steps, sequence as u64);
         }
@@ -1040,10 +1054,8 @@ fn large_mailboxes_preserve_fifo_wraparound_and_reserved_starting_position() {
         )
         .unwrap();
         actor.mailbox.push(extra).unwrap();
-        // One spare ring slot beyond `capacity` means the refill leaves room
-        // for one fewer message than a naive count suggests; the last
-        // envelope is admitted by `envelope`'s capacity gate but rejected at
-        // push time.
+        // Popping half the messages refunded half the quota; the refill below
+        // uses all of it, so one more envelope is refused.
         for sequence in capacity + 1..capacity + capacity / 2 {
             let message = envelope(
                 actor,
@@ -1078,7 +1090,7 @@ fn large_mailboxes_preserve_fifo_wraparound_and_reserved_starting_position() {
         for sequence in capacity + 1..capacity + capacity / 2 {
             assert_eq!(actor.mailbox.pop().max_steps, sequence as u64);
         }
-        assert_eq!(actor.mailbox.count(), 0);
+        assert_eq!(actor.mailbox.queued(), 0);
         // Any remaining dynamic chunk beyond the pre-paid first chunk (at most
         // one cached spare chunk while active) matches `growth_charged_bytes`.
         let mut expected = baseline;
@@ -1121,8 +1133,8 @@ fn running_workers_keep_delivered_timeout_ticket_while_target_cannot_start() {
                     bytes: 8 << 20,
                     ..limits
                 };
-                let owner = handle.spawn(&module, process_limit, 1).unwrap();
-                let target = handle.spawn(&module, process_limit, 1).unwrap();
+                let owner = handle.spawn(&module, process_limit).unwrap();
+                let target = handle.spawn(&module, process_limit).unwrap();
                 let (account, target_capability) = {
                     let state = handle.shared.lock();
                     let actor = state.actor(handle.shared.identity, target).unwrap();
@@ -1219,11 +1231,11 @@ fn requester_exit_and_completion_delivery_retain_target_ticket_until_publication
                 .unwrap();
                 let handle = scheduler.handle();
                 let module = module();
-                let owner = handle.spawn(&module, limits, 1).unwrap();
+                let owner = handle.spawn(&module, limits).unwrap();
                 let target = if self_request {
                     owner
                 } else {
-                    handle.spawn(&module, limits, 1).unwrap()
+                    handle.spawn(&module, limits).unwrap()
                 };
                 let mut state = handle.shared.lock();
                 let account = state
@@ -1311,7 +1323,8 @@ fn requester_exit_and_completion_delivery_retain_target_ticket_until_publication
 }
 
 #[test]
-fn completion_waits_for_mailbox_space_and_late_reply_cannot_reuse_exhausted_generation() {
+fn completion_delivery_never_waits_for_mailbox_space_and_late_reply_cannot_reuse_exhausted_generation()
+ {
     let limits = Resources {
         bytes: 32 << 20,
         processes: 4,
@@ -1332,7 +1345,7 @@ fn completion_waits_for_mailbox_space_and_late_reply_cannot_reuse_exhausted_gene
     .unwrap();
     let handle = scheduler.handle();
     let module = module();
-    let pid = handle.spawn(&module, limits, 1).unwrap();
+    let pid = handle.spawn(&module, limits).unwrap();
     let mut state = handle.shared.lock();
     let actor = state.actor(handle.shared.identity, pid).unwrap();
     let charge = actor
@@ -1396,15 +1409,9 @@ fn completion_waits_for_mailbox_space_and_late_reply_cannot_reuse_exhausted_gene
             _charge: charge,
         });
     });
-    state.maintain(handle.shared.identity);
-    assert_eq!(
-        state
-            .requests
-            .test_with_slot(0, |slot| slot.pending.as_ref().unwrap().outcome.clone()),
-        Some(RequestOutcome::Cancelled)
-    );
-    let actor = state.actor_mut(handle.shared.identity, pid).unwrap();
-    drop(actor.mailbox.pop());
+    // The completion's message charge was reserved when the request was made,
+    // so delivery never waits for mailbox space: it queues behind the message
+    // already waiting.
     state.maintain(handle.shared.identity);
     assert!(
         state
@@ -1423,6 +1430,7 @@ fn completion_waits_for_mailbox_space_and_late_reply_cannot_reuse_exhausted_gene
     );
     assert!(state.cancel(pid, 17).is_err());
     let actor = state.actor_mut(handle.shared.identity, pid).unwrap();
+    drop(actor.mailbox.pop());
     let completion = actor.mailbox.pop();
     assert_eq!(completion.arguments(), &[17, 2, 0]);
     drop(completion);
@@ -1449,7 +1457,7 @@ fn completion_waits_for_mailbox_space_and_late_reply_cannot_reuse_exhausted_gene
     let retired = state.retire(handle.shared.identity, last).unwrap();
     assert_eq!(state.slots[pid.slot as usize].generation, 0);
     drop((state, retired));
-    assert!(handle.spawn(&module, limits, 1).is_err());
+    assert!(handle.spawn(&module, limits).is_err());
     drop((scheduler, handle, tenant));
     assert_eq!(vm.used(), Resources::default());
 }
@@ -1477,7 +1485,7 @@ fn ready_queues_preserve_fifo_uniqueness_removal_and_generation_reuse() {
     let handle = scheduler.handle();
     let module = module();
     let pids: Vec<_> = (0..6)
-        .map(|_| handle.spawn(&module, limits, 1).unwrap())
+        .map(|_| handle.spawn(&module, limits).unwrap())
         .collect();
     let mut state = handle.shared.lock();
     let original_queues =
@@ -1587,17 +1595,18 @@ fn cold_stack_process_denial_preserves_fifo_until_quota_is_released() {
     .unwrap();
     let handle = scheduler.handle();
     let module = crate::tests::module();
+    // Two queued messages fill the process message quota.
     let blocked = handle
         .spawn(
             &module,
             Resources {
                 bytes: 8 << 20,
+                messages: 2,
                 ..limits
             },
-            2,
         )
         .unwrap();
-    let healthy = handle.spawn(&module, limits, 1).unwrap();
+    let healthy = handle.spawn(&module, limits).unwrap();
     let account = handle
         .shared
         .lock()
@@ -1634,23 +1643,15 @@ fn cold_stack_process_denial_preserves_fifo_until_quota_is_released() {
         assert_eq!(snapshot.resources.messages, 2);
         assert_eq!(first.try_take().unwrap(), None);
         assert_eq!(second.try_take().unwrap(), None);
-        // The blocked actor may pop one queued message into a claim before the
-        // quota guard denies its stack lease, so a producer can briefly see
-        // space below `capacity`; poll until the mailbox is full again.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match handle.request(blocked, &bump, &[1], 32, Duration::from_secs(5)) {
-                Err(error) => {
-                    assert_eq!(error, "mailbox_full");
-                    break;
-                }
-                Ok(request) => {
-                    drop(request);
-                    assert!(Instant::now() < deadline, "mailbox stayed below capacity");
-                    std::thread::yield_now();
-                }
-            }
-        }
+        // A claimed message keeps its quota charge until it finishes, so the
+        // quota stays full however far the blocked actor has progressed.
+        assert_eq!(
+            handle
+                .request(blocked, &bump, &[1], 32, Duration::from_secs(5))
+                .err()
+                .unwrap(),
+            crate::VmError::ResourceExhausted(ResourceLevel::Process).as_str()
+        );
     }
     drop(guard);
     assert_eq!(
@@ -1688,7 +1689,7 @@ fn scheduler_message_validation_rejects_forged_reference_masks_and_completion_ph
     .unwrap();
     let handle = scheduler.handle();
     let module = module();
-    let pid = handle.spawn(&module, limits, 1).unwrap();
+    let pid = handle.spawn(&module, limits).unwrap();
     let state = handle.shared.lock();
     let actor = state.actor(handle.shared.identity, pid).unwrap();
     let store = module.handler("Store").unwrap();
@@ -1796,7 +1797,9 @@ fn scheduler_byte_envelopes_validate_mixed_masks_transfer_and_rollback_before_pu
     let store = module.handler("Store").unwrap();
     let mut quota = limits;
     quota.bytes = 1 << 20;
-    let pid = handle.spawn(&module, quota, 1).unwrap();
+    // One queued message fills the process message quota.
+    quota.messages = 1;
+    let pid = handle.spawn(&module, quota).unwrap();
     let arguments = [
         ListPayload::encode(0, 4),
         1,
@@ -1844,7 +1847,7 @@ fn scheduler_byte_envelopes_validate_mixed_masks_transfer_and_rollback_before_pu
         .is_err()
     );
     assert_eq!(vm.used().bytes, baseline.bytes - 8);
-    assert_eq!(actor.mailbox.count(), 0);
+    assert_eq!(actor.mailbox.queued(), 0);
     assert_eq!(source.used(), Resources::default());
     drop(filler);
     let actor_baseline = actor.account().used();
@@ -1922,7 +1925,7 @@ fn batched_fast_messages_refund_merged_envelope_charges() {
             .unwrap();
             let handle = scheduler.handle();
             let module = crate::tests::module();
-            let pid = handle.spawn(&module, limits, 256).unwrap();
+            let pid = handle.spawn(&module, limits).unwrap();
             let account = handle
                 .shared
                 .lock()
@@ -2012,9 +2015,9 @@ fn work_stealing_claims_congested_peer_without_stealing_uncontested_single_actor
     .unwrap();
     let handle = scheduler.handle();
     let module = module();
-    let pid0 = handle.spawn(&module, limits, 1).unwrap();
-    let pid1 = handle.spawn(&module, limits, 1).unwrap();
-    let pid2 = handle.spawn(&module, limits, 1).unwrap();
+    let pid0 = handle.spawn(&module, limits).unwrap();
+    let pid1 = handle.spawn(&module, limits).unwrap();
+    let pid2 = handle.spawn(&module, limits).unwrap();
     let mut state = handle.shared.lock();
     for pid in [pid0, pid1, pid2] {
         let message = envelope(
@@ -2196,7 +2199,7 @@ fn scheduler_hostcall_metrics_and_graceful_drain_end_to_end() {
     };
 
     // 1. Unauthorized actor is rejected and recorded in FaultLog + metrics.
-    let denied_pid = handle.spawn_with_heap(&module, actor_limit, 8, 64).unwrap();
+    let denied_pid = handle.spawn_with_heap(&module, actor_limit, 64).unwrap();
     let mut denied_req = handle
         .request_values(
             denied_pid,
@@ -2220,7 +2223,7 @@ fn scheduler_hostcall_metrics_and_graceful_drain_end_to_end() {
     assert_eq!(faults[0].fault.as_deref(), Some("HostcallRejected"));
 
     // 2. Authorized actor calls built-in `clock.now_ms` and receives 8-byte epoch ms.
-    let ok_pid = handle.spawn_with_heap(&module, actor_limit, 8, 64).unwrap();
+    let ok_pid = handle.spawn_with_heap(&module, actor_limit, 64).unwrap();
     handle
         .grant_actor_capability(ok_pid, "clock.now_ms")
         .unwrap();
@@ -2298,7 +2301,7 @@ fn elastic_mailbox_stash_allocates_lazily_and_reclaims_on_idle() {
     .unwrap();
     let handle = scheduler.handle();
     let module = crate::tests::module();
-    let pid = handle.spawn(&module, limits, 32).unwrap();
+    let pid = handle.spawn(&module, limits).unwrap();
     let mailbox = handle
         .shared
         .lock()
@@ -2353,7 +2356,7 @@ fn lifo_slot_prioritizes_woken_peer_and_bounds_fifo_starvation() {
     let handle = scheduler.handle();
     let module = crate::tests::module();
     let pids: Vec<_> = (0..5)
-        .map(|_| handle.spawn(&module, limits, 4).unwrap())
+        .map(|_| handle.spawn(&module, limits).unwrap())
         .collect();
     let mailboxes: Vec<_> = {
         let state = handle.shared.lock();
@@ -2418,7 +2421,7 @@ fn send_values_and_request_values_bypass_global_scheduler_lock() {
         vec![("value".into(), ValueType::BytesRef)];
     let store = module.handler("Store").unwrap();
     let read = module.handler("Read").unwrap();
-    let pid = handle.spawn_with_heap(&module, limits, 8, 8).unwrap();
+    let pid = handle.spawn_with_heap(&module, limits, 8).unwrap();
 
     // Hold the global scheduler Mutex<State> while issuing both send_values and
     // request_values. If either touched the global lock, this would deadlock.
@@ -2466,8 +2469,8 @@ fn scheduler_supports_more_than_256_concurrent_requests() {
     let handle = scheduler.handle();
     let module = module();
     let read = module.handler("Read").unwrap();
-    let pid_a = handle.spawn(&module, limits, 256).unwrap();
-    let pid_b = handle.spawn(&module, limits, 256).unwrap();
+    let pid_a = handle.spawn(&module, limits).unwrap();
+    let pid_b = handle.spawn(&module, limits).unwrap();
 
     let mut pending = Vec::with_capacity(320);
     for i in 0..320 {
@@ -2510,7 +2513,7 @@ fn sharded_timer_hub_delivers_send_after_without_global_lock() {
     let module = crate::tests::module();
     let add = module.handler("Add").unwrap();
     let get = module.handler("Get").unwrap();
-    let pid = handle.spawn(&module, limits, 8).unwrap();
+    let pid = handle.spawn(&module, limits).unwrap();
     let pool = StackPool::new(1, 1).unwrap();
 
     // Hold global Mutex<State> while scheduling and harvesting a 0ms timer.
@@ -2565,7 +2568,7 @@ fn drain_reports_delayed_messages_until_they_have_run() {
     let handle = scheduler.handle();
     let module = crate::tests::module();
     let add = module.handler("Add").unwrap();
-    let pid = handle.spawn(&module, limits, 2).unwrap();
+    let pid = handle.spawn(&module, limits).unwrap();
     let pool = StackPool::new(1, 1).unwrap();
     let (status, _) = handle.shared.effect(
         pid,
@@ -2655,8 +2658,8 @@ fn due_timer_runs_before_hot_mailbox_finishes_fused_batches() {
         .push(("operation".into(), ValueType::Int));
     data.entries[work_handler] = work;
     let handler = module.handler("Drop").unwrap();
-    let hot = handle.spawn(&module, limits, 256).unwrap();
-    let target = handle.spawn(&module, limits, 1).unwrap();
+    let hot = handle.spawn(&module, limits).unwrap();
+    let target = handle.spawn(&module, limits).unwrap();
     let wait_until = |ready: &dyn Fn() -> bool| {
         let deadline = Instant::now() + Duration::from_secs(2);
         while !ready() && Instant::now() < deadline {
@@ -2716,7 +2719,7 @@ fn reply_wake_fd_notifies_immediately_on_request_completion() {
     let handle = scheduler.handle();
     let module = crate::tests::module();
     let get = module.handler("Get").unwrap();
-    let pid = handle.spawn(&module, limits, 8).unwrap();
+    let pid = handle.spawn(&module, limits).unwrap();
 
     let mut fds = [-1; 2];
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
@@ -2773,7 +2776,7 @@ fn segmented_mailbox_allocates_segments_lazily() {
     let handle = scheduler.handle();
     let module = crate::tests::module();
     let bump = module.handler("Bump").unwrap();
-    let pid = handle.spawn(&module, limits, MAX_MAILBOX).unwrap();
+    let pid = handle.spawn(&module, limits).unwrap();
     {
         let state = handle.shared.lock();
         let actor = state.actor(handle.shared.identity, pid).unwrap();
@@ -2844,7 +2847,7 @@ fn concurrent_fast_producers_preserve_exact_state_total() {
         let module = crate::tests::module();
         let add = module.handler("Add").unwrap();
         let get = module.handler("Get").unwrap();
-        let pid = handle.spawn(&module, limits, 256).unwrap();
+        let pid = handle.spawn(&module, limits).unwrap();
         std::thread::scope(|scope| {
             for _ in 0..THREADS {
                 let handle = handle.clone();
@@ -3012,9 +3015,9 @@ fn monitor_arena_retires_watchers_and_owned_monitors_without_leaking_pending_or_
     .unwrap();
     let handle = scheduler.handle();
     let module = crate::tests::module();
-    let a = handle.spawn(&module, limits, 4).unwrap();
-    let b = handle.spawn(&module, limits, 4).unwrap();
-    let c = handle.spawn(&module, limits, 4).unwrap();
+    let a = handle.spawn(&module, limits).unwrap();
+    let b = handle.spawn(&module, limits).unwrap();
+    let c = handle.spawn(&module, limits).unwrap();
 
     {
         let mut state = handle.shared.lock();
@@ -3103,7 +3106,7 @@ fn slot_pool_concurrent_spawn_retire_and_lockfree_metrics_stay_exact() {
             let m = module.clone();
             scope.spawn(move || {
                 for _ in 0..25 {
-                    let pid = h.spawn(&m, limits, 8).unwrap();
+                    let pid = h.spawn(&m, limits).unwrap();
                     let _ = h.metrics();
                     h.stop(pid).unwrap();
                 }
@@ -3144,8 +3147,8 @@ fn mid_delivery_owner_retire_balances_completions_pending_across_all_paths() {
         .unwrap();
         let handle = scheduler.handle();
         let module = module();
-        let owner = handle.spawn(&module, limits, 4).unwrap();
-        let target = handle.spawn(&module, limits, 4).unwrap();
+        let owner = handle.spawn(&module, limits).unwrap();
+        let target = handle.spawn(&module, limits).unwrap();
 
         let (item, owner_account) = {
             let state = handle.shared.lock();
@@ -3254,8 +3257,8 @@ fn mid_delivery_owner_retire_balances_completions_pending_across_all_paths() {
         .unwrap();
         let handle = scheduler.handle();
         let module = module();
-        let owner = handle.spawn(&module, limits, 4).unwrap();
-        let target = handle.spawn(&module, limits, 4).unwrap();
+        let owner = handle.spawn(&module, limits).unwrap();
+        let target = handle.spawn(&module, limits).unwrap();
 
         let item = {
             let mut state = handle.shared.lock();
@@ -3355,8 +3358,8 @@ fn stale_ready_delivery_generation_does_not_clobber_reused_slot_and_stopping_own
     .unwrap();
     let handle = scheduler.handle();
     let module = module();
-    let owner = handle.spawn(&module, limits, 4).unwrap();
-    let target = handle.spawn(&module, limits, 4).unwrap();
+    let owner = handle.spawn(&module, limits).unwrap();
+    let target = handle.spawn(&module, limits).unwrap();
 
     // Part 1: stale generation passed to defer_fast_delivery / finish_fast_delivery
     // does not mutate a live slot at a different generation, while still balancing
@@ -3467,7 +3470,7 @@ fn stale_ready_delivery_generation_does_not_clobber_reused_slot_and_stopping_own
 }
 
 #[test]
-fn push_admitted_returns_envelope_when_mailbox_is_full() {
+fn envelope_creation_stops_at_the_process_message_quota() {
     let limits = Resources {
         bytes: 64 << 20,
         processes: 32,
@@ -3488,37 +3491,56 @@ fn push_admitted_returns_envelope_when_mailbox_is_full() {
     .unwrap();
     let handle = scheduler.handle();
     let module = module();
-    let pid = handle.spawn(&module, limits, 8).unwrap();
+    // The mailbox has no capacity of its own: the process message quota is the
+    // bound, and it applies when the envelope is built, before any push.
+    const QUOTA: u64 = 8;
+    let pid = handle
+        .spawn(
+            &module,
+            Resources {
+                messages: QUOTA,
+                ..limits
+            },
+        )
+        .unwrap();
     let handler = module.handler("Drop").unwrap();
 
     {
         let mut state = handle.shared.lock();
         let actor = state.actor(handle.shared.identity, pid).unwrap();
-        let capacity = actor.mailbox.capacity();
-        let mut envelopes = Vec::with_capacity(capacity + 1);
-        for _ in 0..=capacity {
-            envelopes.push(
-                envelope_checked(
-                    actor,
-                    &handler,
-                    &[],
-                    100,
-                    ListPayload::default(),
-                    BytePayload::default(),
-                    false,
-                    Reply::NONE,
-                )
-                .unwrap(),
-            );
-        }
-        let overflow = envelopes.pop().unwrap();
-        for msg in envelopes {
-            assert!(actor.mailbox.push_checked(msg).is_ok());
+        let build = || {
+            envelope_checked(
+                actor,
+                &handler,
+                &[],
+                100,
+                ListPayload::default(),
+                BytePayload::default(),
+                false,
+                Reply::NONE,
+            )
+        };
+        let mut envelopes = Vec::new();
+        for _ in 0..QUOTA {
+            envelopes.push(build().unwrap());
         }
         assert_eq!(
-            actor.mailbox.push_checked(overflow),
-            Err(crate::VmError::MailboxFull)
+            build().err(),
+            Some(crate::VmError::ResourceExhausted(ResourceLevel::Process))
         );
+        for message in envelopes {
+            assert!(actor.mailbox.push_checked(message).is_ok());
+        }
+        assert_eq!(actor.mailbox.queued(), QUOTA as usize);
+        // Popping and refunding one message makes room for exactly one more.
+        drop(actor.mailbox.pop());
+        let refill = build().unwrap();
+        assert!(build().is_err());
+        actor.mailbox.push_checked(refill).unwrap();
+        drop(actor.mailbox.pop());
+        while actor.mailbox.queued() > 0 {
+            drop(actor.mailbox.pop());
+        }
 
         let retired = state.retire(handle.shared.identity, pid).unwrap();
         retired.mailbox.retire_clear();
@@ -3551,9 +3573,10 @@ fn spawn_child_clamps_defaults_and_honors_actor_spawn_policy() {
     .unwrap();
     let handle = scheduler.handle();
     let module = module();
-    let parent_pid = handle.spawn(&module, limits, 128).unwrap();
+    let parent_pid = handle.spawn(&module, limits).unwrap();
 
-    // Default child: mailbox clamped to CHILD_MAILBOX, limits clamped to bounded defaults.
+    // Default child: limits clamped to bounded defaults. Its message quota is
+    // its mailbox bound.
     let parent_mailbox = {
         let state = handle.shared.lock();
         state
@@ -3566,14 +3589,13 @@ fn spawn_child_clamps_defaults_and_honors_actor_spawn_policy() {
     {
         let state = handle.shared.lock();
         let child = state.actor(handle.shared.identity, default_child).unwrap();
-        assert_eq!(child.mailbox.capacity(), CHILD_MAILBOX);
         assert_eq!(child.account().limit().bytes, CHILD_DEFAULT_BYTES);
-        assert_eq!(child.account().limit().messages, CHILD_MAILBOX as u64);
+        assert_eq!(child.account().limit().messages, CHILD_DEFAULT_MESSAGES);
         assert_eq!(child.account().limit().requests, CHILD_DEFAULT_REQUESTS);
         assert_eq!(child.account().limit().processes, 1);
     }
 
-    // Custom per-actor policy overrides mailbox and limits.
+    // Custom per-actor policy overrides the limits.
     let custom_limits = Resources {
         bytes: 2 << 20,
         processes: 1,
@@ -3584,7 +3606,6 @@ fn spawn_child_clamps_defaults_and_honors_actor_spawn_policy() {
         .set_actor_policy(
             &module,
             ActorSpawnPolicy {
-                mailbox: Some(24),
                 heap_records: None,
                 limits: Some(custom_limits),
             },
@@ -3594,7 +3615,6 @@ fn spawn_child_clamps_defaults_and_honors_actor_spawn_policy() {
     {
         let state = handle.shared.lock();
         let child = state.actor(handle.shared.identity, policy_child).unwrap();
-        assert_eq!(child.mailbox.capacity(), 24);
         assert_eq!(child.account().limit(), custom_limits);
     }
 
@@ -3604,6 +3624,8 @@ fn spawn_child_clamps_defaults_and_honors_actor_spawn_policy() {
 
 #[test]
 fn chunked_mailbox_reclaims_burst_chunks_during_drain_and_recovers_from_chunk_quota_denial() {
+    // Burst size: large enough to span many chunks.
+    const MAX_MAILBOX: usize = 256;
     let limits = Resources {
         bytes: 32 << 20,
         processes: 4,
@@ -3628,7 +3650,7 @@ fn chunked_mailbox_reclaims_burst_chunks_during_drain_and_recovers_from_chunk_qu
 
     // 1. Burst to full MAX_MAILBOX, then drain chunk by chunk and verify
     //    chunks are freed and refunded as they are consumed (not held until exit).
-    let pid = handle.spawn(&module, limits, MAX_MAILBOX).unwrap();
+    let pid = handle.spawn(&module, limits).unwrap();
     {
         let mut state = handle.shared.lock();
         let actor = state.actor_mut(handle.shared.identity, pid).unwrap();
@@ -3667,7 +3689,7 @@ fn chunked_mailbox_reclaims_burst_chunks_during_drain_and_recovers_from_chunk_qu
         for seq in MAX_MAILBOX / 2..MAX_MAILBOX {
             assert_eq!(actor.mailbox.pop().max_steps, seq as u64);
         }
-        assert_eq!(actor.mailbox.count(), 0);
+        assert_eq!(actor.mailbox.queued(), 0);
         assert!(!actor.mailbox.release_active_if_empty_owner());
         assert_eq!(actor.mailbox.allocated_chunks(), 1);
         assert_eq!(actor.mailbox.inner.growth_charged_bytes(), 0);
@@ -3676,13 +3698,13 @@ fn chunked_mailbox_reclaims_burst_chunks_during_drain_and_recovers_from_chunk_qu
     handle.stop(pid).unwrap();
 
     // 2. Deny dynamic chunk allocation at a chunk boundary under a tight byte
-    //    quota: the push must fail with MailboxFull without wedging the tail
+    //    quota: the push must fail with a resource error without wedging the tail
     //    lock, and once quota frees up the boundary push must succeed.
     let tight_limits = Resources {
         bytes: 1 << 20,
         ..limits
     };
-    let pid2 = handle.spawn(&module, tight_limits, MAX_MAILBOX).unwrap();
+    let pid2 = handle.spawn(&module, tight_limits).unwrap();
     {
         let mut state = handle.shared.lock();
         let actor = state.actor_mut(handle.shared.identity, pid2).unwrap();
@@ -3725,7 +3747,7 @@ fn chunked_mailbox_reclaims_burst_chunks_during_drain_and_recovers_from_chunk_qu
             .unwrap();
         assert_eq!(
             actor.mailbox.push_checked(ninth),
-            Err(crate::VmError::MailboxFull)
+            Err(crate::VmError::ResourceExhausted(ResourceLevel::Process))
         );
         assert_eq!(actor.mailbox.allocated_chunks(), 1);
 
@@ -3749,7 +3771,7 @@ fn chunked_mailbox_reclaims_burst_chunks_during_drain_and_recovers_from_chunk_qu
             assert_eq!(actor.mailbox.pop().max_steps, seq as u64);
         }
         assert_eq!(actor.mailbox.pop().max_steps, 1000);
-        assert_eq!(actor.mailbox.count(), 0);
+        assert_eq!(actor.mailbox.queued(), 0);
     }
     handle.stop(pid2).unwrap();
 
@@ -3782,7 +3804,7 @@ fn concurrent_fast_producers_racing_stop_leave_zero_leaks() {
     let add = module.handler("Add").unwrap();
 
     for _ in 0..16 {
-        let pid = handle.spawn(&module, limits, 64).unwrap();
+        let pid = handle.spawn(&module, limits).unwrap();
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 let handle = handle.clone();
@@ -3832,7 +3854,7 @@ fn metrics_at_large_actor_counts_reuse_cached_queue_scan() {
         requests: 0,
     };
     let pids: Vec<_> = (0..10_000)
-        .map(|_| handle.spawn(&module, per_actor, 1).unwrap())
+        .map(|_| handle.spawn(&module, per_actor).unwrap())
         .collect();
     let first = handle.metrics();
     assert_eq!(first.live_actors, 10_000);
@@ -3843,4 +3865,162 @@ fn metrics_at_large_actor_counts_reuse_cached_queue_scan() {
         handle.stop(pid).unwrap();
     }
     assert!(handle.drain(Duration::from_secs(10)).drained);
+}
+
+/// Builds a scheduler with one actor whose message quota is `messages`.
+fn mailbox_fixture(messages: u64) -> (ResourceAccount, ResourceAccount, Scheduler, SchedulerPid) {
+    let limits = Resources {
+        bytes: 64 << 20,
+        processes: 4,
+        messages: 4096,
+        requests: 16,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 4,
+            requests: 8,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let pid = scheduler
+        .handle()
+        .spawn(&module(), Resources { messages, ..limits })
+        .unwrap();
+    (vm, tenant, scheduler, pid)
+}
+
+#[test]
+fn queued_counts_each_message_once_while_the_owner_stages_a_prefetch_run() {
+    let (vm, tenant, scheduler, pid) = mailbox_fixture(64);
+    let handle = scheduler.handle();
+    let module = module();
+    let handler = module.handler("Drop").unwrap();
+    {
+        let mut state = handle.shared.lock();
+        let actor = state.actor_mut(handle.shared.identity, pid).unwrap();
+        for sequence in 1..=12u64 {
+            let message = envelope(
+                actor,
+                &handler,
+                &[],
+                sequence,
+                ListPayload::default(),
+                BytePayload::default(),
+                false,
+                Reply::NONE,
+            )
+            .unwrap();
+            actor.mailbox.push(message).unwrap();
+        }
+        assert_eq!(actor.mailbox.queued(), 12);
+        assert!(!actor.mailbox.owner_is_empty());
+        // The first pop moves a prefetch run into the private stash. Neither the
+        // claimed message nor the staged ones may be counted twice or dropped.
+        let first = actor.mailbox.pop_for_claim();
+        assert_eq!(first.max_steps, 1);
+        assert_eq!(actor.mailbox.queued(), 11);
+        // Putting it back makes it queued again, and first in line.
+        actor.mailbox.restore(first);
+        assert_eq!(actor.mailbox.queued(), 12);
+        for sequence in 1..=12u64 {
+            assert_eq!(actor.mailbox.pop().max_steps, sequence);
+            assert_eq!(actor.mailbox.queued(), 12 - sequence as usize);
+        }
+        assert!(actor.mailbox.owner_is_empty());
+        assert_eq!(actor.account().used().messages, 0);
+        let retired = state.retire(handle.shared.identity, pid).unwrap();
+        retired.mailbox.retire_clear();
+    }
+    drop((handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn queued_never_exceeds_what_producers_pushed_minus_what_the_owner_popped() {
+    use std::sync::atomic::AtomicUsize;
+    const TOTAL: usize = 20_000;
+    const WINDOW: usize = 32;
+    let (vm, tenant, scheduler, pid) = mailbox_fixture(WINDOW as u64);
+    let handle = scheduler.handle();
+    let module = module();
+    let handler = module.handler("Drop").unwrap();
+    let mailbox = {
+        let state = handle.shared.lock();
+        state
+            .actor(handle.shared.identity, pid)
+            .unwrap()
+            .mailbox
+            .clone()
+    };
+    let pushed = AtomicUsize::new(0);
+    let popped = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // Owner: pops everything that arrives.
+        scope.spawn(|| {
+            while popped.load(Ordering::Acquire) < TOTAL {
+                if mailbox.queued() > 0 {
+                    drop(mailbox.pop());
+                    popped.fetch_add(1, Ordering::Release);
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+        });
+        // Observer: `queued` is `tail - popped`, so it can never exceed the
+        // pushes finished after the read, minus the pops finished before it,
+        // plus the one push that may be mid-flight.
+        scope.spawn(|| {
+            while !stop.load(Ordering::Acquire) {
+                let popped_before = popped.load(Ordering::Acquire);
+                let queued = mailbox.queued();
+                let pushed_after = pushed.load(Ordering::Acquire);
+                assert!(
+                    queued <= pushed_after.saturating_sub(popped_before) + 1,
+                    "queued {queued} > pushed {pushed_after} - popped {popped_before} + 1"
+                );
+            }
+        });
+        let mut count = 0;
+        while count < TOTAL {
+            if count - popped.load(Ordering::Acquire) >= WINDOW - 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let state = handle.shared.lock();
+            let actor = state.actor(handle.shared.identity, pid).unwrap();
+            let message = envelope_checked(
+                actor,
+                &handler,
+                &[],
+                1,
+                ListPayload::default(),
+                BytePayload::default(),
+                false,
+                Reply::NONE,
+            )
+            .unwrap();
+            actor.mailbox.push_checked(message).unwrap();
+            drop(state);
+            count += 1;
+            pushed.store(count, Ordering::Release);
+        }
+        while popped.load(Ordering::Acquire) < TOTAL {
+            std::hint::spin_loop();
+        }
+        stop.store(true, Ordering::Release);
+    });
+    assert_eq!(mailbox.queued(), 0);
+    {
+        let mut state = handle.shared.lock();
+        let retired = state.retire(handle.shared.identity, pid).unwrap();
+        retired.mailbox.retire_clear();
+    }
+    drop((mailbox, handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
 }

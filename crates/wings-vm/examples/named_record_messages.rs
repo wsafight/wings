@@ -36,7 +36,7 @@ fn host_and_scheduler(module: &ScalarModule, tenant: &ResourceAccount, workers: 
     )
     .unwrap();
     let handle = scheduler.handle();
-    let pid = handle.spawn_with_heap(module, limits(), 4, 32).unwrap();
+    let pid = handle.spawn_with_heap(module, limits(), 32).unwrap();
     let mut request = handle
         .request_values(
             pid,
@@ -104,7 +104,7 @@ fn host_and_scheduler(module: &ScalarModule, tenant: &ResourceAccount, workers: 
     )
     .unwrap();
     let handle = scheduler.handle();
-    let pid = handle.spawn_with_heap(module, limits(), 2, 1).unwrap();
+    let pid = handle.spawn_with_heap(module, limits(), 1).unwrap();
     let mut request = handle
         .request_values(
             pid,

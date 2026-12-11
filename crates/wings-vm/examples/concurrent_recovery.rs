@@ -12,6 +12,15 @@ use wings_vm::{
     SchedulerTermination, StackPool,
 };
 
+/// 16 queued messages plus the one `hold` executes: the process message quota
+/// is the mailbox bound.
+fn queue_limits() -> Resources {
+    Resources {
+        messages: 17,
+        ..limits()
+    }
+}
+
 fn limits() -> Resources {
     Resources {
         bytes: 128 << 20,
@@ -101,10 +110,10 @@ fn epoch(
         within: Duration::from_secs(60),
     };
     let child = supervisor
-        .spawn_with_heap(module, limits(), 16, 4, policy)
+        .spawn_with_heap(module, queue_limits(), 4, policy)
         .unwrap();
     let healthy = supervisor
-        .spawn_with_heap(module, limits(), 1, 4, RestartPolicy::Never)
+        .spawn_with_heap(module, limits(), 4, RestartPolicy::Never)
         .unwrap();
     let pid = supervisor.current_pid(child).unwrap();
     let sibling = supervisor.current_pid(healthy).unwrap();
@@ -177,7 +186,7 @@ fn epoch(
             .request(pid, &add, &[999], 4096, remaining(deadline))
             .err()
             .unwrap(),
-        "mailbox_full"
+        wings_vm::VmError::ResourceExhausted(wings_vm::ResourceLevel::Process).as_str()
     );
     let after = tenant.used();
     assert_eq!(after, before);
@@ -233,7 +242,7 @@ fn epoch(
     );
     assert_eq!(tenant.used().requests, 0);
     let child = supervisor
-        .spawn_with_heap(module, limits(), 16, 4, policy)
+        .spawn_with_heap(module, queue_limits(), 4, policy)
         .unwrap();
     let mut current = supervisor.current_pid(child).unwrap();
     children.push(child);

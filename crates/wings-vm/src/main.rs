@@ -77,7 +77,7 @@ fn start(vm: &ResourceAccount, reporter: &mut cli_report::Reporter) -> Result<Ex
             max_steps,
             heap_records,
             actors,
-            mailbox,
+            messages,
             requests,
             entry_instances,
             listen,
@@ -89,7 +89,7 @@ fn start(vm: &ResourceAccount, reporter: &mut cli_report::Reporter) -> Result<Ex
                 *max_steps,
                 *heap_records,
                 *actors,
-                *mailbox,
+                *messages,
                 *requests,
                 *entry_instances,
                 *listen,
@@ -107,7 +107,7 @@ fn serve(
     max_steps: u64,
     heap_records: Option<usize>,
     actors: usize,
-    mailbox: usize,
+    messages: usize,
     requests: usize,
     entry_instances: usize,
     listen: Option<cli_args::ListenEndpoint>,
@@ -142,7 +142,7 @@ fn serve(
     let actor_limits = Resources {
         bytes: 16 << 20,
         processes: 256,
-        messages: 512,
+        messages: messages as u64,
         requests: requests as u64,
     };
     // Each network shard binds to its own entry instance (shard `i` routes to
@@ -152,7 +152,7 @@ fn serve(
     let entry_pids: Vec<SchedulerPid> = (0..entry_instances)
         .map(|_| {
             let records = heap_records.unwrap_or(256);
-            handle.spawn_with_heap(entry_module, actor_limits, mailbox, records)
+            handle.spawn_with_heap(entry_module, actor_limits, records)
         })
         .collect::<Result<_, _>>()?;
     match listen {

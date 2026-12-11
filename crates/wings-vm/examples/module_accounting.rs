@@ -240,7 +240,7 @@ fn main() {
     let baseline = foreign_vm.used();
     assert!(
         foreign_handle
-            .spawn(&module, limits(8 << 20), 1)
+            .spawn(&module, limits(8 << 20))
             .unwrap_err()
             .contains("different VM")
     );
@@ -290,7 +290,7 @@ fn main() {
     )
     .unwrap();
     let handle = scheduler.handle();
-    let pid = handle.spawn(&module, limits(8 << 20), 1).unwrap();
+    let pid = handle.spawn(&module, limits(8 << 20)).unwrap();
     let mut request = handle
         .request(
             pid,

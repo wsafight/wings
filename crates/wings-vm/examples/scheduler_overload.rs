@@ -32,8 +32,19 @@ fn main() {
     )
     .unwrap();
     let handle = scheduler.handle();
-    let busy = handle.spawn_with_heap(&module, limits(), 100, 4).unwrap();
-    let healthy = handle.spawn_with_heap(&module, limits(), 1, 4).unwrap();
+    // 100 queued messages plus the one `hold` executes: the process message
+    // quota is the mailbox bound.
+    let busy = handle
+        .spawn_with_heap(
+            &module,
+            Resources {
+                messages: 101,
+                ..limits()
+            },
+            4,
+        )
+        .unwrap();
+    let healthy = handle.spawn_with_heap(&module, limits(), 4).unwrap();
     let add = module.handler("add").unwrap();
     handle
         .send(busy, &module.handler("hold").unwrap(), &[], u64::MAX)
@@ -59,7 +70,7 @@ fn main() {
             .request(busy, &add, &[1], 4096, Duration::from_secs(3))
             .err()
             .unwrap(),
-        "mailbox_full"
+        wings_vm::VmError::ResourceExhausted(wings_vm::ResourceLevel::Process).as_str()
     );
     assert_eq!(vm.used(), baseline);
     let mut heartbeat = handle

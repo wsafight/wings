@@ -111,7 +111,6 @@ pub(super) fn run_fast_claim(
         };
 
         let step = if let Some(direct) = run_direct.then_some(cached_direct.as_ref()).flatten() {
-            mailbox.mark_started();
             let handler = message.handler_index();
             let max_steps = message.max_steps;
             let reply = message.reply;
@@ -171,7 +170,6 @@ pub(super) fn run_fast_claim(
             let max_steps = message.max_steps;
             let reply = message.reply;
             let raw_charge = message.take_charge();
-            mailbox.mark_started();
             let arm_result = if yield_observed {
                 timer.arm_after(shared.config.quantum)
             } else {
@@ -290,13 +288,13 @@ pub(super) fn run_fast_claim(
                     let can_fuse = scheduler_open
                         && (!sibling_ready || reply.is_language())
                         && !mailbox.is_stopping()
-                        && mailbox.count() > 0
+                        && mailbox.queued() > 0
                         && mailbox.front_is_fast();
                     if can_fuse
                         && !shared.run_queues.closed.load(Ordering::Acquire)
                         && (!sibling_ready || reply.is_language())
                         && !mailbox.is_stopping()
-                        && mailbox.count() > 0
+                        && mailbox.queued() > 0
                     {
                         let committed_state = (!process.module().manifest().state.is_reference())
                             .then_some(process.state);

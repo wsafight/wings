@@ -2,14 +2,15 @@ use super::*;
 
 impl SharedMailbox {
     /// Reserves the next logical position and returns its owning `(chunk, pos)`
-    /// or `None` when the mailbox is at capacity or chunk admission fails.
+    /// or `None` when chunk admission fails. The mailbox has no capacity of its
+    /// own: how many messages may be outstanding is the owner account's
+    /// `messages` quota, charged when the envelope was built.
     fn reserve_position(&self) -> Option<(*mut Chunk, usize)> {
         let observation = self
             .inner
             .contention_observation
             .as_deref()
             .map(|observation| &observation.mailbox);
-        let cap = usize::from(self.inner.capacity);
         let mut raw_tail = self.inner.tail.load(Ordering::Acquire);
         let mut failures = 0u64;
         let mut contended_at = None;
@@ -22,18 +23,6 @@ impl SharedMailbox {
                 continue;
             }
             let pos = raw_tail;
-            let mut head = self.inner.cached_head.load(Ordering::Relaxed);
-            if pos.saturating_sub(head) >= cap {
-                let raw_head = self.inner.head_atomic.load(Ordering::Acquire);
-                let (stash, claimed) = SharedMailboxInner::unpack_stash_claimed(
-                    self.inner.stash_and_claimed.load(Ordering::Acquire),
-                );
-                head = raw_head.saturating_sub(stash.saturating_add(claimed));
-                self.inner.cached_head.store(head, Ordering::Relaxed);
-                if pos.saturating_sub(head) >= cap {
-                    break None;
-                }
-            }
             if (pos & MAILBOX_CHUNK_MASK) == 0 {
                 // Chunk boundary: take `TAIL_LOCK_BIT` to install the chunk for
                 // `pos..pos+8` exclusively before publishing `pos + 1`.
@@ -140,7 +129,7 @@ impl SharedMailbox {
             return Err((FastPushError::ClosedOrStopped, message));
         }
         let Some((chunk, pos)) = self.reserve_position() else {
-            return Err((FastPushError::MailboxFull, message));
+            return Err((FastPushError::ResourceExhausted, message));
         };
         unsafe {
             self.publish_position(chunk, pos, message);
@@ -163,7 +152,7 @@ impl SharedMailbox {
             None => Ok(()),
             Some(rejected) => {
                 rejected.discard(&self.inner.account, &self.inner.replies);
-                Err(crate::VmError::MailboxFull.into())
+                Err(crate::VmError::ResourceExhausted(self.inner.account.level()).into())
             }
         }
     }
@@ -176,13 +165,15 @@ impl SharedMailbox {
             None => Ok(()),
             Some(rejected) => {
                 rejected.discard(&self.inner.account, &self.inner.replies);
-                Err(crate::VmError::MailboxFull)
+                Err(crate::VmError::ResourceExhausted(
+                    self.inner.account.level(),
+                ))
             }
         }
     }
 
-    /// Atomically admits and enqueues one envelope; returns it back when the
-    /// mailbox has no free (unreserved) slot left.
+    /// Enqueues one envelope; returns it back when the mailbox cannot take
+    /// another ring chunk within its byte quota.
     pub(in crate::scheduler) fn push_admitted(&self, message: Envelope) -> Option<Envelope> {
         let Some((chunk, pos)) = self.reserve_position() else {
             return Some(message);
@@ -251,64 +242,55 @@ impl SharedMailbox {
 
     /// Owner-only: returns the next envelope. Restored and prefetched
     /// (stashed) messages come out first in original queue order; a producer
-    /// that reserved but has not published yet is waited on briefly — the
+    /// that reserved but has not published yet is waited on briefly: the
     /// claim path only runs here once a completed push made the actor ready,
-    /// so the wait is bounded by the publishing store itself. Chunk pops
-    /// opportunistically drain a short run into the stash so subsequent
-    /// claims touch no shared line at all (BEAM's msgin -> private-queue move).
+    /// so the wait is bounded by the publishing store itself. Ring pops
+    /// opportunistically move a short run into the private stash so the next
+    /// claims touch no shared line at all.
     pub(in crate::scheduler) fn pop_for_claim(&self) -> Envelope {
-        let (stash_len, claimed) = SharedMailboxInner::unpack_stash_claimed(
-            self.inner.stash_and_claimed.load(Ordering::Relaxed),
-        );
-        if stash_len > 0 {
-            self.inner.stash_and_claimed.store(
-                SharedMailboxInner::pack_stash_claimed(stash_len - 1, claimed + 1),
-                Ordering::Release,
-            );
-            let stashed = unsafe { (*self.inner.stash.get()).pop_front() };
-            if let Some(stashed) = stashed {
-                return stashed;
+        let stashed = unsafe { (*self.inner.stash.get()).pop_front() };
+        let message = match stashed {
+            Some(message) => message,
+            None => {
+                let pos = unsafe { *self.inner.head.get() };
+                let chunk = unsafe { self.ensure_head_chunk(pos) };
+                let off = pos & MAILBOX_CHUNK_MASK;
+                let slot = unsafe { &(*chunk).slots[off] };
+                let mut backoff = locks::Backoff::new();
+                while slot.ready.load(Ordering::Acquire) == 0 {
+                    backoff.snooze();
+                }
+                let message = unsafe { (*slot.data.get()).assume_init_read() };
+                self.prefetch(pos + 1);
+                message
             }
-            self.inner.stash_and_claimed.store(
-                SharedMailboxInner::pack_stash_claimed(0, claimed + 1),
-                Ordering::Release,
-            );
-        } else {
-            self.inner.stash_and_claimed.store(
-                SharedMailboxInner::pack_stash_claimed(0, claimed + 1),
-                Ordering::Release,
-            );
-        }
-        let pos = unsafe { *self.inner.head.get() };
-        let chunk = unsafe { self.ensure_head_chunk(pos) };
-        let off = pos & MAILBOX_CHUNK_MASK;
-        let slot = unsafe { &(*chunk).slots[off] };
-        let mut backoff = locks::Backoff::new();
-        while slot.ready.load(Ordering::Acquire) == 0 {
-            backoff.snooze();
-        }
-        let message = unsafe { (*slot.data.get()).assume_init_read() };
-        self.prefetch(pos + 1);
+        };
+        self.bump_popped(1);
         message
     }
 
-    /// Owner-only: moves up to `CLAIM_PREFETCH` published envelopes starting
-    /// at logical position `head` into the stash and advances `head_atomic`
-    /// once. `stash_count` is stored before `head_atomic` so `count()` readers
-    /// can only ever over-count during the move, never drop envelopes that
-    /// still occupy admission capacity.
+    /// Owner-only: the single writer of `popped`.
+    #[inline]
+    fn bump_popped(&self, by: usize) {
+        let popped = self.inner.popped.load(Ordering::Relaxed);
+        self.inner.popped.store(popped + by, Ordering::Release);
+    }
+
+    /// Owner-only: moves up to `prefetch_limit` published envelopes starting at
+    /// logical position `head` from the ring into the private stash. This is
+    /// owner-private bookkeeping: observers see only `tail` and `popped`, and
+    /// the moved messages are still unpopped, so nothing is published here.
     fn prefetch(&self, head: usize) {
-        if self.capacity() <= 1 {
+        let limit = usize::from(self.inner.prefetch_limit);
+        if limit <= 1 {
             unsafe {
                 *self.inner.head.get() = head;
             }
-            self.inner.head_atomic.store(head, Ordering::Release);
             return;
         }
         let tail = self.inner.tail_pos();
         let mut moved = 0usize;
         let stash = unsafe { &mut *self.inner.stash.get() };
-        let limit = self.capacity().min(CLAIM_PREFETCH);
         for pos in head..head.saturating_add(limit).min(tail) {
             let Some(chunk) = (unsafe { self.try_head_chunk(pos) }) else {
                 break;
@@ -330,63 +312,26 @@ impl SharedMailbox {
         // already linked, recycle the finished chunk eagerly so burst memory
         // drops as soon as the consumer drains each chunk.
         let _ = unsafe { self.try_head_chunk(new_head) };
-        if moved == 0 {
-            unsafe {
-                *self.inner.head.get() = head;
-            }
-            self.inner.head_atomic.store(head, Ordering::Release);
-            return;
-        }
         unsafe {
             *self.inner.head.get() = new_head;
         }
-        let (_, claimed) = SharedMailboxInner::unpack_stash_claimed(
-            self.inner.stash_and_claimed.load(Ordering::Relaxed),
-        );
-        self.inner.stash_and_claimed.store(
-            SharedMailboxInner::pack_stash_claimed(stash.len(), claimed),
-            Ordering::Relaxed,
-        );
-        self.inner.head_atomic.store(new_head, Ordering::Release);
     }
 
     #[cfg(test)]
-    /// Test-only pop that also drops the admission claim and refunds the
-    /// envelope charge, mirroring the accounting the claim + completion path
-    /// performs.
+    /// Test-only pop that also refunds the envelope charge, mirroring the
+    /// accounting the claim + completion path performs.
     pub(in crate::scheduler) fn pop(&self) -> Envelope {
         let mut message = self.pop_for_claim();
-        self.mark_started();
         message.refund(&self.inner.account);
         message.reply.abandon_external(&self.inner.replies);
         message
     }
 
-    /// Owner-only: the claimed message reached handler start (or is otherwise
-    /// done being counted as in-flight), so it stops occupying admission
-    /// capacity. Balanced by `restore`, which releases the claim back to the
-    /// stash instead.
-    pub(in crate::scheduler) fn mark_started(&self) {
-        let (stash, claimed) = SharedMailboxInner::unpack_stash_claimed(
-            self.inner.stash_and_claimed.load(Ordering::Relaxed),
-        );
-        debug_assert!(claimed > 0);
-        self.inner.stash_and_claimed.store(
-            SharedMailboxInner::pack_stash_claimed(stash, claimed - 1),
-            Ordering::Release,
-        );
-    }
-
     /// Owner-only: metadata for the front envelope (stash first), or `None`
     /// when nothing is published at the head.
     fn front_message(&self) -> Option<&Envelope> {
-        let (stash_len, _) = SharedMailboxInner::unpack_stash_claimed(
-            self.inner.stash_and_claimed.load(Ordering::Acquire),
-        );
-        if stash_len > 0 {
-            if let Some(stashed) = unsafe { (*self.inner.stash.get()).front() } {
-                return Some(stashed);
-            }
+        if let Some(stashed) = unsafe { (*self.inner.stash.get()).front() } {
+            return Some(stashed);
         }
         let pos = unsafe { *self.inner.head.get() };
         let chunk = unsafe { self.try_head_chunk(pos) }?;
@@ -405,24 +350,7 @@ impl SharedMailbox {
     /// Owner-only batch pop: pops the next fast-eligible envelope when at least
     /// `threshold` messages are queued and the actor is not stopping.
     pub(in crate::scheduler) fn try_pop_batch_fast(&self, threshold: usize) -> Option<Envelope> {
-        if self.inner.stopping.load(Ordering::Relaxed) {
-            return None;
-        }
-        let (stash_len, claimed) = SharedMailboxInner::unpack_stash_claimed(
-            self.inner.stash_and_claimed.load(Ordering::Relaxed),
-        );
-        if stash_len >= threshold {
-            let stash = unsafe { &mut *self.inner.stash.get() };
-            if !stash.front()?.fast_eligible() {
-                return None;
-            }
-            self.inner.stash_and_claimed.store(
-                SharedMailboxInner::pack_stash_claimed(stash_len - 1, claimed + 1),
-                Ordering::Release,
-            );
-            return stash.pop_front();
-        }
-        if self.count() < threshold {
+        if self.inner.stopping.load(Ordering::Relaxed) || self.queued() < threshold {
             return None;
         }
         if !self.front_message()?.fast_eligible() {
@@ -436,30 +364,14 @@ impl SharedMailbox {
         unsafe { (*self.inner.stash.get()).capacity() }
     }
 
-    /// Owner-only: reinserts a popped message at the head via the stash. The
-    /// restored message lands ahead of any prefetched ones because it was
-    /// popped before them in queue order. `release_claim` must be false for a
-    /// prechecked-direct pop that never incremented `claimed`, otherwise the
-    /// counter underflows and the mailbox reads as permanently full.
-    pub(in crate::scheduler) fn restore(&self, message: Envelope, release_claim: bool) {
-        let new_len = unsafe {
-            let stash = &mut *self.inner.stash.get();
-            stash.push_front(message);
-            stash.len()
-        };
-        let (_, claimed) = SharedMailboxInner::unpack_stash_claimed(
-            self.inner.stash_and_claimed.load(Ordering::Relaxed),
-        );
-        let next_claimed = if release_claim {
-            debug_assert!(claimed > 0);
-            claimed - 1
-        } else {
-            claimed
-        };
-        self.inner.stash_and_claimed.store(
-            SharedMailboxInner::pack_stash_claimed(new_len, next_claimed),
-            Ordering::Release,
-        );
+    /// Owner-only: puts a popped message back at the head of the queue via
+    /// the stash. It lands ahead of any prefetched ones because it was popped
+    /// before them in queue order, and it counts as queued again.
+    pub(in crate::scheduler) fn restore(&self, message: Envelope) {
+        unsafe { (*self.inner.stash.get()).push_front(message) };
+        let popped = self.inner.popped.load(Ordering::Relaxed);
+        debug_assert!(popped > 0);
+        self.inner.popped.store(popped - 1, Ordering::Release);
     }
 
     #[cfg(test)]

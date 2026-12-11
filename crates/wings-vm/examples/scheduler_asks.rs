@@ -92,11 +92,11 @@ fn run(directory: &Path, inflight: usize) -> Result<(), String> {
             },
         )?;
         let handle = scheduler.handle();
-        // The child's mailbox must hold every ask issued by its parent.
+        // The child's message quota is its mailbox bound and must cover every ask
+        // issued by its parent.
         handle.set_actor_policy(
             &module,
             wings_vm::ActorSpawnPolicy {
-                mailbox: Some(256),
                 heap_records: Some(64),
                 limits: Some(Resources {
                     bytes: 16 << 20,
@@ -119,7 +119,6 @@ fn run(directory: &Path, inflight: usize) -> Result<(), String> {
                         messages: 4096,
                         requests: per_actor as u64 + 8,
                     },
-                    256,
                     64,
                 )
             })

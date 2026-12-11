@@ -360,9 +360,11 @@ fn execute(
             Resources {
                 bytes: 4 << 20,
                 processes: 1,
+                // One queued message plus the one a handler executes (the
+                // reported `mailbox_capacity` of 1).
+                messages: 2,
                 ..limits()
             },
-            1,
             4,
         )?;
         let mut request = handle.request(
@@ -534,7 +536,15 @@ fn execute(
                     });
                     "pending"
                 }
-                Err(error) if error == "mailbox_full" => "mailbox_full",
+                Err(error)
+                    if error
+                        == wings_vm::VmError::ResourceExhausted(
+                            wings_vm::ResourceLevel::Process,
+                        )
+                        .as_str() =>
+                {
+                    "mailbox_full"
+                }
                 Err(error) => return Err(error),
             }
         };

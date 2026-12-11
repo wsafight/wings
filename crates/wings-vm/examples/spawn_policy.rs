@@ -37,13 +37,13 @@ fn call(handle: &SchedulerHandle, module: &ScalarModule, pid: SchedulerPid, name
     }
 }
 
-/// Spawns `Parent` with the given heap and mailbox, asks it to spawn one
+/// Spawns `Parent` with the given heap and message quota, asks it to spawn one
 /// child, and returns the bytes the child added to the tenant and the
 /// number of live actors afterwards.
 fn spawn_one(
     directory: &Path,
     parent_heap: Option<usize>,
-    parent_mailbox: usize,
+    parent_messages: u64,
     spawn_handler: &str,
 ) -> (u64, usize) {
     let vm = ResourceAccount::vm(limits());
@@ -62,9 +62,13 @@ fn spawn_one(
     let handle = scheduler.handle();
     handle.register_modules(&modules).unwrap();
     let module = &modules[entry];
+    let parent_limits = Resources {
+        messages: parent_messages,
+        ..limits()
+    };
     let parent = match parent_heap {
-        Some(records) => handle.spawn_with_heap(module, limits(), parent_mailbox, records),
-        None => handle.spawn(module, limits(), parent_mailbox),
+        Some(records) => handle.spawn_with_heap(module, parent_limits, records),
+        None => handle.spawn(module, parent_limits),
     }
     .unwrap();
     let before = tenant.used().bytes;
@@ -85,14 +89,14 @@ fn run(directory: &Path) -> Result<(), String> {
             "heap-free parent failed to spawn a record-state child ({live} live)"
         ));
     }
-    // A scalar child of a heap-owning, wide-mailbox parent costs no more than
-    // one spawned by a minimal parent: neither the parent's heap nor its
-    // full mailbox size is copied.
+    // A scalar child of a heap-owning parent with a wide message quota costs no
+    // more than one spawned by a minimal parent: neither the parent's heap nor
+    // its full quota is copied.
     let (minimal, _) = spawn_one(directory, None, 1, "spawn_scalar");
     let (wide, _) = spawn_one(directory, Some(256), 256, "spawn_scalar");
-    // The child mailbox clamps to 16 slots, so the wide parent's child may
-    // carry a slightly larger claim stash than a 1-slot child, but never the
-    // parent's 256-record heap (about 8 KiB) or 256-slot ring.
+    // The child quota clamps to 16 messages, so the wide parent's child may
+    // carry a slightly larger claim stash than a 1-message child, but never the
+    // parent's 256-record heap (about 8 KiB) or 256-message quota.
     if wide > minimal + 1024 {
         return Err(format!(
             "scalar child inherited parent configuration: {wide} B vs {minimal} B"

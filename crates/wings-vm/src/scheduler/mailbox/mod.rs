@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::atomic::{AtomicPtr, AtomicU64};
+use std::sync::atomic::AtomicPtr;
 
 mod chunk;
 mod exec_state;
@@ -60,7 +60,8 @@ pub(super) struct SharedMailboxInner {
     pub(super) chunk_tokens: AtomicUsize,
     pub(super) pid: SchedulerPid,
     pub(super) account: ResourceAccount,
-    pub(super) capacity: u16,
+    /// Envelopes the owner may stage in its private stash per ring pop.
+    pub(super) prefetch_limit: u8,
     pub(super) heap_records: Option<std::num::NonZeroU16>,
 
     // --- Cache line 1 (64..128): producer-hot CAS state ---
@@ -70,9 +71,6 @@ pub(super) struct SharedMailboxInner {
     pub(super) tail: AtomicUsize,
     /// Chunk covering the current `tail` position (null until the first push).
     pub(super) tail_chunk: AtomicPtr<Chunk>,
-    /// Producer-local cached snapshot of effective head so hot pushes avoid
-    /// pulling the consumer cache line across cores until the queue nears full.
-    pub(super) cached_head: AtomicUsize,
     /// Single recyclable chunk cached between consumer retirement and the next
     /// chunk-boundary push so steady-state streams allocate zero chunks.
     pub(super) spare_chunk: AtomicPtr<Chunk>,
@@ -81,12 +79,14 @@ pub(super) struct SharedMailboxInner {
     _align_head: Align64,
     pub(super) head: UnsafeCell<usize>,
     pub(super) head_chunk: UnsafeCell<*mut Chunk>,
-    pub(super) head_atomic: AtomicUsize,
-    /// Packed owner-written counters: low 32 bits = `stash_count`, high 32 bits
-    /// = `claimed` (popped-but-not-started messages). Packing both into one
-    /// word lets `pop_for_claim`, `mark_started`, and `restore` update counts
-    /// with a single non-RMW store and prevents torn sums in readers.
-    pub(super) stash_and_claimed: AtomicU64,
+    /// Messages the owner has handed out for execution, counted from the
+    /// start of the mailbox. Only the owner writes it, with a single store, and
+    /// it never exceeds `tail`. Every question observers ask ("is there work?",
+    /// "how many are queued?") is `tail - popped`, one load of each counter, so
+    /// no reader ever combines several variables that are updated separately.
+    /// Admission is not decided here: it is the owner account's `messages`
+    /// quota, charged when the envelope is created.
+    pub(super) popped: AtomicUsize,
     pub(super) stash: UnsafeCell<VecDeque<Envelope>>,
 
     // --- Cache line 3 (192..256): scheduling flags, run-queue link & cold fields ---
@@ -132,24 +132,8 @@ impl SharedMailboxInner {
     }
 
     #[inline(always)]
-    pub(super) fn tail_pos_relaxed(&self) -> usize {
-        self.tail.load(Ordering::Relaxed) & !TAIL_LOCK_BIT
-    }
-
-    #[inline(always)]
     pub(super) fn tail_pos_seqcst(&self) -> usize {
         self.tail.load(Ordering::SeqCst) & !TAIL_LOCK_BIT
-    }
-
-    #[inline(always)]
-    pub(super) fn unpack_stash_claimed(packed: u64) -> (usize, usize) {
-        ((packed as u32) as usize, (packed >> 32) as usize)
-    }
-
-    #[inline(always)]
-    pub(super) fn pack_stash_claimed(stash: usize, claimed: usize) -> u64 {
-        debug_assert!(stash <= u32::MAX as usize && claimed <= u32::MAX as usize);
-        ((claimed as u64) << 32) | (stash as u64)
     }
 }
 
@@ -199,7 +183,8 @@ impl Drop for SharedMailboxInner {
 }
 
 pub(super) enum FastPushError {
-    MailboxFull,
+    /// The mailbox could not take another ring chunk within its byte quota.
+    ResourceExhausted,
     ClosedOrStopped,
 }
 
@@ -213,30 +198,27 @@ impl SharedMailbox {
         cancellation: CancellationToken,
         image: DetachedProcess,
         committed_state: Option<i64>,
-        capacity: usize,
+        prefetch_limit: usize,
         heap_records: Option<std::num::NonZeroU16>,
         stash: VecDeque<Envelope>,
         contention_observation: Option<Arc<locks::LockContentionObservation>>,
     ) -> Self {
-        let capacity = u16::try_from(capacity).expect("mailbox capacity fits in u16");
         Self {
             inner: Arc::new(SharedMailboxInner {
                 first_chunk: AtomicPtr::new(std::ptr::null_mut()),
                 chunk_tokens: AtomicUsize::new(0),
                 pid,
                 account,
-                capacity,
+                prefetch_limit: u8::try_from(prefetch_limit).expect("prefetch limit fits in u8"),
                 heap_records,
                 _align_tail: Align64,
                 tail: AtomicUsize::new(0),
                 tail_chunk: AtomicPtr::new(std::ptr::null_mut()),
-                cached_head: AtomicUsize::new(0),
                 spare_chunk: AtomicPtr::new(std::ptr::null_mut()),
                 _align_head: Align64,
                 head: UnsafeCell::new(0),
                 head_chunk: UnsafeCell::new(std::ptr::null_mut()),
-                head_atomic: AtomicUsize::new(0),
-                stash_and_claimed: AtomicU64::new(0),
+                popped: AtomicUsize::new(0),
                 stash: UnsafeCell::new(stash),
                 _align_sched: Align64,
                 active_or_queued: AtomicBool::new(false),
@@ -296,30 +278,15 @@ impl SharedMailbox {
         snapshot
     }
 
+    /// Messages enqueued and not yet handed out for execution: published
+    /// entries, entries the owner moved into its private stash, and slots a
+    /// producer has reserved but not yet published (a conservative count while
+    /// a producer sits between its CAS and slot publish). Two monotonic
+    /// counters, one load each; `popped` never exceeds `tail`.
     #[inline]
-    pub(super) fn capacity(&self) -> usize {
-        usize::from(self.inner.capacity)
-    }
-
-    /// Logical occupancy: published queue length, the owner stash, and
-    /// popped-but-not-started claim messages. `tail` counts producer
-    /// reservations, so this is conservative (never under-counts) while a
-    /// producer is between its CAS and slot publish.
-    pub(super) fn count(&self) -> usize {
-        let head = self.inner.head_atomic.load(Ordering::Acquire);
-        let (stash, claimed) = SharedMailboxInner::unpack_stash_claimed(
-            self.inner.stash_and_claimed.load(Ordering::Acquire),
-        );
-        self.inner.tail_pos().saturating_sub(head) + stash + claimed
-    }
-
-    #[inline]
-    pub(super) fn occupancy_hint(&self) -> usize {
-        let head = self.inner.head_atomic.load(Ordering::Relaxed);
-        let (stash, claimed) = SharedMailboxInner::unpack_stash_claimed(
-            self.inner.stash_and_claimed.load(Ordering::Relaxed),
-        );
-        self.inner.tail_pos_relaxed().saturating_sub(head) + stash + claimed
+    pub(super) fn queued(&self) -> usize {
+        let popped = self.inner.popped.load(Ordering::Acquire);
+        self.inner.tail_pos().saturating_sub(popped)
     }
 
     pub(super) fn is_retired(&self) -> bool {
@@ -356,13 +323,6 @@ impl SharedMailbox {
             exec.image.take()
         };
         drop(dropped_image);
-        let (_, claimed) = SharedMailboxInner::unpack_stash_claimed(
-            self.inner.stash_and_claimed.load(Ordering::Relaxed),
-        );
-        self.inner.stash_and_claimed.store(
-            SharedMailboxInner::pack_stash_claimed(0, claimed),
-            Ordering::Relaxed,
-        );
         unsafe {
             let stash = &mut *self.inner.stash.get();
             while let Some(message) = stash.pop_front() {
@@ -396,7 +356,9 @@ impl SharedMailbox {
         unsafe {
             *self.inner.head.get() = tail;
         }
-        self.inner.head_atomic.store(tail, Ordering::Release);
+        // Every enqueued message was either discarded above or is being
+        // discarded below, so nothing remains queued.
+        self.inner.popped.store(tail, Ordering::Release);
         // Reclaim any cached spare chunk immediately; the single remaining tail
         // chunk (if any) is freed when `SharedMailboxInner` drops.
         self.inner.release_spare_chunk();
@@ -414,7 +376,7 @@ impl SharedMailbox {
     /// that already won the same transition (and is about to validate-push
     /// under this lock) cannot double-link the mailbox into a run queue.
     pub(super) fn mark_enqueued_if_nonempty(&self) -> bool {
-        if !self.inner.stopping.load(Ordering::Acquire) && self.count() > 0 {
+        if !self.inner.stopping.load(Ordering::Acquire) && self.queued() > 0 {
             self.inner
                 .active_or_queued
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -424,16 +386,11 @@ impl SharedMailbox {
         }
     }
 
-    /// Owner-only: fast emptiness check using owner-private `head` and `stash`
-    /// plus a single `tail` load, avoiding the 4-atomic `count()` path.
+    /// Owner-only emptiness check: nothing is queued when every enqueued
+    /// message has been handed out (`popped == tail`).
     #[inline]
     pub(super) fn owner_is_empty(&self) -> bool {
-        let stash_empty = unsafe { (*self.inner.stash.get()).is_empty() };
-        if !stash_empty {
-            return false;
-        }
-        let head = unsafe { *self.inner.head.get() };
-        self.inner.tail_pos() == head
+        self.inner.tail_pos() == self.inner.popped.load(Ordering::Relaxed)
     }
 
     /// Owner-only Dekker handoff when releasing actor ownership: clears
@@ -461,8 +418,7 @@ impl SharedMailbox {
         }
         self.inner.release_spare_chunk();
         self.inner.active_or_queued.store(false, Ordering::SeqCst);
-        let head = unsafe { *self.inner.head.get() };
-        if self.inner.tail_pos_seqcst() != head {
+        if self.inner.tail_pos_seqcst() != self.inner.popped.load(Ordering::Relaxed) {
             self.inner.active_or_queued.store(true, Ordering::Release);
             return true;
         }
@@ -481,11 +437,7 @@ impl SharedMailbox {
         // emptiness check.
         self.inner.active_or_queued.store(false, Ordering::SeqCst);
         let tail = self.inner.tail_pos_seqcst();
-        let head = self.inner.head_atomic.load(Ordering::Acquire);
-        let (stash, _) = SharedMailboxInner::unpack_stash_claimed(
-            self.inner.stash_and_claimed.load(Ordering::Acquire),
-        );
-        let keep = tail.saturating_sub(head).saturating_add(stash) > 0
+        let keep = tail != self.inner.popped.load(Ordering::Relaxed)
             && !self.inner.stopping.load(Ordering::Acquire);
         if keep {
             self.inner.active_or_queued.store(true, Ordering::Release);

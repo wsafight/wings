@@ -45,8 +45,7 @@ impl RpcError {
     }
 
     pub(super) fn from_dispatch_error(err: String) -> Self {
-        if err == wings_vm::VmError::MailboxFull.as_str()
-            || err == wings_vm::VmError::RequestTableFull.as_str()
+        if err == wings_vm::VmError::RequestTableFull.as_str()
             || err.starts_with("resource_exhausted")
         {
             Self::Backpressure(err)

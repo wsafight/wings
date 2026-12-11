@@ -50,7 +50,7 @@ fn main() {
         let begin = module.handler("begin").unwrap();
         let read = module.handler("read").unwrap();
         let parents: Vec<_> = (0..6)
-            .map(|_| handle.spawn_with_heap(&module, limits(), 8, 16).unwrap())
+            .map(|_| handle.spawn_with_heap(&module, limits(), 16).unwrap())
             .collect();
         for (index, pid) in parents.iter().copied().enumerate() {
             assert_eq!(
@@ -105,7 +105,7 @@ fn main() {
             // deterministic idle/steal boundaries are checked in scheduler
             // unit tests; successful stateful replies are sufficient here.
         }
-        let busy = handle.spawn(&loops, limits(), 1).unwrap();
+        let busy = handle.spawn(&loops, limits()).unwrap();
         handle
             .send(busy, &loops.handler("forever").unwrap(), &[], u64::MAX)
             .unwrap();
@@ -124,7 +124,7 @@ fn main() {
         handle.stop(busy).unwrap();
         let paused: Vec<_> = (0..3)
             .map(|_| {
-                let pid = handle.spawn(&loops, limits(), 1).unwrap();
+                let pid = handle.spawn(&loops, limits()).unwrap();
                 handle
                     .send(pid, &loops.handler("forever").unwrap(), &[], u64::MAX)
                     .unwrap();
@@ -158,7 +158,7 @@ fn main() {
             handle.stop(pid).unwrap();
         }
         assert_eq!(handle.last_exit(), None);
-        let failing = handle.spawn(&loops, limits(), 2).unwrap();
+        let failing = handle.spawn(&loops, limits()).unwrap();
         assert_eq!(
             reply(
                 handle
@@ -223,7 +223,6 @@ fn main() {
         .spawn_with_heap(
             &module,
             limits(),
-            4,
             8,
             RestartPolicy::OnFailure {
                 max_restarts: 1,

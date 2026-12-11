@@ -135,12 +135,6 @@ impl SchedulerHandle {
                             "host message module, phase or handler mode mismatch".into()
                         ));
                     }
-                    if mailbox.occupancy_hint() >= mailbox.capacity() {
-                        if let Err(err) = HostMessage::validate(handler, values) {
-                            return Some(Err(err));
-                        }
-                        return None;
-                    }
                     let message = match HostMessage::copy(handler, values, &mailbox.inner.account) {
                         Ok(message) => message,
                         Err(err) => return Some(Err(err)),
@@ -180,9 +174,9 @@ impl SchedulerHandle {
                     match mailbox.try_push_fast(&self.shared.run_queues.closed, envelope) {
                         Ok(true) => Some(Ok(None)),
                         Ok(false) => Some(Ok(Some(mailbox.clone()))),
-                        Err(FastPushError::MailboxFull) => {
-                            Some(Err(crate::VmError::MailboxFull.into()))
-                        }
+                        Err(FastPushError::ResourceExhausted) => Some(Err(
+                            crate::VmError::ResourceExhausted(mailbox.inner.account.level()).into(),
+                        )),
                         Err(FastPushError::ClosedOrStopped) => None,
                     }
                 },
@@ -223,12 +217,6 @@ impl SchedulerHandle {
                             "host message module, phase or handler mode mismatch".into()
                         ));
                     };
-                    if mailbox.occupancy_hint() >= mailbox.capacity() {
-                        if let Err(err) = HostMessage::validate(handler, values) {
-                            return Some(Err(err));
-                        }
-                        return None;
-                    }
                     let message = match HostMessage::copy(handler, values, &mailbox.inner.account) {
                         Ok(message) => message,
                         Err(err) => return Some(Err(err)),
@@ -288,9 +276,9 @@ impl SchedulerHandle {
                     match mailbox.try_push_fast(&self.shared.run_queues.closed, envelope) {
                         Ok(true) => Some(Ok((request, None))),
                         Ok(false) => Some(Ok((request, Some(mailbox.clone())))),
-                        Err(FastPushError::MailboxFull) => {
-                            Some(Err(crate::VmError::MailboxFull.into()))
-                        }
+                        Err(FastPushError::ResourceExhausted) => Some(Err(
+                            crate::VmError::ResourceExhausted(mailbox.inner.account.level()).into(),
+                        )),
                         Err(FastPushError::ClosedOrStopped) => None,
                     }
                 },
@@ -317,9 +305,6 @@ impl SchedulerHandle {
                 return Err("host message module, phase or handler mode mismatch".into());
             }
             HostMessage::validate(handler, values)?;
-            if actor.mailbox.count() >= actor.mailbox.capacity() {
-                return Err(crate::VmError::MailboxFull.into());
-            }
             actor.account().clone()
         };
         HostMessage::copy(handler, values, &account)
@@ -405,7 +390,7 @@ impl SchedulerHandle {
             owner,
             last_worker,
             migrations,
-            queued: actor.mailbox.count(),
+            queued: actor.mailbox.queued(),
             stopping: actor.stopping,
             execution,
             committed_state,
@@ -429,7 +414,7 @@ impl SchedulerHandle {
                     if let Some(count) = entry.with_mailbox(
                         generation,
                         self.shared.fast_slot_contention(),
-                        |mailbox| mailbox.count(),
+                        |mailbox| mailbox.queued(),
                     ) {
                         queued = queued.saturating_add(count);
                     }

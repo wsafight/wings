@@ -72,7 +72,6 @@ fn run(directory: &Path, count: usize, window: Duration) -> Result<(), String> {
                 bytes: 4 << 20,
                 ..limits(count)
             },
-            2,
         )?);
     }
     let increment = module.handler("inc")?;

@@ -478,13 +478,13 @@ fn run(
                 "TCP Bytes Counter requires Configure(Int) -> Int and Read -> Bytes".into(),
             );
         }
-        let pid = handle.spawn_with_heap(&module, limits, 1, 4)?;
+        let pid = handle.spawn_with_heap(&module, limits, 4)?;
         if finish_request(&handle, pid, &configure, &[length as i64])? != RequestOutcome::Reply(0) {
             return Err("TCP Bytes configuration mismatch".into());
         }
         pid
     } else {
-        handle.spawn(&module, limits, 1)?
+        handle.spawn(&module, limits)?
     };
     let mut adapter = Adapter::start(&tenant, handle.clone(), pid, handler, connections, frames)?;
     writeln!(

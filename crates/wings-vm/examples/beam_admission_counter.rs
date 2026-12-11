@@ -41,8 +41,17 @@ fn run(directory: &Path, capacity: usize) -> Result<Value, String> {
     )?;
     let deadline = Instant::now() + Duration::from_secs(3);
     let handle = scheduler.handle();
-    let busy = handle.spawn_with_heap(&module, limits(), capacity, 4)?;
-    let healthy = handle.spawn_with_heap(&module, limits(), 1, 4)?;
+    // `capacity` queued messages plus the one `hold` executes: the process
+    // message quota is the mailbox bound.
+    let busy = handle.spawn_with_heap(
+        &module,
+        Resources {
+            messages: capacity as u64 + 1,
+            ..limits()
+        },
+        4,
+    )?;
+    let healthy = handle.spawn_with_heap(&module, limits(), 4)?;
     let initial = handle
         .byte_state_snapshot(busy)?
         .ok_or("missing Bytes state")?;
@@ -69,7 +78,7 @@ fn run(directory: &Path, capacity: usize) -> Result<Value, String> {
         .request(busy, &add, &[1], 4096, remaining(deadline)?)
         .err()
         .as_deref()
-        != Some("mailbox_full")
+        != Some(wings_vm::VmError::ResourceExhausted(wings_vm::ResourceLevel::Process).as_str())
         || vm.used() != baseline
     {
         return Err("full mailbox admission mismatch".into());

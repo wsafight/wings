@@ -65,7 +65,7 @@ fn verify_scheduler_and_serve_tcp_http(bundle_dir: &Path, vm_bin: &Path) {
         let handle = scheduler.handle();
         handle.register_modules(&modules).unwrap();
         let entry_mod = &modules[entry_idx];
-        let manager = handle.spawn_with_heap(entry_mod, limits, 32, 64).unwrap();
+        let manager = handle.spawn_with_heap(entry_mod, limits, 64).unwrap();
         let mut boot = handle
             .request(
                 manager,

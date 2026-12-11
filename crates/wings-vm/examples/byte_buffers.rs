@@ -205,7 +205,6 @@ fn main() {
             &module,
             limits(),
             4,
-            4,
             RestartPolicy::OnFailure {
                 max_restarts: 1,
                 within: Duration::from_secs(60),

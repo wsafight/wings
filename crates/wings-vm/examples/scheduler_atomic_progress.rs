@@ -47,10 +47,10 @@ fn run(directory: &Path, workers: usize) -> Result<Value, String> {
     )?;
     let handle = scheduler.handle();
     let hot = (0..workers)
-        .map(|_| handle.spawn(&module, limits(), 1))
+        .map(|_| handle.spawn(&module, limits()))
         .collect::<Result<Vec<_>, _>>()?;
     let healthy = (0..HEALTHY)
-        .map(|_| handle.spawn(&module, limits(), 1))
+        .map(|_| handle.spawn(&module, limits()))
         .collect::<Result<Vec<_>, _>>()?;
     let hold = module.handler("hold")?;
     let work = module.handler("work")?;
@@ -120,7 +120,7 @@ fn run(directory: &Path, workers: usize) -> Result<Value, String> {
         remaining()?;
         std::thread::yield_now();
     }
-    let replacement = handle.spawn(&module, limits(), 1)?;
+    let replacement = handle.spawn(&module, limits())?;
     if handle.last_exit().is_some()
         || hot
             .iter()
