@@ -19,7 +19,7 @@ Wings 的核心目标是**在相同业务负载下同时取得高于 BEAM 的持
 
 `.github/workflows/benchmark.yml` 在 **Linux x86-64（`ubuntu-24.04`，`cgroup v2` 硬 CPU 配额 `cpu.max = 20000 10000`、`cpu.max.burst = 0`，Erlang/OTP 28）** 与 **macOS AArch64（`macos-15`，Erlang/OTP 29）** 上自动化对比 Wings 与 BEAM 的四组工作负载（`hot-queue`、`sparse-256`、`mixed-4k`、`fairness`），每组采用 3s 预热 / 5s 采样 × 3 对交替重复。
 
-### 最新远程 CI 实测快照（Run `#47667098303`，commit `d92dc3e`，`rustc 1.100.1`）
+### 最新远程 CI 实测快照（Linux：run `#48770397166`，commit `a4888a7`，5 对重复；macOS：run `#47667098303`，commit `d92dc3e`，3 对重复，此后未重测）
 
 下表内存单位均为二进制兆字节（`MiB`，`1024²` 字节）。进程树内存（Linux 为 `PSS`，macOS 为 `physical footprint`）包含约 19 MiB 的 Python 驱动基线；单 VM 指标来自 `WingsAllocator` 峰值可用堆与 `native_memory_ledger` 的 OS 物理占用。
 
@@ -27,10 +27,10 @@ Wings 的核心目标是**在相同业务负载下同时取得高于 BEAM 的持
 
 | 场景 | 规模与负载 | 吞吐 / 计算完成率（Wings vs BEAM） | 延迟 p50 / p99（Wings vs BEAM） | 进程树峰值 PSS（Wings vs BEAM） | Wings 单 VM 堆 / OS | 门禁（洁净轮次） |
 |---|---|---|---|---|---|---|
-| `hot-queue` | 单热点 Actor，10,000 RPS | `10,000.0/s` vs `10,000.0/s` | `1.98 µs / 4.83 µs` vs `1.65 µs / 8.45 µs` | `25.6 MiB` vs `70.3 MiB`（`0.36×`） | `1.33 MiB` / `2.41 MiB` | 通过（`3/3` vs `3/3`） |
-| `sparse-256` | 10,000 Actor，1,000 RPS | `1,000.0/s` vs `1,000.0/s` | `2.83 µs / 7.46 µs` vs `3.31 µs / 10.14 µs` | `37.5 MiB` vs `93.6 MiB`（`0.40×`） | `19.65 MiB` / `21.58 MiB` | 通过（`3/3` vs `3/3`） |
-| `mixed-4k` | 1,000 Actor，1,000 RPS | `1,000.0/s` vs `1,000.0/s` | `3.04 µs / 6.88 µs` vs `3.52 µs / 10.46 µs` | `24.2 MiB` vs `67.6 MiB`（`0.36×`） | `5.76 MiB` / `3.89 MiB` | 通过（`3/3` vs `3/3`） |
-| `fairness` | 101 Actor，计算饱和 + 心跳 | `1,522.2/s` vs `61.0/s`（`25.0×`） | `135.4 µs / 362.1 µs` vs `233.8 µs / 629.6 µs` | `19.9 MiB` vs `59.3 MiB`（`0.34×`） | `0.31 MiB` / `1.99 MiB` | 通过（`3/3` vs `3/3`） |
+| `hot-queue` | 1 个热点 Actor，10,000 RPS | `10,000.0/s` vs. `10,000.0/s` | `2.12 µs / 4.39 µs` vs. `1.70 µs / 9.73 µs` | `16.82 MiB` vs. `59.14 MiB` (`0.28×`) | `0.89 MiB` / `2.42 MiB` | 通过（`5/5` vs. `5/5`） |
+| `sparse-256` | 10,000 个 Actor，1,000 RPS | `1,000.0/s` vs. `1,000.0/s` | `2.79 µs / 6.34 µs` vs. `3.30 µs / 9.50 µs` | `41.11 MiB` vs. `96.68 MiB` (`0.43×`) | `21.39 MiB` / `23.27 MiB` | 通过（`5/5` vs. `5/5`） |
+| `mixed-4k` | 1,000 个 Actor，1,000 RPS | `1,000.0/s` vs. `1,000.0/s` | `3.20 µs / 6.40 µs` vs. `3.48 µs / 10.27 µs` | `24.50 MiB` vs. `66.50 MiB` (`0.37×`) | `6.03 MiB` / `4.31 MiB` | 通过（`5/5` vs. `5/5`） |
+| `fairness` | 101 个 Actor，CPU 饱和 + 心跳 | `2,206.6/s` vs. `61.2/s` (`36.1×`) | `108.26 µs / 250.16 µs` vs. `253.90 µs / 640.38 µs` | `20.19 MiB` vs. `60.26 MiB` (`0.33×`) | `0.51 MiB` / `2.18 MiB` | 通过（`5/5` vs. `5/5`） |
 
 #### macOS AArch64（`macos-15` 云端共享虚拟化 Runner，OTP 29）
 
