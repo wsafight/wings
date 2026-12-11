@@ -18,7 +18,7 @@ use wings_vm::{
 static GLOBAL_ALLOCATOR: WingsAllocator = WingsAllocator::new();
 
 const MAX_PER_ACTOR: usize = 200;
-const MAX_INFLIGHT: usize = 2_000;
+const MAX_INFLIGHT: usize = 16_000;
 const FIRE_STEPS: u64 = 1 << 32;
 
 struct Scenario {
@@ -40,7 +40,9 @@ const SCENARIOS: [Scenario; 3] = [
     },
     Scenario {
         name: "mass_timeout",
-        work: 400_000,
+        // Long enough that every 5 ms deadline passes while the child is still
+        // working through its queue, short enough for 16,000 asks to drain.
+        work: 40_000,
         timeout_ms: 5,
     },
 ];
@@ -60,9 +62,8 @@ fn read(
 }
 
 fn run(directory: &Path, inflight: usize) -> Result<(), String> {
-    // One resource account counts at most `REQUESTS_FIELD_MAX` (2,047)
-    // in-flight requests in its packed counter, whatever `--requests` allows
-    // in the request table; stay below it so rejections are real failures.
+    // The scheduler's request table holds at most 16,384 entries; stay below it
+    // so a rejection is a real failure and not the table limit.
     if !(1..=MAX_INFLIGHT).contains(&inflight) {
         return Err(format!(
             "in-flight asks must be between 1 and {MAX_INFLIGHT}"
@@ -246,7 +247,7 @@ fn run(directory: &Path, inflight: usize) -> Result<(), String> {
 fn main() {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
     if arguments.len() != 3 || arguments[0] != "--trusted" {
-        eprintln!("usage: scheduler_asks --trusted ARTIFACT INFLIGHT(1..2000)");
+        eprintln!("usage: scheduler_asks --trusted ARTIFACT INFLIGHT(1..16000)");
         std::process::exit(2);
     }
     if let Err(error) = run(Path::new(&arguments[1]), arguments[2].parse().unwrap_or(0)) {

@@ -50,7 +50,7 @@ Wings 的核心目标是**在相同业务负载下同时取得高于 BEAM 的持
 - **抓取开销与在途 `.ask` 探针（本机 Apple M3 Pro，release，单次有界运行）**：
   - `scheduler_metrics`（1,000 至 1,000,000 个空闲 Actor，外加一条闭环请求流，各 3 s 有/无 1 kHz `metrics()` 抓取）：抓取 p50 约 `1.5 µs`，两个窗口的请求服务 p99 均约 `23 µs`。每秒一次的精确邮箱扫描在 1,000,000 个 Actor 时最长约 `94 ms`，只占用抓取线程。
   - `scheduler_asks`（`examples/ask-load.wings`，10 个 owner 及其子 Actor 共 2,000 个在途 ask）：立即回复约 `606k asks/s`，延迟回复采样峰值达到 `1,819` 个在途 ask，`5 ms` 超时全部返回 `Timeout`（排空约 `8.7 s`，因为子 Actor 仍要执行已入队的工作）。这些运行不测量单个 ask 的延迟或超时滞后，目前也没有对应的阶段时间戳。
-  - 单个资源账户最多记录 `2,047` 个在途请求（11 位打包计数器 `REQUESTS_FIELD_MAX`），因此 `scheduler_asks` 上限为 2,000。语言级 `.ask` 超过该数量后会被拒绝，尽管 `SchedulerConfig::requests` 允许最多 `16,384`。
+  - `scheduler_asks` 现在驱动至多 16,000 个在途 ask（请求表容量 `16,384`）：每个场景下 16,000 个全部完成，延迟回复场景峰值同时在途 `5,809` 个。此前单账户 `2,047` 的上限已取消（见 `docs/zh/runtime.md`）。
 - **保留边界说明**：
   - 项目仍处于 `0.0.x` 早期演进阶段，当前数字仅反映上述四组微基准在 3–5s 有界窗口下的实测结果，不作为正式发布版本承诺。
   - 手动基准 CI 采用有界 3–5s 窗口（`WINGS_BENCH_WINDOW`）适配云端共享 runner；共享虚拟化 `macos-15` runner（3 vCPU）仍可能受宿主机调度抖动影响，对 Wings 与 BEAM 同时引入毫秒级尾延迟毛刺，因此独占物理机 30s 预热 + 60s 采样 × 5 对脚本仍是权威长稳验收口径。日常 `ci.yml` 仅执行增量正确性检查，`.github/workflows/benchmark.yml` 仅手动触发。
