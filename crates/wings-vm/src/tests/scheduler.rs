@@ -27,6 +27,7 @@ fn fixture(workers: usize, capacity: usize) -> (ResourceAccount, ResourceAccount
             lock_statistics_sample_stride: 1,
             max_timers: 1024,
             max_monitors: 1024,
+            request_trace: None,
         },
     )
     .unwrap();
@@ -335,6 +336,7 @@ fn scheduler_timer_yields_have_worker_and_pid_identity_without_losing_cleanup() 
             quantum: Duration::from_millis(1),
             max_timers: 1024,
             max_monitors: 1024,
+            request_trace: None,
         },
     )
     .unwrap();
@@ -661,6 +663,59 @@ fn scheduler_deadline_and_cancel_do_not_retract_messages_and_failure_retires_pid
         .unwrap();
     assert_eq!(reply(failed), RequestOutcome::Failed);
     wait_until(|| handle.snapshot(pid).is_err());
+    drop((scheduler, handle, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn failed_slow_completion_traces_reply_publication_before_observation() {
+    let vm = ResourceAccount::vm(quota());
+    let tenant = vm.tenant_accounted(quota()).unwrap();
+    let trace = crate::RequestTraceConfig::default()
+        .with_targets(&[7])
+        .unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 2,
+            requests: 4,
+            request_trace: Some(trace),
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    handle.enable_request_trace();
+    let module = module();
+    let pid = handle.spawn(&module, quota()).unwrap();
+    let request = handle
+        .request(
+            pid,
+            &module.handler("Bump").unwrap(),
+            &[7],
+            2,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    assert_eq!(reply(request), RequestOutcome::Failed);
+
+    let snapshot = handle.request_trace_snapshot().unwrap();
+    assert_eq!(snapshot.requests.len(), 1);
+    let events = &snapshot.requests[0].events;
+    let phases = events.iter().map(|event| event.phase).collect::<Vec<_>>();
+    let published = phases
+        .iter()
+        .position(|phase| *phase == "reply_publish")
+        .unwrap_or_else(|| panic!("missing reply publication: {phases:?}"));
+    let observed = phases
+        .iter()
+        .position(|phase| *phase == "observed")
+        .unwrap_or_else(|| panic!("missing observation: {phases:?}"));
+    assert!(published < observed, "{phases:?}");
+    assert_eq!(events[published].worker, Some(0));
+    assert_eq!(events[observed].phase, "observed");
+
     drop((scheduler, handle, tenant));
     assert_eq!(vm.used(), Resources::default());
 }

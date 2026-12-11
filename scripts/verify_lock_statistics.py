@@ -181,7 +181,7 @@ def verify_runtime():
         trace = root / "trace"
         for suffix in (("--observe-locks", "--observe-locks"), ("--unknown",)):
             code, result = invoke([runner, "--trusted", "missing", "--measure", "hot-queue", 80000, trace, *suffix], b"", label="lock-invalid-suffix")
-            if code != 2 or result != {"version": 6, "status": "invalid"} or trace.exists():
+            if code != 2 or result != {"version": 7, "status": "invalid"} or trace.exists():
                 raise ValueError("lock invalid CLI created trace")
         code, result = invoke([runner, "--trusted", "missing", "hot-queue", 10, 80000, "--observe-locks"], b"", label="lock-invalid-smoke")
         if code != 2 or result != {"version": 5, "status": "invalid"}:
@@ -189,7 +189,7 @@ def verify_runtime():
         trace.write_bytes(b"existing trace")
         command = [runner, "--trusted", "missing", "--measure", "hot-queue", 80000, trace, "--observe-locks"]
         result = aot.command(command, expected=3)
-        if json.loads(result.stdout) != {"version": 6, "status": "oracle_error"} or trace.read_bytes() != b"existing trace":
+        if json.loads(result.stdout) != {"version": 7, "status": "oracle_error"} or trace.read_bytes() != b"existing trace":
             raise ValueError("observed measurement overwrote trace")
     print("Lock diagnostics: explicit long mode, invalid suffix/smoke and exclusive trace checked; no long run or CPU acceptance")
 

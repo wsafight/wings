@@ -1,4 +1,5 @@
 mod handle;
+mod trace;
 
 use std::cell::{Cell, UnsafeCell};
 use std::ops::{Deref, DerefMut};
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use wings_abi::ValueType;
 
+use crate::request_trace::RequestTrace;
 use crate::{RequestOutcome, Reservation, ResourceAccount, Resources};
 
 const MAX_BITMAP_SLOTS: usize = wings_abi::MAX_REQUEST_SLOTS as usize;
@@ -76,6 +78,7 @@ pub(crate) struct ReplyTable {
     reactor_wake_writers: AtomicUsize,
     account: ResourceAccount,
     epoch: Instant,
+    request_trace: Option<Arc<RequestTrace>>,
     _charge: Reservation,
 }
 
@@ -184,7 +187,16 @@ fn thread_reply_shard() -> usize {
 }
 
 impl ReplyTable {
+    #[cfg(test)]
     pub(crate) fn new(account: &ResourceAccount, capacity: usize) -> Result<Arc<Self>, String> {
+        Self::new_with_trace(account, capacity, None)
+    }
+
+    pub(crate) fn new_with_trace(
+        account: &ResourceAccount,
+        capacity: usize,
+        trace_config: Option<crate::RequestTraceConfig>,
+    ) -> Result<Arc<Self>, String> {
         if capacity > MAX_BITMAP_SLOTS {
             return Err(format!(
                 "ingress result capacity exceeds {MAX_BITMAP_SLOTS} slots"
@@ -231,6 +243,9 @@ impl ReplyTable {
             };
             free.push(AlignedWord(AtomicU64::new(bits)));
         }
+        let request_trace = trace_config
+            .map(|config| RequestTrace::new(account, capacity, config))
+            .transpose()?;
         Ok(Arc::new(Self {
             slots: slots.into_boxed_slice(),
             free: free.into_boxed_slice(),
@@ -240,6 +255,7 @@ impl ReplyTable {
             reactor_wake_writers: AtomicUsize::new(0),
             account: account.clone(),
             epoch: Instant::now(),
+            request_trace,
             _charge: charge,
         }))
     }

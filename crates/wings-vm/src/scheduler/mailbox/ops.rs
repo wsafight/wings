@@ -272,6 +272,12 @@ impl SharedMailbox {
                 message
             }
         };
+        message.reply.trace(
+            &self.inner.replies,
+            crate::request_trace::PHASE_ENVELOPE_POP,
+            None,
+            0,
+        );
         self.bump_popped(1);
         message
     }

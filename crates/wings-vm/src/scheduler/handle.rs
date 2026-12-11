@@ -32,6 +32,15 @@ impl SchedulerHandle {
         self.shared.config.workers
     }
 
+    /// Enable selected external-request tracing after setup traffic is done.
+    pub fn enable_request_trace(&self) {
+        self.shared.replies.enable_request_trace();
+    }
+
+    pub fn request_trace_snapshot(&self) -> Option<crate::RequestTraceSnapshot> {
+        self.shared.replies.request_trace_snapshot()
+    }
+
     pub fn set_reply_wake_fd_shard(&self, shard: usize, fd: i32) {
         self.shared.replies.set_reactor_wake_fd_shard(shard, fd);
     }
@@ -392,6 +401,9 @@ impl SchedulerHandle {
                                     return Some(Err(error));
                                 }
                             };
+                            self.shared
+                                .replies
+                                .select_request_trace(&request, arguments);
                             let reply_handle = Reply::external(publisher);
                             let message = match Envelope::from_parts(
                                 handler.index as u16,
@@ -417,8 +429,30 @@ impl SchedulerHandle {
                                 }
                             };
                             match mailbox.try_push_fast(&self.shared.run_queues.closed, message) {
-                                Ok(true) => Some(Ok((request, None))),
-                                Ok(false) => Some(Ok((request, Some(mailbox.clone())))),
+                                Ok(true) => {
+                                    self.shared.replies.trace_request_phase(
+                                        &request,
+                                        crate::request_trace::PHASE_MAILBOX_PUBLISH,
+                                        None,
+                                        1,
+                                    );
+                                    self.shared.replies.trace_request_phase(
+                                        &request,
+                                        crate::request_trace::PHASE_READY_NOOP,
+                                        None,
+                                        1,
+                                    );
+                                    Some(Ok((request, None)))
+                                }
+                                Ok(false) => {
+                                    self.shared.replies.trace_request_phase(
+                                        &request,
+                                        crate::request_trace::PHASE_MAILBOX_PUBLISH,
+                                        None,
+                                        0,
+                                    );
+                                    Some(Ok((request, Some(mailbox.clone()))))
+                                }
                                 Err(FastPushError::ResourceExhausted) => Some(Err(
                                     crate::VmError::ResourceExhausted(
                                         mailbox.inner.account.level(),
@@ -435,7 +469,19 @@ impl SchedulerHandle {
                 let (request, to_enqueue) = result?;
                 if let Some(mailbox) = to_enqueue {
                     self.shared.run_queues.enqueue_fast_pushed(mailbox);
+                    self.shared.replies.trace_request_phase(
+                        &request,
+                        crate::request_trace::PHASE_READY_ENQUEUE,
+                        None,
+                        0,
+                    );
                 }
+                self.shared.replies.trace_request_phase(
+                    &request,
+                    crate::request_trace::PHASE_SEND_RETURN,
+                    None,
+                    0,
+                );
                 return Ok(request);
             }
         }
@@ -459,11 +505,26 @@ impl SchedulerHandle {
             }
         };
         message.reply = Reply::external(publisher);
+        self.shared
+            .replies
+            .select_request_trace(&request, arguments);
         actor.mailbox.push(message)?;
+        self.shared.replies.trace_request_phase(
+            &request,
+            crate::request_trace::PHASE_MAILBOX_PUBLISH,
+            None,
+            0,
+        );
         let wake = state.enqueue(pid);
         self.shared.publish_signal(&mut state);
         drop(state);
         wake.fire(&self.shared.run_queues.changed);
+        self.shared.replies.trace_request_phase(
+            &request,
+            crate::request_trace::PHASE_SEND_RETURN,
+            None,
+            0,
+        );
         Ok(request)
     }
 }

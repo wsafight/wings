@@ -256,16 +256,39 @@ impl Reply {
     }
 
     #[inline]
-    pub(super) fn take_external_parts(&mut self) -> Option<(u16, u32)> {
+    fn external_parts(&self) -> Option<(u16, u32)> {
         if (self.0 & REPLY_EXTERNAL_BIT) != 0 {
             let bits = self.0;
-            self.0 = 0;
             let slot = (bits & REPLY_SLOT_MASK) as u16;
             let generation = ((bits >> REPLY_GEN_SHIFT) & 0xFFFF_FFFF) as u32;
             Some((slot, generation))
         } else {
             None
         }
+    }
+
+    #[inline]
+    pub(super) fn trace(
+        &self,
+        replies: &ReplyTable,
+        phase: u8,
+        worker: Option<usize>,
+        detail: u64,
+    ) {
+        if replies.request_trace_enabled() {
+            if let Some((slot, generation)) = self.external_parts() {
+                replies.record_trace(slot, generation, phase, worker, detail);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn take_external_parts(&mut self) -> Option<(u16, u32)> {
+        let parts = self.external_parts();
+        if parts.is_some() {
+            self.0 = 0;
+        }
+        parts
     }
 
     #[inline]
@@ -283,6 +306,15 @@ impl Reply {
         outcome: RequestOutcome,
     ) {
         if let Some((slot, generation)) = self.take_external_parts() {
+            // Record before waking the driver so `observed` cannot precede the
+            // reply-publish boundary due to a concurrent polling thread.
+            shared.replies.record_trace(
+                slot,
+                generation,
+                crate::request_trace::PHASE_REPLY_PUBLISH,
+                worker_index,
+                0,
+            );
             shared.replies.complete(slot, generation, outcome);
         } else if let Some(key) = self.take_language() {
             shared.complete_language_reply(worker_index, key, outcome);

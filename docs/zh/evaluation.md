@@ -65,6 +65,18 @@ Wings 的核心目标是**在相同业务负载下同时取得高于 BEAM 的持
 2. **先归因再改动**：可选 `--observe-locks` 会报告调度器互斥锁各阶段的等待/持有时间、worker 线程 CPU，以及 FastSlot/邮箱自旋竞争（竞争获取次数、失败尝试、让出次数和等待时间），并支持通过 `SchedulerConfig::lock_statistics_sample_stride` 配置 2 的幂次采样步长以控制计时开销；观测时仍保留直接执行与批处理快路径。观测结果仅用于归因，不作为性能验收结论。
 3. **配对 A/B 验收与果断回退**：单项优化在同业务五对交替长测下对比吞吐、p99/p999、拒绝数与分口径内存（Linux RSS/PSS、macOS RSS/physical footprint）；无稳定收益或引发尾延迟退化时直接回退，不保留无效复杂度。
 
+### 尾延迟归因观测模式
+
+开环报告会保留最慢的 50 个请求及其 sequence、Actor、admission/observed 偏移、在途深度和前一请求到达间隔，并保留有界普通请求样本。trace 缓冲刷盘区间会与这些请求的存活区间关联；overlap 只表示请求尚未结束时发生了同步刷盘，不证明刷盘导致了该次延迟。`flushes_truncated` 与逐请求 `trace_flush_overlap_count` 会明确保留这一限制。
+
+以下附加观测器均为显式开启，便于做开销 A/B，而不是静默混入正式验收：
+
+- `--disable-memory-sampler` 跳过内存探针构建、preflight 与周期采样。运行会报告零样本和 `all_samples_complete: null`，内存中位数为 `null`，`memory_acceptance_enabled` 与 `memory_gate_applicable` 均为 `false`，`memory_gate_passed` 为 `false`，组合双门禁不能通过。该模式只用于观测器开销 A/B，不能用于内存验收；启用采样时，零样本或样本不完整同样不能通过内存门禁。`--disable-fine-throttle-sampler` 只关闭约 10 ms 的 `cpu.stat` 读取器；配置配额后，每秒一次的粗粒度 cgroup 读数仍会保留。
+- `--thread-schedstat` 在 Linux 上最多采样 64 个子进程 TID，并把有界完整区间与逐 TID 行写入 `*.schedstat.json`，同时记录 SHA-256。请求关联只使用与请求存活区间重叠的完整采样区间。全局区间结束时间在 procfs 读取之后获取，而每个 TID 的增量各自覆盖该线程上次读取到本次读取的区间，因此仍存在边界偏移。它不提供精确的 wakeup-to-claim 延迟，也不能证明某个 TID 执行了该请求；BEAM 因尚未建立共同时钟映射，只报告 TID 总量。线程截断、采样器错误、join 超时和 task root 消失都会在产物中显式标记。
+- `--request-trace-targets a,b,c` 或 `--request-trace-stride N` 会在 setup 完成后开启仅用于 Wings 的定向请求 ring。label 是负载中的正请求 sequence 参数，并在发送前确定选择。最多保留 64 个请求、每请求 24 个阶段事件（admission/selection、mailbox/ready、pop、slice、reply publication 与 driver observation），并记录 slot/generation、记录线程 TID、worker 和 `CLOCK_MONOTONIC` 时间戳。`admission` 指 reply slot 与 envelope 准入之后的发送路径选择点，不是 driver 的最早时间戳。完整事件写入带 SHA-256 的 `*.request-trace.json`，最慢/普通保留请求只附带各自的有界阶段耗时；多 slice 指标明确区分首次 pop/slice 开始与最后一次 slice 结束。`requests_truncated` 与 `events_dropped` 分别暴露选择截断和事件丢弃；`complete` 只检查 admission、mailbox publication、reply publication 与 observation 四个边界，不要求所有可选阶段都存在。这些运行仅用于诊断，不能证明配对性能门禁。
+
+手动 benchmark workflow 提供相同开关并上传 JSON 报告及有界详细产物。schedstat 与请求阶段边界只能缩小待排查区间；它们不会把整个 cgroup 的节流计数或采样区间计数变成“某个 worker/runtime 线程被停住”的因果证据。
+
 配对负载未单独测量大量 Actor `.ask` 同时在途的成本；`scheduler_asks`（至多 16,000 个在途 ask，带生命周期与超时滞后直方图）是目前唯一的探针，且不是配对对照。请求分片已使用 O(1) 计数与截止时间索引，扫描不再是嫌疑点；改动前先做剖析。
 
 ## 日常增量验证
