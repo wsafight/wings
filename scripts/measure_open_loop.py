@@ -358,6 +358,22 @@ def measurement(command, trace, destination, name, rate, memory_probe=None, *, r
     return manifest
 
 
+def throttle_delta(manifest):
+    """CPU-quota throttling over one measurement job, from its cpu.stat readings.
+
+    The cgroup covers the whole job (driver, probe helpers, runtime), so this
+    says how often the quota was exhausted, not which thread was stopped.
+    """
+    quota = manifest.get("cpu_quota") or {}
+    before = (quota.get("initial") or {}).get("statistics")
+    after = (quota.get("final") or {}).get("statistics")
+    if not before or not after:
+        return None
+    return {"periods": after["nr_periods"] - before["nr_periods"],
+            "throttled_periods": after["nr_throttled"] - before["nr_throttled"],
+            "throttled_us": after["throttled_usec"] - before["throttled_usec"]}
+
+
 def main():
     parser = argparse.ArgumentParser(description="Paired open-loop Wings vs BEAM experiment")
     parser.add_argument("--case", choices=CASES, required=True)
@@ -470,7 +486,8 @@ def main():
                                 "rss_tree_plus_driver_peak_bytes": result["rss_tree_plus_driver_peak_bytes"],
                                 "platform_memory": result["platform_memory"],
                                 "native_ledger": result["result"].get("native_ledger"),
-                                "scheduler_latencies": result["result"].get("scheduler_latencies")})
+                                "scheduler_latencies": result["result"].get("scheduler_latencies"),
+                                "cpu_throttle": throttle_delta(result)})
                 print(f"{name}: tail_pass={result['summary']['tail_candidate_pass']} svc_p99={result['summary']['service_latency']['p99_ns']}ns", flush=True)
         saturated = any(not result["tail_candidate_pass"] for result in results)
         require(all(hashlib.sha256((frozen / filename).read_bytes()).hexdigest() == digest
