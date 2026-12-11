@@ -19,7 +19,7 @@ The repository maintains semantically equivalent Wings and Erlang/OTP workloads 
 
 Automated paired runs in `.github/workflows/benchmark.yml` compare Wings and Erlang/OTP across `hot-queue`, `sparse-256` (10,000 actors), `mixed-4k` (1,000 actors), and `fairness` (101 actors) on both **Linux x86-64 (`ubuntu-24.04`, `cgroup v2` hard CPU quota `cpu.max = 20000 10000`, `cpu.max.burst = 0`, Erlang/OTP 28)** and **macOS AArch64 (`macos-15`, Erlang/OTP 29)**, using 3s warmup / 5s sample × 3 alternating pairs per case.
 
-### Latest Remote CI Snapshot (Linux: run `#48770397166`, commit `a4888a7`, 5 pairs; macOS: run `#47667098303`, commit `d92dc3e`, 3 pairs, not re-measured since)
+### Latest Remote CI Snapshot (Linux: run `#48770397166`, commit `a4888a7`, 5 pairs; macOS: run `#48801534350`, commit `45dbfa1`, 5 pairs)
 
 All memory values below use binary mebibytes (`MiB`, `1024²` bytes). Process-tree memory (`PSS` on Linux, `physical footprint` on macOS) includes the Python benchmark driver (~19 MiB baseline); standalone VM numbers come from `WingsAllocator` peak usable heap and `native_memory_ledger` OS footprint.
 
@@ -36,12 +36,12 @@ All memory values below use binary mebibytes (`MiB`, `1024²` bytes). Process-tr
 
 | Workload | Scope | Throughput / CPU Rate (Wings vs. BEAM) | Latency p50 / p99 (Wings vs. BEAM) | Process-Tree Peak Footprint (Wings vs. BEAM) | Wings VM Heap / OS | Gate (Clean Runs) |
 |---|---|---|---|---|---|---|
-| `hot-queue` | 1 hot actor, 10,000 RPS | `10,000.0/s` vs. `9,943.6/s` | `3.67 µs / 586.1 µs` vs. `2.67 µs / 7,433.8 µs` | `24.6 MiB` vs. `62.4 MiB` (`0.39×`) | `1.39 MiB` / `2.78 MiB` | Pass (`2/3` vs. `0/3`) |
-| `sparse-256` | 10,000 actors, 1,000 RPS | `1,000.0/s` vs. `1,000.0/s` | `8.04 µs / 1,856.3 µs` vs. `10.04 µs / 348.3 µs` | `37.5 MiB` vs. `93.0 MiB` (`0.40×`) | `19.46 MiB` / `5.52 MiB` | Pass (`3/3` vs. `2/3`) |
-| `mixed-4k` | 1,000 actors, 1,000 RPS | `1,000.0/s` vs. `1,000.0/s` | `9.50 µs / 3,077.0 µs` vs. `10.17 µs / 159.8 µs` | `25.9 MiB` vs. `61.6 MiB` (`0.42×`) | `5.84 MiB` / `6.81 MiB` | Pass (`3/3` vs. `3/3`) |
-| `fairness` | 101 actors, CPU saturation + heartbeat | `1,027.6/s` vs. `37.2/s` (`27.6×`) | `451.7 µs / 7,948.5 µs` vs. `614.2 µs / 16,278.4 µs` | `22.7 MiB` vs. `57.1 MiB` (`0.40×`) | `0.38 MiB` / `1.78 MiB` | Fail (`0/3` vs. `2/3`)¹ |
+| `hot-queue` | 1 hot actor, 10,000 RPS | `10,000.0/s` vs. `9,954.2/s` | `2.71 µs / 1,263.0 µs` vs. `2.67 µs / 5,642.1 µs` | `21.42 MiB` vs. `58.16 MiB` (`0.37×`) | `1.02 MiB` / `2.61 MiB` | Fail (`4/5` vs. `0/5`)¹ |
+| `sparse-256` | 10,000 actors, 1,000 RPS | `1,000.0/s` vs. `1,000.0/s` | `7.21 µs / 1,391.4 µs` vs. `8.92 µs / 106.04 µs` | `38.50 MiB` vs. `91.72 MiB` (`0.42×`) | `21.24 MiB` / `5.95 MiB` | Pass (`5/5` vs. `4/5`) |
+| `mixed-4k` | 1,000 actors, 1,000 RPS | `1,000.0/s` vs. `1,000.0/s` | `7.88 µs / 1,100.3 µs` vs. `9.38 µs / 69.17 µs` | `24.20 MiB` vs. `60.77 MiB` (`0.40×`) | `6.09 MiB` / `7.38 MiB` | Pass (`5/5` vs. `5/5`) |
+| `fairness` | 101 actors, CPU saturation + heartbeat | `1,646.0/s` vs. `45.6/s` (`36.1×`) | `230.21 µs / 6,309.8 µs` vs. `458.71 µs / 9,953.0 µs` | `21.14 MiB` vs. `54.47 MiB` (`0.39×`) | `0.57 MiB` / `1.97 MiB` | Pass (`3/5` vs. `5/5`) |
 
-¹ On the shared 3-vCPU virtualized `macos-15` runner, host scheduling jitter caused bursty `mailbox_full` refusals in Wings (`300`, `109`, `511` out of `50,000` arrivals per repetition) alongside multi-millisecond heartbeat p99 spikes in both Wings (`7.95 ms`) and BEAM (`16.28 ms`).
+¹ `Pass` and `Fail` follow the gate's count of clean runs (at least 3 of 5 for each runtime). On the shared 3-vCPU virtualized `macos-15` runner, host scheduling jitter dominates the p99 column: Wings' p50 is at or below BEAM's in every case, but its p99 sits near 1.1 to 1.4 ms in `sparse-256` and `mixed-4k` where BEAM's is 69 to 106 µs, and in `hot-queue` BEAM was refused 1,243 times with no clean run while Wings was refused 7 times (`fairness` Wings: 392 refusals, 3 clean runs). Treat the macOS p99 and refusal counts as a statement about the runner, not about either runtime.
 
 ### Local Apple Silicon Reference & Remaining Boundaries
 

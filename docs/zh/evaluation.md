@@ -19,7 +19,7 @@ Wings 的核心目标是**在相同业务负载下同时取得高于 BEAM 的持
 
 `.github/workflows/benchmark.yml` 在 **Linux x86-64（`ubuntu-24.04`，`cgroup v2` 硬 CPU 配额 `cpu.max = 20000 10000`、`cpu.max.burst = 0`，Erlang/OTP 28）** 与 **macOS AArch64（`macos-15`，Erlang/OTP 29）** 上自动化对比 Wings 与 BEAM 的四组工作负载（`hot-queue`、`sparse-256`、`mixed-4k`、`fairness`），每组采用 3s 预热 / 5s 采样 × 3 对交替重复。
 
-### 最新远程 CI 实测快照（Linux：run `#48770397166`，commit `a4888a7`，5 对重复；macOS：run `#47667098303`，commit `d92dc3e`，3 对重复，此后未重测）
+### 最新远程 CI 实测快照（Linux：run `#48770397166`，commit `a4888a7`，5 对重复；macOS：run `#48801534350`，commit `45dbfa1`，5 对重复）
 
 下表内存单位均为二进制兆字节（`MiB`，`1024²` 字节）。进程树内存（Linux 为 `PSS`，macOS 为 `physical footprint`）包含约 19 MiB 的 Python 驱动基线；单 VM 指标来自 `WingsAllocator` 峰值可用堆与 `native_memory_ledger` 的 OS 物理占用。
 
@@ -36,12 +36,12 @@ Wings 的核心目标是**在相同业务负载下同时取得高于 BEAM 的持
 
 | 场景 | 规模与负载 | 吞吐 / 计算完成率（Wings vs BEAM） | 延迟 p50 / p99（Wings vs BEAM） | 进程树峰值物理内存（Wings vs BEAM） | Wings 单 VM 堆 / OS | 门禁（洁净轮次） |
 |---|---|---|---|---|---|---|
-| `hot-queue` | 单热点 Actor，10,000 RPS | `10,000.0/s` vs `9,943.6/s` | `3.67 µs / 586.1 µs` vs `2.67 µs / 7,433.8 µs` | `24.6 MiB` vs `62.4 MiB`（`0.39×`） | `1.39 MiB` / `2.78 MiB` | 通过（`2/3` vs `0/3`） |
-| `sparse-256` | 10,000 Actor，1,000 RPS | `1,000.0/s` vs `1,000.0/s` | `8.04 µs / 1,856.3 µs` vs `10.04 µs / 348.3 µs` | `37.5 MiB` vs `93.0 MiB`（`0.40×`） | `19.46 MiB` / `5.52 MiB` | 通过（`3/3` vs `2/3`） |
-| `mixed-4k` | 1,000 Actor，1,000 RPS | `1,000.0/s` vs `1,000.0/s` | `9.50 µs / 3,077.0 µs` vs `10.17 µs / 159.8 µs` | `25.9 MiB` vs `61.6 MiB`（`0.42×`） | `5.84 MiB` / `6.81 MiB` | 通过（`3/3` vs `3/3`） |
-| `fairness` | 101 Actor，计算饱和 + 心跳 | `1,027.6/s` vs `37.2/s`（`27.6×`） | `451.7 µs / 7,948.5 µs` vs `614.2 µs / 16,278.4 µs` | `22.7 MiB` vs `57.1 MiB`（`0.40×`） | `0.38 MiB` / `1.78 MiB` | 未通过（`0/3` vs `2/3`）¹ |
+| `hot-queue` | 1 个热点 Actor，10,000 RPS | `10,000.0/s` vs. `9,954.2/s` | `2.71 µs / 1,263.0 µs` vs. `2.67 µs / 5,642.1 µs` | `21.42 MiB` vs. `58.16 MiB` (`0.37×`) | `1.02 MiB` / `2.61 MiB` | 未通过（`4/5` vs. `0/5`）¹ |
+| `sparse-256` | 10,000 个 Actor，1,000 RPS | `1,000.0/s` vs. `1,000.0/s` | `7.21 µs / 1,391.4 µs` vs. `8.92 µs / 106.04 µs` | `38.50 MiB` vs. `91.72 MiB` (`0.42×`) | `21.24 MiB` / `5.95 MiB` | 通过（`5/5` vs. `4/5`） |
+| `mixed-4k` | 1,000 个 Actor，1,000 RPS | `1,000.0/s` vs. `1,000.0/s` | `7.88 µs / 1,100.3 µs` vs. `9.38 µs / 69.17 µs` | `24.20 MiB` vs. `60.77 MiB` (`0.40×`) | `6.09 MiB` / `7.38 MiB` | 通过（`5/5` vs. `5/5`） |
+| `fairness` | 101 个 Actor，CPU 饱和 + 心跳 | `1,646.0/s` vs. `45.6/s` (`36.1×`) | `230.21 µs / 6,309.8 µs` vs. `458.71 µs / 9,953.0 µs` | `21.14 MiB` vs. `54.47 MiB` (`0.39×`) | `0.57 MiB` / `1.97 MiB` | 通过（`3/5` vs. `5/5`） |
 
-¹ 在云端共享 3-vCPU 虚拟化 `macos-15` runner 上，宿主机调度抖动导致 Wings 三轮均出现少量突发 `mailbox_full` 拒绝（每轮 50,000 次到达中分别为 `300` / `109` / `511` 次），同时 Wings（`7.95 ms`）与 BEAM（`16.28 ms`）均出现毫秒级心跳 p99 毛刺。
+¹ “通过 / 未通过”按门禁的干净运行数判定（每个运行时 5 次中至少 3 次）。在云端共享 3-vCPU 虚拟化 `macos-15` runner 上，宿主机调度抖动主导了 p99 一列：Wings 的 p50 在每个场景都不高于 BEAM，但 `sparse-256` 与 `mixed-4k` 中 Wings 的 p99 约 1.1 到 1.4 ms，而 BEAM 只有 69 到 106 µs；`hot-queue` 中 BEAM 被拒绝 1,243 次、没有一次干净运行，Wings 被拒绝 7 次（`fairness` 中 Wings 被拒绝 392 次，3 次干净运行）。macOS 的 p99 与拒绝数反映的是 runner，而不是任一运行时。
 
 ### 本机 Apple Silicon 参考与保留边界
 
