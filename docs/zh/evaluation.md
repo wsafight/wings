@@ -64,14 +64,14 @@ Wings 的核心目标是**在相同业务负载下同时取得高于 BEAM 的持
 2. **先归因再改动**：可选 `--observe-locks` 会报告调度器互斥锁各阶段的等待/持有时间、worker 线程 CPU，以及 FastSlot/邮箱自旋竞争（竞争获取次数、失败尝试、让出次数和等待时间），并支持通过 `SchedulerConfig::lock_statistics_sample_stride` 配置 2 的幂次采样步长以控制计时开销；观测时仍保留直接执行与批处理快路径。观测结果仅用于归因，不作为性能验收结论。
 3. **配对 A/B 验收与果断回退**：单项优化在同业务五对交替长测下对比吞吐、p99/p999、拒绝数与分口径内存（Linux RSS/PSS、macOS RSS/physical footprint）；无稳定收益或引发尾延迟退化时直接回退，不保留无效复杂度。
 
-现有负载未单独测量大量 Actor `.ask` 同时在途的成本。应逐步增加每个分片的在途请求数，测量吞吐和完成、超时通知的 p99。请求分片当前持锁重算计数和最近截止时间；只有实测确认该扫描是瓶颈，再考虑增量计数与截止时间索引。
+配对负载未单独测量大量 Actor `.ask` 同时在途的成本；`scheduler_asks`（至多 16,000 个在途 ask，带生命周期与超时滞后直方图）是目前唯一的探针，且不是配对对照。请求分片已使用 O(1) 计数与截止时间索引，扫描不再是嫌疑点；改动前先做剖析。
 
 ## 日常增量验证
 
 `python3 scripts/verify_incremental.py` 根据暂存、未暂存、删除、重命名和未跟踪文件选择检查；`--base <ref>` 同时包含相对 merge-base 已提交的改动，基准引用无效时直接失败，不静默漏检。`--plan` 输出任务图，`--all` 选择全部增量检查，`--no-cache` 强制重新执行；这些选项均不会运行发布或性能验收。
 
 - Rust 改动通过 Cargo metadata 选择所属 crate 及其 workspace 传递依赖方，执行格式、依赖隔离、全 target 定向 Clippy，以及沿用 CPU/墙钟/core 限制的库/二进制/集成测试 harness。改动的示例 target 也执行其 harness，其余示例仅编译检查，全 target 执行保留在发布验证；选中 harness 内不再过滤单个测试。
-- 影响编译或执行的改动增加有界计数器/会话 AOT 冒烟，覆盖 TCP/HTTP 服务与故障恢复。共享构建步骤只执行一次，复用 Cargo 增量产物；完整 AOT 套件保留在发布验证中。
+- 影响编译或执行的改动增加有界计数器/会话 AOT 冒烟，覆盖 TCP/HTTP 服务与故障恢复。共享构建步骤只执行一次，复用 Cargo 增量产物；完整标量 AOT 套件不进每个 PR 的检查，保留在发布验证中；因为曾有两个已合并的 PR 在无人察觉的情况下把它弄坏，现在还在 `.github/workflows/nightly.yml` 中每天对 `main` 跑一次（Linux 与 macOS，release 配置）。
 - 脚本与 workflow 改动运行 Python 回归，文档与网站改动构建网站；未知路径保守扩大到全部增量检查。任务串行执行，本地文件锁防止调度器重叠运行。
 - 本地成功证据按相关文件内容、删除、权限、依赖、执行脚本、锁文件、工具版本、平台、Cargo 配置和环境摘要生成指纹；失败/中断不缓存，执行中输入变化则本轮不可采信。缓存与报告放在已忽略的 `target/incremental-validation/`，仅供本地提速，不是可信发布凭证。
 - 日常 PR 和 `main` 推送在 Linux 上以 `--no-cache` 运行同一调度器，`incremental` 检查替代日常全量 native/MSRV/site 任务，Pages 部署保持独立。发布前手动运行 `.github/workflows/release.yml` 的双平台、MSRV、doctest 与完整 AOT 检查，BEAM 配对另由 `benchmark.yml` 手动触发；增量通过不代表发布或性能验收通过。
