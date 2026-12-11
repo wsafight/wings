@@ -317,6 +317,18 @@ impl Recorder {
     }
 }
 
+/// `CLOCK_MONOTONIC` in nanoseconds, the clock Python's `time.monotonic_ns()` and
+/// the cgroup readings use on Linux, so event times can be lined up with them.
+fn monotonic_ns() -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid, writable timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+}
+
 fn remaining(deadline: Instant, stage: &str) -> Result<Duration, String> {
     let duration = deadline.saturating_duration_since(Instant::now());
     if duration.is_zero() {
@@ -489,6 +501,7 @@ fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result
             .map_err(|error| error.to_string())?;
     }
     let start = Instant::now();
+    let start_monotonic_ns = monotonic_ns();
     let mut next = 0;
     let mut sampling = false;
     let warmup_ns = workload.warmup_seconds * 1_000_000_000;
@@ -664,6 +677,7 @@ fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result
         "message_bytes": 32, "samples": samples, "committed": committed,
         "states_verified": true, "resources_released": true,
         "scheduler_latencies": scheduler_latencies,
+        "start_monotonic_ns": start_monotonic_ns,
         "bootstrap_bytes": bootstrap.bytes, "remaining_bytes": vm.used().bytes,
         "native_ledger": {
             "vm_ledger_bytes": native_ledger.vm_ledger_bytes,

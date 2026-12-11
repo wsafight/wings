@@ -1,6 +1,7 @@
 import argparse
 from array import array
 import hashlib
+import heapq
 import json
 import os
 from pathlib import Path
@@ -138,6 +139,7 @@ def validate_trace(path, name, rate, result, *, warmup_seconds=30, sample_second
     previous_observed = 0
     previous_event_time = 0
     events = 0
+    slowest = []  # (service_ns, observed_ns) of the SLOWEST_KEPT slowest replies
     digest = hashlib.sha256()
     with path.open("rb") as source:
         while block := source.read(EVENT.size * 16384):
@@ -186,6 +188,7 @@ def validate_trace(path, name, rate, result, *, warmup_seconds=30, sample_second
                     if planned >= warmup_ns:
                         observe(latency, observed - planned)
                         observe(service, observed - original_sent)
+                        keep_slowest(slowest, observed - original_sent, observed)
                 else:
                     raise ValueError("unknown event")
     require(next_sequence == rate * total_seconds + 1 and not pending, "missing arrival/result")
@@ -198,6 +201,7 @@ def validate_trace(path, name, rate, result, *, warmup_seconds=30, sample_second
                "on_time_replies_per_second": counts["reply"] / sample_seconds,
                "generator_lateness": lateness, "service_latency": service,
                "mailbox_full_attribution": attribution}
+    summary["slowest_replies"] = [{"service_ns": ns, "observed_ns": at} for ns, at in sorted(slowest, reverse=True)]
     summary.update({"warmup": warmup, "events": events, "trace_bytes": path.stat().st_size,
                     "sha256": digest.hexdigest(), "drained": True})
     summary["tail_candidate_pass"] = (
@@ -296,6 +300,10 @@ def measurement(command, trace, destination, name, rate, memory_probe=None, *, r
                     if cpu_control is not None:
                         sample["cpu_quota"] = cpu_control.snapshot()
                         manifest["cpu_quota"]["samples"] += 1
+                        reading = sample["cpu_quota"]
+                        stats = reading.get("statistics") or {}
+                        manifest["cpu_quota"].setdefault("trace", []).append(
+                            [reading["finished_ns"], stats.get("nr_throttled", 0), stats.get("throttled_usec", 0)])
                     sample["elapsed_seconds"] = now - started
                     sample["phase"] = "initializing" if not events else "sampling" if len(events) >= 2 else "warmup"
                     peak = max(peak, sample["rss_bytes"])
@@ -358,6 +366,30 @@ def measurement(command, trace, destination, name, rate, memory_probe=None, *, r
     return manifest
 
 
+SLOWEST_KEPT = 10
+
+
+def keep_slowest(slowest, service_ns, observed_ns):
+    """Keeps the SLOWEST_KEPT largest (service, observed) pairs seen so far."""
+    if len(slowest) < SLOWEST_KEPT:
+        heapq.heappush(slowest, (service_ns, observed_ns))
+    elif service_ns > slowest[0][0]:
+        heapq.heapreplace(slowest, (service_ns, observed_ns))
+
+
+def throttle_during(trace, observed_ns):
+    """CPU-quota throttling in the cgroup reading interval around `observed_ns`.
+
+    `trace` is a time-ordered list of (monotonic ns, nr_throttled, throttled_usec)
+    readings. Returns None when the instant is outside the readings, otherwise the
+    interval's length and its throttled periods and microseconds.
+    """
+    for (t0, n0, u0), (t1, n1, u1) in zip(trace, trace[1:]):
+        if t0 <= observed_ns <= t1:
+            return {"interval_ms": (t1 - t0) / 1e6, "throttled_periods": n1 - n0, "throttled_us": u1 - u0}
+    return None
+
+
 def throttle_delta(manifest):
     """CPU-quota throttling over one measurement job, from its cpu.stat readings.
 
@@ -372,6 +404,18 @@ def throttle_delta(manifest):
     return {"periods": after["nr_periods"] - before["nr_periods"],
             "throttled_periods": after["nr_throttled"] - before["nr_throttled"],
             "throttled_us": after["throttled_usec"] - before["throttled_usec"]}
+
+
+def slowest_vs_throttle(manifest):
+    """For each of the slowest replies, how much the quota was throttled around it."""
+    trace = (manifest.get("cpu_quota") or {}).get("trace")
+    start = (manifest.get("result") or {}).get("start_monotonic_ns")
+    if not trace or start is None:
+        return None
+    # Event times are offsets from the workload's start; the cgroup readings
+    # are absolute CLOCK_MONOTONIC, which the Wings workload reports its start on.
+    return [{**reply, "around": throttle_during(trace, start + reply["observed_ns"])}
+            for reply in manifest["summary"].get("slowest_replies", [])]
 
 
 def main():
@@ -487,7 +531,8 @@ def main():
                                 "platform_memory": result["platform_memory"],
                                 "native_ledger": result["result"].get("native_ledger"),
                                 "scheduler_latencies": result["result"].get("scheduler_latencies"),
-                                "cpu_throttle": throttle_delta(result)})
+                                "cpu_throttle": throttle_delta(result),
+                                "slowest_vs_throttle": slowest_vs_throttle(result)})
                 print(f"{name}: tail_pass={result['summary']['tail_candidate_pass']} svc_p99={result['summary']['service_latency']['p99_ns']}ns", flush=True)
         saturated = any(not result["tail_candidate_pass"] for result in results)
         require(all(hashlib.sha256((frozen / filename).read_bytes()).hexdigest() == digest
