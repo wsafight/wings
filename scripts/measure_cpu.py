@@ -145,6 +145,15 @@ class CpuQuota:
             raise ValueError("CPU cgroup budget/period mismatch or burst is enabled")
         return ancestors
 
+    def throttle_reading(self):
+        """Just the throttle counters, cheap enough to take every few milliseconds.
+
+        `snapshot()` re-validates the whole cgroup (processes, threads, policies)
+        and costs milliseconds; this reads the one `cpu.stat` file.
+        """
+        statistics = counters(read(self.group / "cpu.stat", 8192))
+        return (time.monotonic_ns(), statistics["nr_throttled"], statistics["throttled_usec"])
+
     def snapshot(self):
         started = time.monotonic_ns()
         if current_group() != self.path or self.file_identity() != self.identity:

@@ -2,6 +2,7 @@ import argparse
 from array import array
 import hashlib
 import heapq
+import threading
 import json
 import os
 from pathlib import Path
@@ -140,6 +141,7 @@ def validate_trace(path, name, rate, result, *, warmup_seconds=30, sample_second
     previous_event_time = 0
     events = 0
     slowest = []  # (service_ns, observed_ns) of the SLOWEST_KEPT slowest replies
+    ordinary = []  # observed_ns of every BASELINE_STRIDE-th reply, to compare the slow ones with
     digest = hashlib.sha256()
     with path.open("rb") as source:
         while block := source.read(EVENT.size * 16384):
@@ -189,6 +191,8 @@ def validate_trace(path, name, rate, result, *, warmup_seconds=30, sample_second
                         observe(latency, observed - planned)
                         observe(service, observed - original_sent)
                         keep_slowest(slowest, observed - original_sent, observed)
+                        if counts["reply"] % BASELINE_STRIDE == 0:
+                            ordinary.append(observed)
                 else:
                     raise ValueError("unknown event")
     require(next_sequence == rate * total_seconds + 1 and not pending, "missing arrival/result")
@@ -201,6 +205,7 @@ def validate_trace(path, name, rate, result, *, warmup_seconds=30, sample_second
                "on_time_replies_per_second": counts["reply"] / sample_seconds,
                "generator_lateness": lateness, "service_latency": service,
                "mailbox_full_attribution": attribution}
+    summary["ordinary_reply_times"] = ordinary
     summary["slowest_replies"] = [{"service_ns": ns, "observed_ns": at} for ns, at in sorted(slowest, reverse=True)]
     summary.update({"warmup": warmup, "events": events, "trace_bytes": path.stat().st_size,
                     "sha256": digest.hexdigest(), "drained": True})
@@ -291,6 +296,9 @@ def measurement(command, trace, destination, name, rate, memory_probe=None, *, r
     wall_limit = warmup_seconds + sample_seconds + 40
     warmup_ns = warmup_seconds * 1_000_000_000
     try:
+        sampler = ThrottleSampler(cpu_control) if cpu_control is not None else None
+        if sampler is not None:
+            sampler.__enter__()
         with raw.open("xb") as stdout, memory.open("x") as snapshots:
             while selector.get_map():
                 now = time.monotonic()
@@ -356,6 +364,9 @@ def measurement(command, trace, destination, name, rate, memory_probe=None, *, r
         manifest.update({"status": "invalid_experiment", "error": str(error), "wall_seconds": time.monotonic() - started})
         raise
     finally:
+        if sampler is not None:
+            sampler.__exit__(None, None, None)
+            manifest.setdefault("cpu_quota", {})["fine_trace"] = sampler.readings
         stop(child, manifest["status"] != "ok")
         selector.close()
         child.stdout.close()
@@ -367,6 +378,8 @@ def measurement(command, trace, destination, name, rate, memory_probe=None, *, r
 
 
 SLOWEST_KEPT = 10
+BASELINE_STRIDE = 50
+FINE_INTERVAL_S = 0.01
 
 
 def keep_slowest(slowest, service_ns, observed_ns):
@@ -375,6 +388,53 @@ def keep_slowest(slowest, service_ns, observed_ns):
         heapq.heappush(slowest, (service_ns, observed_ns))
     elif service_ns > slowest[0][0]:
         heapq.heapreplace(slowest, (service_ns, observed_ns))
+
+
+class ThrottleSampler:
+    """Reads the cgroup throttle counters every FINE_INTERVAL_S on its own thread.
+
+    The thread belongs to the measured job's cgroup, so each read costs the job a
+    little CPU: about a hundred reads a second of one small file.
+    """
+
+    def __init__(self, control):
+        self.control = control
+        self.readings = []
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def run(self):
+        while not self.stop.is_set():
+            try:
+                self.readings.append(self.control.throttle_reading())
+            except (OSError, ValueError, KeyError):
+                return
+            self.stop.wait(FINE_INTERVAL_S)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop.set()
+        self.thread.join(timeout=2)
+
+
+def throttled_share(trace, instants):
+    """Share of `instants` that fall in a reading interval with throttling.
+
+    Intervals are about FINE_INTERVAL_S long, so this asks whether the quota was
+    exhausted within roughly 10 ms of each instant. None when nothing falls
+    inside the readings.
+    """
+    inside = hit = 0
+    for at in instants:
+        around = throttle_during(trace, at)
+        if around is not None:
+            inside += 1
+            hit += around["throttled_periods"] > 0
+    return None if inside == 0 else {"instants": inside, "in_throttled_interval": hit,
+                                     "share": hit / inside}
 
 
 def throttle_during(trace, observed_ns):
@@ -412,15 +472,37 @@ def throttle_delta(manifest):
 
 
 def slowest_vs_throttle(manifest):
-    """For each of the slowest replies, how much the quota was throttled around it."""
-    trace = (manifest.get("cpu_quota") or {}).get("trace")
+    """How much the quota was throttled around the slowest replies, and around the rest.
+
+    `coarse` lines each of the slowest replies up with the roughly one-second
+    reading interval around it. `fine` uses readings about every 10 ms and
+    compares the share of slowest replies that fall in a throttled interval with
+    the share of ordinary replies (every BASELINE_STRIDE-th one): only a clear
+    gap between the two suggests throttling is what slowed them.
+    """
+    quota = manifest.get("cpu_quota") or {}
     start = (manifest.get("result") or {}).get("start_monotonic_ns")
-    if not trace or start is None:
+    if start is None:
         return None
     # Event times are offsets from the workload's start; the cgroup readings
     # are absolute CLOCK_MONOTONIC, which the Wings workload reports its start on.
-    return [{**reply, "around": throttle_during(trace, start + reply["observed_ns"])}
-            for reply in manifest["summary"].get("slowest_replies", [])]
+    summary = manifest["summary"]
+    slow = [start + reply["observed_ns"] for reply in summary.get("slowest_replies", [])]
+    ordinary = [start + at for at in summary.get("ordinary_reply_times", [])]
+    coarse = quota.get("trace")
+    fine = quota.get("fine_trace")
+    if not coarse and not fine:
+        return None
+    return {
+        "coarse": None if not coarse else [
+            {**reply, "around": throttle_during(coarse, start + reply["observed_ns"])}
+            for reply in summary.get("slowest_replies", [])],
+        "fine": None if not fine else {
+            "readings": len(fine),
+            "slowest": throttled_share(fine, slow),
+            "ordinary": throttled_share(fine, ordinary),
+        },
+    }
 
 
 def main():
