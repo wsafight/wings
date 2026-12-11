@@ -249,6 +249,20 @@ pub(super) fn worker(
                 // `exec.owner() = Some(index)` is published, this worker is the
                 // exclusive consumer of `mailbox`.
                 let claim = acquired.map(|acquired| {
+                    if acquired.mailbox.inner.ready_at_us.load(Ordering::Relaxed) != 0 {
+                        let ready_at = acquired
+                            .mailbox
+                            .inner
+                            .ready_at_us
+                            .swap(0, Ordering::Relaxed);
+                        if ready_at != 0 {
+                            let micros = crate::latency::monotonic_us32().wrapping_sub(ready_at);
+                            shared
+                                .latency
+                                .schedule_delay
+                                .record_ns(u64::from(micros) * 1000);
+                        }
+                    }
                     let message = acquired.mailbox.pop_for_claim();
                     Claim {
                         image: acquired.image,
@@ -477,10 +491,14 @@ fn run_active_slice(
 ) -> Option<Claim> {
     match timer.arm_after(shared.config.quantum) {
         Ok(()) => {
+            let sampled = shared.latency.sample_slice(index).then(Instant::now);
             let started_at = shared.slice_observations.get(index).map(|_| Instant::now());
             let result = active
                 .task
                 .resume_with_fibers(shared.config.slice_steps, fibers);
+            if let Some(sampled) = sampled {
+                shared.latency.execution_slice.record(sampled.elapsed());
+            }
             if let Some(started_at) = started_at {
                 shared.slice_observations[index].record(
                     active.pid,

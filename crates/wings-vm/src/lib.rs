@@ -20,6 +20,7 @@ mod heap;
 mod host_values;
 mod hostcall;
 mod ingress_requests;
+mod latency;
 mod message_values;
 mod module;
 mod module_image;
@@ -60,6 +61,7 @@ pub use hostcall::{
     HostcallError, HostcallResponse, MAX_HOSTCALL_PAYLOAD_BYTES,
 };
 pub use ingress_requests::{IngressRequest, MAX_REACTOR_SHARDS};
+pub use latency::HistogramSnapshot;
 pub use module::{HandlerId, ScalarModule};
 pub use native_memory::{
     NativeMemoryLedger, NativeProcessMemory, native_memory_ledger, sample_process_memory,
@@ -80,7 +82,9 @@ pub use scheduler::{
 };
 pub use stack_pool::{StackPool, StackPoolStats};
 pub use supervision::RestartPolicy;
-pub use telemetry::{DrainReport, FaultReport, MAX_FAULT_REPORTS, SchedulerMetrics};
+pub use telemetry::{
+    DrainReport, FaultReport, MAX_FAULT_REPORTS, SchedulerLatencies, SchedulerMetrics,
+};
 
 pub struct ScalarProcess {
     module: ScalarModule,

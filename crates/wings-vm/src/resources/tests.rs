@@ -463,3 +463,146 @@ fn sharded_credit_batching_reclaims_across_threads_and_reports_exact_usage() {
     assert_eq!(tenant.used(), Resources::default());
     assert_eq!(process.used(), Resources::default());
 }
+
+#[test]
+fn counters_hold_far_more_than_the_old_packed_ceilings() {
+    // The previous layout stopped at 2,047 requests and 131,071 messages per
+    // account (and at 64 GiB of bytes). All three now go well beyond that.
+    const REQUESTS: u64 = 100_000;
+    const MESSAGES: u64 = 1_000_000;
+    let limit = Resources {
+        bytes: 1 << 40,
+        processes: 10,
+        messages: 2 * MESSAGES,
+        requests: 2 * REQUESTS,
+    };
+    let vm = ResourceAccount::vm(limit);
+    let tenant = vm.tenant(limit).unwrap();
+    let process = tenant.process(limit).unwrap();
+    let held = process
+        .reserve(Resources {
+            messages: MESSAGES,
+            ..Resources::default()
+        })
+        .unwrap();
+    let mut tickets = Vec::new();
+    for _ in 0..REQUESTS {
+        tickets.push(
+            process
+                .reserve(Resources {
+                    requests: 1,
+                    ..Resources::default()
+                })
+                .unwrap(),
+        );
+    }
+    let expected = Resources {
+        messages: MESSAGES,
+        requests: REQUESTS,
+        ..Resources::default()
+    };
+    assert_eq!(
+        [&vm, &tenant, &process].map(ResourceAccount::used),
+        [expected; 3]
+    );
+    // Bytes beyond the old 64 GiB ceiling.
+    let big = vm.reserve(Resources {
+        bytes: 200 << 30,
+        ..Resources::default()
+    });
+    assert!(big.is_ok());
+    drop((big, tickets, held));
+    assert_eq!(vm.used(), Resources::default());
+    assert_eq!(tenant.used(), Resources::default());
+    assert_eq!(process.used(), Resources::default());
+}
+
+#[test]
+fn request_limits_are_exact_per_level_and_refund_after_rejection() {
+    let limit = |requests| Resources {
+        bytes: 1 << 20,
+        processes: 4,
+        messages: 100,
+        requests,
+    };
+    let vm = ResourceAccount::vm(limit(10));
+    let tenant = vm.tenant(limit(8)).unwrap();
+    let process = tenant.process(limit(5)).unwrap();
+    let one = Resources {
+        requests: 1,
+        ..Resources::default()
+    };
+    let mut held: Vec<_> = (0..5).map(|_| process.reserve(one).unwrap()).collect();
+    // The process is full: the refusal names it and changes nothing above it.
+    assert_eq!(
+        process.reserve_checked(one).err(),
+        Some(crate::VmError::ResourceExhausted(ResourceLevel::Process))
+    );
+    assert_eq!(tenant.used().requests, 5);
+    assert_eq!(vm.used().requests, 5);
+    // A second process hits the tenant limit (8), then the VM limit (10).
+    let sibling = tenant.process(limit(100)).unwrap();
+    held.extend((0..3).map(|_| sibling.reserve(one).unwrap()));
+    assert_eq!(
+        sibling.reserve_checked(one).err(),
+        Some(crate::VmError::ResourceExhausted(ResourceLevel::Tenant))
+    );
+    let other_tenant = vm.tenant(limit(100)).unwrap();
+    let remote = other_tenant.process(limit(100)).unwrap();
+    held.extend((0..2).map(|_| remote.reserve(one).unwrap()));
+    assert_eq!(
+        remote.reserve_checked(one).err(),
+        Some(crate::VmError::ResourceExhausted(ResourceLevel::Vm))
+    );
+    assert_eq!(vm.used().requests, 10);
+    drop(held);
+    for account in [&vm, &tenant, &other_tenant, &process, &sibling, &remote] {
+        assert_eq!(account.used(), Resources::default());
+    }
+}
+
+#[test]
+fn request_credits_stay_exact_when_threads_reserve_and_release_concurrently() {
+    let limit = Resources {
+        bytes: 1 << 20,
+        processes: 16,
+        messages: 1_000_000,
+        requests: 100_000,
+    };
+    let vm = ResourceAccount::vm(limit);
+    let tenant = vm.tenant(limit).unwrap();
+    let process = tenant.process(limit).unwrap();
+    let one = Resources {
+        requests: 1,
+        ..Resources::default()
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let process = process.clone();
+            scope.spawn(move || {
+                for round in 0..2_000 {
+                    let batch: Vec<_> = (0..(round % 7 + 1))
+                        .map(|_| process.reserve(one).unwrap())
+                        .collect();
+                    drop(batch);
+                }
+            });
+        }
+    });
+    // Whatever each shard still caches, `used()` reports the real usage.
+    assert_eq!(vm.used(), Resources::default());
+    assert_eq!(tenant.used(), Resources::default());
+    assert_eq!(process.used(), Resources::default());
+    // And the cached credit never lets a limit be exceeded afterwards.
+    let tight = Resources {
+        requests: 3,
+        ..limit
+    };
+    let vm = ResourceAccount::vm(tight);
+    let tenant = vm.tenant(tight).unwrap();
+    let process = tenant.process(limit).unwrap();
+    let held: Vec<_> = (0..3).map(|_| process.reserve(one).unwrap()).collect();
+    assert!(process.reserve(one).is_err());
+    drop(held);
+    assert_eq!(vm.used(), Resources::default());
+}

@@ -72,6 +72,7 @@ pub(super) fn run_fast_claim(
                 *batch_gated = false;
             }
         };
+        let sampled = shared.latency.sample_slice(index).then(Instant::now);
         let run_direct = if fibers.can_run_direct(
             &process,
             message.handler_index(),
@@ -225,6 +226,9 @@ pub(super) fn run_fast_claim(
 
         let (step_result, handler, max_steps, mut reply, raw_charge, started_at, returned_at) =
             step;
+        if let Some(sampled) = sampled {
+            shared.latency.execution_slice.record(sampled.elapsed());
+        }
 
         match step_result {
             Ok((next_process, mut snapshot, result)) => {

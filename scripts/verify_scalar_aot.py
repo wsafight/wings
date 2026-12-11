@@ -1343,6 +1343,13 @@ def main():
             assert by_name[name]["requests_replied"] == 1000 and by_name[name]["requests_timed_out"] == 0
         assert by_name["mass_timeout"]["requests_timed_out"] > 0
         print("High in-flight .ask probe verified: 1000 asks, reply/delayed/timeout outcomes match actor and scheduler counters; not performance acceptance")
+        # Above the previous 2,047 per-account ceiling: every ask must still complete.
+        wide = json.loads(example("scheduler_asks", ask_load, 4000).stdout)
+        wide_by_name = {item["scenario"]: item for item in wide["scenarios"]}
+        for name in ("immediate_reply", "delayed_reply"):
+            assert wide_by_name[name]["requests_replied"] == 4000 and wide_by_name[name]["requests_timed_out"] == 0
+        assert wide_by_name["mass_timeout"]["requests_timed_out"] > 0
+        print("Wide in-flight .ask probe verified: 4000 asks, above the former 2,047 per-account request ceiling")
         messages = [message("get"), message("inc", 3), message("inc", 4), message("reset"), message("set", 12), message("get"), message("confirm")]
         actual = [json.loads(line) for line in invoke(counter, messages).stdout.splitlines()]
         assert actual == [{"reply": 0}, {"reply": 3}, {"reply": 7}, {"accepted": True}, {"accepted": True}, {"reply": 12}, {"reply": None}]

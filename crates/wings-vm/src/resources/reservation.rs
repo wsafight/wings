@@ -8,8 +8,8 @@ impl ResourceAccount {
         if let Some((index, delta)) = amount.single_dimension() {
             return self.try_add_dim(index, delta);
         }
-        if let Some((bytes, messages, requests)) = amount.packed_dimensions() {
-            return self.try_add_packed(bytes, messages, requests);
+        if let Some((bytes, messages)) = amount.packed_dimensions() {
+            return self.try_add_packed(bytes, messages);
         }
         let deltas = amount.as_array();
         for index in 0..4 {
@@ -34,8 +34,8 @@ impl ResourceAccount {
             self.sub_dim(index, delta);
             return;
         }
-        if let Some((bytes, messages, requests)) = amount.packed_dimensions() {
-            self.sub_packed(bytes, messages, requests);
+        if let Some((bytes, messages)) = amount.packed_dimensions() {
+            self.sub_packed(bytes, messages);
             return;
         }
         let deltas = amount.as_array();
@@ -135,7 +135,7 @@ impl ResourceAccount {
     }
 
     /// Reserves both an envelope (`bytes + messages: 1`) and an ingress
-    /// request (`requests: 1`) in a single 3-level packed CAS, then splits the
+    /// request (`requests: 1`) across the three levels, then splits the
     /// ownership into independent handles without cloning `account` for the envelope.
     #[inline]
     pub(crate) fn reserve_request_envelope_raw(
@@ -174,12 +174,12 @@ impl ResourceAccount {
 
     #[inline]
     pub(crate) fn try_add_bytes_local(&self, bytes: u64) -> bool {
-        self.try_add_packed(bytes, 0, 0)
+        self.try_add_packed(bytes, 0)
     }
 
     #[inline]
     pub(crate) fn sub_bytes_local(&self, bytes: u64) {
-        self.sub_packed(bytes, 0, 0);
+        self.sub_packed(bytes, 0);
     }
 
     pub(crate) fn reserve_status(&self, amount: Resources) -> Result<Reservation, ResourceLevel> {
@@ -245,7 +245,7 @@ impl ResourceAccount {
         };
         let credits = if level != ResourceLevel::Process {
             Some(Box::new(std::array::from_fn(|_| {
-                CreditShard(AtomicU64::new(0))
+                CreditShard(AtomicU64::new(0), AtomicU64::new(0))
             })))
         } else {
             None
@@ -254,13 +254,13 @@ impl ResourceAccount {
             node: Arc::new(AccountNode {
                 level,
                 accounted_root: bootstrap != 0,
-                // Packed-counter ceilings: limits above the field widths are
-                // saturated since `used` could never report past them anyway.
+                // Counter ceilings: limits above the field widths are saturated
+                // since `used` could never report past them anyway.
                 limit: Resources {
                     bytes: limit.bytes.min(BYTES_FIELD_MAX),
-                    processes: limit.processes,
+                    processes: limit.processes.min(COUNT_FIELD_MAX),
                     messages: limit.messages.min(MESSAGES_FIELD_MAX),
-                    requests: limit.requests.min(REQUESTS_FIELD_MAX),
+                    requests: limit.requests.min(COUNT_FIELD_MAX),
                 },
                 parent: parent_account,
                 parent_charged_bytes,

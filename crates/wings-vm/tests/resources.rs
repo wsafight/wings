@@ -78,11 +78,11 @@ fn each_dimension_at_each_level_rejects_without_partial_charge() {
 fn checked_add_overflow_in_every_dimension_is_atomic() {
     for dimension in 0..4 {
         let accounts = hierarchy([resources([u64::MAX; 4]); 3]);
-        // Bytes, messages, and requests share a packed counter word; their
-        // widest representable reservation is the saturated account limit.
+        // Every counter has a fixed width, so the widest representable
+        // reservation is the saturated account limit.
         let widest = [
             accounts[0].limit().bytes,
-            u64::MAX,
+            accounts[0].limit().processes,
             accounts[0].limit().messages,
             accounts[0].limit().requests,
         ];

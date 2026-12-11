@@ -133,6 +133,7 @@ impl RequestHub {
                         generation: key.generation,
                         owner: pending.owner,
                         capability: pending.capability,
+                        created_ns: pending.created_ns,
                         outcome: pending.outcome.clone().expect("request outcome"),
                         completion,
                     });
@@ -255,6 +256,7 @@ impl RequestHub {
                     generation: slot_generation,
                     owner: pending.owner,
                     capability: pending.capability,
+                    created_ns: pending.created_ns,
                     outcome: pending.outcome.clone().expect("cancelled outcome"),
                     completion,
                 }
@@ -356,6 +358,7 @@ impl RequestHub {
                         && now >= pending.deadline
                     {
                         pending.outcome = Some(RequestOutcome::TimedOut);
+                        self.record_timeout_lag(now.saturating_duration_since(pending.deadline));
                         let completion = pending.completion.take().expect("armed completion");
                         pending.delivering = true;
                         out.push(ReadyDelivery {
@@ -363,6 +366,7 @@ impl RequestHub {
                             generation: slot_generation,
                             owner: pending.owner,
                             capability: pending.capability,
+                            created_ns: pending.created_ns,
                             outcome: RequestOutcome::TimedOut,
                             completion,
                         });
@@ -398,7 +402,8 @@ impl Shared {
         let owner_account = item.completion.owner_account.clone();
         let handler = item.completion.handler.clone();
         let max_steps = item.completion.max_steps;
-        self.requests.record_delivered(&item.outcome);
+        let kind = RequestHub::outcome_kind(&item.outcome);
+        let created_ns = item.created_ns;
         let message = build_completion_envelope(item.capability, item.outcome, item.completion);
 
         let mut pending_msg = Some(message);
@@ -458,6 +463,7 @@ impl Shared {
 
         match pushed {
             Some(Ok(to_enqueue)) => {
+                self.requests.record_delivered(kind, created_ns);
                 self.requests
                     .finish_fast_delivery(item.global_index, item.generation);
                 if let Some(mb) = to_enqueue {

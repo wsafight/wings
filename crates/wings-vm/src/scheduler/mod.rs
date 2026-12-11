@@ -24,6 +24,7 @@ mod envelope;
 pub(crate) mod locks;
 mod mailbox;
 mod monitors;
+mod queue_gauge;
 mod ready;
 mod run;
 mod shared;
@@ -205,8 +206,10 @@ pub(crate) struct Shared {
     lock_observations: Box<[locks::WorkerLockObservation]>,
     contention_observation: Option<Arc<locks::LockContentionObservation>>,
     fault_log: crate::telemetry::FaultLog,
-    /// Last full mailbox scan used by `metrics()` at large actor counts.
-    queued_scan_cache: std::sync::Mutex<Option<(Instant, usize)>>,
+    /// Backlog of every mailbox, summed in O(shards) for `metrics()`.
+    queue_gauge: Arc<queue_gauge::QueueGauge>,
+    /// Sampled execution-slice and schedule-delay histograms.
+    latency: crate::latency::SchedulerLatency,
     host_capabilities: crate::HostCapabilityRegistry,
     async_driver: crate::async_driver::AsyncDriver,
     suspended_steal: Mutex<std::collections::VecDeque<run::Running>>,
@@ -466,7 +469,8 @@ impl Scheduler {
             )?,
             contention_observation,
             fault_log: crate::telemetry::FaultLog::default(),
-            queued_scan_cache: std::sync::Mutex::new(None),
+            queue_gauge: queue_gauge::QueueGauge::new(),
+            latency: crate::latency::SchedulerLatency::new(config.workers),
             host_capabilities: crate::HostCapabilityRegistry::with_builtins(),
             async_driver: crate::async_driver::AsyncDriver::new(crate::AsyncDriverConfig::default()),
             suspended_steal: crate::native_sync::mutex(std::collections::VecDeque::new()),

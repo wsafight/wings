@@ -18,7 +18,7 @@ use wings_vm::{
 static GLOBAL_ALLOCATOR: WingsAllocator = WingsAllocator::new();
 
 const MAX_PER_ACTOR: usize = 200;
-const MAX_INFLIGHT: usize = 2_000;
+const MAX_INFLIGHT: usize = 16_000;
 const FIRE_STEPS: u64 = 1 << 32;
 
 struct Scenario {
@@ -40,10 +40,19 @@ const SCENARIOS: [Scenario; 3] = [
     },
     Scenario {
         name: "mass_timeout",
-        work: 400_000,
+        // Long enough that every 5 ms deadline passes while the child is still
+        // working through its queue, short enough for 16,000 asks to drain.
+        work: 40_000,
         timeout_ms: 5,
     },
 ];
+
+/// Count and the bucket bounds, in nanoseconds, that hold p50 and p99.
+fn histogram_summary(histogram: &wings_vm::HistogramSnapshot) -> serde_json::Value {
+    json!({"count": histogram.count,
+        "p50_le_ns": histogram.quantile_upper_ns(0.5),
+        "p99_le_ns": histogram.quantile_upper_ns(0.99)})
+}
 
 fn read(
     handle: &wings_vm::SchedulerHandle,
@@ -60,9 +69,8 @@ fn read(
 }
 
 fn run(directory: &Path, inflight: usize) -> Result<(), String> {
-    // One resource account counts at most `REQUESTS_FIELD_MAX` (2,047)
-    // in-flight requests in its packed counter, whatever `--requests` allows
-    // in the request table; stay below it so rejections are real failures.
+    // The scheduler's request table holds at most 16,384 entries; stay below it
+    // so a rejection is a real failure and not the table limit.
     if !(1..=MAX_INFLIGHT).contains(&inflight) {
         return Err(format!(
             "in-flight asks must be between 1 and {MAX_INFLIGHT}"
@@ -210,6 +218,20 @@ fn run(directory: &Path, inflight: usize) -> Result<(), String> {
                 }
             }
         }
+        // Every completion handed to an owner is also in the lifecycle histogram.
+        let delivered = metrics.requests_replied
+            + metrics.requests_timed_out
+            + metrics.requests_cancelled
+            + metrics.requests_failed;
+        if metrics.latencies.ask_lifecycle.count != delivered {
+            return Err(format!(
+                "{}: {} lifecycle samples for {delivered} completions",
+                scenario.name, metrics.latencies.ask_lifecycle.count
+            ));
+        }
+        if scenario.name == "mass_timeout" && metrics.latencies.ask_timeout_lag.count == 0 {
+            return Err("mass_timeout recorded no timeout lag".into());
+        }
         reports.push(json!({
             "scenario": scenario.name,
             "asks": total,
@@ -224,6 +246,10 @@ fn run(directory: &Path, inflight: usize) -> Result<(), String> {
             "requests_cancelled": metrics.requests_cancelled,
             "requests_failed": metrics.requests_failed,
             "max_metrics_call_ns": max_metrics_ns.load(Ordering::Relaxed),
+            "ask_lifecycle": histogram_summary(&metrics.latencies.ask_lifecycle),
+            "ask_timeout_lag": histogram_summary(&metrics.latencies.ask_timeout_lag),
+            "schedule_delay": histogram_summary(&metrics.latencies.schedule_delay),
+            "execution_slice": histogram_summary(&metrics.latencies.execution_slice),
         }));
         drop((
             fire_requests,
@@ -246,7 +272,7 @@ fn run(directory: &Path, inflight: usize) -> Result<(), String> {
 fn main() {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
     if arguments.len() != 3 || arguments[0] != "--trusted" {
-        eprintln!("usage: scheduler_asks --trusted ARTIFACT INFLIGHT(1..2000)");
+        eprintln!("usage: scheduler_asks --trusted ARTIFACT INFLIGHT(1..16000)");
         std::process::exit(2);
     }
     if let Err(error) = run(Path::new(&arguments[1]), arguments[2].parse().unwrap_or(0)) {

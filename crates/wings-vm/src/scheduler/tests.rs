@@ -390,6 +390,7 @@ fn reference_completion_is_delivered_without_waiting_or_discarded_with_its_owner
                                 })
                                 .unwrap(),
                         }),
+                        created_ns: 0,
                         _charge: account
                             .reserve(Resources {
                                 requests: 1,
@@ -1276,6 +1277,7 @@ fn requester_exit_and_completion_delivery_retain_target_ticket_until_publication
                             max_steps: 32,
                             charge: completion_charge,
                         }),
+                        created_ns: 0,
                         _charge: request_charge,
                     });
                 });
@@ -1406,6 +1408,7 @@ fn completion_delivery_never_waits_for_mailbox_space_and_late_reply_cannot_reuse
                 max_steps: 32,
                 charge: completion,
             }),
+            created_ns: 0,
             _charge: charge,
         });
     });
@@ -3187,6 +3190,7 @@ fn mid_delivery_owner_retire_balances_completions_pending_across_all_paths() {
                         max_steps: 32,
                         charge: completion_charge,
                     }),
+                    created_ns: 0,
                     _charge: request_charge,
                 });
             });
@@ -3297,6 +3301,7 @@ fn mid_delivery_owner_retire_balances_completions_pending_across_all_paths() {
                         max_steps: 32,
                         charge: completion_charge,
                     }),
+                    created_ns: 0,
                     _charge: request_charge,
                 });
             });
@@ -3401,6 +3406,7 @@ fn stale_ready_delivery_generation_does_not_clobber_reused_slot_and_stopping_own
                         max_steps: 32,
                         charge: comp_charge,
                     }),
+                    created_ns: 0,
                     _charge: req_charge,
                 });
             });
@@ -3826,45 +3832,82 @@ fn concurrent_fast_producers_racing_stop_leave_zero_leaks() {
 }
 
 #[test]
-fn metrics_at_large_actor_counts_reuse_cached_queue_scan() {
-    let limits = Resources {
-        bytes: 1 << 30,
-        processes: 12_000,
-        messages: 12_000,
-        requests: 64,
-    };
-    let vm = ResourceAccount::vm(limits);
-    let tenant = vm.tenant_accounted(limits).unwrap();
-    let scheduler = Scheduler::new(
-        &tenant,
-        SchedulerConfig {
-            workers: 2,
-            capacity: 12_000,
-            requests: 32,
-            ..SchedulerConfig::default()
-        },
-    )
-    .unwrap();
+fn queued_messages_metric_tracks_pushes_pops_restores_and_retirement_without_scanning() {
+    let (vm, tenant, scheduler, pid) = mailbox_fixture(64);
     let handle = scheduler.handle();
-    let module = crate::tests::module();
-    let per_actor = Resources {
-        bytes: 64 << 10,
-        processes: 1,
-        messages: 1,
-        requests: 0,
-    };
-    let pids: Vec<_> = (0..10_000)
-        .map(|_| handle.spawn(&module, per_actor).unwrap())
-        .collect();
-    let first = handle.metrics();
-    assert_eq!(first.live_actors, 10_000);
-    assert_eq!(first.queued_messages, 0);
-    assert!(handle.shared.queued_scan_cache.lock().unwrap().is_some());
+    let module = module();
+    let handler = module.handler("Drop").unwrap();
     assert_eq!(handle.metrics().queued_messages, 0);
-    for pid in pids {
-        handle.stop(pid).unwrap();
+    {
+        let mut state = handle.shared.lock();
+        let actor = state.actor_mut(handle.shared.identity, pid).unwrap();
+        for sequence in 1..=10u64 {
+            let message = envelope(
+                actor,
+                &handler,
+                &[],
+                sequence,
+                ListPayload::default(),
+                BytePayload::default(),
+                false,
+                Reply::NONE,
+            )
+            .unwrap();
+            actor.mailbox.push(message).unwrap();
+        }
     }
-    assert!(handle.drain(Duration::from_secs(10)).drained);
+    assert_eq!(handle.metrics().queued_messages, 10);
+    {
+        let mut state = handle.shared.lock();
+        let actor = state.actor_mut(handle.shared.identity, pid).unwrap();
+        let first = actor.mailbox.pop_for_claim();
+        assert_eq!(handle.shared.queue_gauge.total(), 9);
+        actor.mailbox.restore(first);
+        assert_eq!(handle.shared.queue_gauge.total(), 10);
+        for _ in 0..4 {
+            drop(actor.mailbox.pop());
+        }
+        assert_eq!(handle.shared.queue_gauge.total(), 6);
+        // Retiring discards the rest and takes it out of the gauge.
+        let retired = state.retire(handle.shared.identity, pid).unwrap();
+        retired.mailbox.retire_clear();
+    }
+    assert_eq!(handle.metrics().queued_messages, 0);
+    drop((handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn queued_messages_metric_leaves_the_gauge_when_a_mailbox_is_dropped_with_messages() {
+    let (vm, tenant, scheduler, pid) = mailbox_fixture(64);
+    let handle = scheduler.handle();
+    let module = module();
+    let handler = module.handler("Drop").unwrap();
+    {
+        let mut state = handle.shared.lock();
+        let actor = state.actor_mut(handle.shared.identity, pid).unwrap();
+        for sequence in 1..=5u64 {
+            let message = envelope(
+                actor,
+                &handler,
+                &[],
+                sequence,
+                ListPayload::default(),
+                BytePayload::default(),
+                false,
+                Reply::NONE,
+            )
+            .unwrap();
+            actor.mailbox.push(message).unwrap();
+        }
+    }
+    assert_eq!(handle.shared.queue_gauge.total(), 5);
+    // Stopping the actor drops its mailbox together with the 5 queued messages.
+    handle.stop(pid).unwrap();
+    assert!(handle.drain(Duration::from_secs(5)).drained);
+    assert_eq!(handle.shared.queue_gauge.total(), 0);
+    drop((handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
 }
 
 /// Builds a scheduler with one actor whose message quota is `messages`.
@@ -4022,5 +4065,69 @@ fn queued_never_exceeds_what_producers_pushed_minus_what_the_owner_popped() {
         retired.mailbox.retire_clear();
     }
     drop((mailbox, handle, scheduler, module, tenant));
+    assert_eq!(vm.used(), Resources::default());
+}
+
+#[test]
+fn sampled_latency_histograms_fill_while_actors_run_and_wake() {
+    let limits = Resources {
+        bytes: 64 << 20,
+        processes: 4,
+        messages: 1 << 16,
+        requests: 16,
+    };
+    let vm = ResourceAccount::vm(limits);
+    let tenant = vm.tenant_accounted(limits).unwrap();
+    let scheduler = Scheduler::new(
+        &tenant,
+        SchedulerConfig {
+            workers: 1,
+            capacity: 4,
+            requests: 8,
+            ..SchedulerConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = scheduler.handle();
+    let module = crate::tests::module();
+    let pid = handle.spawn(&module, limits).unwrap();
+    let add = module.handler("Add").unwrap();
+    let idle = |handle: &SchedulerHandle| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = handle.snapshot(pid).unwrap();
+            if snapshot.queued == 0 && snapshot.owner.is_none() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "actor never went idle");
+            std::thread::yield_now();
+        }
+    };
+    // One message at a time to an idle actor: each is an idle-to-runnable
+    // transition, of which one in 16 is timed.
+    for _ in 0..400 {
+        handle.send(pid, &add, &[1], 64).unwrap();
+        idle(&handle);
+    }
+    // A burst: workers run it in batches, of which one in 64 is timed.
+    for _ in 0..4000 {
+        handle.send(pid, &add, &[1], 64).unwrap();
+    }
+    idle(&handle);
+    let latencies = handle.metrics().latencies;
+    assert!(
+        latencies.schedule_delay.count > 0,
+        "no schedule delay was sampled"
+    );
+    assert!(
+        latencies.execution_slice.count > 0,
+        "no execution slice was sampled"
+    );
+    // Sampling keeps the counts well below the number of messages.
+    assert!(latencies.execution_slice.count < 4400);
+    // Nothing asked or timed out, so those stay empty.
+    assert_eq!(latencies.ask_lifecycle.count, 0);
+    assert_eq!(latencies.ask_timeout_lag.count, 0);
+    drop((handle, scheduler, module, tenant));
     assert_eq!(vm.used(), Resources::default());
 }

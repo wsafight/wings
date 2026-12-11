@@ -103,6 +103,7 @@ impl SharedMailbox {
             (*slot.data.get()).write(message);
             slot.ready.store(1, Ordering::Release);
         }
+        self.inner.gauge.add(1);
     }
 
     pub(in crate::scheduler) fn try_push_fast(
@@ -144,7 +145,13 @@ impl SharedMailbox {
         if self.inner.active_or_queued.load(Ordering::Relaxed) {
             return Ok(true);
         }
-        Ok(self.inner.active_or_queued.swap(true, Ordering::AcqRel))
+        let was_active = self.inner.active_or_queued.swap(true, Ordering::AcqRel);
+        if !was_active && pos & (crate::latency::SCHEDULE_SAMPLE_EVERY - 1) == 0 {
+            self.inner
+                .ready_at_us
+                .store(crate::latency::monotonic_us32(), Ordering::Relaxed);
+        }
+        Ok(was_active)
     }
 
     pub(in crate::scheduler) fn push(&self, message: Envelope) -> Result<(), String> {
@@ -274,6 +281,7 @@ impl SharedMailbox {
     fn bump_popped(&self, by: usize) {
         let popped = self.inner.popped.load(Ordering::Relaxed);
         self.inner.popped.store(popped + by, Ordering::Release);
+        self.inner.gauge.add(-(by as i64));
     }
 
     /// Owner-only: moves up to `prefetch_limit` published envelopes starting at
@@ -372,6 +380,7 @@ impl SharedMailbox {
         let popped = self.inner.popped.load(Ordering::Relaxed);
         debug_assert!(popped > 0);
         self.inner.popped.store(popped - 1, Ordering::Release);
+        self.inner.gauge.add(1);
     }
 
     #[cfg(test)]

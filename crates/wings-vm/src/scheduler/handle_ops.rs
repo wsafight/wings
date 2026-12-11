@@ -402,6 +402,8 @@ impl SchedulerHandle {
         self.shared.lock().last_exit
     }
 
+    /// Exact backlog by walking every live mailbox. O(live actors): used only
+    /// where a wrong answer would end a `drain()` early.
     fn queued_count(&self) -> usize {
         let live_actors = self.shared.slot_pool.live_count();
         if live_actors == 0 || self.shared.tenant.used().messages == 0 {
@@ -424,34 +426,21 @@ impl SchedulerHandle {
         }
     }
 
-    /// Above `METRICS_SCAN_CACHE_ACTORS` live actors the exact mailbox scan
-    /// costs tens of microseconds or more, so scrapes reuse a scan at most
-    /// `METRICS_SCAN_CACHE_TTL` old. Smaller schedulers stay exact.
-    fn queued_count_for_metrics(&self, live_actors: usize) -> usize {
-        const METRICS_SCAN_CACHE_ACTORS: usize = 10_000;
-        const METRICS_SCAN_CACHE_TTL: Duration = Duration::from_secs(1);
-        if live_actors < METRICS_SCAN_CACHE_ACTORS {
-            return self.queued_count();
+    fn latencies(&self) -> crate::telemetry::SchedulerLatencies {
+        let (ask_lifecycle, ask_timeout_lag) = self.shared.requests.latency_snapshots();
+        crate::telemetry::SchedulerLatencies {
+            ask_lifecycle,
+            ask_timeout_lag,
+            execution_slice: self.shared.latency.execution_slice.snapshot(),
+            schedule_delay: self.shared.latency.schedule_delay.snapshot(),
+            gc_pause: crate::latency::GC_PAUSE.snapshot(),
         }
-        let mut cache = self
-            .shared
-            .queued_scan_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((at, value)) = *cache {
-            if at.elapsed() < METRICS_SCAN_CACHE_TTL {
-                return value;
-            }
-        }
-        let value = self.queued_count();
-        *cache = Some((Instant::now(), value));
-        value
     }
 
     pub fn metrics(&self) -> crate::SchedulerMetrics {
         let closed = self.shared.run_queues.closed.load(Ordering::Acquire);
         let live_actors = self.shared.slot_pool.live_count();
-        let queued_messages = self.queued_count_for_metrics(live_actors);
+        let queued_messages = self.shared.queue_gauge.total();
         let delivered = self.shared.requests.delivered_totals();
         let alloc = crate::global_allocator_stats();
         let rss = crate::sample_process_memory().map(|m| m.resident_bytes);
@@ -472,6 +461,7 @@ impl SchedulerHandle {
             requests_cancelled: delivered[2],
             requests_failed: delivered[3],
             timers_pending: self.shared.timers.pending_count(),
+            latencies: self.latencies(),
             fault_reports_recorded: self.shared.fault_log.total(),
             allocator_requested_bytes: alloc.requested_bytes,
             allocator_usable_bytes: alloc.usable_bytes,
