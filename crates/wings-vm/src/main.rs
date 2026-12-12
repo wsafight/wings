@@ -151,8 +151,13 @@ fn serve(
     // only use this for stateless or shardable entry handlers.
     let entry_pids: Vec<SchedulerPid> = (0..entry_instances)
         .map(|_| {
-            let records = heap_records.unwrap_or(256);
-            handle.spawn_with_heap(entry_module, actor_limits, records)
+            // Heap-using entries need a heap regardless of the CLI override;
+            // pure-scalar entries get none, matching language `spawn`.
+            if entry_module.manifest().uses_heap {
+                handle.spawn_with_heap(entry_module, actor_limits, heap_records.unwrap_or(256))
+            } else {
+                handle.spawn(entry_module, actor_limits)
+            }
         })
         .collect::<Result<_, _>>()?;
     match listen {
@@ -190,7 +195,15 @@ fn run(
     let module = unsafe { ScalarModule::load_accounted(directory, vm) }?;
     let mut adapter = cli::Adapter::new(account)?;
     let mut stdio = cli_io::Stdio::new(account)?;
-    let mut process = match heap_records {
+    // Heap-using modules must never execute without a heap: codegen null-checks
+    // the heap callback and would surface the misleading INVALID_CONTROL status.
+    // Provision the bounded default automatically, matching language `spawn`.
+    let capacity = if module.manifest().uses_heap {
+        Some(heap_records.unwrap_or(256))
+    } else {
+        heap_records
+    };
+    let mut process = match capacity {
         None => module.instantiate_in_pool(&pool)?,
         Some(capacity) => module.instantiate_with_heap(&pool, account, capacity)?,
     };

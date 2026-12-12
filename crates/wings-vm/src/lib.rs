@@ -39,6 +39,12 @@ mod supervision;
 mod telemetry;
 mod timer;
 
+/// Heap record capacity provisioned automatically when a host instantiates a
+/// heap-using module without choosing one itself. Language-level `spawn`
+/// derives child capacities from bounded policy instead; this constant only
+/// covers hosts that never made a choice (CLI defaults, library fallbacks).
+pub const DEFAULT_HEAP_RECORDS: usize = 64;
+
 #[cfg(test)]
 mod tests;
 

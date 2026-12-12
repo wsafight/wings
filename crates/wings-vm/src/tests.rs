@@ -451,7 +451,7 @@ pub(crate) fn module() -> ScalarModule {
                 completion: None,
             })
             .collect(),
-        uses_heap: true,
+        uses_heap: false,
     };
     manifest.validate().unwrap();
     ScalarModule {

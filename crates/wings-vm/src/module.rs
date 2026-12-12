@@ -455,9 +455,29 @@ impl ScalarModule {
         heap: Option<Box<crate::aot_heap::AotHeap>>,
     ) -> Result<ScalarProcess, String> {
         self.validate_pool(pool)?;
-        if self.inner.manifest.state.is_reference() && heap.is_none() {
-            return Err("record state requires an explicitly configured accounted heap".into());
-        }
+        let needs_heap = self.inner.manifest.uses_heap || self.inner.manifest.state.is_reference();
+        let heap = match heap {
+            Some(heap) => Some(heap),
+            None if needs_heap => {
+                // Heap-using modules must never execute without a heap: codegen
+                // null-checks the heap callback and would otherwise surface the
+                // misleading INVALID_CONTROL status mid-execution.
+                let account = pool
+                    .account()
+                    .filter(|account| account.level() == ResourceLevel::Process)
+                    .ok_or(
+                        "heap-using modules require a process-accounted stack pool or an \
+                         explicitly configured accounted heap",
+                    )?;
+                let shared_layouts = self.shared_aot_layouts()?;
+                Some(crate::aot_heap::AotHeap::new_with_shared_layouts(
+                    account,
+                    crate::DEFAULT_HEAP_RECORDS,
+                    &shared_layouts,
+                )?)
+            }
+            None => None,
+        };
         let (status, output, mut heap) =
             crate::execution::initialize(self.inner.initializer, pool, heap)?;
         check_status(status)?;
@@ -506,6 +526,8 @@ impl ScalarModule {
         heap_records: Option<usize>,
     ) -> Result<crate::DetachedProcess, String> {
         self.validate_vm(account)?;
+        let needs_heap = self.inner.manifest.uses_heap || self.inner.manifest.state.is_reference();
+        let heap_records = heap_records.or(needs_heap.then_some(crate::DEFAULT_HEAP_RECORDS));
         let heap = heap_records
             .map(|capacity| {
                 let shared_layouts = self.shared_aot_layouts()?;
@@ -516,9 +538,6 @@ impl ScalarModule {
                 )
             })
             .transpose()?;
-        if self.inner.manifest.state.is_reference() && heap.is_none() {
-            return Err("record state requires an explicitly configured accounted heap".into());
-        }
         let (status, output, mut heap) =
             crate::execution::initialize_direct(self.inner.initializer, heap)?;
         check_status(status)?;
@@ -673,7 +692,7 @@ mod tests {
                 source_parameters: None,
                 completion: None,
             }],
-            uses_heap: true,
+            uses_heap: false,
         };
         let module = ScalarModule {
             inner: Arc::new(ModuleData {
@@ -780,7 +799,7 @@ mod tests {
                 source_parameters: None,
                 completion: None,
             }],
-            uses_heap: true,
+            uses_heap: false,
         };
         let module = ScalarModule {
             inner: Arc::new(ModuleData {
@@ -897,7 +916,7 @@ mod tests {
                     records: Vec::new(),
                     state: wings_abi::ValueType::Int,
                     handlers: vec![],
-                    uses_heap: true,
+                    uses_heap: false,
                 },
                 initializer: entry,
                 entries: Box::new([]),

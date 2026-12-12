@@ -117,7 +117,9 @@ fn record_module(entry: ScalarEntry) -> ScalarModule {
 }
 
 #[test]
-fn record_state_without_heap_is_rejected_before_entering_initializer() {
+fn record_state_provisions_heap_automatically_for_process_accounted_pools() {
+    // The default pool is unaccounted: heaps must be admitted through a
+    // process account, so instantiation fails before entering the initializer.
     let module = record_module(candidate);
     assert!(
         module
@@ -126,19 +128,16 @@ fn record_state_without_heap_is_rejected_before_entering_initializer() {
             .unwrap()
             .contains("accounted heap")
     );
+    // Process-accounted pools auto-provision the bounded default heap instead
+    // of failing: record state must never execute heapless.
     let [vm, tenant, account] = accounts();
     let pool = StackPool::new_accounted(&tenant, 1, 0).unwrap();
     let bound = pool.for_process(&account).unwrap();
-    let baseline = vm.used();
-    assert!(
-        module
-            .instantiate_in_pool(&bound)
-            .err()
-            .unwrap()
-            .contains("accounted heap")
-    );
+    let mut process = module.instantiate_in_pool(&bound).unwrap();
+    assert!(process.heap.is_some());
+    assert!(process.invoke("Bump", &[1]).unwrap().is_some());
+    drop((process, module));
     assert_eq!(pool.stats().active, 0);
-    assert_eq!(vm.used(), baseline);
     drop((bound, pool));
     assert_eq!(vm.used(), Resources::default());
 }
