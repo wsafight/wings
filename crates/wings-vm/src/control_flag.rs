@@ -217,6 +217,8 @@ pub(crate) struct UnaccountedFlag(FlagWord);
 pub(crate) enum ControlFlag {
     Unaccounted(Arc<UnaccountedFlag>),
     Accounted(Arc<AccountedFlag>),
+    /// Scheduler-owned cancellation sharing the actor account's allocation.
+    Actor(ResourceAccount),
 }
 
 pub(crate) struct AccountedFlag {
@@ -249,10 +251,16 @@ impl ControlFlag {
     }
 
     #[inline]
+    pub(crate) fn actor_cancellation(account: &ResourceAccount) -> Self {
+        Self::Actor(account.clone())
+    }
+
+    #[inline]
     pub(crate) fn word(&self) -> &FlagWord {
         match self {
             Self::Unaccounted(flag) => &flag.0,
             Self::Accounted(flag) => &flag.word,
+            Self::Actor(account) => account.cancellation_word(),
         }
     }
 
@@ -373,6 +381,26 @@ mod tests {
         })
         .join()
         .unwrap();
+        assert_eq!(vm.used(), baseline);
+    }
+
+    #[test]
+    fn actor_cancellation_shares_the_account_node_allocation() {
+        let limits = bytes(1 << 20);
+        let vm = ResourceAccount::vm_accounted(limits).unwrap();
+        let tenant = vm.tenant_accounted(limits).unwrap();
+        let baseline = vm.used();
+        let account = tenant.process_accounted(limits).unwrap();
+        let charged = vm.used();
+        assert!(charged.bytes > baseline.bytes);
+
+        let token = CancellationToken::actor_cancellation(&account);
+        assert_eq!(account.used(), Resources::default());
+        token.cancel();
+        assert_eq!(token.flag.load(Ordering::SeqCst), 1);
+        drop(account);
+        assert_eq!(vm.used(), charged);
+        drop(token);
         assert_eq!(vm.used(), baseline);
     }
 

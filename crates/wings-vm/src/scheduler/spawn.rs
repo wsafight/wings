@@ -112,7 +112,7 @@ impl Shared {
                     (!module.manifest().state.is_reference()).then_some(image.state());
                 (image, committed_state)
             };
-            let cancellation = CancellationToken::new_accounted(&account)?;
+            let cancellation = CancellationToken::actor_cancellation(&account);
             let capability = wings_abi::encode_capability(self.identity, pid.slot, pid.generation)
                 .ok_or("scheduler actor capabilities exhausted")?;
             let heap_records_nz = heap_records

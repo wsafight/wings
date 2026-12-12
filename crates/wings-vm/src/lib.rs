@@ -113,6 +113,12 @@ impl CancellationToken {
         })
     }
 
+    pub(crate) fn actor_cancellation(account: &ResourceAccount) -> Self {
+        Self {
+            flag: control_flag::ControlFlag::actor_cancellation(account),
+        }
+    }
+
     pub fn cancel(&self) {
         self.flag.signal(wings_abi::CONTROL_CANCELLED);
     }
