@@ -257,6 +257,17 @@ struct Pending {
     request: IngressRequest,
 }
 
+#[derive(Default)]
+struct DriverStatistics {
+    collection_cycles: u64,
+    request_checks: u64,
+    empty_checks: u64,
+    completed: u64,
+    pacing_spins: u64,
+    pacing_yields: u64,
+    pacing_sleeps: u64,
+}
+
 struct TraceWriter {
     file: File,
     buffer: Vec<u8>,
@@ -474,18 +485,28 @@ fn collect(
     workload: Workload,
     start: Instant,
     cursor: &mut usize,
+    statistics: &mut DriverStatistics,
 ) -> Result<(), String> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    statistics.collection_cycles += 1;
+    let mut now = None;
     let checks = pending.len().min(32);
     for _ in 0..checks {
         if *cursor >= pending.len() {
             *cursor = 0;
         }
-        let Some(outcome) = pending[*cursor].request.try_take()? else {
+        statistics.request_checks += 1;
+        let Some(outcome) = pending[*cursor].request.try_take_cached(&mut now)? else {
+            statistics.empty_checks += 1;
             *cursor += 1;
             continue;
         };
         let observed = elapsed(start);
-        let entry = pending.remove(*cursor);
+        // `swap_remove` keeps polling O(1); every entry carries its own
+        // sequence and expected value, so collector order is irrelevant.
+        let entry = pending.swap_remove(*cursor);
         let RequestOutcome::Reply(value) = outcome else {
             return Err(format!(
                 "open-loop missing actual reply: {outcome:?}, elapsed {}ns",
@@ -495,6 +516,7 @@ fn collect(
         if value != entry.expected {
             return Err("open-loop per-target FIFO/value".into());
         }
+        statistics.completed += 1;
         recorder.reply(&entry, workload.planned(entry.index), observed, value)?;
     }
     Ok(())
@@ -606,6 +628,7 @@ fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result
     handle.enable_request_trace();
     let mut pending = Vec::with_capacity(PENDING);
     let mut cursor = 0;
+    let mut driver_statistics = DriverStatistics::default();
     let mut committed = vec![0i64; workload.actors];
     if workload.measure {
         println!(
@@ -631,7 +654,14 @@ fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result
     let warmup_ns = workload.warmup_seconds * 1_000_000_000;
     while next < workload.count || !pending.is_empty() {
         remaining(deadline, "arrival/reply")?;
-        collect(&mut pending, &mut recorder, workload, start, &mut cursor)?;
+        collect(
+            &mut pending,
+            &mut recorder,
+            workload,
+            start,
+            &mut cursor,
+            &mut driver_statistics,
+        )?;
         if workload.measure && !sampling && elapsed(start) >= warmup_ns {
             println!(
                 "{}",
@@ -656,11 +686,13 @@ fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result
                     if let Some(planned) = next_planned {
                         let gap = planned.saturating_sub(now_ns);
                         if gap > 2_500_000 {
+                            driver_statistics.pacing_sleeps += 1;
                             std::thread::sleep(Duration::from_nanos(gap - 1_800_000));
                             continue;
                         }
                     }
                 }
+                driver_statistics.pacing_spins += 1;
                 for _ in 0..32 {
                     std::hint::spin_loop();
                 }
@@ -672,14 +704,17 @@ fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result
                     if let Some(planned) = next_planned {
                         let gap = planned.saturating_sub(now_ns);
                         if gap > 92_000 {
+                            driver_statistics.pacing_sleeps += 1;
                             std::thread::sleep(Duration::from_nanos(gap - 82_000));
                             continue;
                         }
                     } else {
+                        driver_statistics.pacing_yields += 1;
                         std::thread::yield_now();
                         continue;
                     }
                 }
+                driver_statistics.pacing_spins += 1;
                 for _ in 0..16 {
                     std::hint::spin_loop();
                 }
@@ -811,6 +846,15 @@ fn execute(directory: &Path, workload: Workload, trace: Option<&Path>) -> Result
         "scheduler_latencies": scheduler_latencies,
         "request_trace": request_trace,
         "trace_recorder": trace_recorder,
+        "driver_statistics": {
+            "collection_cycles": driver_statistics.collection_cycles,
+            "request_checks": driver_statistics.request_checks,
+            "empty_checks": driver_statistics.empty_checks,
+            "completed": driver_statistics.completed,
+            "pacing_spins": driver_statistics.pacing_spins,
+            "pacing_yields": driver_statistics.pacing_yields,
+            "pacing_sleeps": driver_statistics.pacing_sleeps,
+        },
         "start_monotonic_ns": start_monotonic_ns,
         "start_monotonic_offset_ns": start_monotonic_offset_ns,
         "bootstrap_bytes": bootstrap.bytes, "remaining_bytes": vm.used().bytes,

@@ -77,6 +77,20 @@ impl IngressRequest {
     }
 
     pub fn try_take(&mut self) -> Result<Option<RequestOutcome>, String> {
+        self.take(&mut None)
+    }
+
+    /// Polls with a caller-reused clock. A reactor checking many requests can
+    /// pass the same `now` cache across a collection cycle; the clock is read
+    /// lazily only when a request is not already complete.
+    pub fn try_take_cached(
+        &mut self,
+        now: &mut Option<Instant>,
+    ) -> Result<Option<RequestOutcome>, String> {
+        self.take(now)
+    }
+
+    fn take(&mut self, now: &mut Option<Instant>) -> Result<Option<RequestOutcome>, String> {
         if !self.active {
             return Err(crate::VmError::RequestAlreadyConsumed.into());
         }
@@ -89,9 +103,8 @@ impl IngressRequest {
             return Ok(Some(RequestOutcome::Reply(self.retire_scalar_ready())));
         }
         let (_, phase) = unpack_generation_phase(packed);
-        let mut now = None;
         if phase != PHASE_SLOW_READY {
-            let current = Instant::now();
+            let current = *now.get_or_insert_with(Instant::now);
             if current < self.deadline {
                 return Ok(None);
             }
@@ -114,13 +127,12 @@ impl IngressRequest {
                 self.active = false;
                 return Ok(Some(RequestOutcome::Reply(self.retire_scalar_ready())));
             }
-            now = Some(current);
         }
         let mut slot = slot_ref.lock();
         let Some(pending) = slot.pending.as_mut() else {
             return Err(crate::VmError::RequestAlreadyConsumed.into());
         };
-        if pending.outcome.is_none() && now.unwrap_or_else(Instant::now) >= pending.deadline {
+        if pending.outcome.is_none() && *now.get_or_insert_with(Instant::now) >= pending.deadline {
             pending.outcome = Some(RequestOutcome::TimedOut);
         }
         let outcome = if !pending.publisher {
