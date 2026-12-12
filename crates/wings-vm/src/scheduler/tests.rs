@@ -229,7 +229,7 @@ fn one_rejected_native_worker_joins_siblings_and_releases_timer_and_pool_startup
 }
 
 #[test]
-fn actor_control_charge_survives_stop_until_token_and_parked_fiber_release() {
+fn actor_resources_drain_before_the_last_cancellation_token_drops() {
     for workers in [1, 2] {
         let limits = Resources {
             bytes: 32 << 20,
@@ -273,10 +273,6 @@ fn actor_control_charge_survives_stop_until_token_and_parked_fiber_release() {
             )
         };
         handle.stop(pid).unwrap();
-        assert_eq!(
-            account.used().bytes,
-            crate::control_flag::ControlFlag::BYTES
-        );
         assert_eq!(account.used().processes, 0);
         token.cancel();
         drop(token);

@@ -267,6 +267,7 @@ impl ResourceAccount {
                 credits,
                 used: PaddedCounters([AtomicU64::new(bootstrap), AtomicU64::new(0)]),
                 gate,
+                cancellation: crate::control_flag::FlagWord::default(),
             }),
         }
     }

@@ -160,6 +160,10 @@ struct AccountNode {
     limit: Resources,
     parent: Option<ResourceAccount>,
     gate: Arc<Mutex<()>>,
+    /// The scheduler's per-actor cancellation word lives here instead of in
+    /// a second Arc allocation. Independently created tokens still use their
+    /// own `AccountedFlag` so cancelling one cannot cancel unrelated tokens.
+    cancellation: crate::control_flag::FlagWord,
     // Per-shard local credit cache for shared `Vm` and `Tenant` accounts so
     // hot message/request reservations avoid cross-core contention on `used[0]`.
     // `Process` accounts keep this `None` (0 extra bytes per actor).
@@ -170,8 +174,8 @@ struct AccountNode {
     used: PaddedCounters,
 }
 
-const _: () = assert!(std::mem::size_of::<AccountNode>() <= 80);
-const _: () = assert!(arc_inner_bytes::<AccountNode>() <= 96);
+const _: () = assert!(std::mem::size_of::<AccountNode>() <= 96);
+const _: () = assert!(arc_inner_bytes::<AccountNode>() <= 112);
 
 impl Drop for AccountNode {
     fn drop(&mut self) {
@@ -278,6 +282,10 @@ impl ResourceAccount {
 
     pub fn level(&self) -> ResourceLevel {
         self.node.level
+    }
+
+    pub(crate) fn cancellation_word(&self) -> &crate::control_flag::FlagWord {
+        &self.node.cancellation
     }
 
     pub fn limit(&self) -> Resources {
