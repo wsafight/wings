@@ -312,18 +312,28 @@ fn build_app_compiles_exactly_thirty_two_actors() {
 fn build_with_frame_limit_accepts_limits_within_range() {
     let source = "actor P { state n = 0 on t {} }";
     // Required frame sizes differ across targets (x86-64 needs 56 bytes where
-    // aarch64 needs 48), so derive the floor from the error message instead
-    // of hardcoding one platform's layout.
-    let probe = Directory::new();
-    let error = build_with_frame_limit(&check(source), &probe.artifact(), 1).unwrap_err();
-    let floor: u32 = error
-        .split("requires ")
-        .nth(1)
-        .and_then(|rest| rest.split(" bytes").next())
-        .and_then(|digits| digits.parse().ok())
-        .unwrap_or_else(|| panic!("unparseable error: {error}"));
-    assert!(floor > 1, "floor must exceed the probe limit: {error}");
-    for limit in [floor, 128, wings_codegen::MAX_SCALAR_FRAME_BYTES] {
+    // aarch64 needs 48), and the first reported violation is not necessarily
+    // the largest one, so converge on the true floor by re-probing with each
+    // reported size.
+    let mut floor: u32 = 1;
+    for _ in 0..8 {
+        let probe = Directory::new();
+        match build_with_frame_limit(&check(source), &probe.artifact(), floor) {
+            Ok(_) => break,
+            Err(error) => {
+                let required: u32 = error
+                    .split("requires ")
+                    .nth(1)
+                    .and_then(|rest| rest.split(" bytes").next())
+                    .and_then(|digits| digits.parse().ok())
+                    .unwrap_or_else(|| panic!("unparseable error: {error}"));
+                assert!(required > floor, "probe must report a larger requirement: {error}");
+                floor = required;
+            }
+        }
+    }
+    assert!(floor > 1, "probe must converge above the initial limit");
+    for limit in [floor, wings_codegen::MAX_SCALAR_FRAME_BYTES] {
         let directory = Directory::new();
         build_with_frame_limit(&check(source), &directory.artifact(), limit)
             .unwrap_or_else(|error| panic!("limit {limit}: {error}"));
