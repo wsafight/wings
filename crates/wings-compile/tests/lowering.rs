@@ -327,7 +327,10 @@ fn build_with_frame_limit_accepts_limits_within_range() {
                     .and_then(|rest| rest.split(" bytes").next())
                     .and_then(|digits| digits.parse().ok())
                     .unwrap_or_else(|| panic!("unparseable error: {error}"));
-                assert!(required > floor, "probe must report a larger requirement: {error}");
+                assert!(
+                    required > floor,
+                    "probe must report a larger requirement: {error}"
+                );
                 floor = required;
             }
         }
