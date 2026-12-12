@@ -54,7 +54,7 @@ fn fast_slot_epoch_reclamation_synchronizes_readers_and_writers() {
 
 #[test]
 fn shared_mailbox_inner_isolates_hot_and_cold_cache_lines() {
-    assert!(std::mem::align_of::<SharedMailboxInner>() >= 64);
+    assert_eq!(std::mem::align_of::<SharedMailboxInner>(), 8);
     let slots_off = std::mem::offset_of!(SharedMailboxInner, first_chunk);
     let tail_off = std::mem::offset_of!(SharedMailboxInner, tail);
     let head_off = std::mem::offset_of!(SharedMailboxInner, head);
