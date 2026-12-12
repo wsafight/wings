@@ -24,7 +24,8 @@ pub(super) fn edits(
     if !original.diagnostics.is_empty() {
         return Err("cannot verify rename while the document has errors");
     }
-    let shorthand = format!("{}: {new_name}", symbol.name);
+    let unqualified = symbol.name.rsplit("::").next().unwrap_or(&symbol.name);
+    let shorthand = format!("{unqualified}: {new_name}");
     let mut replacements = vec![(symbol.span, new_name)];
     for reference in original
         .references
@@ -91,10 +92,29 @@ pub(super) fn edits(
             .zip(&updated.symbols)
             .enumerate()
             .all(|(symbol_index, (before, after))| {
+                // Enum variant symbols carry qualified names (`Color::Red`)
+                // while rename input and edit text are unqualified; a renamed
+                // enum also rewrites its variants' qualifier without any edit.
                 let expected_name = if symbol_index == index {
-                    new_name
+                    match before.kind {
+                        SymbolKind::EnumVariant => {
+                            let qualifier = before.name.split("::").next().unwrap_or("");
+                            format!("{qualifier}::{new_name}")
+                        }
+                        _ => new_name.to_string(),
+                    }
+                } else if before.kind == SymbolKind::EnumVariant
+                    && original.symbols[index].kind == SymbolKind::Enum
+                {
+                    let qualifier = before.name.split("::").next().unwrap_or("");
+                    if qualifier == original.symbols[index].name {
+                        let variant = before.name.rsplit("::").next().unwrap_or("");
+                        format!("{new_name}::{variant}")
+                    } else {
+                        before.name.clone()
+                    }
                 } else {
-                    &before.name
+                    before.name.clone()
                 };
                 before.kind == after.kind
                     && expected_name == after.name

@@ -560,3 +560,215 @@ pub(super) fn remap_pre_loop_roots(
 /// falling back to `slow_fallback` on any invalid reference, layout mismatch,
 /// or absent slot table.
 pub(super) use super::emit_heap::{emit_heap_op, is_inline_alloc_op};
+
+#[cfg(test)]
+mod tests {
+    use wings_abi::ValueType;
+    use wings_ir::{Comparison, Function, Instruction, Operation, Operator};
+
+    use super::{
+        is_deferrable_op, is_inline_alloc_op, is_pure_scalar, needs_inline_roots,
+        remap_pre_loop_roots,
+    };
+
+    #[test]
+    fn pure_scalar_covers_exactly_the_seven_scalar_operations() {
+        let positives = [
+            Operation::Constant(1),
+            Operation::NullPid,
+            Operation::State,
+            Operation::Argument(0),
+            Operation::Negate(0),
+            Operation::Compare(Comparison::Equal, 0, 0),
+            Operation::Binary(Operator::Add, 0, 0),
+        ];
+        for operation in positives {
+            assert!(is_pure_scalar(&operation), "{operation:?}");
+        }
+        let negatives = [
+            Operation::EmptyInts,
+            Operation::If(0),
+            Operation::EndIf(vec![0]),
+            Operation::PhiValue(0),
+            Operation::Loop(vec![0]),
+            Operation::While(0, vec![0]),
+            Operation::EndLoop(vec![0]),
+            Operation::SelfPid,
+            Operation::Collect,
+            Operation::HeadInt(0),
+            Operation::BytesLen(0),
+            Operation::RecordNew {
+                schema: 0,
+                arguments: vec![],
+            },
+            Operation::Call {
+                function: 0,
+                arguments: vec![],
+            },
+            Operation::StringLiteral("x".into()),
+            Operation::Fail(None),
+        ];
+        for operation in negatives {
+            assert!(!is_pure_scalar(&operation), "{operation:?}");
+        }
+    }
+
+    #[test]
+    fn deferrable_ops_exclude_pure_scalar_and_control_flow() {
+        // Control flow and calls never defer.
+        for operation in [
+            Operation::If(0),
+            Operation::Else(vec![0]),
+            Operation::EndIf(vec![0]),
+            Operation::PhiValue(0),
+            Operation::EndLoop(vec![0]),
+            Operation::Call {
+                function: 0,
+                arguments: vec![],
+            },
+            Operation::Constant(1),
+            Operation::Binary(Operator::Add, 0, 0),
+        ] {
+            assert!(!is_deferrable_op(&operation), "{operation:?}");
+        }
+        // Heap operations, effects, and loop headers do defer.
+        for operation in [
+            Operation::Loop(vec![0]),
+            Operation::While(0, vec![0]),
+            Operation::HeadInt(0),
+            Operation::PrependInt(0, 0),
+            Operation::SelfPid,
+            Operation::Collect,
+            Operation::RecordNew {
+                schema: 0,
+                arguments: vec![],
+            },
+            Operation::ConcatStrings(0, 0),
+        ] {
+            assert!(is_deferrable_op(&operation), "{operation:?}");
+        }
+    }
+
+    #[test]
+    fn inline_roots_skip_readonly_heap_ops_and_loop_structure() {
+        // Read-only O(1) heap reads and loop structure never publish roots.
+        for operation in [
+            Operation::Loop(vec![0]),
+            Operation::While(0, vec![0]),
+            Operation::RecordField { value: 0, field: 0 },
+            Operation::HeadInt(0),
+            Operation::TailInts(0),
+            Operation::HeadRef(0),
+            Operation::TailRefs(0),
+            Operation::IsEmptyInts(0),
+            Operation::BytesLen(0),
+            Operation::StringLen(0),
+            Operation::ByteAt(0, 0),
+            Operation::ReadI64Be(0, 0),
+        ] {
+            assert!(!needs_inline_roots(&operation), "{operation:?}");
+        }
+        // Allocating or suspending operations do publish roots.
+        for operation in [
+            Operation::PrependInt(0, 0),
+            Operation::EmptyInts,
+            Operation::RecordNew {
+                schema: 0,
+                arguments: vec![],
+            },
+            Operation::ConcatStrings(0, 0),
+            Operation::Call {
+                function: 0,
+                arguments: vec![],
+            },
+            Operation::SelfPid,
+        ] {
+            assert!(needs_inline_roots(&operation), "{operation:?}");
+        }
+        // Pure scalar operations never publish roots.
+        assert!(!needs_inline_roots(&Operation::Constant(0)));
+        assert!(!needs_inline_roots(&Operation::Binary(Operator::Add, 0, 0)));
+    }
+
+    #[test]
+    fn inline_alloc_ops_cover_small_records_and_list_operations() {
+        let function = Function {
+            instructions: vec![
+                Instruction {
+                    ty: ValueType::Int,
+                    operation: Operation::Constant(0),
+                },
+                Instruction {
+                    ty: ValueType::RequestId,
+                    operation: Operation::Constant(0),
+                },
+            ],
+            state: 0,
+            reply: 0,
+        };
+        // Records within the inline-field width are inline-allocated.
+        assert!(is_inline_alloc_op(
+            &function,
+            &Operation::RecordNew {
+                schema: 0,
+                arguments: vec![0, 0],
+            }
+        ));
+        // Records wider than the inline slot are not.
+        assert!(!is_inline_alloc_op(
+            &function,
+            &Operation::RecordNew {
+                schema: 0,
+                arguments: vec![0, 0, 0],
+            }
+        ));
+        // Any RequestId field forces the slow path.
+        assert!(!is_inline_alloc_op(
+            &function,
+            &Operation::RecordNew {
+                schema: 0,
+                arguments: vec![1],
+            }
+        ));
+        for operation in [
+            Operation::PrependInt(0, 0),
+            Operation::PrependRef(0, 0),
+            Operation::EmptyInts,
+            Operation::StringAt(0, 0),
+            Operation::EqualStrings(0, 0),
+        ] {
+            assert!(is_inline_alloc_op(&function, &operation), "{operation:?}");
+        }
+        for operation in [
+            Operation::Constant(0),
+            Operation::HeadInt(0),
+            Operation::ConcatStrings(0, 0),
+            Operation::FillBytes(0, 0),
+        ] {
+            assert!(!is_inline_alloc_op(&function, &operation), "{operation:?}");
+        }
+    }
+
+    #[test]
+    fn remap_pre_loop_roots_substitutes_header_slots_with_initials() {
+        // Loop header at 4 with two phi slots: registers 4 and 5 in the live
+        // set map back to their pre-loop initial registers 1 and 2.
+        let mapped = remap_pre_loop_roots(&[0, 4, 5, 9], 4, &[1, 2]);
+        assert_eq!(mapped, vec![0, 1, 2, 9]);
+    }
+
+    #[test]
+    fn remap_pre_loop_roots_deduplicates_after_substitution() {
+        // If an initial register was already live alongside its header slot,
+        // the substitution collapses them into one entry.
+        let mapped = remap_pre_loop_roots(&[1, 4], 4, &[1]);
+        assert_eq!(mapped, vec![1]);
+    }
+
+    #[test]
+    fn remap_pre_loop_roots_passes_registers_outside_the_header_through() {
+        // Registers below the header or beyond the phi arity stay unchanged.
+        let mapped = remap_pre_loop_roots(&[0, 3, 6, 7], 4, &[1, 2]);
+        assert_eq!(mapped, vec![0, 3, 6, 7]);
+    }
+}

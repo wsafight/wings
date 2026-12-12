@@ -146,6 +146,8 @@ fn lower_actor(
             opt_schemas: std::mem::take(&mut opt_schemas),
             optional_expr_types: Some(&analysis.optional_expr_types),
             list_elem_types: Some(&analysis.list_elem_types),
+            reply_inner_types: Some(&analysis.reply_inner_types),
+            reply_expr_types: Some(&analysis.reply_expr_types),
             enums: Some(&enums),
             ..Lowerer::default()
         };
@@ -185,6 +187,8 @@ fn lower_actor(
         opt_schemas: std::mem::take(&mut opt_schemas),
         optional_expr_types: Some(&analysis.optional_expr_types),
         list_elem_types: Some(&analysis.list_elem_types),
+        reply_inner_types: Some(&analysis.reply_inner_types),
+        reply_expr_types: Some(&analysis.reply_expr_types),
         enums: Some(&enums),
         handlers: handler_ids.clone(),
         ..Lowerer::default()
@@ -255,6 +259,8 @@ fn lower_actor(
             target_actors: Some(&analysis.target_actors),
             optional_expr_types: Some(&analysis.optional_expr_types),
             list_elem_types: Some(&analysis.list_elem_types),
+            reply_inner_types: Some(&analysis.reply_inner_types),
+            reply_expr_types: Some(&analysis.reply_expr_types),
             functions: functions.clone(),
             records: std::mem::take(&mut records),
             opt_schemas: std::mem::take(&mut opt_schemas),
@@ -393,6 +399,8 @@ struct Lowerer<'program> {
     target_actors: Option<&'program HashMap<(usize, usize), String>>,
     optional_expr_types: Option<&'program HashMap<(usize, usize), Type>>,
     list_elem_types: Option<&'program HashMap<(usize, usize), Type>>,
+    reply_inner_types: Option<&'program HashMap<(usize, usize), Type>>,
+    reply_expr_types: Option<&'program HashMap<(usize, usize), Type>>,
     records: Vec<wings_abi::RecordSchema>,
     opt_schemas: Vec<(ValueType, u16)>,
     enums: Option<&'program HashMap<String, EnumLayout>>,

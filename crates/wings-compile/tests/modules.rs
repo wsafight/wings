@@ -198,3 +198,80 @@ actor Scorer {
     let bundle_json = fs::read_to_string(bundle_dir.join("bundle.json")).expect("read bundle.json");
     assert!(bundle_json.contains("\"Scorer\""), "{bundle_json}");
 }
+
+#[test]
+fn check_file_reports_missing_imports_and_import_cycles() {
+    let dir = TempDir::new();
+    let missing_path = dir.0.join("missing-import.wings");
+    fs::write(
+        &missing_path,
+        "import \"./nope\" { Thing }\nactor M { on ping { } }\n",
+    )
+    .unwrap();
+    let result = wings_compile::check_file(&missing_path);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|entry| entry.diagnostic.code == "M002"),
+        "{:?}",
+        result.diagnostics
+    );
+    let rendered = wings_compile::render_module_diagnostics(&result);
+    assert!(
+        rendered.contains("missing-import.wings:1:8: error[M002]"),
+        "{rendered}"
+    );
+
+    let cycle_a = dir.0.join("cyca.wings");
+    let cycle_b = dir.0.join("cycb.wings");
+    fs::write(
+        &cycle_a,
+        "import \"./cycb\" { B }\npub actor A { on ping { } }\n",
+    )
+    .unwrap();
+    fs::write(
+        &cycle_b,
+        "import \"./cyca\" { A }\npub actor B { on ping { } }\n",
+    )
+    .unwrap();
+    let result = wings_compile::check_file(&cycle_a);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|entry| entry.diagnostic.code == "M003"),
+        "{:?}",
+        result.diagnostics
+    );
+    let rendered = wings_compile::render_module_diagnostics(&result);
+    assert!(rendered.contains("error[M003]"), "{rendered}");
+    assert!(rendered.contains("cycb.wings"), "{rendered}");
+}
+
+#[test]
+fn check_file_accepts_clean_multi_file_programs_and_renders_no_diagnostics() {
+    let dir = TempDir::new();
+    let types_path = dir.0.join("types.wings");
+    let main_path = dir.0.join("main.wings");
+    fs::write(&types_path, "pub struct Job { id: int }\n").unwrap();
+    fs::write(
+        &main_path,
+        "import \"./types\" { Job }\nactor M { on run(job: Job) -> int { job.id } }\n",
+    )
+    .unwrap();
+    let result = wings_compile::check_file(&main_path);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert!(result.sources.contains_key(&result.entry));
+    assert!(result.analysis.is_some());
+    assert!(wings_compile::render_module_diagnostics(&result).is_empty());
+}
+
+#[test]
+fn check_file_reports_unreadable_and_missing_entries_without_analysis() {
+    let dir = TempDir::new();
+    let missing = dir.0.join("no-such-file.wings");
+    let result = wings_compile::check_file(&missing);
+    assert!(!result.sources.contains_key(&result.entry));
+    assert!(result.analysis.is_none() || !result.diagnostics.is_empty());
+}

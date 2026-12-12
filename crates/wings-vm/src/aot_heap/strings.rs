@@ -529,3 +529,74 @@ pub(super) unsafe fn equal_strings(
     }
     Ok(1)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{count_utf8_slice, format_i64_decimal, utf8_chunk_chars};
+
+    #[test]
+    fn utf8_chunk_chars_counts_ascii_and_multibyte_text_exactly() {
+        let (text, chars) = utf8_chunk_chars(b"hello", false).unwrap();
+        assert_eq!(text, "hello");
+        assert_eq!(chars, 5);
+
+        let multibyte = "héllo→".as_bytes();
+        let (text, chars) = utf8_chunk_chars(multibyte, false).unwrap();
+        assert_eq!(text, "héllo→");
+        assert_eq!(chars, 6);
+    }
+
+    #[test]
+    fn utf8_chunk_chars_tolerates_truncated_trailer_only_when_more_chunks_follow() {
+        // Split "héllo" inside the two-byte `é` (0xC3 0xA9): the leading byte
+        // is an incomplete sequence at the chunk end.
+        let truncated = &[b'h', 0xC3];
+        let (text, chars) = utf8_chunk_chars(truncated, true).unwrap();
+        assert_eq!(text, "h");
+        assert_eq!(chars, 1);
+        // Without a following chunk the same bytes are invalid input.
+        assert_eq!(
+            utf8_chunk_chars(truncated, false).unwrap_err(),
+            wings_abi::STATUS_INVALID_STRING
+        );
+
+        // A truncated sequence mid-chunk is never valid, continuation or not.
+        let interrupted = &[b'h', 0xC3, b'x'];
+        assert!(utf8_chunk_chars(interrupted, true).is_err());
+        assert!(utf8_chunk_chars(interrupted, false).is_err());
+
+        // A chunk boundary aligned exactly on a character edge counts fully.
+        let exact = "hé".as_bytes();
+        let (text, chars) = utf8_chunk_chars(exact, true).unwrap();
+        assert_eq!(text, "hé");
+        assert_eq!(chars, 2);
+    }
+
+    #[test]
+    fn count_utf8_slice_counts_scalars_or_rejects_invalid_bytes() {
+        assert_eq!(count_utf8_slice(b""), Some(0));
+        assert_eq!(count_utf8_slice(b"abc"), Some(3));
+        assert_eq!(count_utf8_slice("héllo→".as_bytes()), Some(6));
+        assert_eq!(count_utf8_slice(&[0xFF, 0xFE]), None);
+        assert_eq!(count_utf8_slice(&[b'a', 0xC3]), None);
+    }
+
+    #[test]
+    fn format_i64_decimal_renders_zero_signs_and_extremes() {
+        let mut out = [0u8; 24];
+        assert_eq!(format_i64_decimal(0, &mut out), b"0");
+        assert_eq!(format_i64_decimal(7, &mut out), b"7");
+        assert_eq!(format_i64_decimal(1234567890, &mut out), b"1234567890");
+        assert_eq!(format_i64_decimal(-1, &mut out), b"-1");
+        assert_eq!(format_i64_decimal(-987, &mut out), b"-987");
+        assert_eq!(
+            format_i64_decimal(i64::MAX, &mut out),
+            b"9223372036854775807"
+        );
+        // `unsigned_abs` keeps the minimum value renderable without overflow.
+        assert_eq!(
+            format_i64_decimal(i64::MIN, &mut out),
+            b"-9223372036854775808"
+        );
+    }
+}

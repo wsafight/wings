@@ -196,6 +196,14 @@ pub struct Analysis {
     pub target_actors: HashMap<(usize, usize), String>,
     pub optional_expr_types: HashMap<(usize, usize), Type>,
     pub list_elem_types: HashMap<(usize, usize), Type>,
+    /// Resolved `Reply<T>` inner types for constructor expressions whose own
+    /// arguments cannot determine the payload type (`Reply::Failed` and the
+    /// unit variants), keyed by the constructor expression span.
+    pub reply_inner_types: HashMap<(usize, usize), Type>,
+    /// Joined concrete `Reply<T>` types of expressions, mirroring
+    /// `optional_expr_types`: lowering coerces every branch of `if`/`match`
+    /// expressions into this single record schema.
+    pub reply_expr_types: HashMap<(usize, usize), Type>,
     pub monitor_handlers: std::collections::HashSet<(String, String)>,
 }
 

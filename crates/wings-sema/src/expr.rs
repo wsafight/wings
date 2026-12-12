@@ -17,6 +17,14 @@ impl Checker {
             self.optional_expr_types
                 .insert((expression.span.start, expression.span.end), ty.clone());
         }
+        // Branching expressions (`if`, `match`, `if let`, `??`) that join a
+        // concrete `Reply<T>` arm with an unconstrained constructor like
+        // `Reply::Timeout` need the joined schema at lowering time so every
+        // arm can be coerced into one consistent record layout.
+        if matches!(&ty, Type::Reply(inner) if !matches!(inner.as_ref(), Type::Unknown)) {
+            self.reply_expr_types
+                .insert((expression.span.start, expression.span.end), ty.clone());
+        }
         ty
     }
 
@@ -274,7 +282,9 @@ impl Checker {
             | ExprKind::Monitor { .. }
             | ExprKind::Ask { .. } => self.check_effect_expr(expression, scope),
             ExprKind::Call { callee, arguments } => {
-                if !is_builtin_callable(&callee.text) && scope.contains_key(&callee.text) {
+                if !crate::types::is_builtin_callable(&callee.text)
+                    && scope.contains_key(&callee.text)
+                {
                     for argument in arguments {
                         self.expression(argument, scope);
                     }

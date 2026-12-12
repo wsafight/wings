@@ -156,6 +156,41 @@ fn didclose_clears_diagnostics_and_forgets_the_document() {
 }
 
 #[test]
+fn didopen_with_non_integer_version_or_non_string_text_is_ignored() {
+    let mut srv = server();
+    for params in [
+        json!({ "textDocument": { "uri": URI, "version": 1.5, "text": VALID } }),
+        json!({ "textDocument": { "uri": URI, "version": "1", "text": VALID } }),
+        json!({ "textDocument": { "uri": URI, "version": 1, "text": 42 } }),
+    ] {
+        let label = params.to_string();
+        assert!(
+            srv.handle(&notification("textDocument/didOpen", params))
+                .is_empty(),
+            "{label}"
+        );
+    }
+    // Nothing was ever registered.
+    let hover = query(&mut srv, "textDocument/hover", URI, 0, 0);
+    assert_eq!(hover["error"]["code"], -32602);
+    // Version 1 was never consumed, so a valid open at version 1 still works.
+    let responses = open(&mut srv, URI, 1, BROKEN);
+    assert_eq!(responses.len(), 1);
+    assert!(has_code(&responses[0]["params"]["diagnostics"], "T005"));
+}
+
+#[test]
+fn didchange_to_empty_text_clears_diagnostics() {
+    let mut srv = server();
+    open(&mut srv, URI, 1, BROKEN);
+    // A full-text change to the empty document is a valid update: errors clear.
+    let responses = change(&mut srv, 2, json!([{ "text": "" }]));
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0]["params"]["diagnostics"], json!([]));
+    assert_eq!(responses[0]["params"]["version"], 2);
+}
+
+#[test]
 fn malformed_sync_notifications_are_dropped_silently() {
     let mut srv = server();
     // didOpen missing uri / version / text

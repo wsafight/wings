@@ -220,6 +220,17 @@ fn boolean_array_and_object_ids_are_rejected_but_string_number_and_null_ids_work
 }
 
 #[test]
+fn null_ids_are_treated_as_requests_and_echoed_back() {
+    let mut srv = server();
+    let responses = srv.handle(&json!({
+        "jsonrpc": "2.0", "id": Value::Null, "method": "textDocument/hover", "params": {}
+    }));
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0]["id"], Value::Null);
+    assert_eq!(responses[0]["error"]["code"], -32602);
+}
+
+#[test]
 fn messages_without_method_produce_no_response_even_with_id() {
     let mut srv = server();
     // A bare response object (id but no method) is legal JSON-RPC traffic and must be ignored.

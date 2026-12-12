@@ -127,6 +127,28 @@ impl Lowerer<'_> {
         )?))
     }
 
+    /// Target type every branch of an `if`/`match`/`if let`/`??` expression
+    /// must be coerced into: either the joined optional type or the joined
+    /// concrete `Reply<T>` schema recorded by sema. Coercing inside each
+    /// branch keeps phi operand types consistent when one arm constructs an
+    /// unconstrained `Reply` value and another carries a concrete one.
+    pub(super) fn resolve_branch_target_span(
+        &mut self,
+        span: wings_source::Span,
+    ) -> Result<Option<ValueType>, String> {
+        if let Some(ty) = self.resolve_optional_span(span)? {
+            return Ok(Some(ty));
+        }
+        let Some(ty) = self
+            .reply_expr_types
+            .and_then(|map| map.get(&(span.start, span.end)))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        Ok(schema::sema_type_to_value_type_mut(&ty, &mut self.records, &mut self.opt_schemas).ok())
+    }
+
     pub(super) fn resolve_list_elem_span(
         &mut self,
         span: wings_source::Span,
@@ -144,6 +166,38 @@ impl Lowerer<'_> {
         schema::sema_type_to_value_type_mut(&ty, &mut self.records, &mut self.opt_schemas)
     }
 
+    /// Inner payload type for `Reply` constructors that cannot infer it from
+    /// their own arguments, resolved by sema from the surrounding annotation
+    /// or parameter type. Falls back to `Int` for genuinely unconstrained
+    /// values: the payload slot of such a record is always a dead zero
+    /// immediate because the constructor is never `Reply::Ok`, and an
+    /// immediate-typed slot is both GC-correct for those bits and shared with
+    /// genuine `Reply<int>` values, so unconstrained replies merge into the
+    /// most common concrete use contexts without any conversion.
+    pub(super) fn resolve_reply_inner_span(
+        &mut self,
+        span: wings_source::Span,
+    ) -> Result<ValueType, String> {
+        let Some(ty) = self
+            .reply_inner_types
+            .and_then(|map| map.get(&(span.start, span.end)))
+            .cloned()
+        else {
+            return Ok(ValueType::Int);
+        };
+        if matches!(ty, Type::Unknown) {
+            return Ok(ValueType::Int);
+        }
+        schema::sema_type_to_value_type_mut(&ty, &mut self.records, &mut self.opt_schemas)
+            .or(Ok(ValueType::Int))
+    }
+
+    pub(super) fn is_reply_schema(&self, schema: u16) -> bool {
+        self.records[usize::from(schema)]
+            .name
+            .starts_with("$Reply$")
+    }
+
     pub(super) fn coerce_value(
         &mut self,
         reg: Register,
@@ -156,6 +210,42 @@ impl Lowerer<'_> {
         let actual_ty = self.instructions[reg].ty;
         if actual_ty == target_ty {
             return Ok(reg);
+        }
+        if let (ValueType::RecordRef(actual_schema), ValueType::RecordRef(target_schema)) =
+            (actual_ty, target_ty)
+        {
+            if self.is_reply_schema(actual_schema) && self.is_reply_schema(target_schema) {
+                // The two `$Reply$` layouts only differ in the payload slot,
+                // which is semantically dead whenever the schemas legitimately
+                // differ: sema never accepts a live `Ok` payload whose type
+                // mismatches the target. The tag and reason are copied
+                // faithfully while the payload is rebuilt as a well-typed
+                // default so reference-typed slots never hold immediate bits.
+                let tag = self.push(
+                    ValueType::Int,
+                    Operation::RecordField {
+                        value: reg,
+                        field: 0,
+                    },
+                )?;
+                let reason_ty = self.records[usize::from(target_schema)].fields[2].1;
+                let reason = self.push(
+                    reason_ty,
+                    Operation::RecordField {
+                        value: reg,
+                        field: 2,
+                    },
+                )?;
+                let payload_ty = self.records[usize::from(target_schema)].fields[1].1;
+                let payload = self.default_value_for(payload_ty)?;
+                return self.push(
+                    target_ty,
+                    Operation::RecordNew {
+                        schema: target_schema,
+                        arguments: vec![tag, payload, reason],
+                    },
+                );
+            }
         }
         if self.null_regs.contains(&reg) {
             if target_ty == ValueType::Pid {
@@ -350,7 +440,7 @@ impl Lowerer<'_> {
         else_branch: &Option<Block>,
         span: wings_source::Span,
     ) -> Result<Register, String> {
-        let expected_opt = self.resolve_optional_span(span)?;
+        let expected_opt = self.resolve_branch_target_span(span)?;
         let val_reg = self.expression(value)?;
         let cond = self.lower_opt_is_present(val_reg)?;
         let mut mutated = BTreeSet::new();
@@ -407,7 +497,7 @@ impl Lowerer<'_> {
         right: &Expr,
         span: wings_source::Span,
     ) -> Result<Register, String> {
-        let expected_opt = self.resolve_optional_span(span)?;
+        let expected_opt = self.resolve_branch_target_span(span)?;
         let left_reg = self.expression(left)?;
         let cond = self.lower_opt_is_present(left_reg)?;
         let mut mutated = BTreeSet::new();

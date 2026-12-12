@@ -48,11 +48,6 @@ pub(crate) struct ModuleVisibility {
     layout_only_names: HashSet<String>,
 }
 
-fn check_static_function_depths(edges: &[Vec<usize>]) -> Vec<usize> {
-    let weights = vec![1usize; edges.len()];
-    wings_analysis::calls::acyclic_chain_costs(edges, &weights)
-}
-
 pub fn analyze(text: &str) -> Analysis {
     let parsed = parse(text);
     let actor_count = parsed.program.actors.len();
@@ -140,6 +135,8 @@ fn analyze_parsed_with_context(
         target_actors: HashMap::new(),
         optional_expr_types: HashMap::new(),
         list_elem_types: HashMap::new(),
+        reply_inner_types: HashMap::new(),
+        reply_expr_types: HashMap::new(),
         monitor_handlers: HashSet::new(),
         current_actor: String::new(),
         functions: HashMap::new(),
@@ -546,12 +543,10 @@ fn analyze_parsed_with_context(
         target_actors: checker.target_actors,
         optional_expr_types: checker.optional_expr_types,
         list_elem_types: checker.list_elem_types,
+        reply_inner_types: checker.reply_inner_types,
+        reply_expr_types: checker.reply_expr_types,
         monitor_handlers: checker.monitor_handlers,
     }
-}
-
-fn is_builtin_callable(name: &str) -> bool {
-    matches!(name, "gc" | "fail" | "send_after" | "hostcall")
 }
 
 type StructMap = HashMap<String, (usize, Vec<(String, Type)>)>;
@@ -578,6 +573,8 @@ struct Checker {
     target_actors: HashMap<(usize, usize), String>,
     optional_expr_types: HashMap<(usize, usize), Type>,
     list_elem_types: HashMap<(usize, usize), Type>,
+    reply_inner_types: HashMap<(usize, usize), Type>,
+    reply_expr_types: HashMap<(usize, usize), Type>,
     monitor_handlers: HashSet<(String, String)>,
     current_actor: String,
     functions: HashMap<String, (usize, usize)>,

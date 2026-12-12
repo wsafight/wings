@@ -133,7 +133,10 @@ impl Lowerer<'_> {
             }
             ExprKind::Path { namespace, member } => match namespace.text.as_str() {
                 "ExitReason" => self.lower_exit_reason_construct(&member.text, None),
-                "Reply" => self.lower_reply_construct(&member.text, None, None, ValueType::Unit),
+                "Reply" => {
+                    let inner_ty = self.resolve_reply_inner_span(expression.span)?;
+                    self.lower_reply_construct(&member.text, None, None, inner_ty)
+                }
                 _ => self.lower_enum_variant(&namespace.text, &member.text, Vec::new()),
             },
             ExprKind::StaticCall {
@@ -153,7 +156,8 @@ impl Lowerer<'_> {
                             self.lower_reply_construct("Ok", Some(arg), None, inner_ty)
                         }
                         "Failed" => {
-                            self.lower_reply_construct("Failed", None, Some(arg), ValueType::Unit)
+                            let inner_ty = self.resolve_reply_inner_span(expression.span)?;
+                            self.lower_reply_construct("Failed", None, Some(arg), inner_ty)
                         }
                         _ => Err("unsupported Reply constructor".into()),
                     };
@@ -421,7 +425,7 @@ impl Lowerer<'_> {
                 then_branch,
                 else_branch,
             } => {
-                let expected_opt = self.resolve_optional_span(expression.span)?;
+                let expected_opt = self.resolve_branch_target_span(expression.span)?;
                 let cond = self.expression(condition)?;
                 let mut mutated = BTreeSet::new();
                 collect_assigned_block(then_branch, &mut BTreeSet::new(), &mut mutated);
@@ -463,7 +467,7 @@ impl Lowerer<'_> {
                 else_branch,
             } => self.lower_if_let_expr(binding, value, then_branch, else_branch, expression.span),
             ExprKind::Match { scrutinee, arms } => {
-                let expected_opt = self.resolve_optional_span(expression.span)?;
+                let expected_opt = self.resolve_branch_target_span(expression.span)?;
                 let scrut = self.expression(scrutinee)?;
                 self.lower_match_arms(scrut, arms, expected_opt)
             }

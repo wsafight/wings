@@ -318,7 +318,7 @@ impl Checker {
                 .result
                 .as_ref()
                 .map_or(Type::Unit, |ty| self.resolve_type(ty));
-            if crate::is_builtin_callable(&function.name.text)
+            if crate::types::is_builtin_callable(&function.name.text)
                 || self.functions.contains_key(&function.name.text)
                 || self.structs.contains_key(&function.name.text)
                 || self.enums.contains_key(&function.name.text)
@@ -404,7 +404,7 @@ impl Checker {
             call_edges[base_fn_idx + offset] = targets;
         }
 
-        let function_depths = crate::check_static_function_depths(&call_edges);
+        let function_depths = crate::types::check_static_function_depths(&call_edges);
         for (offset, (is_local, function_index, function, _, _)) in fn_entries.iter().enumerate() {
             if !*is_local {
                 continue;
