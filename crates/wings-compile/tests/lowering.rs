@@ -140,6 +140,99 @@ fn build_compiles_named_enum_variants_and_builtin_enum_constructions() {
     all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
 ))]
 #[test]
+fn build_compiles_unannotated_reply_failure_matched_for_its_ok_payload() {
+    // `Reply::Failed` cannot infer the payload type from its own arguments,
+    // and the unannotated binding leaves it unconstrained: the payload slot is
+    // semantically dead, but the `Ok` arm extraction still has to join with
+    // the other arms in one consistent schema.
+    let directory = Directory::new();
+    let source = r#"
+    actor P {
+      state n = 0
+      on make -> int {
+        let r = Reply::Failed(ExitReason::Fault("boom"))
+        match r {
+          Reply::Ok(v) => v,
+          _ => 0,
+        }
+      }
+    }
+    "#;
+    let analysis = check(source);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "{:?}",
+        analysis.diagnostics
+    );
+    build(&analysis, &directory.artifact()).unwrap();
+    assert!(directory.artifact().join("manifest.json").is_file());
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
+#[test]
+fn build_compiles_annotated_reply_failures_and_cross_schema_flows() {
+    // Annotations and parameter types constrain the constructor through sema's
+    // span-keyed resolution, while unannotated values adopt the immediate
+    // fallback schema and are rebuilt when they flow into a differently shaped
+    // `Reply<T>` context — including branch joins where one arm constructs an
+    // unconstrained reply and the other carries a concrete `Ok` payload.
+    let directory = Directory::new();
+    let source = r#"
+    fn unwrap_or(r: Reply<int>, fallback: int) -> int {
+      match r {
+        Reply::Ok(v) => v,
+        _ => fallback,
+      }
+    }
+    fn take(r: Reply<str>) -> int {
+      match r {
+        Reply::Ok(v) => v.len(),
+        _ => 0,
+      }
+    }
+    actor P {
+      state n = 0
+      state saved: Reply<int> = Reply::Failed(ExitReason::Fault("init"))
+      on make -> int {
+        let r: Reply<int> = Reply::Failed(ExitReason::Fault("boom"))
+        let first = match r {
+          Reply::Ok(v) => v + 1,
+          _ => 0,
+        }
+        let t = Reply::Timeout
+        let second = match t {
+          Reply::Timeout => 1,
+          Reply::Ok(v) => v,
+          _ => 0,
+        }
+        saved = Reply::Failed(ExitReason::Killed)
+        let joined = if n == 0 { Reply::Ok(5) } else { Reply::Timeout }
+        let third = match joined {
+          Reply::Ok(v) => v,
+          _ => 0,
+        }
+        first + second + third + unwrap_or(r, 7) + take(Reply::Failed(ExitReason::Normal))
+      }
+    }
+    "#;
+    let analysis = check(source);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "{:?}",
+        analysis.diagnostics
+    );
+    build(&analysis, &directory.artifact()).unwrap();
+    assert!(directory.artifact().join("manifest.json").is_file());
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
+))]
+#[test]
 fn wildcard_parameters_emit_collision_proof_positional_metadata() {
     let directory = Directory::new();
     let source = "actor P { state n = 0 on m(_: int, _: bool) { n = 1 } }";

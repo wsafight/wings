@@ -20,6 +20,15 @@ pub(super) fn builtin_type(name: &str) -> Option<Type> {
         .map(|(_, ty)| ty.clone())
 }
 
+pub(crate) fn check_static_function_depths(edges: &[Vec<usize>]) -> Vec<usize> {
+    let weights = vec![1usize; edges.len()];
+    wings_analysis::calls::acyclic_chain_costs(edges, &weights)
+}
+
+pub(crate) fn is_builtin_callable(name: &str) -> bool {
+    matches!(name, "gc" | "fail" | "send_after" | "hostcall")
+}
+
 impl Checker {
     pub(super) fn set_type_context(&mut self, local: bool) {
         self.enforce_type_names = local && self.visibility.is_some();
@@ -490,6 +499,23 @@ impl Checker {
     }
 
     pub(super) fn require(&mut self, actual: &Type, expected: &Type, span: Span) {
+        // A `Reply` constructor without an `Ok` payload cannot infer its
+        // inner type on its own. When the value is checked against a concrete
+        // `Reply<T>` annotation or parameter, record the resolution keyed by
+        // the value expression span so lowering can build the matching
+        // `$Reply$` record schema instead of the unknown fallback. The whole
+        // expression resolution is recorded as well: when the value is itself
+        // a branch join of unconstrained constructors, lowering coerces every
+        // arm into this annotated layout.
+        if let (Type::Reply(inner), Type::Reply(inner2)) = (actual, expected) {
+            if matches!(inner.as_ref(), Type::Unknown) && !matches!(inner2.as_ref(), Type::Unknown)
+            {
+                self.reply_inner_types
+                    .insert((span.start, span.end), inner2.as_ref().clone());
+                self.reply_expr_types
+                    .insert((span.start, span.end), expected.clone());
+            }
+        }
         if !self.types_compatible(actual, expected) {
             self.error("T005", format!("expected {expected}, found {actual}"), span);
         }
