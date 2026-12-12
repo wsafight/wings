@@ -1,4 +1,6 @@
 mod gc;
+#[cfg(test)]
+mod gc_tests;
 mod nursery;
 mod ops;
 mod roots;

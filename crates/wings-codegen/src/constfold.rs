@@ -734,4 +734,241 @@ mod tests {
             Operation::Constant(42)
         ));
     }
+
+    #[test]
+    fn folds_divide_and_remainder_with_negative_operands_using_truncation() {
+        // Rust integer division truncates toward zero and remainder follows
+        // the dividend's sign; folding must preserve those exact semantics.
+        let mut function = Function {
+            instructions: vec![
+                int(Operation::Constant(-10)),
+                int(Operation::Constant(3)),
+                int(Operation::Binary(Operator::Divide, 0, 1)),
+                int(Operation::Binary(Operator::Remainder, 0, 1)),
+                int(Operation::Constant(10)),
+                int(Operation::Constant(-3)),
+                int(Operation::Binary(Operator::Divide, 4, 5)),
+                int(Operation::Binary(Operator::Remainder, 4, 5)),
+            ],
+            state: 2,
+            reply: 2,
+        };
+        fold_constants(&mut function);
+        assert!(matches!(
+            function.instructions[2].operation,
+            Operation::Constant(-3)
+        ));
+        assert!(matches!(
+            function.instructions[3].operation,
+            Operation::Constant(-1)
+        ));
+        assert!(matches!(
+            function.instructions[6].operation,
+            Operation::Constant(-3)
+        ));
+        assert!(matches!(
+            function.instructions[7].operation,
+            Operation::Constant(1)
+        ));
+    }
+
+    #[test]
+    fn folds_is_empty_ints_over_prepend_ref() {
+        let mut function = Function {
+            instructions: vec![
+                int(Operation::State),
+                inst(ValueType::ListRef, Operation::EmptyInts),
+                inst(ValueType::ListRef, Operation::PrependRef(1, 1)),
+                inst(ValueType::Bool, Operation::IsEmptyInts(2)),
+            ],
+            state: 0,
+            reply: 3,
+        };
+        fold_constants(&mut function);
+        assert!(matches!(
+            function.instructions[3].operation,
+            Operation::Constant(0)
+        ));
+    }
+
+    #[test]
+    fn differing_branch_constants_do_not_propagate_through_endif() {
+        let mut function = Function {
+            instructions: vec![
+                inst(ValueType::Bool, Operation::Argument(0)), // 0 (dynamic)
+                inst(ValueType::Unit, Operation::If(0)),       // 1
+                int(Operation::Constant(1)),                   // 2
+                inst(ValueType::Unit, Operation::Else(vec![2])), // 3
+                int(Operation::Constant(2)),                   // 4
+                int(Operation::EndIf(vec![4])),                // 5
+                int(Operation::Binary(Operator::Add, 5, 2)),   // 6
+            ],
+            state: 6,
+            reply: 6,
+        };
+        fold_constants(&mut function);
+        // The merge value is not constant (1 vs 2 differ), so downstream
+        // arithmetic cannot fold either.
+        assert!(matches!(
+            function.instructions[5].operation,
+            Operation::EndIf(_)
+        ));
+        assert!(matches!(
+            function.instructions[6].operation,
+            Operation::Binary(Operator::Add, 5, 2)
+        ));
+    }
+
+    #[test]
+    fn constant_zero_condition_prunes_to_the_else_arm() {
+        let mut function = Function {
+            instructions: vec![
+                int(Operation::Constant(0)),                     // 0 -> false
+                inst(ValueType::Unit, Operation::If(0)),         // 1
+                int(Operation::Constant(11)),                    // 2 then arm
+                inst(ValueType::Unit, Operation::Else(vec![2])), // 3
+                int(Operation::Constant(22)),                    // 4 else arm
+                int(Operation::EndIf(vec![4])),                  // 5
+            ],
+            state: 5,
+            reply: 5,
+        };
+        super::optimize_function(&mut function);
+        assert!(
+            !function.instructions.iter().any(|inst| matches!(
+                inst.operation,
+                Operation::If(_) | Operation::Else(_) | Operation::EndIf(_)
+            )),
+            "the constant-false branch should be eliminated entirely"
+        );
+        // Only the constant and the else-arm value survive.
+        assert_eq!(function.instructions.len(), 2);
+        assert!(matches!(
+            function.instructions[function.reply].operation,
+            Operation::Constant(22)
+        ));
+    }
+
+    #[test]
+    fn nonzero_constant_condition_prunes_to_the_then_arm() {
+        let mut function = Function {
+            instructions: vec![
+                int(Operation::Constant(7)),                     // 0 -> truthy
+                inst(ValueType::Unit, Operation::If(0)),         // 1
+                int(Operation::Constant(11)),                    // 2 then arm
+                inst(ValueType::Unit, Operation::Else(vec![2])), // 3
+                int(Operation::Binary(Operator::Divide, 2, 0)),  // 4 dead fault!
+                int(Operation::EndIf(vec![4])),                  // 5
+            ],
+            state: 5,
+            reply: 5,
+        };
+        super::optimize_function(&mut function);
+        assert!(!function.instructions.iter().any(|inst| matches!(
+            inst.operation,
+            Operation::If(_) | Operation::Else(_) | Operation::EndIf(_)
+        )));
+        assert!(matches!(
+            function.instructions[function.reply].operation,
+            Operation::Constant(11)
+        ));
+        // The dead else arm carrying the division disappears wholesale.
+        assert!(
+            !function
+                .instructions
+                .iter()
+                .any(|inst| matches!(inst.operation, Operation::Binary(Operator::Divide, _, _)))
+        );
+    }
+
+    #[test]
+    fn dynamic_condition_keeps_both_arms_intact() {
+        let mut function = Function {
+            instructions: vec![
+                inst(ValueType::Bool, Operation::Argument(0)),
+                inst(ValueType::Unit, Operation::If(0)),
+                int(Operation::Constant(1)),
+                inst(ValueType::Unit, Operation::Else(vec![2])),
+                int(Operation::Constant(2)),
+                int(Operation::EndIf(vec![4])),
+            ],
+            state: 5,
+            reply: 5,
+        };
+        let before = function.instructions.len();
+        super::optimize_function(&mut function);
+        assert_eq!(function.instructions.len(), before);
+        assert_eq!(function.reply, 5);
+    }
+
+    #[test]
+    fn nested_branches_inside_pruned_else_arm_are_removed_recursively() {
+        // Outer condition false: the entire then arm, including its nested
+        // branch structure, must be dropped along with it.
+        let mut function = Function {
+            instructions: vec![
+                int(Operation::Constant(0)),                     // 0 -> false
+                inst(ValueType::Unit, Operation::If(0)),         // 1
+                int(Operation::Constant(1)),                     // 2 nested cond
+                inst(ValueType::Unit, Operation::If(2)),         // 3
+                int(Operation::Constant(10)),                    // 4
+                inst(ValueType::Unit, Operation::Else(vec![4])), // 5
+                int(Operation::Constant(20)),                    // 6
+                int(Operation::EndIf(vec![6])),                  // 7
+                inst(ValueType::Unit, Operation::Else(vec![7])), // 8
+                int(Operation::Constant(30)),                    // 9
+                int(Operation::EndIf(vec![9])),                  // 10
+            ],
+            state: 10,
+            reply: 10,
+        };
+        super::optimize_function(&mut function);
+        assert!(
+            !function.instructions.iter().any(|inst| matches!(
+                inst.operation,
+                Operation::If(_) | Operation::Else(_) | Operation::EndIf(_)
+            )),
+            "nested dead branches must vanish with their enclosing arm"
+        );
+        assert!(matches!(
+            function.instructions[function.reply].operation,
+            Operation::Constant(30)
+        ));
+    }
+
+    #[test]
+    fn multiply_and_negate_edge_values_fold_when_they_do_not_overflow() {
+        let mut function = Function {
+            instructions: vec![
+                int(Operation::Constant(0)),
+                int(Operation::Constant(i64::MAX)),
+                int(Operation::Binary(Operator::Multiply, 0, 1)),
+                int(Operation::Constant(-1)),
+                int(Operation::Binary(Operator::Multiply, 3, 3)),
+                int(Operation::Constant(i64::MIN)),
+                int(Operation::Binary(Operator::Multiply, 5, 0)),
+                int(Operation::Negate(3)),
+            ],
+            state: 2,
+            reply: 2,
+        };
+        fold_constants(&mut function);
+        assert!(matches!(
+            function.instructions[2].operation,
+            Operation::Constant(0)
+        ));
+        assert!(matches!(
+            function.instructions[4].operation,
+            Operation::Constant(1)
+        ));
+        // i64::MIN * 0 fits, so it folds.
+        assert!(matches!(
+            function.instructions[6].operation,
+            Operation::Constant(0)
+        ));
+        assert!(matches!(
+            function.instructions[7].operation,
+            Operation::Constant(1)
+        ));
+    }
 }

@@ -567,3 +567,41 @@ pub(super) fn storage<Value>(
     values.resize_with(capacity, &mut initialize);
     Ok(values.into_boxed_slice())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{next_identity, storage};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn next_identity_hands_out_increasing_ids_and_rejects_exhaustion() {
+        let counter = AtomicU64::new(7);
+        assert_eq!(next_identity(&counter).unwrap(), 7);
+        assert_eq!(next_identity(&counter).unwrap(), 8);
+        assert_eq!(counter.load(Ordering::Relaxed), 9);
+
+        let exhausted = AtomicU64::new(i64::MAX as u64);
+        assert_eq!(
+            next_identity(&exhausted).unwrap_err(),
+            "scheduler identity exhausted"
+        );
+        // The counter is never advanced past the saturation point.
+        assert_eq!(exhausted.load(Ordering::Relaxed), i64::MAX as u64);
+        assert!(next_identity(&exhausted).is_err());
+    }
+
+    #[test]
+    fn storage_initializes_exact_capacity_and_zero_capacity_boxes() {
+        let mut calls = 0usize;
+        let values: Box<[usize]> = storage(3, || {
+            calls += 1;
+            calls * 10
+        })
+        .unwrap();
+        assert_eq!(values.as_ref(), [10, 20, 30]);
+        assert_eq!(calls, 3);
+
+        let empty: Box<[u8]> = storage(0, || 1).unwrap();
+        assert!(empty.is_empty());
+    }
+}

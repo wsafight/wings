@@ -532,3 +532,190 @@ fn prepare_rename_and_rename_update_all_occurrences_and_reject_invalid_names() {
         assert_eq!(rejected[0]["error"]["code"], -32602);
     }
 }
+
+#[test]
+fn run_stops_processing_messages_after_exit_and_exit_without_shutdown_is_unclean() {
+    // `exit` ends the loop immediately: trailing messages are never answered,
+    // and without a prior shutdown the exit status reports an unclean session.
+    let mut input = frame(&request(json!(1), "initialize", json!({})));
+    input.extend(frame(&notification("exit", Value::Null)));
+    input.extend(frame(&request(json!(2), "shutdown", Value::Null)));
+    let mut output = Vec::new();
+    let clean = run(Cursor::new(input), &mut output).unwrap();
+    assert!(!clean, "exit without shutdown must not be clean");
+    let messages = decode_frames(&output);
+    assert_eq!(
+        messages.len(),
+        1,
+        "only initialize is answered; the trailing shutdown is never processed"
+    );
+    assert_eq!(messages[0]["id"], 1);
+}
+
+#[test]
+fn content_length_header_without_space_after_the_colon_is_accepted() {
+    let message = request(json!(1), "initialize", json!({}));
+    let body = serde_json::to_vec(&message).unwrap();
+    let mut input = format!("Content-Length:{}\r\n\r\n", body.len()).into_bytes();
+    input.extend(&body);
+    let mut output = Vec::new();
+    assert!(!run(Cursor::new(input), &mut output).unwrap());
+    assert_eq!(decode_frames(&output)[0]["id"], 1);
+}
+
+#[test]
+fn completion_suggests_reply_only_for_matching_prefixes_after_on() {
+    let mut srv = server();
+    // Right after `on ` the reply modifier is a candidate.
+    let text = "actor P { on  ";
+    open(&mut srv, URI, 1, text);
+    let completion = query(
+        &mut srv,
+        "textDocument/completion",
+        URI,
+        0,
+        text.encode_utf16().count() as u32,
+    );
+    let items = completion["result"]["items"].as_array().unwrap();
+    assert!(
+        items.iter().any(|item| item["label"] == "reply"),
+        "reply must be offered after `on `"
+    );
+
+    // Prefixes that cannot grow into `reply` (`on d`, `on run`) and positions
+    // outside a handler header (`let `) do not suggest the modifier.
+    for (version, text) in [
+        (2, "actor P { on d"),
+        (3, "actor P { on run"),
+        (4, "actor P { on go -> int { let "),
+    ] {
+        open(&mut srv, URI, version, text);
+        let completion = query(
+            &mut srv,
+            "textDocument/completion",
+            URI,
+            0,
+            text.encode_utf16().count() as u32,
+        );
+        let items = completion["result"]["items"].as_array().unwrap();
+        assert!(
+            !items.iter().any(|item| item["label"] == "reply"),
+            "reply must not be offered for {text:?}"
+        );
+    }
+}
+
+#[test]
+fn hover_and_document_symbols_remain_available_in_documents_with_errors() {
+    let mut srv = server();
+    // A type error does not blank out symbol resolution: hover and the outline
+    // still answer from the partially analyzed document.
+    let text = "actor P { state n: int = \"oops\"; on get -> int => n }";
+    let diags = open(&mut srv, URI, 1, text);
+    assert!(
+        diags[0]["params"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["code"] == "T005")
+    );
+    let use_offset = text.rfind('n').unwrap() as u32;
+    let hover = query(&mut srv, "textDocument/hover", URI, 0, use_offset);
+    assert_eq!(hover["result"]["contents"]["value"], "n: int");
+
+    let symbols = srv.handle(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "textDocument/documentSymbol",
+        "params": { "textDocument": { "uri": URI } }
+    }));
+    let names: Vec<&str> = symbols[0]["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    for expected in ["P", "n", "get"] {
+        assert!(names.contains(&expected), "missing {expected}: {names:?}");
+    }
+}
+
+#[test]
+fn rename_is_rejected_while_the_document_has_errors() {
+    let mut srv = server();
+    let text = "actor P { state n: int = \"oops\"; on get -> int => n }";
+    let diags = open(&mut srv, URI, 1, text);
+    assert!(
+        !diags[0]["params"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let use_offset = text.rfind('n').unwrap() as u32;
+    let renamed = srv.handle(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "textDocument/rename",
+        "params": {
+            "textDocument": { "uri": URI },
+            "position": { "line": 0, "character": use_offset },
+            "newName": "m"
+        }
+    }));
+    assert_eq!(renamed[0]["error"]["code"], -32602);
+    assert_eq!(
+        renamed[0]["error"]["message"],
+        "cannot verify rename while the document has errors"
+    );
+}
+
+#[test]
+fn rename_edits_report_utf16_columns_in_unicode_documents() {
+    let mut srv = server();
+    // The emoji before the use of `emoji` occupies 2 UTF-16 units (4 bytes);
+    // edit ranges must use UTF-16 columns, not byte offsets.
+    let text = "actor P { state emoji = \"\u{1F600}\"; on get -> str => emoji }";
+    open(&mut srv, URI, 1, text);
+    let use_byte = text.rfind("emoji").unwrap();
+    let use_pos = wings_source::SourceFile::new(wings_source::SourceId(0), text)
+        .position(use_byte)
+        .unwrap();
+    let renamed = srv.handle(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "textDocument/rename",
+        "params": {
+            "textDocument": { "uri": URI },
+            "position": { "line": use_pos.line, "character": use_pos.character },
+            "newName": "face"
+        }
+    }));
+    let edits = renamed[0]["result"]["changes"][URI].as_array().unwrap();
+    assert_eq!(edits.len(), 2, "declaration + use: {edits:?}");
+    // Byte offset of the use is 2 bytes further than its UTF-16 column.
+    let use_edit = &edits[1];
+    assert_eq!(
+        use_edit["range"]["start"]["character"].as_u64().unwrap() as usize,
+        use_byte - 2,
+        "UTF-16 column must count the surrogate pair as 2 units, not 4 bytes"
+    );
+    for edit in edits {
+        let width = edit["range"]["end"]["character"].as_u64().unwrap()
+            - edit["range"]["start"]["character"].as_u64().unwrap();
+        assert_eq!(width, 5, "each edit covers exactly `emoji`");
+        assert_eq!(edit["newText"], "face");
+    }
+}
+
+#[test]
+fn completion_replaces_builtin_method_entries_with_same_named_user_symbols() {
+    let mut srv = server();
+    // A user symbol named `len` shadows the builtin method entry: the label
+    // list stays unique and carries the user's variable kind and type detail.
+    let text = "actor P { state len = 0; on get -> int => len }";
+    open(&mut srv, URI, 1, text);
+    let offset = text.rfind("len }").unwrap() as u32;
+    let completion = query(&mut srv, "textDocument/completion", URI, 0, offset);
+    let items = completion["result"]["items"].as_array().unwrap();
+    let len: Vec<_> = items.iter().filter(|item| item["label"] == "len").collect();
+    assert_eq!(len.len(), 1, "labels must stay unique");
+    assert_eq!(
+        len[0]["kind"], 6,
+        "user variable kind wins over builtin method"
+    );
+    assert_eq!(len[0]["detail"], "int");
+}

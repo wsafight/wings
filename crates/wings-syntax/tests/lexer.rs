@@ -395,3 +395,146 @@ fn unicode_multibyte_characters_produce_byte_aligned_spans() {
     assert_eq!(&text[tokens[0].span.start..tokens[0].span.end], "漢字");
     assert_eq!(tokens[0].span, wings_source::Span::new(0, 6));
 }
+
+#[test]
+fn question_tokens_distinguish_single_and_doubled_forms() {
+    assert_eq!(kinds("?"), vec![TokenKind::Question, TokenKind::Eof]);
+    assert_eq!(
+        kinds("??"),
+        vec![TokenKind::QuestionQuestion, TokenKind::Eof]
+    );
+    assert_eq!(
+        kinds("???"),
+        vec![
+            TokenKind::QuestionQuestion,
+            TokenKind::Question,
+            TokenKind::Eof
+        ]
+    );
+    assert_eq!(
+        kinds("a??b"),
+        vec![
+            TokenKind::Identifier,
+            TokenKind::QuestionQuestion,
+            TokenKind::Identifier,
+            TokenKind::Eof
+        ]
+    );
+}
+
+#[test]
+fn duration_suffixes_extend_integer_tokens_when_not_followed_by_identifier_chars() {
+    for (text, literal) in [
+        ("10ms", "10ms"),
+        ("2s", "2s"),
+        ("1m", "1m"),
+        ("1h", "1h"),
+        ("1_500ms", "1_500ms"),
+    ] {
+        let (tokens, diagnostics) = lex(text);
+        assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
+        assert_eq!(tokens[0].kind, TokenKind::Integer, "{text}");
+        assert_eq!(
+            &text[tokens[0].span.start..tokens[0].span.end],
+            literal,
+            "{text}"
+        );
+        assert_eq!(tokens[1].kind, TokenKind::Eof);
+    }
+    // A suffix immediately followed by an identifier character is not a
+    // duration: the letters stay part of a separate identifier token.
+    for text in ["10msx", "5m2", "3h_", "1s0"] {
+        assert_eq!(
+            kinds(text),
+            vec![TokenKind::Integer, TokenKind::Identifier, TokenKind::Eof],
+            "{text}"
+        );
+    }
+    // Punctuation after a suffix still leaves the duration intact.
+    assert_eq!(
+        kinds("5ms+1"),
+        vec![
+            TokenKind::Integer,
+            TokenKind::Plus,
+            TokenKind::Integer,
+            TokenKind::Eof
+        ]
+    );
+}
+
+#[test]
+fn is_valid_identifier_accepts_unicode_and_rejects_keywords_and_symbols() {
+    use wings_syntax::is_valid_identifier;
+    for valid in ["_", "_x", "x1", "snake_case", "漢字", "reply"] {
+        assert!(is_valid_identifier(valid), "{valid}");
+    }
+    for invalid in [
+        "",
+        "1x",
+        "with space",
+        "kebab-case",
+        "actor",
+        "struct",
+        "enum",
+        "pub",
+        "import",
+        "state",
+        "on",
+        "fn",
+        "let",
+        "if",
+        "else",
+        "while",
+        "for",
+        "in",
+        "match",
+        "self",
+        "spawn",
+        "null",
+        "true",
+        "false",
+    ] {
+        assert!(!is_valid_identifier(invalid), "{invalid}");
+    }
+}
+
+#[test]
+fn unterminated_fstring_interpolation_extends_token_to_end_of_line() {
+    let text = "f\"a {b + c rest";
+    let (tokens, diagnostics) = lex(text);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].code, "S005");
+    assert_eq!(tokens[0].kind, TokenKind::FormatString);
+    assert_eq!(tokens[0].span, wings_source::Span::new(0, text.len()));
+    // A newline terminates the broken string token and scanning continues.
+    let text = "f\"a {b\nx";
+    let (tokens, diagnostics) = lex(text);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(tokens[0].span, wings_source::Span::new(0, 6));
+    assert_eq!(
+        tokens
+            .iter()
+            .filter(|token| !token.kind.is_trivia())
+            .map(|token| token.kind)
+            .collect::<Vec<_>>(),
+        vec![
+            TokenKind::FormatString,
+            TokenKind::Identifier,
+            TokenKind::Eof
+        ]
+    );
+}
+
+#[test]
+fn lone_b_or_f_before_quote_is_not_a_string_prefix() {
+    // `bf` is one identifier, so `bf"x"` is an identifier followed by a string.
+    assert_eq!(
+        kinds("bf\"x\""),
+        vec![TokenKind::Identifier, TokenKind::String, TokenKind::Eof]
+    );
+    // `b` used as a plain name next to a string keeps both tokens separate.
+    assert_eq!(
+        kinds("b \"x\""),
+        vec![TokenKind::Identifier, TokenKind::String, TokenKind::Eof]
+    );
+}

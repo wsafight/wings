@@ -783,6 +783,75 @@ fn rename_expands_struct_field_shorthand_and_prepare_rename_handles_end_offset()
 }
 
 #[test]
+fn references_from_a_use_list_the_declaration_first() {
+    let mut srv = server();
+    open_clean(&mut srv, TEXT);
+    // Querying from a use still reports the declaration as the first location,
+    // followed by the uses in document order.
+    let use_offset = TEXT.find("+ n").unwrap() + 2;
+    let use_pos = position_of(TEXT, use_offset);
+    let responses = srv.handle(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "textDocument/references",
+        "params": {
+            "textDocument": { "uri": URI },
+            "position": { "line": use_pos.line, "character": use_pos.character },
+            "context": { "includeDeclaration": true }
+        }
+    }));
+    let locations = responses[0]["result"].as_array().unwrap();
+    let decl_offset = TEXT.find("state n").unwrap() + "state ".len();
+    let decl_pos = position_of(TEXT, decl_offset);
+    assert_eq!(
+        locations[0]["range"]["start"],
+        json!({ "line": decl_pos.line, "character": decl_pos.character }),
+        "declaration must come first: {locations:?}"
+    );
+    let starts: Vec<u64> = locations
+        .iter()
+        .map(|loc| {
+            loc["range"]["start"]["line"].as_u64().unwrap() * 1000
+                + loc["range"]["start"]["character"].as_u64().unwrap()
+        })
+        .collect();
+    let mut sorted = starts.clone();
+    sorted.sort_unstable();
+    assert_eq!(starts, sorted, "locations must be in document order");
+}
+
+#[test]
+fn rename_to_the_same_name_returns_empty_edits() {
+    let mut srv = server();
+    let text = "actor P { state n = 0; on get -> int => n }";
+    open_clean(&mut srv, text);
+    let responses = srv.handle(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "textDocument/rename",
+        "params": {
+            "textDocument": { "uri": URI },
+            "position": position_json(text, text.rfind('n').unwrap()),
+            "newName": "n"
+        }
+    }));
+    assert_eq!(
+        responses[0]["result"]["changes"][URI],
+        json!([]),
+        "renaming to the current name must be a successful no-op"
+    );
+}
+
+#[test]
+fn definition_at_a_declaration_returns_the_declaration_itself() {
+    let mut srv = server();
+    open_clean(&mut srv, TEXT);
+    let decl_offset = TEXT.find("let local").unwrap() + 4;
+    let definition = query_at(&mut srv, "textDocument/definition", TEXT, decl_offset);
+    let decl_pos = position_of(TEXT, decl_offset);
+    assert_eq!(
+        definition["result"]["range"]["start"],
+        json!({ "line": decl_pos.line, "character": decl_pos.character })
+    );
+}
+
+#[test]
 fn rename_rejects_wildcard_and_lowercase_type_names() {
     let mut srv = server();
     let text = "actor P { struct Point { x: int } on f(x: int) -> Point => Point { x } }";

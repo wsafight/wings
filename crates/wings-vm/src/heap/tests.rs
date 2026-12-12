@@ -115,7 +115,7 @@ fn byte_builder_cannot_transfer_its_original_heap_or_account_charge() {
     assert_eq!(vm.used(), Resources::default());
 }
 
-fn fixture() -> (ResourceAccount, RecordHeap, ShadowRoots, HeapRef) {
+pub(super) fn fixture() -> (ResourceAccount, RecordHeap, ShadowRoots, HeapRef) {
     let limit = Resources {
         bytes: 1 << 20,
         ..Resources::default()
