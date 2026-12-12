@@ -311,7 +311,19 @@ fn build_app_compiles_exactly_thirty_two_actors() {
 #[test]
 fn build_with_frame_limit_accepts_limits_within_range() {
     let source = "actor P { state n = 0 on t {} }";
-    for limit in [48, 128, wings_codegen::MAX_SCALAR_FRAME_BYTES] {
+    // Required frame sizes differ across targets (x86-64 needs 56 bytes where
+    // aarch64 needs 48), so derive the floor from the error message instead
+    // of hardcoding one platform's layout.
+    let probe = Directory::new();
+    let error = build_with_frame_limit(&check(source), &probe.artifact(), 1).unwrap_err();
+    let floor: u32 = error
+        .split("requires ")
+        .nth(1)
+        .and_then(|rest| rest.split(" bytes").next())
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or_else(|| panic!("unparseable error: {error}"));
+    assert!(floor > 1, "floor must exceed the probe limit: {error}");
+    for limit in [floor, 128, wings_codegen::MAX_SCALAR_FRAME_BYTES] {
         let directory = Directory::new();
         build_with_frame_limit(&check(source), &directory.artifact(), limit)
             .unwrap_or_else(|error| panic!("limit {limit}: {error}"));
@@ -324,7 +336,8 @@ fn build_with_frame_limit_reports_required_frame_size_for_tiny_valid_limits() {
     let source = "actor P { state n = 0 on t {} }";
     let directory = Directory::new();
     let error = build_with_frame_limit(&check(source), &directory.artifact(), 1).unwrap_err();
-    assert!(error.contains("requires 48 bytes"), "{error}");
+    assert!(error.contains("requires "), "{error}");
+    assert!(error.contains(" bytes"), "{error}");
     assert!(error.contains("limit is 1"), "{error}");
     assert!(!directory.artifact().exists());
 }
